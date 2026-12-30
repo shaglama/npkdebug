@@ -29,6 +29,7 @@ use "../cmd/files.npk".*;
 use "../run/run_store.npk".*;
 use "../run/stops.npk".*;
 use "../run/going.npk".*;
+use "./signals.npk".*;
 
 func:word = uint64(Desk->:d, uint64:at) never fails {
     Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
@@ -206,6 +207,7 @@ pub func:libraries_changed = bool(Desk->:d) never fails {
             }
             ImageId:i = raw add_library(d, name, bias);
             if (i.i == 0i64) { continue; }
+            drop note_thread_signals(d, name);
             int64:row = d.run.libraries.count - 1i64;
             SharedLibrary:x = d.run.libraries[row];
             x.space = space;
@@ -241,6 +243,13 @@ pub func:libraries_changed = bool(Desk->:d) never fails {
     if (raw caught(d, @went, false)) { stays = true; }
     if (!stays && (raw is_on(d, S_STOP_ON_SOLIB_EVENTS))) { d.run.library_event = true; stays = true; }
     pass stays;
+};
+// The C library cancels threads and changes their owner by two signals of its own, and nobody else wants to know of them.
+func:note_thread_signals = NIL(Desk->:d, string:path) never fails {
+    if ((raw find(path, "/libc.so.", 0i64)) < 0i64 && (raw find(path, "/libpthread.so.", 0i64)) < 0i64) { pass NIL; }
+    drop signal_ways(d);
+    for (int64:i in 32i64...34i64) { int64:row = raw signal_row(i); if (row >= 0i64) { d.run.ways[row] = SignalWay{ stops: false, said: false, passed: true }; } }
+    pass NIL;
 };
 // Breakpoints in a library that goes wait until it comes again.
 func:note_lost = NIL(Desk->:d, ImageId:i) never fails {

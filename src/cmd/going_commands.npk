@@ -88,6 +88,19 @@ pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails 
             pass NIL;
         }
         if (d.run.most_threads > 1i64) { drop put_who(d, d.s.here_thread, ""); drop say(d, " hit "); }
+        if (t.kind == StopKind.CatchSignal || t.kind == StopKind.CatchCall) {
+            drop say(d, is (temporary) : "Temporary catchpoint " : "Catchpoint ");
+            drop say_number(d, t.number);
+            drop say(d, " (");
+            if (told < d.run.hit_words.count) { drop say(d, string_from_bytes(d.run.hit_words[told].ptr, d.run.hit_words[told].len)); }
+            drop say(d, "), ");
+            drop show_stop(d);
+            drop set_variable_int(d, "_hit_bpnum", t.number);
+            drop set_variable_int(d, "_hit_locno", 0i64);
+            drop show_displays(d);
+            drop delete_hit(d);
+            pass NIL;
+        }
         drop say(d, is (temporary) : "Temporary breakpoint " : "Breakpoint ");
         drop say_number(d, t.number);
         if (t.location_count > 1i64) { drop say(d, "."); drop say_number(d, d.run.hit_places[told]); }
@@ -216,6 +229,38 @@ func:continue_ = NIL(Desk->:d, string:words) never fails {
 
 // --- signals ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
+// gdb counts signals from 1 to 15 in an order of its own, and only so many may be given by number.
+func:row_of_number = int64(Desk->:d, int64:n) never fails {
+    if (n >= 1i64 && n <= 15i64) { pass n - 1i64; }
+    drop wrong(d, Code.CliWords, "Only signals 1-15 are valid as numeric signals.\nUse \"info signals\" for a list of symbolic signals.");
+    pass 0i64 - 1i64;
+};
+// The signal that `signal` and `queue-signal` name: the kernel's number, or 0 for none.
+func:signal_given = int64(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (signal number)."); pass 0i64; }
+    int64:row = raw signal_called(words);
+    if (row < 0i64) {
+        ValueId:v = raw value_of_words(d, words);
+        if (d.failed) { pass 0i64; }
+        int64:n = (raw number_in(d, v)) =>! int64;
+        if (d.failed || n == 0i64) { pass 0i64; }
+        row = raw row_of_number(d, n);
+        if (d.failed) { pass 0i64; }
+    }
+    int64:number = raw signal_number(row);
+    if (number > 0i64) { pass number; }
+    drop warn(d, string_concat(string_concat("Signal ", raw signal_name(row)), " does not exist on this system."));
+    pass 0i64;
+};
+// `queue-signal`: the program gets it when it goes on, and that isn't yet.
+func:queue_signal = NIL(Desk->:d, string:words) never fails {
+    if (!(raw needs_process(d))) { pass NIL; }
+    int64:number = raw signal_given(d, words);
+    if (d.failed) { pass NIL; }
+    d.s.threads[d.s.here_thread.i].signal = number;
+    if (number != 0i64) { d.run.signal = number; d.run.why = Why.Signal; }
+    pass NIL;
+};
 func:signal_head = NIL(Desk->:d) never fails { drop say_line(d, "Signal        Stop\tPrint\tPass to program\tDescription"); pass NIL; };
 func:say_signal_row = NIL(Desk->:d, int64:row) never fails {
     SignalWay:w = d.run.ways[row];
@@ -242,8 +287,8 @@ func:info_signals = NIL(Desk->:d, string:words) never fails {
             if (d.failed) { pass NIL; }
             int64:n = (raw number_in(d, v)) =>! int64;
             if (d.failed) { pass NIL; }
-            if (n < 1i64 || n > 15i64) { drop wrong(d, Code.CliWords, "Only signals 1-15 are valid as numeric signals.\nUse \"info signals\" for a list of symbolic signals."); pass NIL; }
-            row = raw signal_row(n);
+            row = raw row_of_number(d, n);
+            if (d.failed) { pass NIL; }
         }
         drop say_signal_row(d, row);
         pass NIL;
@@ -261,6 +306,7 @@ func:handle = NIL(Desk->:d, string:words) never fails {
     List<bool>:meant = raw list_init::<bool>(SIGNAL_ROWS);
     for (int64:i in 0i64...SIGNAL_ROWS) { drop list_push(@meant, false); }
     List<string>:acts = raw list_init::<string>(4i64);
+    List<int64>:asked = raw list_init::<int64>(4i64);
     int64:at = 0i64;
     while (at < words.len) unbounded {                         // each round takes a word
         string:w = raw copy_of(raw next_word(words, @at));
@@ -277,11 +323,17 @@ func:handle = NIL(Desk->:d, string:words) never fails {
             int64:first = n.value =>! int64;
             if (last < first) { int64:x = first; first = last; last = x; }
             if (first < 1i64 || last > 15i64) { drop wrong(d, Code.CliWords, "Only signals 1-15 are valid as numeric signals.\nUse \"info signals\" for a list of symbolic signals."); pass NIL; }
-            for (int64:i in first...(last + 1i64)) { int64:row = raw signal_row(i); if (row >= 0i64) { meant[row] = true; } }
+            for (int64:i in first...(last + 1i64)) { drop list_push(@asked, i - 1i64); }
             continue;
         }
         int64:row = raw signal_called(w);
         if (row < 0i64) { drop wrong_name(d, Code.CliWords, "Unrecognized or ambiguous flag word: \"", w, "\"."); pass NIL; }
+        drop list_push(@asked, row);
+        continue;
+    }
+    for (int64:k in 0i64...asked.count) {
+        int64:row = asked[k];
+        string:w = raw copy_of(raw signal_name(row));
         if ((raw same(w, "SIGTRAP")) || (raw same(w, "SIGINT"))) { if (!(raw yes_to(d, string_concat(w, " is used by the debugger.\nAre you sure you want to change it? ")))) { pass NIL; } }
         meant[row] = true;
     }
@@ -306,17 +358,8 @@ func:handle = NIL(Desk->:d, string:words) never fails {
 
 func:signal = NIL(Desk->:d, string:words) never fails {
     if (!(raw needs_process(d))) { pass NIL; }
-    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (signal number)."); pass NIL; }
-    int64:number = 0i64;
-    int64:row = raw signal_called(words);
-    if (row >= 0i64) { number = raw signal_number(row); }
-    else {
-        ValueId:v = raw value_of_words(d, words);
-        if (d.failed) { pass NIL; }
-        number = (raw number_in(d, v)) =>! int64;
-        if (d.failed) { pass NIL; }
-        if (number < 0i64 || number > 15i64) { drop wrong(d, Code.CliWords, "Only signals 1-15 are valid as numeric signals.\nUse \"info signals\" for a list of symbolic signals."); pass NIL; }
-    }
+    int64:number = raw signal_given(d, words);
+    if (d.failed) { pass NIL; }
     if (!d.s.options.batch) {
         if (number == 0i64) { drop say_line(d, "Continuing with no signal."); }
         else { drop say(d, "Continuing with signal "); drop say(d, raw signal_name(raw signal_row(number))); drop say_line(d, "."); }
@@ -355,6 +398,7 @@ pub func:going_command = bool(Desk->:d, int64:id, string:words) never fails {
         (C_STARTI) { drop run(d, words, StartHow.NotAtAll); },
         (C_CONTINUE) { drop continue_(d, words); },
         (C_SIGNAL) { drop signal(d, words); },
+        (C_QUEUE_SIGNAL) { drop queue_signal(d, words); },
         (C_HANDLE) { drop handle(d, words); },
         (C_INFO_SIGNALS) { drop info_signals(d, words); },
         (C_INFO_PROGRAM) { drop info_program(d); },

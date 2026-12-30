@@ -17,6 +17,8 @@ use "./gdb_names.npk".*;
 use "./table.npk".*;
 use "./settings.npk".*;
 use "./running.npk".*;
+use "../live/syscall_names.npk".*;
+use "../run/stops.npk".*;
 
 // The words that fit, each as the whole line would be.
 pub struct:Fits = {
@@ -54,7 +56,7 @@ func:add_if = NIL(Fits->:f, string:word, string:begin) never fails { if (raw beg
 // --- the kinds of words ---------------------------------------------------------------------------------------------------------
 
 #[derive(Copy)]
-pub enum:WordKind = { Nothing; Place; Value; File; Folder; Signal; Register; Command; Setting; };
+pub enum:WordKind = { Nothing; Place; Value; File; Folder; Signal; Call; Register; Command; Setting; };
 
 // Which commands take which kind of words
 fixed int64[20]:TAKES_PLACE = [
@@ -83,6 +85,7 @@ func:kind_behind = WordKind(int64:id) pure never fails {
     for (int64:i in 0i64...18i64) { if (TAKES_FILE[i] == id) { pass WordKind.File; } }
     for (int64:i in 0i64...3i64) { if (TAKES_FOLDER[i] == id) { pass WordKind.Folder; } }
     for (int64:i in 0i64...6i64) { if (TAKES_SIGNAL[i] == id) { pass WordKind.Signal; } }
+    if (id == C_CATCH_SYSCALL || id == C_TCATCH_SYSCALL) { pass WordKind.Call; }
     for (int64:i in 0i64...2i64) { if (TAKES_REGISTER[i] == id) { pass WordKind.Register; } }
     for (int64:i in 0i64...8i64) { if (TAKES_COMMAND[i] == id) { pass WordKind.Command; } }
     for (int64:i in 0i64...2i64) { if (TAKES_SETTING[i] == id) { pass WordKind.Setting; } }
@@ -209,7 +212,7 @@ func:complete_words = NIL(Desk->:d, Fits->:f, int64:id, string:words) never fail
     }
     // The last word: a name is cut at whatever can't be in one, a path at a blank
     int64:cut = words.len;
-    bool:path = kind == WordKind.File || kind == WordKind.Folder;
+    bool:path = kind == WordKind.File || kind == WordKind.Folder || kind == WordKind.Call;
     while (cut > 0i64) decreases cut {
         uint8:c = raw byte_at(words, cut - 1i64);
         if (is (path) : c == 32u8 : !(raw is_word(c)) && c != 36u8) { break; }
@@ -217,9 +220,18 @@ func:complete_words = NIL(Desk->:d, Fits->:f, int64:id, string:words) never fail
     }
     string:word = raw copy_of(raw from(words, cut));
     f.before = string_concat(f.before, raw part(words, 0i64, cut));
-    if (path) { drop add_files(d, f, word, kind == WordKind.Folder); }
+    if (path && kind != WordKind.Call) { drop add_files(d, f, word, kind == WordKind.Folder); }
     else if (kind == WordKind.Place) { drop add_symbols(d, f, word, true); }
     else if (kind == WordKind.Signal) { for (int64:i in 0i64...31i64) { drop add_if(f, string_from_bytes(SIGNALS_KNOWN[i].ptr, SIGNALS_KNOWN[i].len), word); } }
+    else if (kind == WordKind.Call) {
+        // A group stands behind `group:` or `g:`, and names only without them
+        int64:colon = is (raw begins(word, "group:")) : 6i64 : is (raw begins(word, "g:")) : 2i64 : 0i64;
+        if (colon > 0i64) { for (int64:i in 0i64...SYSCALL_GROUP_COUNT) { drop add_if(f, string_concat(raw part(word, 0i64, colon), string_from_bytes(SYSCALL_GROUPS[i].ptr, SYSCALL_GROUPS[i].len)), word); } }
+        else {
+            for (int64:i in 0i64...SYSCALL_ROWS) { if (SYSCALLS[i].len > 0i64) { drop add_if(f, raw call_name(i), word); } }
+            if (word.len > 0i64) { for (int64:i in 0i64...SYSCALL_GROUP_COUNT) { drop add_if(f, string_concat("group:", string_from_bytes(SYSCALL_GROUPS[i].ptr, SYSCALL_GROUPS[i].len)), word); } }
+        }
+    }
     else if (kind == WordKind.Register || (raw byte_at(word, 0i64)) == 36u8) {
         bool:dollar = (raw byte_at(word, 0i64)) == 36u8;
         for (int64:i in 0i64...REG_COUNT) {

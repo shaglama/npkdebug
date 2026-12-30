@@ -485,6 +485,14 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
         pass Verdict.GoOn;
     }
     if (s.told == Told.SystemCall) {
+        int64:call = raw call_of(d, t);
+        if (raw catches_call(d, call)) {
+            bool:begins_ = false;
+            discard(raw call_stopped_at(@d.g.live, d.s.threads[t.i].task, @begins_));
+            d.s.here_thread = t;
+            drop forget_frames(d);
+            if (raw catch_hit(d, StopKind.CatchCall, call, string_concat(is (begins_) : "call to syscall " : "returned from syscall ", raw call_name(call)))) { d.run.why = Why.Place; pass Verdict.Stay; }
+        }
         // Another thread may have written there. Its own news say so, now or when it goes on
         for (int64:i in 1i64...d.s.threads.count) { if (i != t.i && (raw is_ours(d, i)) && (d.s.threads[i].status >= 0i64 || (raw has_seen(d, ThreadId{ i: i })))) { pass Verdict.GoOn; } }
         d.s.here_thread = t;
@@ -544,6 +552,13 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
     // A signal
     SignalWay:w = raw way_of(d, s.code);
     drop give_signal(d, t, is (w.passed) : s.code : 0i64);
+    ThreadId:was_here = d.s.here_thread;
+    d.s.here_thread = t;
+    drop forget_frames(d);
+    int64:known = raw signal_row(s.code);
+    if (raw catch_hit(d, StopKind.CatchSignal, s.code, string_concat("signal ", is (known < 0i64) : "?" : raw signal_name(known)))) { d.run.signal = s.code; d.run.why = Why.Place; pass Verdict.Stay; }
+    d.s.here_thread = was_here;
+    drop forget_frames(d);
     if (w.said || w.stops) {
         d.run.signal = s.code;
         if (!w.stops) {
@@ -603,7 +618,7 @@ func:alone = bool(Desk->:d, bool:stepping) never fails {
 func:one_step = Verdict(Desk->:d, ThreadId:t, bool:wanted) never fails {
     uint64:pc = raw register_of(d, t, RIP);
     drop put_traps(d, false, 0u64);
-    if (raw is_system_call(d, pc)) { if ((raw threads_alive(d)) > 1i64) { drop release_others(d, t, is (raw watches_memory(d)) : Going.ToCall : Going.On); } }          // what it waits for may be another one's to do
+    if (raw is_system_call(d, pc)) { if ((raw threads_alive(d)) > 1i64) { drop release_others(d, t, raw way_on(d)); } }          // what it waits for may be another one's to do
     drop let_go(d, t, Going.Step);
     if (d.s.threads[t.i].state != RunState.Running && d.s.threads[t.i].state != RunState.Leaving) { pass Verdict.GoOn; }
     // ends with the news of this very thread
@@ -626,6 +641,9 @@ func:is_system_call = bool(Desk->:d, uint64:pc) never fails {
     discard(raw memory(d, pc, b, 0i64, 2i64));
     pass (raw get16(b, 0i64)) == 1295u16;                      // 0f 05
 };
+// Up to the next system call, if somebody wants to know of it.
+func:way_on = Going(Desk->:d) never fails { pass is ((raw watches_memory(d)) || (raw catches_calls(d))) : Going.ToCall : Going.On; };
+func:call_of = int64(Desk->:d, ThreadId:t) never fails { pass (raw register_of(d, t, ORIG_RAX)) =>! int64; };
 // The next thread that's there.
 func:take_turn = NIL(Desk->:d) never fails {
     int64:n = d.s.threads.count;
@@ -745,13 +763,13 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
             continue;
         }
         // The kernel writes into memory too, and that's looked at when a system call ends
-        Going:way = is (raw watches_memory(d)) : Going.ToCall : Going.On;
+        Going:way = raw way_on(d);
         if (!d.run.lent) { drop put_traps(d, true, 0u64); }
         drop let_go(d, t, way);
         if (!locked) { drop release_others(d, t, way); }
         Heard:h = raw hear(d, 0i64 - 1i64, way);
         while (h.from_.i != 0i64 && h.status.told == Told.SystemCall) unbounded {          // the program goes on up to other news
-            if (raw written_by_kernel(d)) { break; }
+            if ((raw written_by_kernel(d)) || (raw catches_call(d, raw call_of(d, h.from_)))) { break; }
             drop let_go(d, h.from_, way);
             h = raw hear(d, 0i64 - 1i64, way);
         }

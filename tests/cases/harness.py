@@ -87,6 +87,7 @@ PROGRAMS = {
     "plugin.so": ("plugin.c", CC + " -g -shared -fPIC {src} -o {out}"),
     "plain.so": ("plugin.c", CC + " -shared -fPIC {src} -o {out}"),
     "dirt.so": ("dirt.c", CC + " -shared -fPIC {src} -o {out}"),
+    "cancelled": ("cancelled.c", C),
     "pointed": ("pointed.c", C),
     "tails": ("tails.c", CC + " -g -O2 -no-pie -Wl,-z,lazy {src} -o {out}"),
     "doubles": ("doubles.c", CC + " -O0 -no-pie {src} doubles_a.c doubles_b.c -o {out}"),
@@ -253,10 +254,12 @@ def split(text, count):
     for number, body in zip(pieces[1::2], pieces[2::2]):
         if number != "end":
             out[int(number)] = trim([line for line in body.split("\n") if not OF_ITSELF.fullmatch(line)])
-    if len(pieces) < 2 or pieces[-2] != "end":
-        last = max((i for i in range(count) if out[i] is not None), default=None)
-        if last is not None:
-            out[last].append("(and here the talk ends too early)")
+    last = max((i for i in range(count) if out[i] is not None), default=None)
+    if last is not None and (len(pieces) < 2 or pieces[-2] != "end"):
+        out[last].append("(and here the talk ends too early)")
+    # What npkdebug forgot to give back is only noticed when it ends
+    if last is not None and "something is wrong in npkdebug itself" in pieces[-1]:
+        out[last].append("(and npkdebug has a defect when it ends)")
     return out
 
 
