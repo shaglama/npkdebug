@@ -212,7 +212,7 @@ PLANTED = [
     # WP-28
     ("src/live/libraries.npk", "if (n == 1i64) { continue; }", "", "cases"),
     ("src/live/libraries.npk", "if (raw caught(d, @went, false)) { stays = true; }", "", "cases"),
-    ("src/live/libraries.npk", "        drop forget_with_debug(d, ImageId{ i: row });\n", "", "talks"),
+    ("src/live/libraries.npk", "        drop forget_with_debug(d, ImageId{ i: x.image });\n", "", "talks"),
     ("src/live/libraries.npk", "    drop renew_stops(d);\n", "", "cases", FEW),
     ("src/run/stops.npk", "if (gone) { List<Spot>:nowhere", "if (false) { List<Spot>:nowhere", "cases"),
     ("src/image/probes.npk", "at = (ends + 3i64) & ~3i64;", "at = ends;", "talks"),
