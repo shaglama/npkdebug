@@ -4,7 +4,7 @@
     tests/insns.py [--tool PROGRAM] [--all] [forms|random|code [FILE...]]
 
 forms    each form of src/insn/table.npk with registers, addresses and numbers by chance
-random   bytes by chance, behind each kind of prefix. Hardly any of that is code, and at most one of 200 may differ
+random   bytes by chance, behind each kind of prefix. Hardly any of that is code, and at most one of 1000 may differ
 code     all code of the C library, and a piece of gdb and of clang; or of FILE. llvm-objdump has to find the same lengths
 
 --all shows every difference. Which instructions there are the table says; what they mean only gdb does.
@@ -146,8 +146,8 @@ def chance(ours):
     rnd = random.Random(1230)
     samples = [front + rnd.randbytes(16 - len(front)) for front in (b"", b"\x0f", b"\x66", b"\xf3\x0f", b"\x48", b"\xc5", b"\xc4", b"\x62") for _ in range(5000)]
     asked, wrong = compared(samples, ours)
-    if len(wrong) * 200 <= asked:
-        print(f"random: {len(wrong)} of {asked} differ, which is allowed", file=sys.stderr)
+    if len(wrong) * 1000 <= asked:
+        print(f"random: {len(wrong)} of {asked} differ, which is allowed: {wrong[:3]}", file=sys.stderr)
         wrong = []
     return asked, wrong
 

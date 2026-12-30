@@ -288,8 +288,8 @@ def main():
     def form(told, any_w=False, any_l=False, size=None):
         r, memory, w, l, b, imm, front, name, intel, x, y, s, a, i = told
         legacy = r.enc == LEGACY
-        if r.pp > 1 and {"repz", "repnz"} & set(front):
-            name, intel = f"repz {name}", f"repz {intel}"       # the prefix belongs to it, and is told all the same
+        if r.pp > 1 and (said := {"repz", "repnz"} & set(front)):
+            name, intel = (f"{min(said)} {n}" for n in (name, intel))       # the prefix belongs to it, and is told all the same
         # What only AT&T's words have counts as well: `monitor %rax,%ecx,%edx`
         shown, turned = y, True
         places = [(o[0], o[1] if o[0] == "fixed" else 0) for o in x]
@@ -376,8 +376,30 @@ def main():
             low = int.from_bytes(MINUS[n], "little")
             wide.append(max((w for w in (1, 2, 4, 8) if (low - (1 << 8 * n) if w > n else low) % (1 << 8 * w) in shown), default=n))
         widths[form(t)[:15]] = tuple(wide)
+    # The same for the forms as they're written, where W or L may say nothing
+    known = [(k, form(t, "w" in free[k], "l" in free[k])[:15]) for k, t in first.items()] + [(form(t)[:15], form(t, False, not t[1])[:15]) for t in told_b]
+    for by_form in (special, widths):
+        by_form.update({new: by_form[k] for k, new in known if k in by_form})
     print(f"{len(extra)} more by the size, {len(told_b)} forms with b, {len(special)} where the last byte is a part of the name, by {len(lists)} lists, left out: {dict(lost)}", file=sys.stderr)
     return forms, special, lists, widths
+
+
+def spoilt():
+    """Where a 66, F3 or F2 makes nothing of an instruction: (map, opcode, prefix, memory or a register, the field)."""
+    asked = [(m, code, pp, mod, field) for m in (1, 2, 3) for code in range(256) if m > 1 or code not in (0x01, 0x0F, 0x38, 0x3A) for pp in (1, 2, 3) for mod in (0x40, 0xC0) for field in range(8)]
+    front = lambda m, code, pp: b" \x66\xf3\xf2"[pp:pp + 1] + (b"", b"\x0f", b"\x0f\x38", b"\x0f\x3a")[m] + bytes([code])
+    lengths, bad = [], collections.defaultdict(set)
+    for (m, code, pp, mod, field), a, n in zip(asked, ask([front(m, code, pp) + bytes([mod | field << 3 | RM, 0x10]) for m, code, pp, mod, field in asked], "att", lengths), lengths):
+        if a == "(bad)" and n == len(front(m, code, pp)):
+            bad[m, code, pp].add((mod, field))
+    for (m, code, pp), those in bad.items():
+        by_mod = {mod: {f for x, f in those if x == mod} for mod in (0x40, 0xC0)}
+        if len(those) == 16:
+            yield m, code, pp, 0, 0
+            continue
+        for mod, fields in by_mod.items():
+            for modrm in [0] if len(fields) == 8 else [2 + f for f in sorted(fields)]:
+                yield m, code, pp, 1 if mod == 0x40 else 2, modrm
 
 
 # --- the table ----------------------------------------------------------------------------------------------------------------------------------
@@ -387,7 +409,8 @@ def log2(n):
 
 
 def written(forms, special, lists, widths):
-    names = {n: i for i, n in enumerate(sorted({f.att for f in forms} | {f.intel for f in forms}))}
+    names = {n: i for i, n in enumerate(sorted({"(bad)"} | {f.att for f in forms} | {f.intel for f in forms}))}
+    assert names["(bad)"] == 0
     fixed = {}
     buckets = collections.defaultdict(list)
     seen = set()
@@ -423,6 +446,10 @@ def written(forms, special, lists, widths):
         rank = (f.tail < 0, f.pp == 0, f.modrm != 10, f.modrm < 2, {1: 0, 3: 1, 2: 2, 0: 3}[f.size], not f.address32)
         for low in range(8 if f.low else 1):
             buckets[f.group * 256 + f.opcode + low].append((rank, "".join(chr(BASE + c) for c in cells)))
+    # These have no name of their own, and stand behind the forms that have such a prefix
+    for m, code, pp, memory, modrm in spoilt():
+        cells = [memory, modrm, 16, 0, 16, 0, pp, 0, 5 * ANY + ANY, 16, 0] + [0] * (ROW - 11)
+        buckets[m * 256 + code].append(((True, False, True, True, 4, True), "".join(chr(BASE + c) for c in cells)))
     text = lambda t: '"' + t.replace("\\", "\\\\").replace('"', '\\"') + '"'
     commit = subprocess.run(["git", "-C", FROM, "log", "-1", "--format=%h"], capture_output=True, text=True).stdout.strip()
     out = ["// What each sequence of bytes is: the forms of all instructions that 64-bit code has.", "//",

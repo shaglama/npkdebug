@@ -54,6 +54,8 @@ pub func:put_register = NIL(Buf->:o, int64:class_, int64:n, bool:rex, bool:att) 
 func:number_there = int64(Insn->:x, int64:place, int64:class_) never fails {
     int64:n = is (place == IN_REG) : x.reg : is (place == IN_RM) : x.rm : is (place == IN_LOW) : x.low : is (place == IN_VVVV) : x.vvvv : x.last;
     if (class_ == CLASS_MM || class_ == CLASS_MASK || class_ == CLASS_FLOAT || class_ == CLASS_TILE) { pass n & 7i64; }
+    // An xmm of the old instructions has four bits, whatever REX2 says
+    if (class_ == CLASS_XMM && x.line < MAPS_VEX * 256i64) { pass n & 15i64; }
     if (place == IN_RM && class_ >= CLASS_XMM && class_ <= CLASS_ZMM && x.line >= MAPS_EVEX * 256i64) { pass (n & 15i64) + (x.scale * 2i64); }
     pass n;
 };
@@ -95,7 +97,9 @@ func:put_memory = NIL(Buf->:o, Insn->:x, int64:what, bool:att) never fails {
         drop put_byte(o, 41u8);
     }
     else {
-        drop put(o, string_from_bytes(SIZE_WORDS[what % SIZE_COUNT].ptr, SIZE_WORDS[what % SIZE_COUNT].len));
+        // Code that's fetched ahead counts by bytes
+        int64:size = is (x.line == 118hexi64 && x.base == IS_RIP && (x.reg & 7i64) >= 6i64) : 1i64 : what % SIZE_COUNT;
+        drop put(o, string_from_bytes(SIZE_WORDS[size].ptr, SIZE_WORDS[size].len));
         if (x.segment >= 0i64) { drop put_register(o, CLASS_SEGMENT, x.segment, true, false); drop put_byte(o, 58u8); }
         else if (nothing_there) { drop put(o, "ds:"); }
         if (nothing_there) { drop put_hex(o, is (x.address32) : (x.disp =>! uint64) & 4294967295u64 : x.disp =>! uint64); pass NIL; }
@@ -215,15 +219,15 @@ func:put_fronts = NIL(Buf->:o, Insn->:x, bool:att) never fails {
             if (!last || !(raw has_memory(x)) && !named) { drop put(o, "addr32 "); } }
         else if (c == 0F0hexu8) { drop put(o, "lock "); }
         else if (c == 0F2hexu8 || c == 0F3hexu8) {
-            if (last && pp >= 2i64) { continue; }
+            if (last && legacy && pp >= 2i64) { continue; }
             if (c == 0F2hexu8 && (raw is_jump(x))) { drop put(o, "bnd "); continue; }
             if (legacy && (raw is_string(x.line)) && c == 0F3hexu8 && (x.line & 0FEhexi64) != 0A6hexi64 && (x.line & 0FEhexi64) != 0AEhexi64) { drop put(o, "rep "); continue; }
             drop put(o, is (c == 0F2hexu8) : "repnz " : "repz ");
         }
         else if (c == 64hexu8 || c == 65hexu8) { if (!last || !(raw has_segment(x))) { drop put(o, is (c == 64hexu8) : "fs " : "gs "); } }
-        else if (c == 2Ehexu8) { if (!(raw is_condition(x.line)) || !legacy) { drop put(o, "cs "); } }
+        else if (c == 2Ehexu8) { if (!att || !(raw is_condition(x.line)) || !legacy) { drop put(o, "cs "); } }
         else if (c == 3Ehexu8) {
-            if (legacy && (raw is_condition(x.line))) { continue; }
+            if (att && legacy && (raw is_condition(x.line))) { continue; }
             drop put(o, is (legacy && (raw goes_there(x)) && ((raw cell(x, F_MODRM)) == 4i64 || (raw cell(x, F_MODRM)) == 6i64)) : "notrack " : "ds ");
         }
         else { drop put(o, is (c == 36hexu8) : "ss " : "es "); }
@@ -243,12 +247,12 @@ func:put_fronts = NIL(Buf->:o, Insn->:x, bool:att) never fails {
         }
         bool:bytes = false;
         for (int64:k in 0i64...(raw cell(x, F_COUNT))) { if ((raw cell(x, F_OPERANDS + (k * 2i64))) <= IN_LAST && (raw cell(x, F_OPERANDS + (k * 2i64) + 1i64)) == CLASS_BYTE && ((raw cell(x, F_OPERANDS + (k * 2i64))) != IN_LOW || (x.low & 4i64) != 0i64)) { bytes = true; } }
-        if (unused != 0i64 || (given == 0i64 && !bytes)) {
+        if (unused != 0i64 || !legacy || (given == 0i64 && !bytes)) {
             if (two) { drop put(o, "{rex2 "); drop put_hex(o, x.rex2 =>! uint64); drop put(o, "} "); } else { drop put_rex(o, given); }
         }
     }
-    // A length that says nothing tells as well that it's EVEX
-    bool:shorter = x.length == 0i64 || (raw cell(x, F_WL)) % 5i64 != 4i64;
+    // The longest vectors tell as well that it's EVEX, also where the length says nothing
+    bool:shorter = x.length != 2i64 || (raw cell(x, F_WL)) % 5i64 != 4i64;
     if ((raw is_there(x, FLAG_EVEX)) && !x.far_registers && x.mask == 0i64 && !x.b && shorter) { drop put(o, "{evex} "); }
     if (raw is_there(x, FLAG_VEX)) { drop put(o, "{vex} "); }
     pass NIL;
@@ -326,7 +330,7 @@ pub func:text_of_insn = InsnText(Insn->:x, uint64:address, bool:att) never fails
     }
     drop put_fronts(@o, x, att);
     drop put_name(@o, x, att);
-    if (x.line < MAPS_VEX * 256i64 && (raw is_condition(x.line))) {
+    if (att && x.line < MAPS_VEX * 256i64 && (raw is_condition(x.line))) {
         // What the program expects of a jump
         for (int64:i in 0i64...x.front_count) { if (x.fronts[i] == 2Ehexu8) { drop put(@o, ",pn"); } else if (x.fronts[i] == 3Ehexu8) { drop put(@o, ",pt"); } }
     }

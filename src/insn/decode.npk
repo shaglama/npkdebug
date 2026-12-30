@@ -112,6 +112,7 @@ pub struct:Insn = {
     bool:zero;
     bool:b;                      // of EVEX
     bool:far_registers;          // one from 16 on
+    bool:no_extension;           // the bit of EVEX that stands for the index's fifth is 0
     // Memory
     bool:memory;
     bool:has_sib;
@@ -133,7 +134,7 @@ pub func:is_there = bool(Insn->:x, int64:flag) never fails { pass ((raw cell(x, 
 
 func:nothing = Insn() never fails {
     pass Insn{ good: false, refused: false, lonely: false, len: 1i64, line: 0i64, at: 0i64, fronts: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], front_count: 0i64, rex: NO_REGISTER, rex2: NO_REGISTER, has_66: false, waits: false, repeats: 0u8,
-               address32: false, segment: NO_REGISTER, reg: 0i64, rm: 0i64, low: 0i64, vvvv: 0i64, last: 0i64, wide: false, length: 0i64, mask: 0i64, zero: false, b: false, far_registers: false,
+               address32: false, segment: NO_REGISTER, reg: 0i64, rm: 0i64, low: 0i64, vvvv: 0i64, last: 0i64, wide: false, length: 0i64, mask: 0i64, zero: false, b: false, far_registers: false, no_extension: false,
                memory: false, has_sib: false, base: NO_REGISTER, index: NO_REGISTER, scale: 1i64, disp: 0i64, disp_size: 0i64, imms: [0u64, 0u64] };
 };
 
@@ -191,10 +192,12 @@ func:read_front = int64(Block:b, int64:from_, int64:ends, Insn->:x) never fails 
     x.reg = r;
     x.index = v;
     x.base = e;
-    bool:plain = x.rex < 0i64 && !x.has_66 && x.repeats == 0u8;
     int64:next = raw byte_of(b, i + 1i64, ends);
     if (c == 0C4hexi64 || c == 0C5hexi64 || (c == 8Fhexi64 && (next & 31i64) >= 8i64)) {
-        x.refused = !plain;
+        // What stands in front of these says nothing, and is told
+        x.index = 0i64;
+        x.base = 0i64;
+        x.wide = false;
         int64:third = next;
         int64:map = 1i64;
         x.reg = is ((next & 80hexi64) == 0i64) : 8i64 : 0i64;
@@ -220,7 +223,6 @@ func:read_front = int64(Block:b, int64:from_, int64:ends, Insn->:x) never fails 
         pass i + 3i64;
     }
     if (c == 62hexi64) {
-        x.refused = !plain;
         int64:one = next;
         int64:two = raw byte_of(b, i + 2i64, ends);
         int64:three = raw byte_of(b, i + 3i64, ends);
@@ -239,6 +241,7 @@ func:read_front = int64(Block:b, int64:from_, int64:ends, Insn->:x) never fails 
         x.disp = three;                                        // for the forms of APX, until the address is read
         x.line = ((MAPS_EVEX + (map - 1i64)) * 256i64) + raw byte_of(b, i + 4i64, ends);
         x.far_registers = (one & 10hexi64) == 0i64 || (one & 8i64) != 0i64 || (two & 4i64) == 0i64 || (three & 8i64) == 0i64;
+        x.no_extension = (two & 4i64) == 0i64;
         pass i + 5i64;
     }
     if (c == 0D5hexi64) {
@@ -377,6 +380,8 @@ func:decode_from = Insn(Block:b, int64:at, int64:before, int64:left_, bool:waits
         for (int64:n in 0i64...(FORMS[x.line].len / ROW)) {
             int64:row = n * ROW;
             if (!(raw fits_form(@x, row, modrm, apx, turn == 1i64))) { continue; }
+            // One that has no name is what a prefix made of an instruction: nothing
+            if ((raw form_cell(x.line, row, F_ATT)) == 0i64 && (raw form_cell(x.line, row, F_ATT + 1i64)) == 0i64) { x.front_count = 0i64; x.rex = NO_REGISTER; pass x; }
             Insn:y = x;
             y.at = row;
             int64:next = i;
@@ -417,7 +422,15 @@ func:says_too_much = bool(Insn->:x) never fails {
         if (place == IN_VVVV || place == IN_FLAGS) { has_v = true; }
         if (k == 0i64 && (place == IN_MEMORY || (raw cell(x, F_OPERANDS + 1i64)) == CLASS_MASK)) { to_mask = true; }
     }
-    if (!has_v && x.vvvv != 0i64) { pass true; }
+    if (!has_v && x.vvvv != 0i64 && x.line != (MAPS_VEX * 256i64) + 77hexi64) { pass true; }
+    // PUSH2 and POP2 of APX don't take the top of the stack, nor does the latter write to one register twice
+    bool:pops = x.line == (MAP_APX * 256i64) + 8Fhexi64;
+    if (pops || x.line == (MAP_APX * 256i64) + 0FFhexi64 && (raw cell(x, F_MODRM)) == 8i64) { if (x.rm == 4i64 || x.vvvv == 4i64 || (pops && x.rm == x.vvvv)) { pass true; } }
+    // A length of 3 is how to round, and nothing else
+    if (x.line >= MAPS_EVEX * 256i64 && x.line / 256i64 != MAP_APX && x.length == 3i64 && (x.memory || !x.b)) { pass true; }
+    // Places in a vector are only in an address with an index, and a register has no use for the bit that extends that
+    if (x.line >= MAPS_VEX * 256i64 && x.memory && !x.has_sib && (raw vector_index(x)) != 0i64) { pass true; }
+    if (x.line >= MAPS_EVEX * 256i64 && x.line / 256i64 != MAP_APX && !x.memory && x.no_extension) { pass true; }
     pass x.line >= MAPS_EVEX * 256i64 && x.line / 256i64 != MAP_APX && x.zero && (x.mask == 0i64 || to_mask);
 };
 func:has_address = bool(Insn->:x) never fails {
