@@ -207,7 +207,7 @@ PLANTED = [
     ("src/cmd/names.npk", "if (l.global_[a] != l.global_[b]) {", "if (false) {", "talks lists", FEW),
     ("src/cmd/names.npk", "if (places[n - 1i64] == at) { if (!(raw less(name, names[n - 1i64]))) { break; } }", "", "talks"),
     ("src/image/symbols.npk", "if (!known) { drop list_push(@more, y); }", "", "talks"),
-    ("src/run/prologue.npk", "if (next == 0EC8348hexu32) { p = p + 4i64; }", "", "talks"),
+    ("src/run/prologue.npk", "if (next == 0EC8348hexu32) { p = p + 4i64; }", "if (next == 0EC8348hexu32) { }", "talks"),
     ("src/run/going.npk", "{ d.run.goal_function = g.function; pass true; }", "{ pass true; }", "talks"),
     # WP-28
     ("src/live/libraries.npk", "if (n == 1i64) { continue; }", "", "cases"),
