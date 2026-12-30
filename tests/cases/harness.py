@@ -36,27 +36,29 @@ LIMIT = 15          # seconds for one talk; none needs more than two
 
 # --- the programs --------------------------------------------------------------------------------------
 
-C = "gcc -g -O0 -Wall -no-pie {src} -o {out}"
+# The processor is always named: Ubuntu's GCC for newer machines, which GitHub's have, makes other code by itself.
+CC, CXX = "gcc -march=x86-64", "g++ -march=x86-64"
+C = CC + " -g -O0 -Wall -no-pie {src} -o {out}"
 PROGRAMS = {
     "values": ("values.c", C), "calls": ("calls.c", C), "watched": ("watched.c", C), "signals": ("signals.c", C),
     "threads": ("threads.c", C), "forks": ("forks.c", C), "loads": ("loads.c", C),
-    "calls-pie": ("calls.c", "gcc -g -O0 -pie -fPIE {src} -o {out}"),
-    "calls-static": ("calls.c", "gcc -g -O0 -static {src} -o {out}"),
-    "calls-stripped": ("calls.c", "gcc -O0 -no-pie -s {src} -o {out}"),
-    "calls-symbols": ("calls.c", "gcc -O0 -no-pie {src} -o {out}"),
-    "values-dwarf4": ("values.c", "gcc -gdwarf-4 -O0 -no-pie {src} -o {out}"),
-    "values-dwarf3": ("values.c", "gcc -gdwarf-3 -gstrict-dwarf -O0 -no-pie {src} -o {out}"),
-    "values-split": ("values.c", "gcc -g -gsplit-dwarf -O0 -no-pie {src} -o {out}"),
-    "values-packed": ("values.c", "gcc -g -gz=zlib -O0 -no-pie {src} -o {out}"),
-    "values-zstd": ("values.c", "gcc -g -gz=zstd -O0 -no-pie {src} -o {out}"),
-    "values-types": ("values.c", "gcc -g -fdebug-types-section -O0 -no-pie {src} -o {out}"),
-    "values-clang": ("values.c", "/usr/lib/llvm-20/bin/clang -g -O0 -no-pie -w {src} -o {out}"),
-    "fast": ("fast.c", "gcc -g -O2 -no-pie {src} -o {out}"),
-    "macros": ("macros.c", "gcc -g3 -O0 -no-pie {src} -o {out}"),
-    "classes": ("classes.cc", "g++ -g -O0 -no-pie {src} -o {out}"),
-    "bare": ("bare.S", "gcc -g -nostdlib -static {src} -o {out}"),
-    "plugin.so": ("plugin.c", "gcc -g -shared -fPIC {src} -o {out}"),
-    "plain.so": ("plugin.c", "gcc -shared -fPIC {src} -o {out}"),
+    "calls-pie": ("calls.c", CC + " -g -O0 -pie -fPIE {src} -o {out}"),
+    "calls-static": ("calls.c", CC + " -g -O0 -static {src} -o {out}"),
+    "calls-stripped": ("calls.c", CC + " -O0 -no-pie -s {src} -o {out}"),
+    "calls-symbols": ("calls.c", CC + " -O0 -no-pie {src} -o {out}"),
+    "values-dwarf4": ("values.c", CC + " -gdwarf-4 -O0 -no-pie {src} -o {out}"),
+    "values-dwarf3": ("values.c", CC + " -gdwarf-3 -gstrict-dwarf -O0 -no-pie {src} -o {out}"),
+    "values-split": ("values.c", CC + " -g -gsplit-dwarf -O0 -no-pie {src} -o {out}"),
+    "values-packed": ("values.c", CC + " -g -gz=zlib -O0 -no-pie {src} -o {out}"),
+    "values-zstd": ("values.c", CC + " -g -gz=zstd -O0 -no-pie {src} -o {out}"),
+    "values-types": ("values.c", CC + " -g -fdebug-types-section -O0 -no-pie {src} -o {out}"),
+    "values-clang": ("values.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O0 -no-pie -w {src} -o {out}"),
+    "fast": ("fast.c", CC + " -g -O2 -no-pie {src} -o {out}"),
+    "macros": ("macros.c", CC + " -g3 -O0 -no-pie {src} -o {out}"),
+    "classes": ("classes.cc", CXX + " -g -O0 -no-pie {src} -o {out}"),
+    "bare": ("bare.S", CC + " -g -nostdlib -static {src} -o {out}"),
+    "plugin.so": ("plugin.c", CC + " -g -shared -fPIC {src} -o {out}"),
+    "plain.so": ("plugin.c", CC + " -shared -fPIC {src} -o {out}"),
     "traps": ("traps.npk", "scripts/build.sh -O0 {src} {out}"),
 }
 

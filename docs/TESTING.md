@@ -115,4 +115,4 @@ Every pull request goes through the gates on one of GitHub's machines, and so do
 - The table names the gate, and the end of what it printed stands below. A case shows what it should say and what it says.
 - `tests/cases/run.py --tool PROGRAM` tries any other debugger that takes gdb's options.
 - `JOBS=4 tests/cases/run.py …` has fewer talks at a time, if a machine is short of memory.
-- If a case fails with gdb on another machine only, look at the versions of gdb and GCC first, then for something in the answer that the machine decides.
+- If a case fails with gdb on another machine only, look at the versions of gdb and GCC first, then for something in the answer that the machine decides. The same version of GCC can be built for another processor and make other code, so the commands in `PROGRAMS` say `-march=x86-64`.
