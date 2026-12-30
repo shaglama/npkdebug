@@ -1,0 +1,185 @@
+# Signals (plan doc 03 §7).
+
+== a_signal_stops_the_program_and_then_reaches_it
+program: signals
+>> run
+> bt -1
+#{n}  {addr} in main (argc=1, argv={addr}) at signals.c:15
+> print seen
+$1 = 0
+> continue
+Program received signal SIGUSR2, User defined signal 2.
+{*}kill (){*}
+{...}
+> continue
+[Inferior 1 (process {n}) exited with code 012]
+> info program
+The program being debugged is not being run.
+
+== handle_says_what_becomes_of_a_signal
+program: signals
+> handle SIGUSR1 nostop noprint pass
+> handle SIGUSR2 nostop print
+> info signals SIGUSR1
+Signal        Stop	Print	Pass to program	Description
+SIGUSR1       No	No	Yes		User defined signal 1
+> run
+Program received signal SIGUSR2, User defined signal 2.
+[Inferior 1 (process {n}) exited with code 012]
+> info signals 14
+Signal        Stop	Print	Pass to program	Description
+SIGALRM       No	No	Yes		Alarm clock
+> handle SIGNOSUCH stop
+! Unrecognized or ambiguous flag word: "SIGNOSUCH".
+> handle 14 stop
+
+== a_signal_can_be_kept_away
+program: signals
+> handle SIGUSR1 nostop noprint nopass
+> handle SIGUSR2 nostop noprint
+> run
+[Inferior 1 (process {n}) exited normally]
+
+== a_signal_can_be_given
+program: signals
+>> break 17
+>> handle SIGUSR1 nostop noprint
+>> handle SIGUSR2 nostop noprint
+>> run
+> signal SIGUSR2
+Breakpoint 1, main (argc=1, argv={addr}) at signals.c:17
+17	    if (argc > 1 && argv[1][0] == 'a')
+> run
+Breakpoint 1, main (argc=1, argv={addr}) at signals.c:17
+17	    if (argc > 1 && argv[1][0] == 'a')
+> print seen
+$1 = 10
+> signal 0
+[Inferior 1 (process {n}) exited with code 012]
+
+== a_fault_says_where
+program: signals fault
+>> handle SIGUSR1 nostop noprint
+>> handle SIGUSR2 nostop noprint
+> run
+Program received signal SIGSEGV, Segmentation fault.
+follow (i={addr}) at signals.c:8
+8	static int follow(struct item *i) { return i->next->size; }
+> print i->next
+$1 = (struct item *) 0x0
+> print $_siginfo.si_signo
+$2 = 11
+> print $_siginfo._sifields._sigfault.si_addr
+$3 = (void *) 0x0
+> print/x $_siginfo.si_code
+$4 = 0x1
+> bt
+#0  follow (i={addr}) at signals.c:8
+#1  {addr} in main (argc=2, argv={addr}) at signals.c:20
+> continue
+Program terminated with signal SIGSEGV, Segmentation fault.
+The program no longer exists.
+> info program
+The program being debugged is not being run.
+> print $_exitsignal
+$5 = 11
+
+== an_abort_ends_with_its_signal
+program: signals abort
+>> handle SIGUSR1 nostop noprint
+>> handle SIGUSR2 nostop noprint
+> run
+Program received signal SIGABRT, Aborted.
+{...}
+> frame function main
+#{n}  {addr} in main (argc=2, argv={addr}) at signals.c:18
+18	        abort();
+> continue
+Program terminated with signal SIGABRT, Aborted.
+The program no longer exists.
+
+== catch_a_signal
+program: signals
+> catch signal SIGUSR2
+Catchpoint 1 (signal SIGUSR2)
+> handle SIGUSR1 nostop noprint
+> run
+Catchpoint 1 (signal SIGUSR2), {*}kill (){*}
+{...}
+> info breakpoints
+Num     Type           Disp Enb Address    What
+1       catchpoint     keep y              signal "SIGUSR2"
+	catchpoint already hit 1 time
+> continue
+[Inferior 1 (process {n}) exited with code 012]
+
+== catch_a_system_call
+program: bare
+> catch syscall write
+Catchpoint 1 (syscall 'write' [1])
+> run
+Catchpoint 1 (call to syscall write), _start () at bare.S:10
+10	    xor %ebx, %ebx
+> print $rax
+$1 = -38
+> print $orig_rax
+$2 = 1
+> continue
+hello
+
+Catchpoint 1 (returned from syscall write), _start () at bare.S:10
+10	    xor %ebx, %ebx
+> catch syscall 60
+Catchpoint 2 (syscall 'exit' [60])
+> continue
+Catchpoint 2 (call to syscall exit), spot () at bare.S:20
+20	    pcmpeqd %xmm1, %xmm1
+> info breakpoints
+Num     Type           Disp Enb Address    What
+1       catchpoint     keep y              syscall "write"
+	catchpoint already hit 2 times
+2       catchpoint     keep y              syscall "exit"
+	catchpoint already hit 1 time
+> catch syscall nosuch
+! Unknown syscall name 'nosuch'.
+
+== a_handler_has_a_frame_below_it
+program: signals
+>> handle SIGUSR1 nostop noprint
+>> break handler
+>> run
+> bt 2
+#0  handler (n=10) at signals.c:7
+#1  <signal handler called>
+> print n
+$1 = 10
+> up
+#1  <signal handler called>
+
+== step_goes_over_a_handler
+program: signals
+>> handle SIGUSR1 nostop noprint
+>> break 15
+>> run
+> next
+16	    send(SIGUSR2);
+> print seen
+$1 = 10
+
+== signals_have_a_table
+program: signals
+> info signals SIGSEGV
+Signal        Stop	Print	Pass to program	Description
+SIGSEGV       Yes	Yes	Yes		Segmentation fault
+> info signals SIGINT
+Signal        Stop	Print	Pass to program	Description
+SIGINT        Yes	Yes	No		Interrupt
+> info signals SIGALRM
+Signal        Stop	Print	Pass to program	Description
+SIGALRM       No	No	Yes		Alarm clock
+> info signals SIGCHLD
+Signal        Stop	Print	Pass to program	Description
+SIGCHLD       No	No	Yes		Child status changed
+> info signals SIGTRAP
+Signal        Stop	Print	Pass to program	Description
+SIGTRAP       Yes	Yes	No		Trace/breakpoint trap

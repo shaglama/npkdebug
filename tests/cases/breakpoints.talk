@@ -1,0 +1,376 @@
+# Places to stop (plan doc 02 §7).
+
+== break_on_a_function_and_on_lines
+program: calls
+> break leaf
+Breakpoint 1 at {addr}: file calls.c, line 8.
+> break calls.c:21
+Breakpoint 2 at {addr}: file calls.c, line 21.
+> break 40
+Breakpoint 3 at {addr}: file calls.c, line 40.
+> break calls.c:down
+Breakpoint 4 at {addr}: file calls.c, line 15.
+> tbreak nothing
+Temporary breakpoint 5 at {addr}: file calls.c, line 23.
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in leaf at calls.c:8
+2       breakpoint     keep y   {addr} in many at calls.c:21
+3       breakpoint     keep y   {addr} in main at calls.c:40
+4       breakpoint     keep y   {addr} in down at calls.c:15
+5       breakpoint     del  y   {addr} in nothing at calls.c:23
+> run
+Breakpoint 1, leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> continue
+Breakpoint 1, leaf (n=1) at calls.c:8
+8	    int doubled = n * 2;
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in leaf at calls.c:8
+	breakpoint already hit 2 times
+2       breakpoint     keep y   {addr} in many at calls.c:21
+3       breakpoint     keep y   {addr} in main at calls.c:40
+4       breakpoint     keep y   {addr} in down at calls.c:15
+5       breakpoint     del  y   {addr} in nothing at calls.c:23
+
+== break_on_an_address
+program: bare
+> break *spot
+Breakpoint 1 at {addr}: file bare.S, line 20.
+> break *0x401000
+Breakpoint 2 at {addr}: file bare.S, line 5.
+> run
+Breakpoint 2, _start () at bare.S:5
+5	    mov $1, %eax
+> bt
+#0  _start () at bare.S:5
+> delete
+> continue
+hello
+[Inferior 1 (process {n}) exited with code 03]
+
+== a_line_without_code_means_the_next_one
+program: calls
+> break 1
+! No compiled code for line 1 in the current file.
+> info line 1
+Line 1 of "calls.c" is at address {addr} <leaf> but contains no code.
+> break 9
+Breakpoint 1 at {addr}: file calls.c, line 9.
+> break 10
+Breakpoint 2 at {addr}: file calls.c, line 10.
+> tbreak calls.c:16
+Temporary breakpoint 3 at {addr}: file calls.c, line 16.
+
+== a_place_that_is_not_there
+program: calls
+> break nosuch
+! Function "nosuch" not defined.
+> break 9999
+! No compiled code for line 9999 in the current file.
+> break nosuch.c:1
+! No source file named nosuch.c.
+> info breakpoints
+No breakpoints, watchpoints, tracepoints, or catchpoints.
+> set breakpoint pending on
+> break nosuch
+Breakpoint 1 (nosuch) pending.
+! Function "nosuch" not defined.
+> info breakpoints
+Num     Type           Disp Enb Address    What
+1       breakpoint     keep y   <PENDING>  nosuch
+> clear leaf
+! No breakpoint at leaf.
+> break leaf if nosuch > 1
+! No symbol "nosuch" in current context.
+> break *nosuch
+! No symbol "nosuch" in current context.
+
+== a_condition_decides
+program: calls
+> break leaf if n == 3
+Breakpoint 1 at {addr}: file calls.c, line 8.
+> run
+Breakpoint 1, leaf (n=3) at calls.c:8
+8	    int doubled = n * 2;
+> print n
+$1 = 3
+> condition 1 n == 7
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in leaf at calls.c:8
+	stop only if n == 7
+	breakpoint already hit 1 time
+> continue
+Breakpoint 1, leaf (n=7) at calls.c:8
+8	    int doubled = n * 2;
+> condition 1
+> condition 1 nosuch
+! No symbol "nosuch" in current context.
+> condition 9 n
+! No breakpoint number 9.
+> tbreak half if x > 100
+Temporary breakpoint 2 at {addr}: file calls.c, line 22.
+> continue
+sum 138, 6, 7, 2.5, no argument
+[Inferior 1 (process {n}) exited with code 03]
+
+== a_condition_that_fails_stops
+program: calls
+> break leaf if *(int *) 0 == 1
+Breakpoint 1 at {addr}: file calls.c, line 8.
+> run
+Breakpoint 1, leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+! Error in testing condition for breakpoint 1:
+
+== ignore_counts_down
+program: calls
+> break leaf
+Breakpoint 1 at {addr}: file calls.c, line 8.
+> ignore 1 3
+> run
+Breakpoint 1, leaf (n=3) at calls.c:8
+8	    int doubled = n * 2;
+> print n
+$1 = 3
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in leaf at calls.c:8
+	breakpoint already hit 4 times
+> ignore 1 0
+> ignore 7 1
+! No breakpoint number 7.
+
+== hardware_can_stop_too
+program: calls
+>> start
+> hbreak half
+Hardware assisted breakpoint 2 at {addr}: file calls.c, line 22.
+> thbreak nothing
+Hardware assisted breakpoint 3 at {addr}: file calls.c, line 23.
+> info breakpoints
+Num     Type           Disp Enb Address            What
+2       hw breakpoint  keep y   {addr} in half at calls.c:22
+3       hw breakpoint  del  y   {addr} in nothing at calls.c:23
+> continue
+Breakpoint 2, half (x=5) at calls.c:22
+22	double half(double x) { return x / 2; }
+> continue
+Temporary breakpoint 3, nothing () at calls.c:23
+23	void nothing(void) { total++; }
+
+== delete_disable_and_enable
+program: calls
+>> break leaf
+>> break down
+>> break nothing
+> disable 1
+> run
+Breakpoint 2, down (depth=3, why={addr} "because") at calls.c:15
+15	    if (depth == 0)
+> delete 2
+> enable once 1
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     dis  y   {addr} in leaf at calls.c:8
+3       breakpoint     keep y   {addr} in nothing at calls.c:23
+> continue
+Breakpoint 1, leaf (n=7) at calls.c:8
+8	    int doubled = n * 2;
+> disable
+> continue
+sum 138, 6, 7, 2.5, no argument
+[Inferior 1 (process {n}) exited with code 03]
+> delete 77
+No breakpoint number 77.
+> enable 99
+No breakpoint number 99.
+
+== enable_for_a_number_of_stops
+program: calls
+>> break leaf
+> enable count 2 1
+> run
+Breakpoint 1, leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> continue
+Breakpoint 1, leaf (n=1) at calls.c:8
+8	    int doubled = n * 2;
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     dis  n   {addr} in leaf at calls.c:8
+	breakpoint already hit 2 times
+> enable delete 1
+> continue
+Temporary breakpoint 1, leaf (n=2) at calls.c:8
+8	    int doubled = n * 2;
+> info breakpoints
+No breakpoints, watchpoints, tracepoints, or catchpoints.
+
+== clear_takes_a_place
+program: calls
+> break leaf
+Breakpoint 1 at {addr}: file calls.c, line 8.
+> break 10
+Breakpoint 2 at {addr}: file calls.c, line 10.
+> clear leaf
+> clear calls.c:10
+> clear 10
+! No breakpoint at 10.
+> info breakpoints
+No breakpoints, watchpoints, tracepoints, or catchpoints.
+
+== breakpoints_by_a_pattern
+program: calls
+> rbreak ^t.o$
+Breakpoint 1 at {addr}: file calls.c, line 20.
+struct pair two(long);
+Successfully created breakpoint 1.
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in two at calls.c:20
+> rbreak calls.c:^half
+Breakpoint 2 at {addr}: file calls.c, line 22.
+double half(double);
+Successfully created breakpoint 2.
+
+== dprintf_prints_and_goes_on
+program: calls
+> dprintf leaf,"n is %d\n", n
+Dprintf 1 at {addr}: file calls.c, line 8.
+> dprintf calls.c:21,"depth %d why %s\n", depth, why
+Dprintf 2 at {addr}: file calls.c, line 21.
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       dprintf        keep y   {addr} in leaf at calls.c:8
+        printf "n is %d\n", n
+2       dprintf        keep y   {addr} in many at calls.c:21
+        printf "depth %d why %s\n", depth, why
+> run
+n is 0
+n is 1
+n is 2
+n is 3
+n is 4
+n is 7
+! No symbol "depth" in current context.
+
+== options_name_a_place_exactly
+program: calls
+> break -function leaf
+Breakpoint 1 at {addr}: file calls.c, line 8.
+> break -source calls.c -line 21
+Breakpoint 2 at {addr}: file calls.c, line 21.
+> break -line 45
+! No compiled code for line 45 in the current file.
+> break -function down -label nosuch
+! No label "nosuch" defined in function "down".
+> break -q leaf
+Breakpoint 3 at {addr}: file calls.c, line 8.
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in leaf at calls.c:8
+2       breakpoint     keep y   {addr} in many at calls.c:21
+3       breakpoint     keep y   {addr} in leaf at calls.c:8
+
+== a_breakpoint_in_a_program_that_moves
+program: calls-pie
+> break leaf
+Breakpoint 1 at 0x1194: file calls.c, line 8.
+> run
+Breakpoint 1, leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in leaf at calls.c:8
+	breakpoint already hit 1 time
+> print $_siginfo.si_signo
+$1 = 5
+
+== a_second_run_keeps_the_breakpoints
+program: calls
+>> break nothing
+> run
+Breakpoint 1, nothing () at calls.c:23
+23	void nothing(void) { total++; }
+> run
+Breakpoint 1, nothing () at calls.c:23
+23	void nothing(void) { total++; }
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in nothing at calls.c:23
+	breakpoint already hit 1 time
+> start
+Temporary breakpoint 2 at {addr}: file calls.c, line 31.
+
+Temporary breakpoint 2, main (argc=1, argv={addr}) at calls.c:31
+31	{
+> kill
+[Inferior 1 (process {n}) killed]
+> info program
+The program being debugged is not being run.
+
+== breakpoints_are_numbered_and_named
+program: calls
+> break leaf
+Breakpoint 1 at {addr}: file calls.c, line 8.
+> print $bpnum
+$1 = 1
+> print $_hit_bpnum
+$2 = void
+> run
+Breakpoint 1, leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> print $_hit_bpnum
+$3 = 1
+> print $_hit_locno
+$4 = 1
+> break
+Breakpoint 2 at {addr}: file calls.c, line 8.
+> tbreak +1
+Temporary breakpoint 3 at {addr}: file calls.c, line 9.
+> info breakpoints 1
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in leaf at calls.c:8
+	breakpoint already hit 1 time
+
+== breakpoints_can_be_saved
+program: calls
+>> break leaf if n == 2
+>> tbreak calls.c:21
+>> watch total
+> save breakpoints saved
+> shell cat saved
+break leaf
+  condition $bpnum n == 2
+tbreak calls.c:21
+watch total
+> delete
+> source saved
+Breakpoint 4 at {addr}: file calls.c, line 8.
+Temporary breakpoint 5 at {addr}: file calls.c, line 21.
+Hardware watchpoint 6: total
+> info breakpoints
+Num     Type           Disp Enb Address            What
+4       breakpoint     keep y   {addr} in leaf at calls.c:8
+	stop only if n == 2
+5       breakpoint     del  y   {addr} in many at calls.c:21
+6       hw watchpoint  keep y                      total
+
+== an_instruction_is_never_shown_with_its_trap
+program: bare
+>> break spot
+>> run
+> x/xb $pc
+{addr} <spot>:	0x66
+> print/x *(unsigned char *) $pc
+$1 = 0x66
+> disassemble spot
+Dump of assembler code for function spot:
+=> {addr} <+0>:	pcmpeqd %xmm1,%xmm1
+   {addr} <+4>:	pxor   %xmm0,%xmm0
+   {addr} <+8>:	aesenc %xmm1,%xmm0
+   {addr} <+13>:	ret
+End of assembler dump.

@@ -1,0 +1,178 @@
+// The smallest debugger: it starts a program, puts a trap at one address, and counts how often the program
+// comes by (gate AT-05). It shows what everything else here rests on: a program in Nitpick can trace another
+// one, through nothing but the runtime's way to start a child and the system calls of `sys`.
+//
+//   tracer count PROGRAM ADDRESS    count, until the program ends
+//   tracer leave PROGRAM ADDRESS    stop there once, let the program go, and end before it does
+//
+// The runtime can only start a child that at once becomes a program, and it has the child killed when we end.
+// So the child is this program again: it takes that back, asks to be traced, and becomes PROGRAM.
+
+mod:tracer;
+
+use "../../.nitpick/lib/nio.npk".*;
+use "../../.nitpick/lib/nproc.npk".*;
+
+error:E9;
+
+fixed int64:NR_GETPID      = 39i64;
+fixed int64:NR_EXECVE      = 59i64;
+fixed int64:NR_WAIT4       = 61i64;
+fixed int64:NR_FCNTL       = 72i64;
+fixed int64:NR_PTRACE      = 101i64;
+fixed int64:NR_PERSONALITY = 135i64;
+fixed int64:NR_PRCTL       = 157i64;
+
+fixed int64:PT_TRACEME = 0i64;
+fixed int64:PT_PEEK    = 1i64;
+fixed int64:PT_POKE    = 4i64;
+fixed int64:PT_CONT    = 7i64;
+fixed int64:PT_STEP    = 9i64;
+fixed int64:PT_GETREGS = 12i64;
+fixed int64:PT_SETREGS = 13i64;
+fixed int64:PT_DETACH  = 17i64;
+fixed int64:RIP        = 16i64;     // its place among the registers, in words
+
+struct:Block = {           // the ten words that `clone_exec` reads
+    wild int8->:path; wild int8->:argv; wild int8->:envp;
+    int64:fd_in; int64:fd_out; int64:fd_err; int64:fd_more;
+    int64:parent;
+    int64:slot; int64:pidfd;
+};
+
+func:trace = int64(int64:what, int64:child, int64:at, int64:value) {
+    pass (relay sys(NR_PTRACE, what, child, at, value));
+};
+func:trace_block = NIL(int64:what, int64:child, int64:at, wild int8->:block) {
+    discard(relay sys(NR_PTRACE, what, child, at, block));
+    pass NIL;
+};
+
+func:wait_for = int64(int64:child) {
+    wild int8->:b = calloc(1i64, 16i64);
+    defer { dalloc(b); }
+    discard(relay sys(NR_WAIT4, child, b, 0i64, 0i64));
+    pass (<-(#ptr_add<int32>(b, 0i64))) => int64;
+};
+
+// In the child. It comes back only if something fails.
+func:become = NIL(cstring[]:argv) {
+    discard(relay sys(NR_PRCTL, 1i64, 0i64));                  // PR_SET_PDEATHSIG: we may outlive the tracer
+    discard(relay sys(NR_PERSONALITY, 262144i64));             // ADDR_NO_RANDOMIZE
+    discard(relay trace(PT_TRACEME, 0i64, 0i64, 0i64));
+    ProcArgs:words = raw args_init();
+    relay args_push_cstring(@words, argv[2i64]);
+    ProcArgs:none = raw args_init();
+    wild int64->:first = words.ptrs =>! wild int64->;
+    discard(relay sys(NR_EXECVE, first[0i64], words.ptrs, none.ptrs));
+    pass NIL;
+};
+
+func:start = int64(cstring:program, wild Block->:b) {
+    ProcArgs:words = raw args_init();
+    defer { drop args_free(@words); }
+    ProcArgs:none = raw args_init();
+    defer { drop args_free(@none); }
+    relay args_push(@words, "tracer");
+    relay args_push(@words, "become");
+    relay args_push_cstring(@words, program);
+    ProcArgs:self = raw args_init();
+    defer { drop args_free(@self); }
+    relay args_push(@self, "/proc/self/exe");
+    wild int8->->:path = self.ptrs =>! wild int8->->;
+    b.path = path[0i64];
+    b.argv = words.ptrs;
+    b.envp = none.ptrs;
+    b.fd_in = relay sys(NR_FCNTL, 0i64, 1030i64, 4i64);        // F_DUPFD_CLOEXEC: they have to be above 3
+    b.fd_out = relay sys(NR_FCNTL, 1i64, 1030i64, 4i64);
+    b.fd_err = relay sys(NR_FCNTL, 2i64, 1030i64, 4i64);
+    b.fd_more = 0i64 - 1i64;
+    b.parent = relay sys(NR_GETPID);
+    pass (relay clone_exec(b =>! wild int8->));
+};
+
+func:number = int64(cstring:text) never fails {
+    int64:n = 0i64;
+    for (int64:i in 0i64...text.len) {
+        uint8:c = text.ptr[i];
+        if (c < 48u8 || c > 57u8 || n > 100000000000000i64) { pass 0i64 - 1i64; }
+        n = (n * 10i64) + ((c - 48u8) => int64);
+    }
+    pass n;
+};
+
+func:run = NIL(cstring:program, int64:at, bool:leave) {
+    wild int8->:mem = calloc(1i64, 80i64);
+    defer { dalloc(mem); }
+    wild Block->:b = mem =>! wild Block->;
+    int64:child = relay start(program, b);
+    int64:status = relay wait_for(child);
+    if ((status & 255i64) != 127i64) { fail E9; }
+
+    wild int8->:block = calloc(1i64, 256i64);
+    defer { dalloc(block); }
+    wild int64->:words = block =>! wild int64->;
+    relay trace_block(PT_PEEK, child, at, block);
+    int64:code = words[0i64];
+    int64:trap = (code & ~255i64) | 204i64;
+    discard(relay trace(PT_POKE, child, at, trap));
+    int64:count = 0i64;
+    // ends when the program does
+    while (true) unbounded {
+        discard(relay trace(PT_CONT, child, 0i64, 0i64));
+        status = relay wait_for(child);
+        if ((status & 255i64) != 127i64) { break; }
+        count = count + 1i64;
+        relay trace_block(PT_GETREGS, child, 0i64, block);
+        words[RIP] = words[RIP] - 1i64;
+        if (words[RIP] != at) { fail E9; }
+        relay trace_block(PT_SETREGS, child, 0i64, block);
+        discard(relay trace(PT_POKE, child, at, code));
+        if (leave) {
+            discard(relay trace(PT_DETACH, child, 0i64, 0i64));
+            driver_retire(b.slot);
+            pass NIL;
+        }
+        discard(relay trace(PT_STEP, child, 0i64, 0i64));
+        discard(relay wait_for(child));
+        discard(relay trace(PT_POKE, child, at, trap));
+    }
+    driver_retire(b.slot);
+    int64:ended = (status >> 8i64) & 255i64;
+    NioW:out = raw nio_stdout();
+    relay nio_line(@out, `it came by &{count} times, and ended with exit code &{ended}`);
+    relay nio_end(@out);
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 3i64) { become(argv) ?! E9; exit 1i32; }
+    if (argv.len != 4i64) { exit 2i32; }
+    int64:at = raw number(argv[3i64]);
+    run(argv[2i64], at, argv[1i64].len == 5i64 && argv[1i64].ptr[0i64] == 108u8) ?! E9;
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (E9)                 { exit 85i32; },
+        (IntOverflow)        { exit 87i32; },
+        (OutOfBounds)        { exit 88i32; },
+        (DecreasesViolated)  { exit 89i32; },
+        (DivByZero)          { exit 91i32; },
+        (DivOverflow)        { exit 92i32; },
+        (HeapOom)            { exit 93i32; },
+        (HeapBadRequest)     { exit 94i32; },
+        (Unreachable)        { exit 95i32; },
+        (WildLeak)           { exit 96i32; },
+        (StackExhausted)     { exit 97i32; },
+        (MachineFault)       { exit 98i32; },
+        (nproc.EProcArgs)    { exit 86i32; },
+        (nproc.EProcSpawn)   { exit 86i32; },
+        (nproc.EProcDeadline) { exit 86i32; },
+        (nproc.EProcWait)    { exit 86i32; },
+        (DeadlineExceeded)   { exit 86i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 99i32;
+};

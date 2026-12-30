@@ -1,0 +1,131 @@
+# C++ (plan doc 01 §6).
+
+== objects_and_their_bases
+program: classes
+>> break risky
+>> run
+>> up
+> print dog
+$1 = {<zoo::Animal> = {_vptr.Animal = {addr} <vtable for zoo::Dog+16>, legs = 4, static count = 2}, name = "Rex"}
+> print animal
+$2 = (zoo::Animal &) @{addr}: {_vptr.Animal = {addr} <vtable for zoo::Dog+16>, legs = 4, static count = 2}
+> print *pointer
+$3 = {_vptr.Animal = {addr} <vtable for zoo::Dog+16>, legs = 4, static count = 2}
+> print pointer
+$4 = (zoo::Animal *) {addr}
+> set print object on
+> print pointer
+$5 = (zoo::Dog *) {addr}
+> print *pointer
+$6 = (zoo::Dog) {<zoo::Animal> = {_vptr.Animal = {addr} <vtable for zoo::Dog+16>, legs = 4, static count = 2}, name = "Rex"}
+> print box
+$7 = {items = {1, 2, 3}}
+> print numbers
+$8 = std::vector of length 3, capacity 3 = {10, 20, 30}
+> print mode
+$9 = Mode::On
+> print dog.name
+$10 = "Rex"
+> print dog.legs
+$11 = 4
+> print zoo::Animal::count
+$12 = 2
+> print animal.sound()
+$13 = {addr} "woof"
+> print dog.walk(3)
+$14 = 12
+> print dog.walk(0.25)
+$15 = 250
+> print numbers.size()
+$16 = 3
+> print numbers[1]
+$17 = 20
+> print this
+! No symbol "this" in current context.
+
+== names_of_cpp
+program: classes
+> break zoo::Animal::walk
+Breakpoint 1 at {addr}: zoo::Animal::walk. (2 locations)
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   <MULTIPLE>
+1.1                         y   {addr} in zoo::Animal::walk(int) at classes.cc:11
+1.2                         y   {addr} in zoo::Animal::walk(double) at classes.cc:12
+> break zoo::Animal::walk(int)
+Breakpoint 2 at {addr}: file classes.cc, line 11.
+> break zoo::Box<int, 3>::first
+Breakpoint 3 at {addr}: file classes.cc, line 19.
+> break largest<int>
+Breakpoint 4 at {addr}: file classes.cc, line 22.
+> break largest
+Breakpoint 5 at {addr}: largest. (2 locations)
+> ptype zoo::Animal
+type = struct zoo::Animal {
+    int legs;
+    static int count;
+
+    ~Animal(void);
+    virtual const char * sound(void) const;
+    int walk(int);
+    int walk(double);
+}
+> whatis zoo::Dog
+type = zoo::Dog
+> ptype Mode
+type = enum class Mode : char {Mode::Off, Mode::On = 7}
+> print Mode::On
+$1 = Mode::On
+> print sizeof(zoo::Dog)
+$2 = 48
+> info vtbl dog
+! No symbol "dog" in current context.
+
+== this_is_an_object
+program: classes
+>> break zoo::Animal::walk(int)
+>> run
+> print *this
+$1 = {_vptr.Animal = {addr} <vtable for zoo::Dog+16>, legs = 4, static count = 2}
+> print legs
+$2 = 4
+> print this->legs
+$3 = 4
+> print steps
+$4 = 2
+> bt
+#0  zoo::Animal::walk (this={addr}, steps=2) at classes.cc:11
+#1  {addr} in main () at classes.cc:37
+> ptype this
+type = struct zoo::Animal {
+    int legs;
+    static int count;
+
+    ~Animal(void);
+    virtual const char * sound(void) const;
+    int walk(int);
+    int walk(double);
+} * const
+
+== exceptions_are_caught
+program: classes
+> catch throw
+Catchpoint 1 (throw)
+> catch catch
+Catchpoint 2 (catch)
+> run
+Catchpoint 1 (exception thrown), {addr} in __cxa_throw () from {*}
+> frame function risky
+#1  {addr} in risky (n=3) at classes.cc:26
+26	        throw std::runtime_error("too many");
+> continue
+Catchpoint 2 (exception caught), {addr} in __cxa_begin_catch () from {*}
+> frame function main
+#1  {addr} in main () at classes.cc:40
+40	    } catch (const std::exception &e) {
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       catchpoint     keep y                      exception throw
+	catchpoint already hit 1 time
+2       catchpoint     keep y                      exception catch
+	catchpoint already hit 1 time

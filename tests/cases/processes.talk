@@ -1,0 +1,239 @@
+# Processes: how one begins, forks, becomes another and ends (plan doc 03 §2, §8).
+
+== a_program_gets_arguments_environment_and_folder
+program: calls first
+> show args
+Argument list to give program being debugged when it is started is "first".
+> run
+sum 139, 6, 7, 2.5, first
+[Inferior 1 (process {n}) exited with code 03]
+> set args "a b" c
+> run
+sum 140, 6, 7, 2.5, a b
+[Inferior 1 (process {n}) exited with code 03]
+> set environment COLOUR blue
+> show environment COLOUR
+COLOUR = blue
+> unset environment COLOUR
+> show environment COLOUR
+Environment variable "COLOUR" not defined.
+> run >said.txt
+[Inferior 1 (process {n}) exited with code 03]
+> shell cat said.txt
+sum 138, 6, 7, 2.5, no argument
+> run one 2>&1
+sum 139, 6, 7, 2.5, one
+[Inferior 1 (process {n}) exited with code 03]
+
+== the_shell_reads_the_arguments
+program: calls
+> set startup-with-shell on
+> run $((1 + 2))
+sum 139, 6, 7, 2.5, 3
+[Inferior 1 (process {n}) exited with code 03]
+> set startup-with-shell off
+> run $((1 + 2))
+sum 141, 6, 7, 2.5, $((1
+[Inferior 1 (process {n}) exited with code 03]
+
+== starti_stops_at_the_first_instruction
+program: bare
+> starti
+Program stopped.
+_start () at bare.S:5
+5	    mov $1, %eax
+> x/i $pc
+=> {addr} <_start>:	mov    $0x1,%eax
+> info registers rax
+rax            0x0                 0
+
+== the_child_goes_its_own_way
+program: forks
+>> break in_child
+>> break in_parent
+> run
+[Detaching after fork from child process {n}]
+
+Breakpoint 2, in_parent (status=1280) at forks.c:7
+7	static int in_parent(int status) { return WEXITSTATUS(status); }
+> print status
+$1 = 1280
+> continue
+[Inferior 1 (process {n}) exited with code 05]
+
+== follow_the_child
+program: forks
+>> break in_child
+> set follow-fork-mode child
+> run
+[Attaching after Thread {addr} (LWP {n}) fork to child process {n}]
+[New inferior 2 (process {n})]
+[Detaching after fork from parent process {n}]
+[Inferior 1 (process {n}) detached]
+[Switching to Thread {addr} (LWP {n})]
+
+Thread 2.1 "forks" hit Breakpoint 1, in_child () at forks.c:6
+6	static int in_child(void) { return 5; }
+> continue
+[Inferior 2 (process {n}) exited with code 05]
+> info inferiors
+  Num  Description       Connection           Executable
+  1    <null>                                 {built}/forks
+* 2    <null>                                 {built}/forks
+
+== keep_both
+program: forks
+>> break in_child
+>> break in_parent
+> set detach-on-fork off
+> set schedule-multiple on
+> run
+[New inferior 2 (process {n})]
+[Switching to Thread {addr} (LWP {n})]
+
+Thread 2.1 "forks" hit Breakpoint 1.2, in_child () at forks.c:6
+6	static int in_child(void) { return 5; }
+> info inferiors
+  Num  Description       Connection           Executable
+  1    process {n}    1 (native)           {built}/forks
+* 2    process {n}    1 (native)           {built}/forks
+
+== catch_fork_and_exec
+program: forks exec
+> catch fork
+Catchpoint 1 (fork)
+> catch exec
+Catchpoint 2 (exec)
+> run
+Catchpoint 1 (forked process {n}), {*}
+{...}
+> continue
+{...}
+process {n} is executing new program: {built}/forks
+
+Catchpoint 2 (exec'd {built}/forks), {addr} in {*} () from /lib64/ld-linux-x86-64.so.2
+> info breakpoints
+Num     Type           Disp Enb Address    What
+1       catchpoint     keep y              fork, process {n}
+	catchpoint already hit 1 time
+2       catchpoint     keep y              exec, program "{built}/forks"
+	catchpoint already hit 1 time
+> continue
+[Inferior 1 (process {n}) exited with code 06]
+
+== exec_becomes_another_program
+program: forks exec
+>> tbreak in_parent
+>> run
+> break 13
+Breakpoint 2 at {addr}: file forks.c, line 13.
+> run again
+[Inferior 1 (process {n}) exited with code 06]
+> print argv[1]
+! No symbol "argv" in current context.
+
+== catch_vfork_only
+program: forks
+> catch vfork
+Catchpoint 1 (vfork)
+> run
+[Detaching after fork from child process {n}]
+[Inferior 1 (process {n}) exited with code 05]
+> info breakpoints
+Num     Type           Disp Enb Address    What
+1       catchpoint     keep y              vfork
+
+== kill_ends_it
+program: calls
+>> break leaf
+>> run
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    process {n}    1 (native)           {built}/calls
+> kill
+[Inferior 1 (process {n}) killed]
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    <null>                                 {built}/calls
+> print total
+$1 = 0
+> print n
+! No symbol "n" in current context.
+
+== detach_lets_it_go
+program: calls
+>> break nothing
+>> run
+> detach
+{...}
+[Inferior 1 (process {n}) detached]
+{...}
+>> shell sleep 0.2
+> bt
+! No stack.
+
+== checkpoints_can_be_gone_back_to
+program: watched
+>> break main
+>> run
+> checkpoint
+> next 3
+17	    plain = 1;
+> print plain
+$1 = 1
+> info checkpoints
+  Id Active Target Id      Frame
+*  0 y      process {n} at {addr}, file watched.c, line 17
+   1 n      process {n} at {addr}, file watched.c, line 14
+> restart 1
+Switching to process {n}
+#0  main () at watched.c:14
+14	{
+> print plain
+$2 = 0
+> delete checkpoint 0
+
+== more_than_one_program
+program: calls
+> add-inferior
+[New inferior 2]
+Added inferior 2
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    <null>                                 {built}/calls
+  2    <null>
+> inferior 2
+[Switching to inferior 2 [<null>] (<noexec>)]
+> file {built}/watched
+> break local
+Breakpoint 1 at {addr}: file watched.c, line 8.
+> run
+Breakpoint 1, local (n=3) at watched.c:8
+8	    int kept = n;
+> info inferiors
+  Num  Description       Connection           Executable
+  1    <null>                                 {built}/calls
+* 2    process {n}    1 (native)           {built}/watched
+> remove-inferiors 1
+> info inferiors
+  Num  Description       Connection           Executable
+* 2    process {n}    1 (native)           {built}/watched
+
+== there_is_no_program
+> run
+! No executable file specified.
+> info registers
+! The program has no registers now.
+> continue
+! The program is not being run.
+> bt
+! No stack.
+> step
+! The program is not being run.
+> file /nosuch
+! /nosuch: No such file or directory.
+> file {built}/calls
+> info registers
+! The program has no registers now.
+> print total
+$1 = 0

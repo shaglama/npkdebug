@@ -1,0 +1,69 @@
+# Code that a compiler made fast (plan doc 01 §7).
+
+== values_that_are_gone
+program: fast
+>> break fast.c:10
+>> run
+> info args
+used = 2
+unused = 3
+> bt
+#0  gone (used=used@entry=2, unused=unused@entry=3) at fast.c:5
+#1  {addr} in main () at fast.c:13
+> print unused
+$1 = 3
+> print early
+$2 = 3
+
+== arguments_are_known_from_the_call
+program: fast
+>> break last
+>> run
+> bt
+#0  last (z=z@entry=6) at fast.c:3
+#1  {addr} in jumps (y=y@entry=5) at fast.c:4
+#2  {addr} in main () at fast.c:13
+> print z
+$1 = 6
+> info args
+z = 6
+> up
+#1  {addr} in jumps (y=y@entry=5) at fast.c:4
+4	__attribute__((noinline)) int jumps(int y) { sink = y; return last(y + 1); }
+> print y
+$2 = 5
+
+== a_folded_function_is_a_frame
+program: fast
+>> break folded
+>> run
+> bt
+#0  folded (w=<optimized out>) at fast.c:9
+#1  gone (used=used@entry=2, unused=unused@entry=3) at fast.c:10
+#2  {addr} in main () at fast.c:13
+> print w
+$1 = <optimized out>
+> print twice
+$2 = <optimized out>
+> up
+#1  gone (used=used@entry=2, unused=unused@entry=3) at fast.c:10
+10	    sink = folded(used);
+> info locals
+early = 3
+> finish
+{addr} in main () at fast.c:13
+13	int main(void) { int r = jumps(5); return r + gone(2, 3); }
+Value returned is $3 = 4
+
+== a_breakpoint_in_every_copy
+program: fast
+> break folded
+Breakpoint 1 at {addr}: file fast.c, line 9.
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in folded at fast.c:9
+> run
+Breakpoint 1, folded (w=<optimized out>) at fast.c:9
+9	    sink = early;
+> continue
+[Inferior 1 (process {n}) exited with code 026]

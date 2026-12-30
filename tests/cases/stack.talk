@@ -1,0 +1,261 @@
+# The stack (plan doc 02 §6).
+
+== a_backtrace_names_functions_arguments_and_lines
+program: calls
+>> break leaf if n == 7
+>> run
+> backtrace
+#0  leaf (n=7) at calls.c:8
+#1  {addr} in down (depth=0, why={addr} "because") at calls.c:16
+#2  {addr} in down (depth=1, why={addr} "because") at calls.c:17
+#3  {addr} in down (depth=2, why={addr} "because") at calls.c:17
+#4  {addr} in down (depth=3, why={addr} "because") at calls.c:17
+#5  {addr} in main (argc=1, argv={addr}) at calls.c:35
+> bt 2
+#0  leaf (n=7) at calls.c:8
+#1  {addr} in down (depth=0, why={addr} "because") at calls.c:16
+> bt -2
+#4  {addr} in down (depth=3, why={addr} "because") at calls.c:17
+#5  {addr} in main (argc=1, argv={addr}) at calls.c:35
+> where 1
+#0  leaf (n=7) at calls.c:8
+> bt full 2
+#0  leaf (n=7) at calls.c:8
+        doubled = 0
+#1  {addr} in down (depth=0, why={addr} "because") at calls.c:16
+        below = 0
+> bt -frame-arguments all 1
+#0  leaf (n=7) at calls.c:8
+> bt -frame-info short-location 3
+#0  leaf (n=7)
+#1  {addr} in down (depth=0, why={addr} "because")
+#2  {addr} in down (depth=1, why={addr} "because")
+
+== frames_are_chosen_by_number_and_function
+program: calls
+>> break leaf if n == 7
+>> run
+> frame
+#0  leaf (n=7) at calls.c:8
+8	    int doubled = n * 2;
+> up
+#1  {addr} in down (depth=0, why={addr} "because") at calls.c:16
+16	        return leaf(7);
+> up 2
+#3  {addr} in down (depth=2, why={addr} "because") at calls.c:17
+17	    below = down(depth - 1, why);
+> down
+#2  {addr} in down (depth=1, why={addr} "because") at calls.c:17
+17	    below = down(depth - 1, why);
+> frame 5
+#5  {addr} in main (argc=1, argv={addr}) at calls.c:35
+35	    sum += down(3, "because");
+> print sum
+$1 = 20
+> frame 0
+#0  leaf (n=7) at calls.c:8
+8	    int doubled = n * 2;
+> down
+! Bottom (innermost) frame selected; you cannot go down.
+> up 100
+#5  {addr} in main (argc=1, argv={addr}) at calls.c:35
+35	    sum += down(3, "because");
+> up
+! Initial frame selected; you cannot go up.
+> frame function down
+#1  {addr} in down (depth=0, why={addr} "because") at calls.c:16
+16	        return leaf(7);
+> frame level 2
+#2  {addr} in down (depth=1, why={addr} "because") at calls.c:17
+17	    below = down(depth - 1, why);
+> frame function nosuch
+! Function "nosuch" not defined.
+> frame 77
+! No frame at level 77.
+
+== arguments_and_locals_of_a_frame
+program: calls
+>> break leaf if n == 7
+>> run
+> info locals
+doubled = 0
+> info args
+n = 7
+> up
+#1  {addr} in down (depth=0, why={addr} "because") at calls.c:16
+16	        return leaf(7);
+> info args
+depth = 0
+why = {addr} "because"
+> info locals
+below = 0
+> frame 5
+#5  {addr} in main (argc=1, argv={addr}) at calls.c:35
+35	    sum += down(3, "because");
+> info args
+argc = 1
+argv = {addr}
+> info locals i
+i = 5
+> info locals -q sum
+sum = 20
+> up-silently
+! Initial frame selected; you cannot go up.
+> info frame
+Stack level 5, frame at {addr}:
+ rip = {addr} in main (calls.c:35); saved rip = {addr}
+ caller of frame at {addr}
+ source language c.
+ Arglist at {addr}, args: argc=1, argv={addr}
+ Locals at {addr}, Previous frame's sp is {addr}
+ Saved registers:
+  rbp at {addr}, rip at {addr}
+
+== frame_apply_does_the_same_in_each
+program: calls
+>> break leaf if n == 7
+>> run
+> frame apply 2 print $pc != 0
+#0  leaf (n=7) at calls.c:8
+$1 = 1
+#1  {addr} in down (depth=0, why={addr} "because") at calls.c:16
+$2 = 1
+> frame apply all -q print sizeof(depth)
+! No symbol "depth" in current context.
+> frame apply all -s print depth
+#1  {addr} in down (depth=0, why={addr} "because") at calls.c:16
+$3 = 0
+#2  {addr} in down (depth=1, why={addr} "because") at calls.c:17
+$4 = 1
+#3  {addr} in down (depth=2, why={addr} "because") at calls.c:17
+$5 = 2
+#4  {addr} in down (depth=3, why={addr} "because") at calls.c:17
+$6 = 3
+> frame apply level 1-2 -q print depth
+$7 = 0
+$8 = 1
+> faas print why
+#1  {addr} in down (depth=0, why={addr} "because") at calls.c:16
+$9 = {addr} "because"
+#2  {addr} in down (depth=1, why={addr} "because") at calls.c:17
+$10 = {addr} "because"
+#3  {addr} in down (depth=2, why={addr} "because") at calls.c:17
+$11 = {addr} "because"
+#4  {addr} in down (depth=3, why={addr} "because") at calls.c:17
+$12 = {addr} "because"
+
+== a_frame_has_registers_and_a_caller
+program: calls
+>> break leaf if n == 7
+>> run
+> print $rsp < $rbp
+$1 = 0
+> set $inner = $rsp
+> up
+#1  {addr} in down (depth=0, why={addr} "because") at calls.c:16
+16	        return leaf(7);
+> print $rsp > $inner
+$2 = 1
+> print $pc != 0
+$3 = 1
+> info frame
+Stack level 1, frame at {addr}:
+ rip = {addr} in down (calls.c:16); saved rip = {addr}
+ called by frame at {addr}, caller of frame at {addr}
+ source language c.
+ Arglist at {addr}, args: depth=0, why={addr} "because"
+ Locals at {addr}, Previous frame's sp is {addr}
+ Saved registers:
+  rbp at {addr}, rip at {addr}
+> info symbol $pc
+down + 35 in section .text of {built}/calls
+
+== functions_that_were_folded_in_have_frames
+program: calls
+>> break calls.c:26
+>> run
+> bt
+#0  inlined (q=1) at calls.c:26
+#1  main (argc=1, argv={addr}) at calls.c:40
+> info frame
+Stack level 0, frame at {addr}:
+ rip = {addr} in inlined (calls.c:26); saved rip = {addr}
+ inlined into frame 1
+ source language c.
+ Arglist at unknown address.
+ Locals at unknown address, Previous frame's sp in rsp
+> up
+#1  main (argc=1, argv={addr}) at calls.c:40
+40	    sum += inlined(argc);
+> print argc
+$1 = 1
+> finish
+! "finish" not meaningful in the outermost frame.
+
+== a_stack_in_a_library
+program: signals a
+>> run
+> bt
+{...}
+#{n}  {addr} in main (argc=2, argv={addr}) at signals.c:15
+> frame function main
+#{n}  {addr} in main (argc=2, argv={addr}) at signals.c:15
+15	    send(SIGUSR1);
+> print argc
+$1 = 2
+
+== a_stack_without_debug_information
+program: calls-symbols
+>> break leaf
+>> run
+> bt
+#0  {addr} in leaf ()
+#1  {addr} in main ()
+> info locals
+No symbol table info available.
+> info args
+No symbol table info available.
+> frame 1
+#1  {addr} in main ()
+> finish
+! "finish" not meaningful in the outermost frame.
+
+== a_stack_without_symbols
+program: calls-stripped
+>> starti
+> info symbol main
+! No symbol "main" in current context.
+> break main
+! Function "main" not defined.
+> print main
+! No symbol "main" in current context.
+> bt 1
+#0  {addr} in {*} () from /lib64/ld-linux-x86-64.so.2
+
+== limits_of_a_backtrace
+program: calls
+>> break leaf if n == 7
+>> run
+> set backtrace limit 3
+> bt
+#0  leaf (n=7) at calls.c:8
+#1  {addr} in down (depth=0, why={addr} "because") at calls.c:16
+#2  {addr} in down (depth=1, why={addr} "because") at calls.c:17
+> set backtrace limit unlimited
+> set backtrace past-main on
+> bt -3
+{...}
+#{n}  {addr} in _start ()
+> set print frame-arguments none
+> set backtrace past-main off
+> bt 2
+#0  leaf (n=...) at calls.c:8
+#1  {addr} in down (depth=..., why=...) at calls.c:16
+> set print frame-arguments scalars
+> set print address off
+> bt 2
+#0  leaf (n=7) at calls.c:8
+#1  down (depth=0, why="because") at calls.c:16
+> set print entry-values no
+> bt 1
+#0  leaf (n=7) at calls.c:8

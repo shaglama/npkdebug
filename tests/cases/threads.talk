@@ -1,0 +1,91 @@
+# Threads (plan doc 03 §8).
+
+== threads_are_listed_and_chosen
+program: threads
+>> break meet
+>> run
+> thread
+[Current thread is 1 (Thread {addr} (LWP {n}))]
+> thread 2
+[Switching to thread 2 (Thread {addr} (LWP {n}))]
+{...}
+> print mine
+$1 = 10
+> thread 9
+! Unknown thread 9.
+> print $_thread
+$2 = 2
+> print $_gthread
+$3 = 2
+> print $_inferior
+$4 = 1
+> thread name helper
+> thread find helper
+Thread 2 has name 'helper'
+
+== every_thread_has_its_own_variables
+program: threads
+>> break meet
+>> run
+> thread apply all -q print mine
+$1 = 20
+$2 = 10
+$3 = 1
+> thread apply 1 print mine
+Thread 1 (Thread {addr} (LWP {n}) "threads"):
+$4 = 1
+> thread apply 1 2 -q print shared
+$5 = 0
+$6 = 0
+> print &mine != 0
+$7 = 1
+
+== a_breakpoint_for_one_thread
+program: threads
+>> break meet
+>> run
+> break 16 thread 3
+Breakpoint 2 at {addr}: file threads.c, line 16.
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in meet at threads.c:8
+	breakpoint already hit 1 time
+2       breakpoint     keep y   {addr} in work at threads.c:16
+	stop only in thread 3
+> continue
+{...}
+Thread 3 "threads" hit Breakpoint 2, work (arg={addr}) at threads.c:16
+16	    shared += mine;
+> print mine
+$1 = 20
+
+== one_thread_goes_and_the_others_stay
+program: threads
+>> break meet
+>> run
+> set scheduler-locking on
+> show scheduler-locking
+Mode for locking scheduler during execution is "on".
+> next
+main () at threads.c:29
+29	    pthread_barrier_wait(&gate);
+> print shared
+$1 = 1
+> set scheduler-locking off
+> tbreak 33
+Temporary breakpoint 2 at {addr}: file threads.c, line 33.
+> continue
+{...}
+Thread 1 "threads" hit Temporary breakpoint 2, main () at threads.c:33
+33	    printf("shared %d\n", shared);
+> print shared
+$2 = 31
+
+== threads_come_and_go
+program: threads
+> run
+[New Thread {addr} (LWP {n})]
+{...}
+shared 31
+{...}
+[Inferior 1 (process {n}) exited normally]

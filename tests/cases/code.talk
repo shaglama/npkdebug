@@ -1,0 +1,115 @@
+# Instructions (plan doc 01 §8).
+
+== disassemble_a_function
+program: bare
+>> break again
+>> run
+> disassemble _start
+Dump of assembler code for function _start:
+   {addr} <+0>:	mov    $0x1,%eax
+   {addr} <+5>:	mov    $0x1,%edi
+   {addr} <+10>:	lea    0xfef(%rip),%rsi        # {addr}
+   {addr} <+17>:	mov    $0x6,%edx
+   {addr} <+22>:	syscall
+   {addr} <+24>:	xor    %ebx,%ebx
+End of assembler dump.
+> disassemble /r spot
+Dump of assembler code for function spot:
+   {addr} <+0>:	66 0f 76 c9        	pcmpeqd %xmm1,%xmm1
+   {addr} <+4>:	66 0f ef c0        	pxor   %xmm0,%xmm0
+   {addr} <+8>:	66 0f 38 dc c1     	aesenc %xmm1,%xmm0
+   {addr} <+13>:	c3                 	ret
+End of assembler dump.
+> disassemble /s again
+Dump of assembler code for function again:
+bare.S:
+12	    inc %rbx
+=> {addr} <+0>:	inc    %rbx
+
+13	    cmp $3, %rbx
+   {addr} <+3>:	cmp    $0x3,%rbx
+
+14	    jne again
+   {addr} <+7>:	jne    {addr} <again>
+
+15	    call spot
+   {addr} <+9>:	call   {addr} <spot>
+
+16	    mov %ebx, %edi
+   {addr} <+14>:	mov    %ebx,%edi
+
+17	    mov $60, %eax
+   {addr} <+16>:	mov    $0x3c,%eax
+
+18	    syscall
+   {addr} <+21>:	syscall
+End of assembler dump.
+> disassemble spot,+4
+Dump of assembler code from {addr} to {addr}:
+   {addr} <spot+0>:	pcmpeqd %xmm1,%xmm1
+End of assembler dump.
+> disassemble spot,again
+Dump of assembler code from {addr} to {addr}:
+End of assembler dump.
+> disassemble 0,4
+Dump of assembler code from 0x0 to 0x4:
+   {addr}:
+! Cannot access memory at address 0x0
+> set disassembly-flavor intel
+> disassemble again
+Dump of assembler code for function again:
+=> {addr} <+0>:	inc    rbx
+   {addr} <+3>:	cmp    rbx,0x3
+   {addr} <+7>:	jne    {addr} <again>
+   {addr} <+9>:	call   {addr} <spot>
+   {addr} <+14>:	mov    edi,ebx
+   {addr} <+16>:	mov    eax,0x3c
+   {addr} <+21>:	syscall
+End of assembler dump.
+> x/4i _start
+   {addr} <_start>:	mov    eax,0x1
+   {addr} <_start+5>:	mov    edi,0x1
+   {addr} <_start+10>:	lea    rsi,[rip+0xfef]        # {addr}
+   {addr} <_start+17>:	mov    edx,0x6
+> show disassembly-flavor
+The disassembly flavor is "intel".
+> disassemble /x
+! Invalid disassembly modifier.
+
+== an_instruction_is_shown_at_each_stop
+program: bare
+>> starti
+> display/i $pc
+> stepi
+6	    mov $1, %edi
+1: x/i $pc
+=> {addr} <_start+5>:	mov    $0x1,%edi
+> stepi
+7	    lea message(%rip), %rsi
+1: x/i $pc
+=> {addr} <_start+10>:	lea    0xfef(%rip),%rsi        # {addr}
+> set disassemble-next-line on
+> stepi
+8	    mov $6, %edx
+=> {addr} <_start+17>:	ba 06 00 00 00     	mov    $0x6,%edx
+1: x/i $pc
+=> {addr} <_start+17>:	mov    $0x6,%edx
+
+== registers_in_a_table
+program: bare
+>> break spot
+>> run
+> info registers rbx rip eflags
+rbx            0x3                 3
+rip            {addr}            {addr} <spot>
+eflags         0x246               [ PF ZF IF ]
+> info registers cs
+cs             0x33                51
+> info registers xmm0
+xmm0           {v8_bfloat16 = {0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}, v8_half = {0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}, v4_float = {0x0, 0x0, 0x0, 0x0}, v2_double = {0x0, 0x0}, v16_int8 = {0x0 <repeats 16 times>}, v8_int16 = {0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}, v4_int32 = {0x0, 0x0, 0x0, 0x0}, v2_int64 = {0x0, 0x0}, uint128 = 0x0}
+> info registers nosuch
+! Invalid register `nosuch'
+> info registers al
+al             0x6                 6
+> p $_siginfo.si_code == 128 || 1
+$1 = 1

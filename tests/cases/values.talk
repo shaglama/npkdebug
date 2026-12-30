@@ -1,0 +1,392 @@
+# What a value looks like (plan doc 02 §4).
+
+== numbers_are_printed_by_their_type
+program: values
+>> break show
+>> run
+>> up
+> print s
+$1 = -300
+> print us
+$2 = 60000
+> print i
+$3 = -70000
+> print u
+$4 = 4000000000
+> print l
+$5 = -5000000000
+> print ul
+$6 = 18000000000000000000
+> print big
+$7 = 1267650600228229401496703205376
+> print yes
+$8 = true
+
+== characters_have_their_number_and_their_sign
+program: values
+>> break show
+>> run
+>> up
+> print sc
+$1 = -5 '\373'
+> print uc
+$2 = 200 '\310'
+> print c
+$3 = 65 'A'
+> print nl
+$4 = 10 '\n'
+
+== floating_point_has_as_many_digits_as_it_needs
+program: values
+>> break show
+>> run
+>> up
+> print f
+$1 = 2.5
+> print d
+$2 = 0.10000000000000001
+> print ld
+$3 = 1.25
+> print tiny
+$4 = 1e-300
+> print whole
+$5 = 3
+> print inf
+$6 = inf
+> print -inf
+$7 = -inf
+> print nan
+$8 = -nan(0x8000000000000)
+
+== enums_are_names_or_flags_or_numbers
+program: values
+>> break show
+>> run
+>> up
+> print blue
+$1 = BLUE
+> print odd
+$2 = 3
+> print rw
+$3 = (F_READ | F_WRITE)
+> print (enum flags) 0
+$4 = 0
+> print (enum flags) 9
+$5 = (F_READ | unknown: 0x8)
+> print/d blue
+$6 = 6
+> print (enum color) 5
+$7 = GREEN
+
+== strings_have_an_address_and_escapes
+program: values
+>> break show
+>> run
+>> up
+> print text
+$1 = {addr} "tab\t quote\" one\001 highé"
+> print none
+$2 = 0x0
+> print words
+$3 = {{addr} "one", {addr} "two", 0x0}
+> print *words@2
+$4 = {{addr} "one", {addr} "two"}
+> print words[1][0]
+$5 = 116 't'
+
+== arrays_of_characters_are_strings
+program: values
+>> break show
+>> run
+>> up
+> print padded
+$1 = "ab\000\000\000\000\000"
+> print full
+$2 = "xyz"
+> print all.name
+$3 = "hello\000\000\000\000\000\000"
+> set print null-stop on
+> print padded
+$4 = "ab"
+> print all.name
+$5 = "hello"
+
+== arrays_repeat_and_stop
+program: values
+>> break show
+>> run
+>> up
+> print same
+$1 = {1, 1, 1, 1, 1, 1, 1, 1, 1, 2}
+> print zeros
+$2 = {0 <repeats 300 times>}
+> print matrix
+$3 = {{1, 2, 3}, {4, 5, 6}}
+> print varying
+$4 = {0, 1, 4}
+> print same[8]@2
+$5 = {1, 2}
+> set print elements 4
+> print same
+$6 = {1, 1, 1, 1...}
+> print zeros
+$7 = {0 <repeats 300 times>}
+> print text
+$8 = {addr} "tab\t"...
+> set print repeats 3
+> set print elements 200
+> print same
+$9 = {1 <repeats 9 times>, 2}
+
+== structures_show_their_fields
+program: values
+>> break show
+>> run
+>> up
+> print all
+$1 = {name = "hello\000\000\000\000\000\000", c = GREEN, p = {{x = 1, y = 2}, {x = 3, y = 4}}, u = {i = 1069547520, f = 1.5}, b = {a = 5, b = 17, c = -3}, head = {addr}, f = {addr} <add>}
+> print here
+$2 = {x = 7, y = 8}
+> print unnamed
+$3 = {inner = 1, {left = 2, right = 2.80259693e-45}}
+> print n1
+$4 = {v = 1, next = {addr}}
+> print *all.head->next
+$5 = {v = 2, next = 0x0}
+> print all.b
+$6 = {a = 5, b = 17, c = -3}
+> print all.u
+$7 = {i = 1069547520, f = 1.5}
+
+== structures_can_be_laid_out_in_lines
+program: values
+>> break show
+>> run
+>> up
+> set print pretty on
+> print all.p
+$1 = {{
+    x = 1,
+    y = 2
+  }, {
+    x = 3,
+    y = 4
+  }}
+> print unnamed
+$2 = {
+  inner = 1,
+  {
+    left = 2,
+    right = 2.80259693e-45
+  }
+}
+> print n1
+$3 = {
+  v = 1,
+  next = {addr}
+}
+
+== pointers_say_what_they_point_to
+program: values
+>> break show
+>> run
+>> up
+> print pi
+$1 = (int *) {addr}
+> print *pi
+$2 = -70000
+> print **ppi
+$3 = -70000
+> print nowhere
+$4 = (void *) 0x0
+> print all.f
+$5 = (operation) {addr} <add>
+> print *all.f
+$6 = {int (int, int)} {addr} <add>
+> print &all.p[1]
+$7 = (struct point *) {addr}
+> print &counter
+$8 = (int *) {addr} <counter>
+> print main
+$9 = {int (void)} {addr} <main>
+> print &main
+$10 = (int (*)(void)) {addr} <main>
+> print *main
+$11 = {int (void)} {addr} <main>
+> print &matrix
+$12 = (int (*)[2][3]) {addr} <matrix>
+
+== pointers_without_symbols
+program: values
+>> break show
+>> run
+>> up
+> set print symbol off
+> print &counter
+$1 = (int *) {addr}
+> print pi
+$2 = (int *) {addr}
+> print all.f
+$3 = (operation) {addr} <add>
+> set print address off
+> print &counter
+$4 = (int *)
+> print text
+$5 = "tab\t quote\" one\001 highé"
+> print all.f
+$6 = (operation) <add>
+
+== a_letter_chooses_the_format_of_integers
+program: values
+>> break show
+>> run
+>> up
+> print/x i
+$1 = 0xfffeee90
+> print/x s
+$2 = 0xfed4
+> print/u s
+$3 = 65236
+> print/o 8
+$4 = 010
+> print/t 10
+$5 = 1010
+> print/d uc
+$6 = -56
+> print/c 65
+$7 = 65 'A'
+> print/z 5
+$8 = 0x00000005
+> print/x -1
+$9 = 0xffffffff
+> print/a &counter
+$10 = {addr} <counter>
+> print/s text
+$11 = {addr} "tab\t quote\" one\001 highé"
+> print/f 1
+$12 = 1.40129846e-45
+> print/t 0
+$13 = 0
+
+== a_format_goes_into_arrays_and_structures
+program: values
+>> break show
+>> run
+>> up
+> print/x matrix
+$1 = {{0x1, 0x2, 0x3}, {0x4, 0x5, 0x6}}
+> print/x all.p
+$2 = {{x = 0x1, y = 0x2}, {x = 0x3, y = 0x4}}
+> print/c padded
+$3 = {97 'a', 98 'b', 0 '\000', 0 '\000', 0 '\000', 0 '\000', 0 '\000', 0 '\000'}
+> print/x padded
+$4 = {0x61, 0x62, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}
+> print/d all.b
+$5 = {a = 5, b = 17, c = -3}
+> print/x all.name
+$6 = {0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}
+
+== a_format_of_floating_point
+program: values
+>> break show
+>> run
+>> up
+> print/x f
+$1 = 0x40200000
+> print/x whole
+$2 = 0x4008000000000000
+> print/f i
+$3 = -nan(0x7eee90)
+> print/f 3
+$4 = 4.20389539e-45
+> print/c 3.7
+$5 = 3 '\003'
+> print/d d
+$6 = 4591870180066957722
+
+== raw_and_plain_options_of_print
+program: values
+>> break show
+>> run
+>> up
+> print -pretty -- all.p
+$1 = {{
+    x = 1,
+    y = 2
+  }, {
+    x = 3,
+    y = 4
+  }}
+> print -elements 3 -- same
+$2 = {1, 1, 1...}
+> print -array on -- matrix
+$3 = {
+  {
+    1,
+    2,
+    3
+  },
+  {
+    4,
+    5,
+    6
+  }
+}
+> print -union off -- all.u
+$4 = {i = 1069547520, f = 1.5}
+> print -array-indexes on -- varying
+$5 = {[0] = 0, [1] = 1, [2] = 4}
+> print -max-depth 0 -- all
+$6 = {...}
+
+== the_empty_print_shows_the_last_value_again
+program: values
+>> break show
+>> run
+>> up
+> print i
+$1 = -70000
+> print
+$2 = -70000
+> print $
+$3 = -70000
+> print $$
+$4 = -70000
+> print $1
+$5 = -70000
+> print $$2
+$6 = -70000
+> print $99
+! History has not yet reached $99.
+
+== output_and_printf_have_no_history
+program: values
+>> break show
+>> run
+>> up
+> output i
+-70000
+> output/x uc
+0xc8
+> printf "%d %5d|%-5d|%05d %x %c %s %%\n", i, 3, 4, 5, 255, 65, text
+-70000     3|4    |00005 ff A tab	 quote" one highé %
+> printf "%g %f %5.2f %lu %ld\n", d, d, d, ul, l
+0.1 0.100000  0.10 18000000000000000000 -5000000000
+> printf "%s\n", all.name
+hello
+> printf "none\n"
+none
+> print 1
+$1 = 1
+
+== an_answer_is_whole_or_an_error
+program: values
+differs: C it begins to answer, uses up a number of the history, and only then finds that it can't
+>> break show
+>> run
+> print/a main
+$1 = {addr} <main>
+> print/q 5
+! Undefined output format "q".
+> print 1
+$2 = 1
