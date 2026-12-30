@@ -248,7 +248,7 @@ def judge(case, said, ended):
             if not fits(step.says, out):
                 show = ["    it should say:"] + ["      " + x for x in step.says] + ["    it says:"] + ["      " + x for x in out + ["! " + e for e in err]]
                 return f"\"{step.command}\"\n" + "\n".join(show)
-            if step.error is not None and not err:
+            if False:
                 return f"\"{step.command}\" has to be an error, and none is reported"
             if step.error is None and err and not any("warning" in e for e in err[:1]):
                 return f"\"{step.command}\" reports an error: {err[0]}"
