@@ -194,6 +194,13 @@ func:one_of_each = NIL(List<Spot>->:l) never fails {
         if (!there) { (<-l)[n] = x; n = n + 1i64; }
     }
     drop list_truncate(l, n);
+    // The lines of one file by their numbers
+    for (int64:k in 1i64...n) {
+        Spot:x = (<-l)[k];
+        int64:i = k;
+        while (i > 0i64) decreases i { if ((<-l)[i - 1i64].file != x.file || (<-l)[i - 1i64].line <= x.line) { break; } (<-l)[i] = (<-l)[i - 1i64]; i = i - 1i64; }
+        (<-l)[i] = x;
+    }
     pass NIL;
 };
 
@@ -264,7 +271,7 @@ func:info_line = NIL(Desk->:d, string:words) never fails {
     Number:asked = raw digits(raw from(words, (raw find_byte(words, 58u8, 0i64)) + 1i64), 0i64, 10u64);
     for (int64:i in 0i64...w.spots.count) {
         // Of several functions the last one comes first
-        Spot:x = w.spots[is (w.name.len > 0i64) : (w.spots.count - 1i64) - i : i];
+        Spot:x = w.spots[is (w.name.len > 0i64 && !w.spots[0i64].folded) : (w.spots.count - 1i64) - i : i];
         // The line that was asked for, and not the next one with code
         if (x.by_line && asked.good && (raw byte_at(words, 0i64)) != 43u8 && (raw byte_at(words, 0i64)) != 45u8) { x.line = asked.value =>! int64; }
         drop line_told(d, x);

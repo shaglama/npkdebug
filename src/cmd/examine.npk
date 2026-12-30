@@ -1,0 +1,147 @@
+// `x`: looks at memory, one piece after the other (PORT-13, plan doc 02 §5, WP-18).
+
+mod:examine;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/print_value.npk".*;
+use "../expr/eval.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./values.npk".*;
+use "./running.npk".*;
+
+func:bytes_of_size = int64(uint8:s) pure never fails { pass is (s == 98u8) : 1i64 : is (s == 104u8) : 2i64 : is (s == 103u8) : 8i64 : 4i64; };
+
+// The type of one piece.
+func:piece_type = TypeId(Desk->:d, uint8:format, uint8:size) never fails {
+    if (format == 102u8) { pass raw known_type(d, is (size == 103u8) : T_DOUBLE : is (size == 119u8) : T_FLOAT : is (size == 104u8) : T_HALF : T_INT8); }
+    if (format == 115u8) { pass raw known_type(d, is (size == 119u8) : T_CHAR32 : is (size == 104u8) : T_CHAR16 : T_CHAR); }
+    pass raw known_type(d, is (size == 98u8) : T_INT8 : is (size == 104u8) : T_INT16 : is (size == 103u8) : T_INT64 : T_INT32);
+};
+
+// Remembers what was looked at last: $_ is its address, and $__ what's there.
+func:note_last = NIL(Desk->:d, uint64:at, TypeId:t, bool:text) never fails {
+    drop set_variable(d, "_", raw value_of_address(d, raw pointer_to(d, t), at));
+    if (text) { drop set_variable(d, "__", raw nothing_value(d)); pass NIL; }
+    bool:was = d.failed;
+    ValueId:v = raw value_at(d, t, at);
+    if (raw fetched(d, v)) { drop set_variable(d, "__", v); } else { d.failed = was; }
+    pass NIL;
+};
+
+// The address that an expression means: that of an array or a function, or its value.
+pub func:place_to_look = uint64(Desk->:d, string:words) never fails {
+    ValueId:v = raw value_of_words(d, words);
+    if (d.failed) { pass 0u64; }
+    v = raw followed_reference(d, v);
+    if (d.failed) { pass 0u64; }
+    TypeKind:k = raw value_kind(d, v);
+    if ((k == TypeKind.Array || k == TypeKind.Function) && d.s.values[v.i].whereabouts == Whereabouts.Memory) { pass d.s.values[v.i].address; }
+    if (raw is_struct_kind(k)) { drop wrong(d, Code.ExprTypes, "Value can't be converted to integer."); pass 0u64; }
+    v = raw decayed(d, v);
+    if (d.failed) { pass 0u64; }
+    pass raw address_in(d, v);
+};
+
+pub func:examine = NIL(Desk->:d, string:words) never fails {
+    Look:l = raw look_now(d);
+    uint8:format = d.vals.last_format;
+    uint8:size = d.vals.last_size;
+    int64:count = is (words.len == 0i64) : d.vals.last_count : 1i64;
+    int64:at = 0i64;
+    if ((raw byte_at(words, 0i64)) == 47u8) {
+        Asked:a = raw read_format(d, words, 1i64);
+        count = a.count;
+        if (a.format != 0u8) {
+            if (!(raw is_format(a.format)) || a.format == 114u8) { drop undefined_format(d, a.format); pass NIL; }
+            format = a.format;
+        }
+        if (a.size != 0u8) { size = a.size; }
+        else if (a.format == 97u8) { size = 103u8; }
+        else if (a.format == 102u8) { if (size != 119u8 && size != 103u8) { size = 103u8; } }
+        else if (a.format == 99u8) { size = 98u8; }
+        else if (a.format == 115u8) { size = 98u8; }
+        at = a.next;
+    }
+    while (at < words.len) decreases words.len - at { if (!(raw is_blank(raw byte_at(words, at)))) { break; } at = at + 1i64; }
+    uint64:from_ = d.vals.next_address;
+    if (at < words.len) {
+        from_ = raw place_to_look(d, raw copy_of(raw from(words, at)));
+        if (d.failed) { pass NIL; }
+    }
+    else if (!d.vals.has_next) { drop wrong(d, Code.CliWords, "Argument required (starting display address)."); pass NIL; }
+    if (format == 115u8 && size == 103u8) { drop warn(d, "Unable to display strings with size 'g', using 'b' instead."); size = 98u8; }
+    if (format == 105u8) { drop refuse_command(d, C_X); pass NIL; }
+    d.vals.last_format = format;
+    // The next one starts with bytes again
+    d.vals.last_size = is (format == 115u8) : 98u8 : size;
+    d.vals.last_count = count;
+    drop show_pieces(d, from_, count, format, size, @l);
+    pass NIL;
+};
+
+pub func:show_pieces = NIL(Desk->:d, uint64:begins_, int64:given, uint8:format, uint8:size, Look->:l) never fails {
+    TypeId:t = raw piece_type(d, format, size);
+    int64:each = raw type_size(d, t);
+    int64:count = given;
+    uint64:from_ = begins_;
+    if (count < 0i64) { count = 0i64 - count; from_ = from_ -% ((count * each) =>! uint64); }
+    int64:in_line = is (format == 115u8) : 1i64 : is (size == 98u8 || size == 104u8) : 8i64 : is (size == 103u8) : 2i64 : 4i64;
+    Look:own = <-l;
+    // Here every piece takes its whole width
+    own.format = is (format == 120u8) : 122u8 : format;
+    own.size = size;
+    uint64:last = from_;
+    for (int64:i in 0i64...count) {
+        if ((i % in_line) == 0i64) {
+            if (i > 0i64) { drop put_byte(@d.out, 10u8); }
+            drop put_hex(@d.out, from_);
+            discard(raw put_symbol(d, @d.out, from_, true));
+            drop put_byte(@d.out, 58u8);
+        }
+        drop put_byte(@d.out, 9u8);
+        last = from_;
+        if (format == 115u8) {
+            int64:taken = raw text_piece(d, from_, t, each, l);
+            from_ = from_ +% (taken =>! uint64);
+            continue;
+        }
+        Mark:m = raw values_mark(d);
+        ValueId:v = raw value_at(d, t, from_);
+        if (!(raw fetched(d, v))) { pass NIL; }
+        drop put_formatted(d, @d.out, v, @own);
+        drop values_drop(d, m);
+        if (d.failed) { pass NIL; }
+        from_ = from_ +% (each =>! uint64);
+    }
+    drop put_byte(@d.out, 10u8);
+    // Who goes backwards goes on from the beginning
+    d.vals.next_address = is (given < 0i64) : begins_ -% ((count * each) =>! uint64) : from_;
+    d.vals.has_next = true;
+    if (count > 0i64) { drop note_last(d, last, raw piece_type(d, 120u8, is (format == 115u8) : 98u8 : size), format == 115u8); }
+    pass NIL;
+};
+// A text, and how many bytes it takes with its zero.
+func:text_piece = int64(Desk->:d, uint64:at, TypeId:t, int64:width, Look->:l) never fails {
+    drop put_text_at(d, @d.out, at, t, 0i64 - 1i64, l);
+    int64:most = is (l.characters < 0i64) : 1048576i64 : l.characters;
+    Block:b = Block{ at: d.b.at + 64700i64, len: 16i64 };
+    int64:n = 0i64;
+    while (n < most) decreases most - n {
+        drop put64(b, 0i64, 0u64);
+        if ((raw memory(d, at +% ((n * width) =>! uint64), b, 0i64, width)) != width) { break; }
+        n = n + 1i64;
+        if ((raw get64(b, 0i64)) == 0u64) { break; }
+    }
+    pass n * width;
+};

@@ -1,0 +1,88 @@
+// Works out and writes numbers of floating point, for tests/units/run.py to compare with C (docs/TESTING.md, gate AT-07,
+// WP-15).
+//
+//   floats FILE
+//
+// Each line of FILE is a format (h b s d x q), two decimal numbers and an operation. For each a line is written: the bits of
+// both numbers and of the outcome, the outcome like %g, %f and %e, and how the two compare.
+
+mod:floats;
+
+use "../../src/value/floats.npk".*;
+use "../../src/io/region.npk".*;
+use "../../src/io/block.npk".*;
+use "../../src/io/text.npk".*;
+
+func:put_bits = NIL(Buf->:o, uint128:n) never fails {
+    drop put_base(o, (n >> 64u128) =>! uint64, 16u64, 16i64);
+    drop put_base(o, (n & ((1u128 << 64u128) - 1u128)) =>! uint64, 16u64, 16i64);
+    drop put_byte(o, 32u8);
+    pass NIL;
+};
+func:number = Real(string:t) never fails {
+    if (raw same(t, "inf")) { pass Real{ kind: RealKind.Infinite, minus: false, exponent: 0i64, bits: 0u128 }; }
+    bool:minus = raw begins(t, "-");
+    RealSaid:r = raw real_of_text(t, is (minus) : 1i64 : 0i64);
+    pass is (minus) : raw real_minus(r.value) : r.value;
+};
+
+func:main = int32(cstring[]:argv) {
+    FileBytes:f = raw file_bytes(string_from_bytes(argv[1i64].ptr, argv[1i64].len));
+    string:all = raw text_at(f.held, 0i64, f.len);
+    Buf:o = raw buf_new();
+    int64:at = 0i64;
+    while (at < all.len) decreases all.len - at {
+        int64:ends = raw find_byte(all, 10u8, at);
+        string:line = raw copy_of(raw part(all, at, ends));
+        at = ends + 1i64;
+        uint8:c = raw byte_at(line, 0i64);
+        Format:m = is (c == 104u8) : HALF : is (c == 98u8) : BRAIN : is (c == 115u8) : SINGLE : is (c == 100u8) : DOUBLE : is (c == 120u8) : EXTENDED : QUAD;
+        int64:one = raw find_byte(line, 32u8, 2i64);
+        int64:two = raw find_byte(line, 32u8, one + 1i64);
+        Real:a = raw rounded(raw number(raw copy_of(raw part(line, 2i64, one))), m);
+        Real:b = raw rounded(raw number(raw copy_of(raw part(line, one + 1i64, two))), m);
+        uint8:op = raw byte_at(line, two + 1i64);
+        Real:r = is (op == 43u8) : raw real_sum(a, b) : is (op == 45u8) : raw real_difference(a, b) : is (op == 42u8) : raw real_product(a, b) : raw real_quotient(a, b);
+        r = raw rounded(r, m);
+        drop put_bits(@o, raw real_to(a, m));
+        drop put_bits(@o, raw real_to(b, m));
+        drop put_bits(@o, raw real_to(r, m));
+        drop put_real(@o, r, m.digits);
+        drop put_byte(@o, 32u8);
+        drop put_fixed(@o, r, 3i64);
+        drop put_byte(@o, 32u8);
+        drop put_scientific(@o, r, 5i64);
+        drop put_byte(@o, 32u8);
+        drop put_signed(@o, raw real_compared(a, b));
+        drop put_byte(@o, 32u8);
+        int128:n = raw whole_of(a);
+        drop put_signed(@o, is (n > (1i128 << 62i128) || n < 0i128 - (1i128 << 62i128)) : 0i64 : n =>! int64);
+        drop put_byte(@o, 10u8);
+    }
+    bool:written = raw flush_to(@o, 1i64);
+    drop buf_free(@o);
+    drop file_free(@f);
+    exit is (written) : 0i32 : 1i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (RequiresViolated)  { exit 81i32; },
+        (EnsuresViolated)   { exit 82i32; },
+        (IntOverflow)       { exit 83i32; },
+        (OutOfBounds)       { exit 84i32; },
+        (LimitViolated)     { exit 85i32; },
+        (DecreasesViolated) { exit 86i32; },
+        (ShiftRange)        { exit 87i32; },
+        (DivByZero)         { exit 88i32; },
+        (DivOverflow)       { exit 89i32; },
+        (HeapOom)           { exit 90i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (Unreachable)       { exit 92i32; },
+        (WildLeak)          { exit 93i32; },
+        (StackExhausted)    { exit 94i32; },
+        (MachineFault)      { exit 95i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 99i32;
+};

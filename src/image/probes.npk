@@ -1,0 +1,55 @@
+// Probes: places in a program or a library that their makers gave a name, for tools to stop at (plan doc 03 §9, WP-28).
+//
+// They lie in the notes of a section of their own, the way that SystemTap writes them. The dynamic linker has some for each time
+// that its list of libraries changes, and the C++ library has some for exceptions.
+
+mod:probes;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "./image.npk".*;
+
+pub struct:Probe = { string:provider; string:name; string:arguments; uint64:address; uint64:counter; };       // as in the file; the counter is 0 or a number of two bytes
+fixed int64:HEAD = 24i64;                                      // three addresses in front of the texts
+
+func:text_until = int64(Block:b, int64:at, int64:ends) never fails {
+    int64:i = at;
+    while (i < ends) decreases ends - i { if ((raw get8(b, i)) == 0u8) { break; } i = i + 1i64; }
+    pass i;
+};
+
+pub func:probes_of = List<Probe>(Session->:s, Files->:f, ImageId:i) never fails {
+    List<Probe>:out = raw list_init::<Probe>(16i64);
+    int64:n = raw section_named(s, f, i, ".note.stapsdt");
+    if (n == 0i64) { pass out; }
+    Block:b = raw section_block(s, f, n);
+    // Who moved the program after it was linked moved this mark too
+    int64:mark = raw section_named(s, f, i, ".stapsdt.base");
+    uint64:base = is (mark == 0i64) : 0u64 : f.sections[mark].address;
+    int64:at = 0i64;
+    while (at + 12i64 <= b.len) unbounded {                    // each round takes a note, and they only go on to higher places
+        int64:name_len = (((raw get32(b, at)) => int64) + 3i64) & ~3i64;
+        int64:len = (raw get32(b, at + 4i64)) => int64;
+        uint32:kind = raw get32(b, at + 8i64);
+        int64:from_ = at + 12i64 + name_len;
+        int64:ends = from_ + len;
+        if (ends > b.len) { break; }
+        if (kind == 3u32 && len > HEAD) {
+            uint64:moved = is (mark == 0i64) : 0u64 : base -% (raw get64(b, from_ + 8i64));
+            uint64:counter = raw get64(b, from_ + 16i64);
+            int64:first = raw text_until(b, from_ + HEAD, ends);
+            int64:second = raw text_until(b, first + 1i64, ends);
+            int64:third = raw text_until(b, second + 1i64, ends);
+            if (second < ends) {
+                drop list_push(@out, Probe{ provider: raw copy_of(raw text_at(b, from_ + HEAD, first - (from_ + HEAD))), name: raw copy_of(raw text_at(b, first + 1i64, second - (first + 1i64))),
+                                            arguments: is (third > second + 1i64) : raw copy_of(raw text_at(b, second + 1i64, third - (second + 1i64))) : "",
+                                            address: (raw get64(b, from_)) +% moved, counter: is (counter == 0u64) : 0u64 : counter +% moved });
+            }
+        }
+        at = (ends + 3i64) & ~3i64;
+    }
+    pass out;
+};

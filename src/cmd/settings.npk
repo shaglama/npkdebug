@@ -6,8 +6,11 @@
 mod:settings;
 
 use "../contracts/diag_catalog.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/session.npk".*;
 use "../io/text.npk".*;
 use "../image/image.npk".*;
+use "../stack/frames.npk".*;
 use "./gdb_names.npk".*;
 use "./table.npk".*;
 
@@ -46,6 +49,13 @@ func:choice_named = string(string:choices, int64:n) never fails {
 func:keep = NIL(Desk->:d, int64:id, string:value, int64:number) never fails {
     d.values[id] = raw copy_of(value);
     d.numbers[id] = number;
+    // How far the stack goes depends on these, so it's asked again
+    if (id == S_BACKTRACE_LIMIT || id == S_BACKTRACE_PAST_ENTRY || id == S_BACKTRACE_PAST_MAIN) {
+        FrameId:here = d.s.here_frame;
+        int64:level = is (here.i > 0i64 && here.i < d.s.frames.count) : here.i - 1i64 : 0i64;
+        drop forget_frames(d);
+        if (level > 0i64) { if (raw has_frame(d, level)) { d.s.here_frame = here; } }
+    }
     pass NIL;
 };
 
@@ -174,6 +184,12 @@ pub func:set_value = NIL(Desk->:d, int64:id, string:given) never fails {
     int64:c = raw choice_of(choices, v);
     if (c == NOT_THERE) { drop wrong_name(d, Code.CliWords, "Undefined item: \"", v, "\"."); pass NIL; }
     if (c == NOT_CLEAR) { drop wrong_name(d, Code.CliWords, "Ambiguous item \"", v, "\"."); pass NIL; }
+    if (id == S_SCHEDULER_LOCKING && c != 3i64 && d.values.count == SETTING_COUNT && d.s.here_process.i == 0i64) {
+        // Only what runs has threads to hold
+        drop keep(d, id, "off", 0i64);
+        drop wrong_name(d, Code.RunNoProgram, "Target '", is (d.program.i == 0i64) : "None" : "exec", "' cannot support this command.");
+        pass NIL;
+    }
     drop keep(d, id, raw choice_named(choices, c), c);
     pass NIL;
 };
@@ -272,6 +288,13 @@ func:why_left_out = bool(Desk->:d, string:name) never fails {
 pub func:say_sentence = NIL(Desk->:d, int64:id) never fails {
     string:s = string_from_bytes(SENTENCES[id].ptr, SENTENCES[id].len);
     string:value = raw copy_of(raw text_value(d, id));
+    if (id == S_SCHEDULER_LOCKING) {
+        // Asked without a program, gdb never says anything but "off"
+        drop say(d, "Mode for locking scheduler during execution is \"");
+        drop say(d, value);
+        drop say_line(d, "\".");
+        pass NIL;
+    }
     int64:at = raw find_byte(s, 2u8, 0i64);
     int64:ends = is (at < 0i64) : s.len : at;
     // Some values have a sentence of their own

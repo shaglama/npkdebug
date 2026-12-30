@@ -1,0 +1,412 @@
+// The frames of the chosen thread, from the innermost one out (PORT-11, plan doc 02 §6, WP-22 and WP-23).
+//
+// They're made one after the other, as far as somebody asks. A function that the compiler folded into another one has a frame
+// of its own, with the registers of the one that it's in.
+
+mod:frames;
+
+use "../contracts/handles.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/text.npk".*;
+use "../live/registers.npk".*;
+use "../target/target.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/ranges.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/lines.npk".*;
+use "../dwarf/places.npk".*;
+use "../dwarf/placed.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/running.npk".*;
+use "../run/prologue.npk".*;
+use "../source/spots.npk".*;
+use "./frame_store.npk".*;
+use "./rules.npk".*;
+use "./jumped.npk".*;
+
+// --- one step out ---------------------------------------------------------------------------------------------------------------------------------
+
+pub func:kept_value = RegSaid(Desk->:d, FrameMore->:f, int64:reg) never fails {
+    KeptReg:k = f.regs[reg];
+    if (k.how == Kept.Known) { pass RegSaid{ good: true, value: k.value }; }
+    if (k.how == Kept.Unknown) { pass RegSaid{ good: false, value: 0u64 }; }
+    Block:b = Block{ at: d.b.at + 64900i64, len: 16i64 };
+    if ((raw memory(d, k.value, b, 0i64, 8i64)) != 8i64) { pass RegSaid{ good: false, value: 0u64 }; }
+    pass RegSaid{ good: true, value: raw get64(b, 0i64) };
+};
+
+// The caller's registers by the rules at a frame's place. `row` is the frame's own, for expressions ask about its registers.
+func:by_rules = bool(Desk->:d, int64:row, RuleSet->:x, FrameMore->:up, ImageId:i) never fails {
+    FrameMore:f = d.frames[row];
+    uint64:cfa = 0u64;
+    Asking:a = Asking{ walk: raw walk_of(@d.s, @d.dw, NO_UNIT), bias: d.s.images[i.i].bias, frame: FrameId{ i: row }, has_object: false, object: 0u64, depth: 0i64 };
+    a.walk.head.offset_len = 4u8;
+    bool:was = d.failed;
+    if (x.by_expression) {
+        Placed:p = raw follow(d, @a, x.expression);
+        d.failed = was;
+        if (p.site != Site.Memory) { pass false; }
+        cfa = p.number;
+    } else {
+        if (x.base < 0i64 || x.base > RIP) { pass false; }
+        RegSaid:v = raw kept_value(d, @f, x.base);
+        if (!v.good) { pass false; }
+        cfa = v.value +% (x.offset =>! uint64);
+    }
+    f.cfa = cfa;
+    f.has_cfa = true;
+    d.frames[row] = f;
+    FrameMore:u = raw no_frame_more();
+    for (int64:k in 0i64...17i64) {
+        RegRule:r = x.regs[k];
+        if (r.how == Rule.Same) { u.regs[k] = f.regs[k]; }
+        else if (r.how == Rule.Undefined) { u.regs[k] = LOST; }
+        else if (r.how == Rule.AtOffset) { u.regs[k] = KeptReg{ how: Kept.InMemory, value: cfa +% (r.n =>! uint64) }; u.pushed = u.pushed | (1u64 << (k =>! uint64)); }
+        else if (r.how == Rule.IsOffset) { u.regs[k] = KeptReg{ how: Kept.Known, value: cfa +% (r.n =>! uint64) }; }
+        else if (r.how == Rule.InRegister) { if (r.n >= 0i64 && r.n <= RIP) { u.regs[k] = f.regs[r.n]; } else { u.regs[k] = LOST; } }
+        else {
+            // These begin with the CFA on their pile, which a small piece in front does
+            Placed:p = raw follow_from(d, @a, r.expression, cfa);
+            d.failed = was;
+            if (p.site != Site.Memory) { u.regs[k] = LOST; }
+            else { u.regs[k] = KeptReg{ how: is (r.how == Rule.AtExpression) : Kept.InMemory : Kept.Known, value: p.number }; if (r.how == Rule.AtExpression) { u.pushed = u.pushed | (1u64 << (k =>! uint64)); } }
+        }
+    }
+    // The stack pointer of the caller is the CFA, if nobody says otherwise
+    if (x.regs[RSP].how == Rule.Same) { u.regs[RSP] = KeptReg{ how: Kept.Known, value: cfa }; }
+    u.interrupted = x.of_signal;
+    <-up = u;
+    pass true;
+};
+
+func:follow_from = Placed(Desk->:d, Asking->:a, Block:e, uint64:first) never fails {
+    Block:b = raw block_new(e.len + 16i64);
+    drop put8(b, 0i64, OP_CONST8U =>! uint8);
+    drop put64(b, 1i64, first);
+    drop block_copy(b, 9i64, e, 0i64, e.len);
+    Placed:p = raw follow(d, a, Block{ at: b.at, len: e.len + 9i64 });
+    drop block_free(@b);
+    pass p;
+};
+
+// Whether the instruction at an address is `ret`.
+func:at_return = bool(Desk->:d, uint64:at) never fails {
+    Block:b = Block{ at: d.b.at + 64864i64, len: 16i64 };
+    drop block_clear(b, 0i64, 16i64);
+    discard(raw memory(d, at, b, 0i64, 1i64));
+    pass (raw get8(b, 0i64)) == 195u8;
+};
+// What the first instructions of a function did to the stack, as far as the program has come: registers that were pushed, and room
+// that was made once, or a frame pointer. The base is 16 bytes below the frame, where an old frame pointer would be.
+#[derive(Copy)]
+pub struct:FirstSteps = { uint64:base; int64:pushed; int32[8]:registers; };        // the first of these lies at the base, and each other one 8 bytes below
+func:no_steps = FirstSteps(uint64:sp) pure never fails { pass FirstSteps{ base: sp -% 8u64, pushed: 0i64, registers: [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32] }; };
+pub func:first_steps = FirstSteps(Desk->:d, uint64:start, uint64:pc, uint64:sp, uint64:bp) never fails {
+    FirstSteps:x = raw no_steps(sp);
+    if (start == 0u64 || pc <= start) { pass x; }
+    uint64:done = raw behind_push(d, start);
+    bool:framed = done != start && pc >= done;
+    if (framed) { x.base = bp; x.pushed = 1i64; x.registers[0i64] = RBP =>! int32; }
+    Block:b = Block{ at: d.b.at + 64800i64, len: 64i64 };
+    drop block_clear(b, 0i64, 64i64);
+    discard(raw memory(d, start, b, 0i64, 48i64));
+    int64:p = is (framed) : (done -% start) =>! int64 : is ((raw get32(b, 0i64)) == 0FA1E0FF3hexu32) : 4i64 : 0i64;
+    while (p < 40i64) decreases 40i64 - p {
+        uint8:first = raw get8(b, p);
+        uint8:second = raw get8(b, p + 1i64);
+        bool:long_ = first == 65u8 && second >= 80u8 && second < 88u8;
+        if (!long_ && (first < 80u8 || first >= 88u8)) { break; }
+        int64:which = raw reg_from_insn((is (long_) : (second - 72u8) : (first - 80u8)) => uint64);
+        p = p + (is (long_) : 2i64 : 1i64);
+        if (pc < start +% (p =>! uint64)) { pass x; }
+        if (!framed) { x.base = x.base +% 8u64; }
+        if (x.pushed < 8i64) { x.registers[x.pushed] = which =>! int32; x.pushed = x.pushed + 1i64; }
+    }
+    if (framed) { pass x; }
+    // sub $N,%rsp, with one byte or four
+    uint32:next = (raw get32(b, p)) & 16777215u32;
+    bool:short_ = next == 0EC8348hexu32;
+    if ((short_ || next == 0EC8148hexu32) && pc >= start +% ((p + (is (short_) : 4i64 : 7i64)) =>! uint64)) {
+        x.base = x.base +% (is (short_) : (raw get8(b, p + 3i64)) => uint64 : (raw get32(b, p + 3i64)) => uint64);
+    }
+    pass x;
+};
+// Without rules: by what functions begin and end with, and by the frame pointer.
+func:by_guess = bool(Desk->:d, int64:row, FrameMore->:up) never fails {
+    FrameMore:f = d.frames[row];
+    RegSaid:pc = raw kept_value(d, @f, RIP);
+    RegSaid:sp = raw kept_value(d, @f, RSP);
+    RegSaid:bp = raw kept_value(d, @f, RBP);
+    if (!pc.good || !sp.good) { pass false; }
+    Named:n = raw symbol_at(@d.s, @d.f, pc.value, true);
+    // At its end a function has taken all of that away again
+    FirstSteps:x = is (raw at_return(d, pc.value)) : raw no_steps(sp.value) : raw first_steps(d, is (n.symbol.i != 0i64) : n.address : 0u64, pc.value, sp.value, bp.value);
+    uint64:at = x.base +% 8u64;                                // where the return address is
+    if (at == 0u64) { pass false; }
+    f.cfa = at +% 8u64;
+    f.has_cfa = true;
+    f.guessed = true;
+    d.frames[row] = f;
+    FrameMore:u = raw no_frame_more();
+    u.regs = f.regs;
+    u.regs[RSP] = KeptReg{ how: Kept.Known, value: at +% 8u64 };
+    u.regs[RIP] = KeptReg{ how: Kept.InMemory, value: at };
+    u.pushed = 1u64 << (RIP =>! uint64);
+    for (int64:i in 0i64...x.pushed) { u.regs[x.registers[i] => int64] = KeptReg{ how: Kept.InMemory, value: x.base -% ((i * 8i64) =>! uint64) }; u.pushed = u.pushed | (1u64 << ((x.registers[i] => int64) =>! uint64)); }
+    <-up = u;
+    pass true;
+};
+
+// --- making frames -------------------------------------------------------------------------------------------------------------------------------------
+
+func:add_frame = NIL(Desk->:d, FrameKind:kind, uint64:pc, FrameMore:f, DieRef:entry, uint64:function) never fails {
+    drop list_push(@d.s.frames, Frame{ level: d.s.frames.count - 1i64, kind: kind, pc: pc, sp: f.cfa, function: function, entry: entry, saved_at: 0i64 - 1i64 });
+    drop list_push(@d.frames, f);
+    pass NIL;
+};
+
+// The functions that were folded in around an address, from outside to inside.
+func:folded_at = NIL(Desk->:d, Walk->:w, Entry:e, uint64:address, List<int64>->:out, int64:depth) never fails {
+    if (depth > 100i64) { pass NIL; }
+    List<Range>:pieces = raw list_init::<Range>(4i64);
+    Entry:c = raw first_child(@d.dw.abbrevs, w, e);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        if (c.tag == TAG_INLINED_SUBROUTINE || c.tag == TAG_LEXICAL_BLOCK) {
+            drop list_clear(@pieces);
+            drop ranges_of(@d.dw.abbrevs, w, c, @pieces);
+            bool:inside = false;
+            for (int64:i in 0i64...pieces.count) { if (address >= pieces[i].low && address < pieces[i].high) { inside = true; } }
+            if (inside || (pieces.count == 0i64 && c.tag == TAG_LEXICAL_BLOCK)) {
+                if (inside && c.tag == TAG_INLINED_SUBROUTINE) { drop list_push(out, c.at); }
+                drop folded_at(d, w, c, address, out, depth + 1i64);
+                if (inside) { pass NIL; }
+            }
+        }
+        c = raw next_sibling(@d.dw.abbrevs, w, c);
+    }
+    pass NIL;
+};
+
+// Whether code at an address belongs to what a signal's handler returns to: its rules say so.
+func:is_handler_exit = bool(Desk->:d, uint64:pc) never fails {
+    ImageId:i = raw image_at(@d.s, pc);
+    if (i.i == 0i64) { pass false; }
+    RuleSet:x = raw rules_at(d, i, pc -% d.s.images[i.i].bias);
+    pass x.good && x.of_signal;
+};
+// Adds the frame with these registers, and those of all functions that were folded into it at this place.
+func:add_physical = NIL(Desk->:d, FrameMore:f) never fails {
+    FrameMore:own = f;
+    RegSaid:pc = raw kept_value(d, @own, RIP);
+    uint64:look = pc.value -% (is (f.interrupted) : 0u64 : 1u64);
+    Here:h = raw here_at(d, look);
+    FunctionRow:fn = raw function_here(d, h);
+    List<int64>:inside = raw list_init::<int64>(2i64);
+    if (fn.entry.of.i != 0i64) {
+        Place:p = raw place_of(@d.s, @d.dw, fn.entry);
+        Walk:w = p.walk;
+        drop folded_at(d, @w, p.entry, h.address, @inside, 0i64);
+    }
+    // Those that begin right here, and that the program hasn't gone into yet, aren't shown
+    if (d.s.frames.count == 1i64) { for (int64:i in 0i64...d.run.hidden_folded) { if (inside.count > 0i64) { discard(raw list_pop(@inside)); } } }
+    int64:row = d.s.frames.count + inside.count;               // of the frame itself, behind those that are in it
+    own.physical = row;
+    uint64:start = is (fn.entry.of.i == 0i64) : 0u64 : fn.start +% (raw bias_of(d, h.debug));
+    if (start == 0u64) { Named:n = raw symbol_at(@d.s, @d.f, look, true); if (n.symbol.i != 0i64) { start = n.address; } }
+    int64:k = inside.count;
+    while (k > 0i64) decreases k {
+        k = k - 1i64;
+        FrameMore:x = own;
+        x.folded_at = DieRef{ of: fn.entry.of, at: inside[k] };
+        drop add_frame(d, FrameKind.Folded, pc.value, x, x.folded_at, start);
+    }
+    drop add_frame(d, is (!f.interrupted && (raw is_handler_exit(d, pc.value))) : FrameKind.Handler : FrameKind.Normal, pc.value, own, fn.entry, start);
+    pass NIL;
+};
+
+func:begin_frames = bool(Desk->:d) never fails {
+    if (d.frames.count > 1i64) { pass true; }
+    if (!(raw runs(d))) { pass false; }
+    if (d.frames.count == 0i64) { drop list_push(@d.frames, raw no_frame_more()); }
+    d.stack_done = false;
+    d.stack_ends = "";
+    drop list_truncate(@d.s.frames, 1i64);
+    FrameMore:f = raw no_frame_more();
+    for (int64:i in 0i64...17i64) { f.regs[i] = KeptReg{ how: Kept.Known, value: (raw t_register(@d.s, @d.g, d.s.here_thread, i)).first }; }
+    f.interrupted = true;
+    drop add_physical(d, f);
+    pass true;
+};
+
+// What a frame's function is called: by debug information, or by a symbol. Empty if nobody knows.
+pub func:frame_function = string(Desk->:d, FrameId:f) never fails {
+    Frame:x = d.s.frames[f.i];
+    if (x.entry.of.i != 0i64) { string:n = raw function_name(d, FunctionRow{ low: 0u64, high: 0u64, start: 0u64, entry: x.entry }); if (n.len > 0i64) { pass n; } }
+    uint64:look = raw look_at(d, f);
+    Named:n = raw symbol_at(@d.s, @d.f, look, true);
+    // A stack that's broken may lead into data, and that has names too
+    if (n.symbol.i == 0i64) { int64:c = raw section_at(@d.s, @d.f, look); if (c != 0i64) { if ((d.f.sections[c].flags & SHF_EXECINSTR) == 0u64) { n = raw symbol_at(@d.s, @d.f, look, false); } } }
+    if (n.symbol.i == 0i64) { pass ""; }
+    pass raw symbol_name(@d.s, @d.f, n.image, n.symbol);
+};
+// The address that says where a frame is: behind a call, it's inside of the call.
+pub func:look_at = uint64(Desk->:d, FrameId:f) never fails { pass d.s.frames[f.i].pc -% (is (d.frames[f.i].interrupted) : 0u64 : 1u64); };
+
+// Goes one step out from the last frame. False if there's no other one; `stack_ends` says why, if it isn't as it should be.
+func:grow = bool(Desk->:d) never fails {
+    int64:last = d.frames.count - 1i64;
+    if (d.stack_done) { pass false; }
+    d.stack_done = true;
+    int64:limit_ = raw number_of(d, S_BACKTRACE_LIMIT);
+    if (limit_ >= 0i64 && last >= limit_) { pass false; }
+    FrameMore:f = d.frames[last];
+    uint64:pc = d.s.frames[last].pc;
+    if (f.call > 0i64) {
+        // Behind it is the program as it was
+        FrameMore:was = raw no_frame_more();
+        for (int64:i in 0i64...17i64) { was.regs[i] = KeptReg{ how: Kept.Known, value: d.run.call_regs[((f.call - 1i64) * REG_COUNT) + i].first }; }
+        was.interrupted = true;
+        d.stack_done = false;
+        drop add_physical(d, was);
+        pass true;
+    }
+    if (pc == 0u64 && last > 1i64) { pass false; }
+    if (!(raw is_on(d, S_BACKTRACE_PAST_MAIN)) && (raw same(raw frame_function(d, FrameId{ i: last }), "main"))) { drop learn_cfa(d, last); pass false; }
+    // The kernel jumps to where the program begins, and nobody called that
+    if (!(raw is_on(d, S_BACKTRACE_PAST_ENTRY)) && d.program.i != 0i64) {
+        Named:own = raw symbol_at(@d.s, @d.f, raw look_at(d, FrameId{ i: last }), true);
+        if (own.symbol.i != 0i64 && own.address == (raw program_entry(d))) { drop learn_cfa(d, last); pass false; }
+    }
+    FrameMore:up = raw no_frame_more();
+    if (!(raw step_out(d, last, @up))) { pass false; }
+    f = d.frames[last];
+    RegSaid:back = raw kept_value(d, @up, RIP);
+    if (up.regs[RIP].how == Kept.Unknown || !back.good) {
+        if (up.regs[RIP].how == Kept.InMemory && !back.good) { Buf:o = raw buf_new(); drop put(@o, "Cannot access memory at address "); drop put_hex(@o, up.regs[RIP].value); d.stack_ends = raw buf_take(@o); }
+        pass false;
+    }
+    // Where a function that we called goes back to
+    for (int64:k in 0i64...d.run.calls.count) {
+        if (d.run.calls[k].home != back.value || d.frames[last].cfa != d.run.calls[k].sp +% 8u64) { continue; }
+        int64:row = d.s.frames.count;
+        up.physical = row;
+        up.call = k + 1i64;
+        up.cfa = d.frames[last].cfa +% 8u64;
+        up.has_cfa = true;
+        drop add_frame(d, FrameKind.Called, back.value, up, NO_DIE, 0u64);
+        d.stack_done = false;
+        pass true;
+    }
+    // Going out, the stack only gets shorter
+    if (last > 1i64) {
+        FrameMore:before = d.frames[last];
+        int64:inner = 0i64;
+        for (int64:i in 1i64...last) { if (d.frames[i].physical == i) { inner = i; } }
+        if (inner > 0i64 && d.s.frames[inner].kind == FrameKind.Normal && d.s.frames[last].kind == FrameKind.Normal && d.frames[inner].has_cfa && before.has_cfa) {
+            // The one that has just been looked at is wrong already, but it's shown
+            bool:same_ = before.cfa == d.frames[inner].cfa && d.s.frames[inner].function == d.s.frames[last].function;
+            if (before.cfa < d.frames[inner].cfa || same_) {
+                d.stack_ends = is (same_) : "previous frame identical to this frame (corrupt stack?)" : "previous frame inner to this frame (corrupt stack?)";
+                pass false;
+            }
+        }
+    }
+    d.stack_done = false;
+    // Functions in between that jumped to the next one instead of calling it
+    if (d.s.frames[last].kind == FrameKind.Normal && d.s.frames[last].entry.of.i != 0i64) {
+        List<Jump>:between = raw jumps_between(d, back.value, d.s.frames[last].function);
+        for (int64:i in 0i64...between.count) {
+            FrameMore:j = up;
+            j.regs[RIP] = KeptReg{ how: Kept.Known, value: between[i].pc };
+            j.physical = d.s.frames.count;
+            j.cfa = d.frames[last].cfa;
+            j.has_cfa = true;
+            drop add_frame(d, FrameKind.Jumped, between[i].pc, j, between[i].function, between[i].start);
+        }
+    }
+    drop add_physical(d, up);
+    pass true;
+};
+
+pub func:step_out = bool(Desk->:d, int64:row, FrameMore->:up) never fails {
+    uint64:look = raw look_at(d, FrameId{ i: row });
+    ImageId:i = raw image_at(@d.s, look);
+    if (i.i != 0i64) {
+        RuleSet:x = raw rules_at(d, i, look -% d.s.images[i.i].bias);
+        if (x.good) { pass raw by_rules(d, row, @x, up, i); }
+    }
+    pass raw by_guess(d, row, up);
+};
+// The CFA of a frame that nobody goes out of.
+pub func:learn_cfa = NIL(Desk->:d, int64:row) never fails { FrameMore:up = raw no_frame_more(); discard(raw step_out(d, row, @up)); pass NIL; };
+
+// Makes sure of frame number `level`. False if the stack isn't that deep.
+pub func:has_frame = bool(Desk->:d, int64:level) never fails {
+    if (d.frames.count <= 1i64) { d.stack_done = false; }
+    if (!(raw begin_frames(d))) { pass false; }
+    while (d.frames.count - 2i64 < level) decreases (level - (d.frames.count - 2i64)) + 1i64 { if (!(raw grow(d))) { pass false; } }
+    // The CFA of the last one is worked out with the step behind it
+    int64:row = d.frames[level + 1i64].physical;
+    if (!d.frames[row].has_cfa) { drop learn_cfa(d, row); }
+    pass true;
+};
+
+// The frame that commands are about: the chosen one, or the innermost. NO_FRAME if no program stands still.
+pub func:chosen_frame = FrameId(Desk->:d) never fails {
+    if (d.s.here_frame.i != 0i64 && d.s.here_frame.i < d.frames.count) { pass d.s.here_frame; }
+    if (!(raw has_frame(d, 0i64))) { pass NO_FRAME; }
+    d.s.here_frame = FrameId{ i: 1i64 };
+    pass d.s.here_frame;
+};
+
+// Makes sure of the frame that called this one, for what only the caller knows.
+pub func:with_caller = NIL(Desk->:d, FrameId:f) never fails {
+    int64:own = d.frames[f.i].physical;
+    while (d.frames.count - 1i64 <= own && !d.stack_done) unbounded { if (!(raw grow(d))) { break; } }        // each turn makes a frame
+    pass NIL;
+};
+
+// The outermost one.
+pub func:outermost_folded = DieRef(Desk->:d, DieRef:function, uint64:address) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, function);
+    Walk:w = p.walk;
+    List<int64>:inside = raw list_init::<int64>(2i64);
+    drop folded_at(d, @w, p.entry, address, @inside, 0i64);
+    pass is (inside.count == 0i64) : NO_DIE : DieRef{ of: function.of, at: inside[0i64] };
+};
+// The innermost folded function around an address of a function's file, or NO_DIE.
+pub func:folded_function_at = DieRef(Desk->:d, DieRef:function, uint64:address) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, function);
+    Walk:w = p.walk;
+    List<int64>:inside = raw list_init::<int64>(2i64);
+    drop folded_at(d, @w, p.entry, address, @inside, 0i64);
+    pass is (inside.count == 0i64) : NO_DIE : DieRef{ of: function.of, at: inside[inside.count - 1i64] };
+};
+
+// Where the kernel lets the program begin, in memory.
+pub func:program_entry = uint64(Desk->:d) never fails {
+    uint8[]:file = raw image_bytes(@d.s, @d.f, d.program);
+    pass is (file.len < 64i64) : 0u64 : (raw u64_at(file, 24i64)) +% d.s.images[d.program.i].bias;
+};
+
+// Of the folded functions around an address, the one with so many in it from the innermost on.
+pub func:folded_number = DieRef(Desk->:d, DieRef:function, uint64:address, int64:n) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, function);
+    Walk:w = p.walk;
+    List<int64>:inside = raw list_init::<int64>(2i64);
+    drop folded_at(d, @w, p.entry, address, @inside, 0i64);
+    pass is (n < 1i64 || n > inside.count) : NO_DIE : DieRef{ of: function.of, at: inside[inside.count - n] };
+};

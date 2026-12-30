@@ -22,17 +22,18 @@ struct:UnitFunctions = { bool:ready; int64:first; int64:count; };
 pub struct:Functions = { List<FunctionRow>:rows; List<UnitFunctions>:units; };
 pub func:functions_new = Functions() never fails { pass Functions{ rows: raw list_init::<FunctionRow>(256i64), units: raw list_init::<UnitFunctions>(64i64) }; };
 
-// Where a function begins when it's called, or 0 if it has no code of its own.
+// Where a function begins when it's called, or 0 if it has no code of its own. A compiler may name an entry that lies in none of
+// its pieces, for example an empty one: then it's the first of them.
 pub func:function_start = uint64(DebugInfo->:g, Walk->:w, Entry:e) never fails {
-    Saying:v = raw said_by(@g.abbrevs, w, e, AT_ENTRY_PC);
-    Saying:low = raw said_by(@g.abbrevs, w, e, AT_LOW_PC);
-    if (v.what == Said.Address) { pass v.number; }
-    if (v.what == Said.Number && low.what == Said.Address) { pass low.number +% v.number; }
-    if (low.what == Said.Address && low.number != 0u64) { pass low.number; }
     List<Range>:pieces = raw list_init::<Range>(4i64);
     drop ranges_of(@g.abbrevs, w, e, @pieces);
-    if (pieces.count == 0i64) { pass 0u64; }
-    pass pieces[0i64].low;
+    Saying:low = raw said_by(@g.abbrevs, w, e, AT_LOW_PC);
+    uint64:first = is (low.what == Said.Address && low.number != 0u64) : low.number : is (pieces.count > 0i64) : pieces[0i64].low : 0u64;
+    Saying:v = raw said_by(@g.abbrevs, w, e, AT_ENTRY_PC);
+    if (v.what != Said.Address && v.what != Said.Number) { pass first; }
+    uint64:named = is (v.what == Said.Address) : v.number : first +% v.number;
+    for (int64:i in 0i64...pieces.count) { if (named >= pieces[i].low && named < pieces[i].high) { pass named; } }
+    pass first;
 };
 
 func:functions_of = UnitFunctions(Session->:s, DebugInfo->:g, Functions->:f, UnitId:u) never fails {

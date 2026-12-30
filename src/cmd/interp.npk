@@ -2,6 +2,7 @@
 
 mod:interp;
 
+use "../contracts/handles.npk".*;
 use "../contracts/diag_catalog.npk".*;
 use "../contracts/session.npk".*;
 use "../io/block.npk".*;
@@ -21,6 +22,22 @@ use "./plain.npk".*;
 use "./files.npk".*;
 use "./running.npk".*;
 use "../source/list.npk".*;
+use "../value/value.npk".*;
+use "../expr/eval.npk".*;
+use "./values.npk".*;
+use "./examine.npk".*;
+use "./framing.npk".*;
+use "./breaks.npk".*;
+use "./registers.npk".*;
+use "./names.npk".*;
+use "./display.npk".*;
+use "./find.npk".*;
+use "./dump.npk".*;
+use "./regions.npk".*;
+use "./printing.npk".*;
+use "./going_commands.npk".*;
+use "./stepping.npk".*;
+use "../live/libraries.npk".*;
 
 // Commands that have parts, but mean something with other words behind them too.
 func:takes_words = bool(int64:id) pure never fails {
@@ -93,18 +110,12 @@ func:set = NIL(Desk->:d, string:words) never fails {
     // Two settings are lists of their own
     if (first.len >= 5i64 && (raw begins("substitute-path", first))) { drop set_substitute(d, raw from(words, at)); pass NIL; }
     if (first.len >= 3i64 && (raw begins("directories", first))) { drop set_folders(d, raw from(words, at)); pass NIL; }
+    if (first.len >= 3i64 && (raw begins("variable", first))) { drop set_variable_command(d, raw copy_of(raw from(words, at))); pass NIL; }
     if (raw change_setting(d, words)) { pass NIL; }
-    if (!(raw has_symbols(d))) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass NIL; }
-    drop refuse_command(d, C_SET);
+    drop set_variable_command(d, words);
     pass NIL;
 };
 
-func:info_symbol = NIL(Desk->:d, string:words) never fails {
-    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (address)."); pass NIL; }
-    AddressSaid:f = raw simple_address(d, words);
-    if (f.good) { drop say_symbol_at(d, f.at, words); }
-    pass NIL;
-};
 
 // `help WORDS`: a class, a setting, or a command, which is found as when it's to be done.
 func:help_words = NIL(Desk->:d, string:words) never fails {
@@ -203,6 +214,7 @@ pub func:execute = NIL(Desk->:d, string:text, string:file, int64:number) never f
     while (first < text.len) decreases text.len - first { if (!(raw is_blank(raw byte_at(text, first)))) { break; } first = first + 1i64; }
     string:line = raw copy_of(raw from(text, first));
     d.failed = false;
+    drop values_drop(d, Mark{ values: 1i64, used: 0i64, pieces: 0i64 });
     if (line.len == 0i64 || (raw byte_at(line, 0i64)) == 35u8) { pass NIL; }
     if ((raw byte_at(line, 0i64)) == 33u8) { drop shell(d, raw trim(raw from(line, 1i64))); pass NIL; }
     if ((raw byte_at(line, 0i64)) == 124u8) { drop refuse_command(d, C_PIPE); pass NIL; }
@@ -225,7 +237,29 @@ pub func:execute = NIL(Desk->:d, string:text, string:file, int64:number) never f
     // Here a blank at the end says that a new word begins
     if (m.id == C_COMPLETE) { drop cmd_complete(d, raw from(line, m.at)); pass NIL; }
     if (m.id == C_INFO_SYMBOL) { drop info_symbol(d, words); pass NIL; }
-    if (m.id == C_SHOW) { if (raw show_paths(d, words)) { pass NIL; } }
+    if (m.id == C_SHOW) {
+        if (raw show_paths(d, words)) { pass NIL; }
+        int64:at = 0i64;
+        string:first = raw copy_of(raw next_word(words, @at));
+        if (first.len >= 3i64 && (raw begins("values", first))) { drop show_values(d, raw copy_of(raw from(words, at))); pass NIL; }
+        if (first.len >= 4i64 && (raw begins("convenience", first))) { drop show_convenience(d); pass NIL; }
+    }
+    if (raw value_command(d, m.id, words)) { pass NIL; }
+    if (raw stack_command(d, m.id, words)) { pass NIL; }
+    if (raw break_command(d, m.id, words)) { pass NIL; }
+    if (raw register_command(d, m.id, words)) { pass NIL; }
+    if (raw names_command(d, m.id, words)) { pass NIL; }
+    if (raw display_command(d, m.id, words)) { pass NIL; }
+    if (raw find_in_memory(d, m.id, words)) { pass NIL; }
+    if (raw dump_command(d, m.id, words)) { pass NIL; }
+    if (raw region_command(d, m.id, words)) { pass NIL; }
+    if (raw going_command(d, m.id, words)) { pass NIL; }
+    if (raw stepping_command(d, m.id, words)) { pass NIL; }
+    if (m.id == C_INFO_SHAREDLIBRARY) { drop info_libraries(d, words); pass NIL; }
+    if (m.id == C_CATCH_LOAD || m.id == C_TCATCH_LOAD) { drop catch_library(d, words, true, m.id == C_TCATCH_LOAD); pass NIL; }
+    if (m.id == C_CATCH_UNLOAD || m.id == C_TCATCH_UNLOAD) { drop catch_library(d, words, false, m.id == C_TCATCH_UNLOAD); pass NIL; }
+    if (m.id == C_X) { drop examine(d, words); pass NIL; }
+    if (m.id == C_PRINTF) { drop print_formatted(d, words); pass NIL; }
     if (raw plain_command(d, m.id, words, file, number)) { pass NIL; }
     if (raw files_command(d, m.id, words)) { pass NIL; }
     if (raw source_command_of(d, m.id, words)) { pass NIL; }
@@ -235,6 +269,16 @@ pub func:execute = NIL(Desk->:d, string:text, string:file, int64:number) never f
     pass NIL;
 };
 
+func:info_symbol = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (address)."); pass NIL; }
+    ValueId:v = raw value_of_words(d, words);
+    if (d.failed) { pass NIL; }
+    v = raw decayed(d, v);
+    if (d.failed) { pass NIL; }
+    uint64:at = raw address_in(d, v);
+    if (!d.failed) { drop say_symbol_at(d, at, words); }
+    pass NIL;
+};
 func:in_file = NIL(Desk->:d, string:file, int64:number) never fails {
     if (file.len == 0i64) { pass NIL; }
     string:before = raw buf_copy(@d.said);

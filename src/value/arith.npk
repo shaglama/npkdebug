@@ -1,0 +1,417 @@
+// Arithmetic and comparisons, by C's rules with gdb's own ways (plan doc 02 §3, WP-17).
+
+mod:arith;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "./value_store.npk".*;
+use "./value.npk".*;
+use "./floats.npk".*;
+
+#[derive(Copy)]
+pub enum:Op = {
+    Add; Subtract; Multiply; Divide; Remainder; Left; Right; And; Or; Exclusive;
+    Same; Other; Less; More; LessOrSame; MoreOrSame; Both; Either;
+    Minus; Plus; Flip; Not;
+};
+
+pub func:is_comparison = bool(Op:o) pure never fails { pass o == Op.Same || o == Op.Other || o == Op.Less || o == Op.More || o == Op.LessOrSame || o == Op.MoreOrSame; };
+
+func:is_float = bool(TypeKind:k) pure never fails { pass k == TypeKind.Float || k == TypeKind.Decimal; };
+func:has_vector = bool(Desk->:d, ValueId:v) never fails { TypeId:p = raw plain_type(d, raw value_type(d, v)); pass d.s.types[p.i].kind == TypeKind.Array && d.types.more[p.i].vector; };
+
+// What two whole numbers become before they're put together: at least an `int`, and the wider of the two.
+pub func:common_type = TypeId(Desk->:d, TypeId:a, TypeId:b) never fails {
+    TypeId:pa = raw plain_type(d, a);
+    TypeId:pb = raw plain_type(d, b);
+    int64:la = d.s.types[pa.i].size;
+    int64:lb = d.s.types[pb.i].size;
+    bool:ua = !d.s.types[pa.i].has_sign;
+    bool:ub = !d.s.types[pb.i].has_sign;
+    if (la < 4i64) { la = 4i64; ua = false; }
+    if (lb < 4i64) { lb = 4i64; ub = false; }
+    int64:l = is (la > lb) : la : lb;
+    bool:u = is (la > lb) : ua : is (lb > la) : ub : (ua || ub);
+    if (l <= 4i64) { pass raw known_type(d, is (u) : T_UINT : T_INT); }
+    if (l <= 8i64) {
+        // `long long` stays what it is if it's that wide by its name
+        pass raw known_type(d, is (u) : T_ULONG : T_LONG);
+    }
+    pass raw known_type(d, is (u) : T_UBIG : T_BIG);
+};
+
+func:division = NIL(Desk->:d) never fails { drop wrong(d, Code.ExprDivision, "Division by zero"); pass NIL; };
+func:not_these = ValueId(Desk->:d, string:what) never fails { drop wrong(d, Code.ExprTypes, what); pass NO_VALUE; };
+
+func:truth = ValueId(Desk->:d, bool:yes, bool:cpp) never fails { pass raw value_of_int(d, is (cpp) : T_BOOL : T_INT, is (yes) : 1i64 : 0i64); };
+
+func:real_binary = ValueId(Desk->:d, Op:op, ValueId:a, ValueId:b) never fails {
+    TypeId:ta = raw value_type(d, a);
+    TypeId:tb = raw value_type(d, b);
+    TypeId:pa = raw plain_type(d, ta);
+    TypeId:pb = raw plain_type(d, tb);
+    // The type of the one that is floating point, or the wider one
+    TypeId:t = ta;
+    bool:fa = raw is_float(d.s.types[pa.i].kind);
+    bool:fb = raw is_float(d.s.types[pb.i].kind);
+    if (!fa) { t = tb; }
+    else if (fb) { if ((raw type_size(d, tb)) > (raw type_size(d, ta))) { t = tb; } }
+    Real:x = raw real_in(d, a);
+    Real:y = raw real_in(d, b);
+    if (d.failed) { pass NO_VALUE; }
+    Format:f = raw format_of(d, t);
+    x = raw rounded(x, f);
+    y = raw rounded(y, f);
+    Real:z = REAL_ZERO;
+    if (op == Op.Add) { z = raw real_sum(x, y); }
+    else if (op == Op.Subtract) { z = raw real_difference(x, y); }
+    else if (op == Op.Multiply) { z = raw real_product(x, y); }
+    else if (op == Op.Divide) { z = raw real_quotient(x, y); }
+    else { pass raw not_these(d, "Integer-only operation on floating point number."); }
+    pass raw value_of_real(d, raw unqualified(d, t), z);
+};
+
+func:whole_binary = ValueId(Desk->:d, Op:op, ValueId:a, ValueId:b) never fails {
+    TypeId:t = raw common_type(d, raw value_type(d, a), raw value_type(d, b));
+    TypeKind:ka = raw value_kind(d, a);
+    TypeKind:kb = raw value_kind(d, b);
+    if (ka == TypeKind.Boolean && kb == TypeKind.Boolean && (op == Op.And || op == Op.Or || op == Op.Exclusive)) { t = raw value_type(d, a); }
+    int64:size = d.s.types[t.i].size;
+    bool:sign = d.s.types[t.i].has_sign;
+    int128:x = raw signed_from((raw number_in(d, a)) =>! uint128, size, sign);
+    int128:y = raw signed_from((raw number_in(d, b)) =>! uint128, size, sign);
+    if (d.failed) { pass NO_VALUE; }
+    uint128:ux = x =>! uint128;
+    uint128:uy = y =>! uint128;
+    if (op == Op.Add) { pass raw value_of_bits(d, t, ux +% uy); }
+    if (op == Op.Subtract) { pass raw value_of_bits(d, t, ux -% uy); }
+    if (op == Op.Multiply) { pass raw value_of_bits(d, t, ux *% uy); }
+    if (op == Op.And) { pass raw value_of_bits(d, t, ux & uy); }
+    if (op == Op.Or) { pass raw value_of_bits(d, t, ux | uy); }
+    if (op == Op.Exclusive) { pass raw value_of_bits(d, t, ux ^ uy); }
+    if (op == Op.Divide || op == Op.Remainder) {
+        if (y == 0i128) { drop division(d); pass NO_VALUE; }
+        bool:divides = op == Op.Divide;
+        if (!sign || (x >= 0i128 && y >= 0i128)) { pass raw value_of_bits(d, t, is (divides) : ux / uy : ux % uy); }
+        // Of their amounts, so that the least number can't overflow
+        uint128:mx = is (x < 0i128) : 0u128 -% ux : ux;
+        uint128:my = is (y < 0i128) : 0u128 -% uy : uy;
+        uint128:q = mx / my;
+        uint128:r = mx % my;
+        if (divides) { pass raw value_of_bits(d, t, is ((x < 0i128) != (y < 0i128)) : 0u128 -% q : q); }
+        pass raw value_of_bits(d, t, is (x < 0i128) : 0u128 -% r : r);
+    }
+    if (op == Op.Left || op == Op.Right) {
+        // The type is that of the left side alone
+        TypeId:left = raw common_type(d, raw value_type(d, a), raw known_type(d, T_INT));
+        int64:wide = d.s.types[left.i].size;
+        bool:left_sign = d.s.types[left.i].has_sign;
+        int128:v = raw signed_from((raw number_in(d, a)) =>! uint128, wide, left_sign);
+        int128:by = raw number_in(d, b);
+        string:side = is (op == Op.Left) : "left" : "right";
+        if (by < 0i128) {
+            Buf:o = raw buf_new();
+            drop put(@o, side);
+            drop put(@o, " shift count is negative");
+            drop warn(d, raw buf_take(@o));
+            pass raw value_of(d, left, is (op == Op.Right && v < 0i128) : 0i128 - 1i128 : 0i128);
+        }
+        if (by >= ((wide * 8i64) => int128)) {
+            Buf:o = raw buf_new();
+            drop put(@o, side);
+            drop put(@o, " shift count >= width of type");
+            drop warn(d, raw buf_take(@o));
+            pass raw value_of(d, left, is (op == Op.Right && v < 0i128) : 0i128 - 1i128 : 0i128);
+        }
+        uint128:n = by =>! uint128;
+        if (op == Op.Left) { pass raw value_of_bits(d, left, (v =>! uint128) << n); }
+        if (left_sign) { pass raw value_of(d, left, v >> by); }
+        pass raw value_of_bits(d, left, (v =>! uint128) >> n);
+    }
+    pass raw not_these(d, "Invalid binary operation on numbers.");
+};
+
+func:order = int64(Desk->:d, ValueId:a, ValueId:b) never fails {              // -1, 0 or 1, and 2 if they can't be compared
+    TypeKind:ka = raw value_kind(d, a);
+    TypeKind:kb = raw value_kind(d, b);
+    if ((raw is_float(ka)) || (raw is_float(kb))) { Real:x = raw real_in(d, a); Real:y = raw real_in(d, b); if (d.failed) { pass 0i64; } pass raw real_compared(x, y); }
+    if (ka == TypeKind.Pointer || kb == TypeKind.Pointer) {
+        uint64:x = raw address_in(d, a);
+        uint64:y = raw address_in(d, b);
+        pass is (x < y) : 0i64 - 1i64 : is (x == y) : 0i64 : 1i64;
+    }
+    TypeId:t = raw common_type(d, raw value_type(d, a), raw value_type(d, b));
+    int64:size = d.s.types[t.i].size;
+    bool:sign = d.s.types[t.i].has_sign;
+    int128:x = raw signed_from((raw number_in(d, a)) =>! uint128, size, sign);
+    int128:y = raw signed_from((raw number_in(d, b)) =>! uint128, size, sign);
+    if (!sign) { pass is ((x =>! uint128) < (y =>! uint128)) : 0i64 - 1i64 : is (x == y) : 0i64 : 1i64; }
+    pass is (x < y) : 0i64 - 1i64 : is (x == y) : 0i64 : 1i64;
+};
+
+// The type behind a typedef, with the qualities that were on the way.
+func:without_names = TypeId(Desk->:d, TypeId:t) never fails {
+    Type:x = d.s.types[t.i];
+    if (x.kind == TypeKind.Named) { pass raw without_names(d, x.target); }
+    if (!(raw is_quality(x.kind))) { pass t; }
+    TypeId:inner = raw without_names(d, x.target);
+    pass is (inner.i == x.target.i) : t : raw with_quality(d, x.kind, inner);
+};
+pub func:pointer_step = uint64(Desk->:d, TypeId:pointer) never fails {
+    TypeId:to = d.s.types[(raw plain_type(d, pointer)).i].target;
+    TypeKind:k = d.s.types[(raw plain_type(d, to)).i].kind;
+    if (k == TypeKind.Void || k == TypeKind.Function) { pass 1u64; }
+    int64:n = raw type_size(d, to);
+    if (n == 0i64) { if (raw is_struct_kind(k)) { drop wrong(d, Code.ExprTypes, "Cannot perform pointer math on incomplete type \""); drop put(@d.said, raw type_name(d, raw plain_type(d, to))); drop put(@d.said, "\", try casting to a known type, or void *."); } pass 1u64; }
+    pass n =>! uint64;
+};
+
+func:whole_kind = bool(TypeKind:k) pure never fails { pass raw is_number_kind(k); };
+
+pub func:same_bytes = bool(Desk->:d, ValueId:a, ValueId:b) never fails {
+    if (!(raw fetched(d, a)) || !(raw fetched(d, b))) { pass false; }
+    Block:x = raw value_block(d, a);
+    Block:y = raw value_block(d, b);
+    if (x.len != y.len) { pass false; }
+    for (int64:i in 0i64...x.len) { if ((raw get8(x, i)) != (raw get8(y, i))) { pass false; } }
+    pass true;
+};
+
+func:vector_binary = ValueId(Desk->:d, Op:op, ValueId:ga, ValueId:gb, bool:cpp) never fails {
+    ValueId:a = ga;
+    ValueId:b = gb;
+    if (!(raw has_vector(d, a))) { a = raw cast_to(d, raw value_type(d, b), a); }
+    if (d.failed) { pass NO_VALUE; }
+    if (!(raw has_vector(d, b))) { b = raw cast_to(d, raw value_type(d, a), b); }
+    if (d.failed) { pass NO_VALUE; }
+    TypeId:pa = raw plain_type(d, raw value_type(d, a));
+    TypeId:pb = raw plain_type(d, raw value_type(d, b));
+    int64:n = raw array_len(d, pa);
+    if (n != (raw array_len(d, pb)) || d.s.values[a.i].len != d.s.values[b.i].len) { pass raw not_these(d, "Cannot perform operation on vectors with different types"); }
+    ValueId:z = raw zero_value(d, raw value_type(d, a));
+    int64:each = raw type_size(d, d.s.types[pa.i].target);
+    for (int64:i in 0i64...n) {
+        ValueId:x = raw element_value(d, a, i => int128);
+        ValueId:y = raw element_value(d, b, i => int128);
+        if (d.failed) { pass NO_VALUE; }
+        ValueId:r = raw binary(d, op, x, y, cpp);
+        if (d.failed) { pass NO_VALUE; }
+        if (raw is_comparison(op)) { r = raw value_of_int(d, T_LONG, is (raw is_true(d, r)) : 0i64 - 1i64 : 0i64); }
+        r = raw cast_to(d, d.s.types[pa.i].target, r);
+        if (d.failed) { pass NO_VALUE; }
+        drop block_copy(d.vals.room, d.s.values[z.i].bytes_at + (i * each), d.vals.room, d.s.values[r.i].bytes_at, each);
+    }
+    pass z;
+};
+
+func:half_of = ValueId(Desk->:d, ValueId:v, bool:second) never fails {
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    if (d.s.types[p.i].kind != TypeKind.Complex) { pass is (second) : raw value_of_int(d, T_INT, 0i64) : v; }
+    TypeId:half = d.s.types[p.i].target;
+    int64:n = raw type_size(d, half);
+    pass raw part_of_value(d, v, half, is (second) : n : 0i64, n);
+};
+pub func:real_half = ValueId(Desk->:d, ValueId:v) never fails { pass raw half_of(d, v, false); };
+pub func:other_half = ValueId(Desk->:d, ValueId:v) never fails { pass raw half_of(d, v, true); };
+
+func:complex_binary = ValueId(Desk->:d, Op:op, ValueId:a, ValueId:b, bool:cpp) never fails {
+    ValueId:ar = raw half_of(d, a, false);
+    ValueId:ai = raw half_of(d, a, true);
+    ValueId:br = raw half_of(d, b, false);
+    ValueId:bi = raw half_of(d, b, true);
+    if (d.failed) { pass NO_VALUE; }
+    if (op == Op.Same || op == Op.Other) {
+        bool:equal = (raw order(d, ar, br)) == 0i64 && (raw order(d, ai, bi)) == 0i64;
+        pass raw truth(d, equal == (op == Op.Same), cpp);
+    }
+    ValueId:zr = NO_VALUE;
+    ValueId:zi = NO_VALUE;
+    if (op == Op.Add || op == Op.Subtract) { zr = raw binary(d, op, ar, br, cpp); zi = raw binary(d, op, ai, bi, cpp); }
+    else if (op == Op.Multiply || op == Op.Divide) {
+        ValueId:one = raw binary(d, Op.Multiply, ar, br, cpp);
+        ValueId:two = raw binary(d, Op.Multiply, ai, bi, cpp);
+        ValueId:three = raw binary(d, Op.Multiply, ai, br, cpp);
+        ValueId:four = raw binary(d, Op.Multiply, ar, bi, cpp);
+        if (d.failed) { pass NO_VALUE; }
+        if (op == Op.Multiply) { zr = raw binary(d, Op.Subtract, one, two, cpp); zi = raw binary(d, Op.Add, three, four, cpp); }
+        else {
+            ValueId:under = raw binary(d, Op.Add, raw binary(d, Op.Multiply, br, br, cpp), raw binary(d, Op.Multiply, bi, bi, cpp), cpp);
+            if (d.failed) { pass NO_VALUE; }
+            zr = raw binary(d, Op.Divide, raw binary(d, Op.Add, one, two, cpp), under, cpp);
+            if (d.failed) { pass NO_VALUE; }
+            zi = raw binary(d, Op.Divide, raw binary(d, Op.Subtract, three, four, cpp), under, cpp);
+        }
+    }
+    else { pass raw not_these(d, "Argument to arithmetic operation not a number or boolean."); }
+    if (d.failed) { pass NO_VALUE; }
+    TypeId:t = raw value_type(d, is ((raw value_kind(d, a)) == TypeKind.Complex) : a : b);
+    if ((raw value_kind(d, a)) == TypeKind.Complex && (raw value_kind(d, b)) == TypeKind.Complex && (raw type_size(d, raw value_type(d, b))) > (raw type_size(d, t))) { t = raw value_type(d, b); }
+    pass raw complex_of(d, t, zr, zi);
+};
+pub func:complex_of = ValueId(Desk->:d, TypeId:t, ValueId:r, ValueId:i) never fails {
+    TypeId:half = d.s.types[(raw plain_type(d, t)).i].target;
+    int64:n = raw type_size(d, half);
+    ValueId:x = raw cast_to(d, half, r);
+    if (d.failed) { pass NO_VALUE; }
+    ValueId:y = raw cast_to(d, half, i);
+    if (d.failed) { pass NO_VALUE; }
+    ValueId:z = raw zero_value(d, t);
+    if (!(raw fetched(d, x)) || !(raw fetched(d, y))) { pass NO_VALUE; }
+    drop block_copy(d.vals.room, d.s.values[z.i].bytes_at, d.vals.room, d.s.values[x.i].bytes_at, n);
+    drop block_copy(d.vals.room, d.s.values[z.i].bytes_at + n, d.vals.room, d.s.values[y.i].bytes_at, n);
+    pass z;
+};
+
+// Only structures and classes can have operators of their own.
+pub func:has_operators = bool(TypeKind:k) pure never fails { pass k == TypeKind.Structure || k == TypeKind.Class; };
+
+pub func:user_operator = ValueId(Desk->:d, Op:op) never fails {
+    string[22]:names = ["+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "==", "!=", "<", ">", "<=", ">=", "&&", "||", "-", "+", "~", "!"];
+    int64:n = 0i64;
+    pick (op) {
+        (Op.Add) { n = 0i64; }, (Op.Subtract) { n = 1i64; }, (Op.Multiply) { n = 2i64; }, (Op.Divide) { n = 3i64; }, (Op.Remainder) { n = 4i64; }, (Op.Left) { n = 5i64; }, (Op.Right) { n = 6i64; },
+        (Op.And) { n = 7i64; }, (Op.Or) { n = 8i64; }, (Op.Exclusive) { n = 9i64; }, (Op.Same) { n = 10i64; }, (Op.Other) { n = 11i64; }, (Op.Less) { n = 12i64; }, (Op.More) { n = 13i64; },
+        (Op.LessOrSame) { n = 14i64; }, (Op.MoreOrSame) { n = 15i64; }, (Op.Both) { n = 16i64; }, (Op.Either) { n = 17i64; }, (Op.Minus) { n = 18i64; }, (Op.Plus) { n = 19i64; }, (Op.Flip) { n = 20i64; },
+        (Op.Not) { n = 21i64; }
+    }
+    drop wrong(d, Code.ExprTypes, "Structure has no component named operator");
+    drop put(@d.said, string_from_bytes(names[n].ptr, names[n].len));
+    drop put(@d.said, ".");
+    pass NO_VALUE;
+};
+
+pub func:binary = ValueId(Desk->:d, Op:op, ValueId:ga, ValueId:gb, bool:cpp) never fails {
+    ValueId:a = raw followed_reference(d, ga);
+    ValueId:b = raw followed_reference(d, gb);
+    if (d.failed) { pass NO_VALUE; }
+    TypeKind:ka = raw value_kind(d, a);
+    TypeKind:kb = raw value_kind(d, b);
+    if (op == Op.Both || op == Op.Either) {
+        bool:x = raw is_true(d, a);
+        bool:y = raw is_true(d, b);
+        if (d.failed) { pass NO_VALUE; }
+        pass raw truth(d, is (op == Op.Both) : (x && y) : (x || y), cpp);
+    }
+    if ((raw has_operators(ka)) || (raw has_operators(kb))) { pass raw user_operator(d, op); }
+    bool:compares = raw is_comparison(op);
+    if (compares && (raw has_vector(d, a)) != (raw has_vector(d, b))) { pass raw not_these(d, "Invalid type combination in equality test."); }
+    if ((raw has_vector(d, a)) || (raw has_vector(d, b))) { pass raw vector_binary(d, op, a, b, cpp); }
+    // Text that was written here is compared by its characters
+    if (compares && ka == TypeKind.Array && kb == TypeKind.Array && (d.s.values[a.i].whereabouts != Whereabouts.Memory || d.s.values[b.i].whereabouts != Whereabouts.Memory)) {
+        bool:equal = raw same_bytes(d, a, b);
+        if (d.failed) { pass NO_VALUE; }
+        if (op == Op.Same || op == Op.Other) { pass raw truth(d, equal == (op == Op.Same), cpp); }
+    }
+    a = raw decayed(d, a);
+    if (d.failed) { pass NO_VALUE; }
+    b = raw decayed(d, b);
+    if (d.failed) { pass NO_VALUE; }
+    ka = raw value_kind(d, a);
+    kb = raw value_kind(d, b);
+    if (compares && (ka == TypeKind.Complex) != (kb == TypeKind.Complex)) { pass raw not_these(d, "Invalid type combination in equality test."); }
+    if (ka == TypeKind.Complex || kb == TypeKind.Complex) { pass raw complex_binary(d, op, a, b, cpp); }
+    bool:na = (raw whole_kind(ka)) || (raw is_float(ka));
+    bool:nb = (raw whole_kind(kb)) || (raw is_float(kb));
+    if (compares) {
+        bool:real_and_pointer = ((raw is_float(ka)) && kb == TypeKind.Pointer) || ((raw is_float(kb)) && ka == TypeKind.Pointer);
+        if (real_and_pointer || !(na || ka == TypeKind.Pointer || ka == TypeKind.MemberPointer) || !(nb || kb == TypeKind.Pointer || kb == TypeKind.MemberPointer)) { pass raw not_these(d, "Invalid type combination in equality test."); }
+        int64:o = raw order(d, a, b);
+        if (d.failed) { pass NO_VALUE; }
+        bool:yes = false;
+        if (op == Op.Same) { yes = o == 0i64; }
+        else if (op == Op.Other) { yes = o != 0i64; }
+        else if (op == Op.Less) { yes = o == 0i64 - 1i64; }
+        else if (op == Op.More) { yes = o == 1i64; }
+        else if (op == Op.LessOrSame) { yes = o == 0i64 || o == 0i64 - 1i64; }
+        else { yes = o == 0i64 || o == 1i64; }
+        pass raw truth(d, yes, cpp);
+    }
+    if (ka == TypeKind.Pointer && kb == TypeKind.Pointer && op == Op.Subtract) {
+        uint64:step = raw pointer_step(d, raw value_type(d, a));
+        uint64:other = raw pointer_step(d, raw value_type(d, b));
+        if (d.failed) { pass NO_VALUE; }
+        if (step != other) { pass raw not_these(d, "First argument of `-' is a pointer and second argument is neither\nan integer nor a pointer of the same type."); }
+        int64:by = (raw address_in(d, a) -% raw address_in(d, b)) =>! int64;
+        if (d.failed) { pass NO_VALUE; }
+        pass raw value_of_int(d, T_LONG, by / (step =>! int64));
+    }
+    if (ka == TypeKind.Pointer && (raw whole_kind(kb)) && (op == Op.Add || op == Op.Subtract)) {
+        uint64:step = (raw pointer_step(d, raw value_type(d, a))) *% (((raw number_in(d, b)) =>! uint128) =>! uint64);
+        uint64:from_ = raw address_in(d, a);
+        if (d.failed) { pass NO_VALUE; }
+        pass raw value_of_address(d, raw without_names(d, raw value_type(d, a)), is (op == Op.Add) : from_ +% step : from_ -% step);
+    }
+    if (kb == TypeKind.Pointer && (raw whole_kind(ka)) && op == Op.Add) { pass raw binary(d, op, b, a, cpp); }
+    if (!na || !nb) { pass raw not_these(d, "Argument to arithmetic operation not a number or boolean."); }
+    if ((raw is_float(ka)) || (raw is_float(kb))) { pass raw real_binary(d, op, a, b); }
+    pass raw whole_binary(d, op, a, b);
+};
+
+pub func:unary = ValueId(Desk->:d, Op:op, ValueId:g, bool:cpp) never fails {
+    ValueId:v = raw followed_reference(d, g);
+    if (d.failed) { pass NO_VALUE; }
+    TypeKind:k = raw value_kind(d, v);
+    if (op == Op.Not) {
+        if (raw has_operators(k)) { pass raw user_operator(d, op); }
+        if (k == TypeKind.Union) {
+            Block:b = raw value_block(d, v);
+            if (d.failed) { pass NO_VALUE; }
+            for (int64:i in 0i64...b.len) { if ((raw get8(b, i)) != 0u8) { pass raw truth(d, false, cpp); } }
+            pass raw truth(d, true, cpp);
+        }
+        if (k == TypeKind.Array || k == TypeKind.Function) { pass raw truth(d, false, cpp); }
+        bool:yes = raw is_true(d, v);
+        if (d.failed) { pass NO_VALUE; }
+        pass raw truth(d, !yes, cpp);
+    }
+    if (raw has_operators(k)) { pass raw user_operator(d, op); }
+    if (raw has_vector(d, v)) {
+        TypeId:p = raw plain_type(d, raw value_type(d, v));
+        ValueId:z = raw zero_value(d, raw value_type(d, v));
+        int64:each = raw type_size(d, d.s.types[p.i].target);
+        int64:n = raw array_len(d, p);
+        for (int64:i in 0i64...n) {
+            ValueId:x = raw element_value(d, v, i => int128);
+            if (d.failed) { pass NO_VALUE; }
+            x = raw unary(d, op, x, cpp);
+            if (d.failed) { pass NO_VALUE; }
+            x = raw cast_to(d, d.s.types[p.i].target, x);
+            if (d.failed) { pass NO_VALUE; }
+            drop block_copy(d.vals.room, d.s.values[z.i].bytes_at + (i * each), d.vals.room, d.s.values[x.i].bytes_at, each);
+        }
+        pass z;
+    }
+    if (k == TypeKind.Complex) {
+        ValueId:r = raw half_of(d, v, false);
+        ValueId:i = raw half_of(d, v, true);
+        if (d.failed) { pass NO_VALUE; }
+        if (op == Op.Minus) { r = raw unary(d, op, r, cpp); i = raw unary(d, op, i, cpp); }
+        else if (op == Op.Flip) { i = raw unary(d, Op.Minus, i, cpp); }
+        if (d.failed) { pass NO_VALUE; }
+        pass raw complex_of(d, raw value_type(d, v), r, i);
+    }
+    if (raw is_float(k)) {
+        Real:r = raw real_in(d, v);
+        if (d.failed) { pass NO_VALUE; }
+        if (op == Op.Flip) { pass raw not_these(d, "Argument to complement operation not an integer, boolean."); }
+        pass raw value_of_real(d, raw unqualified(d, raw value_type(d, v)), is (op == Op.Minus) : raw real_difference(REAL_ZERO, r) : r);
+    }
+    if (!(raw whole_kind(k))) {
+        pass raw not_these(d, is (op == Op.Flip) : "Argument to complement operation not an integer, boolean." : is (op == Op.Minus) : "Argument to negate operation not a number." : "Argument to positive operation not a number.");
+    }
+    // What's as wide as an int stays what it is, also an enum
+    TypeId:t = is ((raw type_size(d, raw value_type(d, v))) >= 4i64) : raw value_type(d, v) : raw known_type(d, T_INT);
+    int128:n = raw number_in(d, v);
+    if (d.failed) { pass NO_VALUE; }
+    if (op == Op.Minus) { pass raw value_of_bits(d, t, 0u128 -% (n =>! uint128)); }
+    if (op == Op.Flip) { pass raw value_of_bits(d, t, ~(n =>! uint128)); }
+    pass raw value_of(d, t, n);
+};

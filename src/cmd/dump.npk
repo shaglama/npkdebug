@@ -1,0 +1,467 @@
+// Memory and values in files, and back: dump, append, restore and compare-sections (plan doc 02 §5, WP-18).
+//
+// Besides plain bytes there are the text formats for programmers of small memories: Intel's, Motorola's, Tektronix' and that of
+// Verilog. The lines are as long as gdb's.
+
+mod:dump;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/errors.npk".*;
+use "../io/paths.npk".*;
+use "../io/region.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../expr/eval.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./files.npk".*;
+use "./running.npk".*;
+
+#[derive(Copy)]
+enum:Kind_ = { Plain; Intel; Motorola; Tektronix; Verilog; };
+
+func:put_hex2 = NIL(Buf->:o, uint64:v) never fails {
+    for (int64:i in 0i64...2i64) { uint64:x = (v >> (((1i64 - i) * 4i64) =>! uint64)) & 15u64; drop put_byte(o, (is (x < 10u64) : 48u64 + x : 55u64 + x) =>! uint8); }
+    pass NIL;
+};
+func:put_ends = NIL(Buf->:o) never fails { drop put(o, "\r\n"); pass NIL; };
+
+// :LLAAAATT data CC
+func:intel_line = NIL(Buf->:o, uint64:address, uint64:kind, Block:b, int64:at, int64:n) never fails {
+    uint64:sum = (n =>! uint64) + ((address >> 8u64) & 255u64) + (address & 255u64) + kind;
+    drop put_byte(o, 58u8);
+    drop put_hex2(o, n =>! uint64);
+    drop put_hex2(o, (address >> 8u64) & 255u64);
+    drop put_hex2(o, address & 255u64);
+    drop put_hex2(o, kind);
+    for (int64:i in 0i64...n) { uint64:x = (raw get8(b, at + i)) => uint64; sum = sum + x; drop put_hex2(o, x); }
+    drop put_hex2(o, (0u64 -% sum) & 255u64);
+    drop put_ends(o);
+    pass NIL;
+};
+// False if the address doesn't fit.
+func:put_intel = bool(Buf->:o, uint64:from_, Block:b, int64:n) never fails {
+    uint64:part = 0u64;                                        // by a record of kind 2
+    uint64:high = 0u64;                                        // by one of kind 4
+    int64:at = 0i64;
+    Block:two = raw block_new(8i64);
+    defer { drop block_free(@two); }
+    while (at < n) decreases n - at {
+        uint64:here_ = from_ +% (at =>! uint64);
+        int64:now = is (n - at < 16i64) : n - at : 16i64;
+        if (here_ > part + high + 65535u64) {
+            if (here_ <= 1048575u64) {
+                part = here_ & 983040u64;
+                drop put8(two, 0i64, ((part >> 12u64) & 255u64) =>! uint8);
+                drop put8(two, 1i64, ((part >> 4u64) & 255u64) =>! uint8);
+                drop intel_line(o, 0u64, 2u64, two, 0i64, 2i64);
+            } else {
+                if (part != 0u64) { drop put16(two, 0i64, 0u16); drop intel_line(o, 0u64, 2u64, two, 0i64, 2i64); part = 0u64; }
+                high = here_ & 4294901760u64;
+                if (here_ > high + 65535u64) { pass false; }
+                drop put8(two, 0i64, ((high >> 24u64) & 255u64) =>! uint8);
+                drop put8(two, 1i64, ((high >> 16u64) & 255u64) =>! uint8);
+                drop intel_line(o, 0u64, 4u64, two, 0i64, 2i64);
+            }
+        }
+        uint64:low = here_ - (part + high);
+        // No line goes over a border of 64 KB
+        if (low + (now =>! uint64) > 65535u64) { now = (65536u64 - low) =>! int64; }
+        drop intel_line(o, low, 0u64, b, at, now);
+        at = at + now;
+    }
+    drop intel_line(o, 0u64, 1u64, b, 0i64, 0i64);
+    pass true;
+};
+
+func:motorola_line = NIL(Buf->:o, uint64:kind, uint64:address, int64:width, Block:b, int64:at, int64:n) never fails {
+    uint64:count = (width + n + 1i64) =>! uint64;
+    uint64:sum = count;
+    drop put_byte(o, 83u8);
+    drop put_byte(o, (48u64 + kind) =>! uint8);
+    drop put_hex2(o, count);
+    for (int64:i in 0i64...width) { uint64:x = (address >> (((width - 1i64 - i) * 8i64) =>! uint64)) & 255u64; sum = sum + x; drop put_hex2(o, x); }
+    for (int64:i in 0i64...n) { uint64:x = (raw get8(b, at + i)) => uint64; sum = sum + x; drop put_hex2(o, x); }
+    drop put_hex2(o, 255u64 - (sum & 255u64));
+    drop put_ends(o);
+    pass NIL;
+};
+func:put_motorola = NIL(Buf->:o, string:name, uint64:from_, Block:b, int64:n) never fails {
+    uint64:last = is (n == 0i64) : from_ : from_ +% ((n - 1i64) =>! uint64);
+    int64:width = is (last <= 65535u64) : 2i64 : is (last <= 16777215u64) : 3i64 : 4i64;
+    int64:named = is (name.len > 40i64) : 40i64 : name.len;
+    Block:t = raw block_new(48i64);
+    for (int64:i in 0i64...named) { drop put8(t, i, raw byte_at(name, i)); }
+    drop motorola_line(o, 0u64, 0u64, 2i64, t, 0i64, named);
+    drop block_free(@t);
+    int64:at = 0i64;
+    while (at < n) decreases n - at {
+        int64:now = is (n - at < 16i64) : n - at : 16i64;
+        drop motorola_line(o, (width - 1i64) =>! uint64, from_ +% (at =>! uint64), width, b, at, now);
+        at = at + now;
+    }
+    drop motorola_line(o, (11i64 - width) =>! uint64, 0u64, width, b, 0i64, 0i64);
+    pass NIL;
+};
+
+// Tektronix' lines have a sum over their letters, each of which has a value.
+func:tek_value = uint64(uint8:c) pure never fails {
+    uint64:x = c => uint64;
+    if (c >= 48u8 && c <= 57u8) { pass x - 48u64; }
+    if (c >= 65u8 && c <= 90u8) { pass x - 55u64; }
+    if (c >= 97u8 && c <= 122u8) { pass x - 57u64; }
+    pass is (c == 36u8) : 36u64 : is (c == 37u8) : 37u64 : is (c == 46u8) : 38u64 : is (c == 95u8) : 39u64 : 0u64;
+};
+func:tek_line = NIL(Buf->:o, uint8:kind, string:body) never fails {
+    uint64:len = (body.len + 5i64) =>! uint64;
+    Buf:head = raw buf_new();
+    drop put_hex2(@head, len);
+    drop put_byte(@head, kind);
+    string:front = raw buf_take(@head);
+    uint64:sum = 0u64;
+    for (int64:i in 0i64...front.len) { sum = sum + (raw tek_value(raw byte_at(front, i))); }
+    for (int64:i in 0i64...body.len) { sum = sum + (raw tek_value(raw byte_at(body, i))); }
+    drop put_byte(o, 37u8);
+    drop put(o, front);
+    drop put_hex2(o, sum & 255u64);
+    drop put(o, body);
+    drop put_byte(o, 10u8);
+    pass NIL;
+};
+// A number there has its length in front, as one digit.
+func:put_tek_number = NIL(Buf->:o, uint64:v) never fails {
+    int64:n = 1i64;
+    while (n < 16i64) decreases 16i64 - n { if ((v >> ((n * 4i64) =>! uint64)) == 0u64) { break; } n = n + 1i64; }
+    drop put_byte(o, (is (n == 16i64) : 48i64 : is (n < 10i64) : 48i64 + n : 55i64 + n) =>! uint8);
+    for (int64:i in 0i64...n) { uint64:x = (v >> (((n - 1i64 - i) * 4i64) =>! uint64)) & 15u64; drop put_byte(o, (is (x < 10u64) : 48u64 + x : 55u64 + x) =>! uint8); }
+    pass NIL;
+};
+
+func:put_tektronix = NIL(Buf->:o, uint64:from_, Block:b, int64:n) never fails {
+    // Lines of 32 bytes, but none of zeros alone, and of each 8 KB the last ones first
+    uint64:ends = from_ +% (n =>! uint64);
+    if (n > 0i64) {
+        uint64:page = (ends -% 1u64) & ~8191u64;
+        while (page >= (from_ & ~8191u64)) unbounded {          // each round takes a page further down
+            for (int64:k in 0i64...256i64) {
+                uint64:line = page +% ((k * 32i64) =>! uint64);
+                bool:some = false;
+                for (int64:i in 0i64...32i64) { uint64:a = line +% (i =>! uint64); if (a >= from_ && a < ends) { if ((raw get8(b, (a -% from_) =>! int64)) != 0u8) { some = true; } } }
+                if (!some) { continue; }
+                Buf:t = raw buf_new();
+                drop put_tek_number(@t, line);
+                for (int64:i in 0i64...32i64) { uint64:a = line +% (i =>! uint64); drop put_hex2(@t, is (a >= from_ && a < ends) : (raw get8(b, (a -% from_) =>! int64)) => uint64 : 0u64); }
+                drop tek_line(o, 54u8, raw buf_take(@t));
+            }
+            if (page < 8192u64 || page == (from_ & ~8191u64)) { break; }
+            page = page - 8192u64;
+        }
+    }
+    Buf:t = raw buf_new();
+    drop put(@t, "7.newsec1");
+    drop put_tek_number(@t, from_);
+    drop put_tek_number(@t, ends);
+    drop tek_line(o, 51u8, raw buf_take(@t));
+    drop tek_line(o, 56u8, "10");
+    pass NIL;
+};
+func:put_verilog = NIL(Buf->:o, uint64:from_, Block:b, int64:n) never fails {
+    drop put_byte(o, 64u8);
+    int64:bytes = is (from_ > 4294967295u64) : 8i64 : 4i64;
+    for (int64:i in 0i64...bytes) { drop put_hex2(o, (from_ >> (((bytes - 1i64 - i) * 8i64) =>! uint64)) & 255u64); }
+    drop put_ends(o);
+    for (int64:i in 0i64...n) {
+        drop put_hex2(o, (raw get8(b, i)) => uint64);
+        if ((i % 16i64) == 15i64 || i == n - 1i64) { drop put_ends(o); } else { drop put_byte(o, 32u8); }
+    }
+    pass NIL;
+};
+
+func:write_file_of = NIL(Desk->:d, string:name, Kind_:kind, bool:behind, uint64:from_, Block:b, int64:n) never fails {
+    int64:file = raw k_open(raw absolute(name), is (behind) : OPEN_BEHIND : OPEN_NEW);
+    if (file < 0i64) { drop wrong(d, Code.FileAccess, name); drop put(@d.said, ": "); drop put(@d.said, raw errno_words(0i64 - file)); drop put_byte(@d.said, 46u8); pass NIL; }
+    if (kind == Kind_.Plain) { discard(raw k_write_all(file, b.at, n)); drop k_close(file); pass NIL; }
+    Buf:o = raw buf_new();
+    if (kind == Kind_.Intel) {
+        if (!(raw put_intel(@o, from_, b, n))) {
+            Buf:w = raw buf_new();
+            drop put(@w, "BFD: ");
+            drop put(@w, name);
+            drop put(@w, " 64-bit address ");
+            drop put_hex(@w, from_);
+            drop put(@w, " out of range for Intel Hex file");
+            drop warn(d, raw buf_take(@w));
+            drop warn(d, string_concat(string_concat("cannot close \"", name), "\": bad value"));
+            drop buf_clear(@o);
+        }
+    }
+    else if (kind == Kind_.Motorola) { drop put_motorola(@o, name, from_, b, n); }
+    else if (kind == Kind_.Tektronix) { drop put_tektronix(@o, from_, b, n); }
+    else { drop put_verilog(@o, from_, b, n); }
+    discard(raw flush_to(@o, file));
+    drop buf_free(@o);
+    drop k_close(file);
+    pass NIL;
+};
+
+// --- dump and append ------------------------------------------------------------------------------------------------------------------
+
+func:dump_memory = NIL(Desk->:d, string:words, Kind_:kind, bool:behind) never fails {
+    int64:at = 0i64;
+    string:name = raw copy_of(raw next_word(words, @at));
+    if (name.len == 0i64) { drop wrong(d, Code.CliWords, "Missing filename."); pass NIL; }
+    string:low = raw copy_of(raw next_word(words, @at));
+    if (low.len == 0i64) { drop wrong(d, Code.CliWords, "Missing start address."); pass NIL; }
+    string:high = raw copy_of(raw from(words, at));
+    if (high.len == 0i64) { drop wrong(d, Code.CliWords, "Missing stop address."); pass NIL; }
+    uint64:from_ = raw address_of_words(d, low);
+    if (d.failed) { pass NIL; }
+    uint64:ends = raw address_of_words(d, high);
+    if (d.failed) { pass NIL; }
+    if (ends <= from_) { drop wrong(d, Code.CliWords, "Invalid memory address range (start >= end)."); pass NIL; }
+    if (ends - from_ > 17179869184u64) { drop no_access(d, from_); pass NIL; }
+    int64:n = (ends - from_) =>! int64;
+    Block:b = raw block_new(n + 8i64);
+    defer { drop block_free(@b); }
+    int64:got = raw memory(d, from_, b, 0i64, n);
+    if (got < n) { drop no_access(d, from_ +% ((is (got < 0i64) : 0i64 : got) =>! uint64)); pass NIL; }
+    drop write_file_of(d, name, kind, behind, from_, b, n);
+    pass NIL;
+};
+func:address_of_words = uint64(Desk->:d, string:words) never fails {
+    ValueId:v = raw value_of_words(d, words);
+    if (d.failed) { pass 0u64; }
+    v = raw decayed(d, v);
+    if (d.failed) { pass 0u64; }
+    pass raw address_in(d, v);
+};
+func:dump_value = NIL(Desk->:d, string:words, Kind_:kind, bool:behind) never fails {
+    int64:at = 0i64;
+    string:name = raw copy_of(raw next_word(words, @at));
+    if (name.len == 0i64) { drop wrong(d, Code.CliWords, "Missing filename."); pass NIL; }
+    string:rest = raw copy_of(raw from(words, at));
+    if (rest.len == 0i64) { drop wrong(d, Code.CliWords, "No value to dump."); pass NIL; }
+    ValueId:v = raw value_of_words(d, rest);
+    if (d.failed) { pass NIL; }
+    if (!(raw fetched(d, v))) { pass NIL; }
+    bool:there = d.s.values[v.i].whereabouts == Whereabouts.Memory;
+    if (!there && kind != Kind_.Plain) { drop warn(d, "value is not an lval: address assumed to be zero"); }
+    Block:b = raw value_block(d, v);
+    drop write_file_of(d, name, kind, behind, is (there) : d.s.values[v.i].address : 0u64, b, d.s.values[v.i].len);
+    pass NIL;
+};
+
+// --- restore ----------------------------------------------------------------------------------------------------------------------------
+
+func:hex_at = int64(Block:b, int64:at, int64:digits_, int64:ends) never fails {
+    if (at + digits_ > ends) { pass 0i64 - 1i64; }
+    int64:v = 0i64;
+    for (int64:i in 0i64...digits_) {
+        uint8:c = raw get8(b, at + i);
+        int64:x = is (c >= 48u8 && c <= 57u8) : (c => int64) - 48i64 : is (c >= 65u8 && c <= 70u8) : (c => int64) - 55i64 : is (c >= 97u8 && c <= 102u8) : (c => int64) - 87i64 : 0i64 - 1i64;
+        if (x < 0i64) { pass 0i64 - 1i64; }
+        v = (v * 16i64) + x;
+    }
+    pass v;
+};
+struct:Read_ = { bool:good; List<uint64>:starts; List<int64>:places; List<int64>:lens; Block:bytes; int64:used; };       // pieces, and where their bytes are
+func:add_bytes = NIL(Read_->:r, uint64:address, Block:b, int64:at, int64:n) never fails {
+    int64:last = r.starts.count - 1i64;
+    bool:goes_on = false;
+    if (last >= 0i64) { goes_on = r.starts[last] +% (r.lens[last] =>! uint64) == address; }
+    if (goes_on) { r.lens[last] = r.lens[last] + n; }
+    else { drop list_push(@r.starts, address); drop list_push(@r.places, r.used); drop list_push(@r.lens, n); }
+    for (int64:i in 0i64...n) { int64:x = raw hex_at(b, at + (i * 2i64), 2i64, b.len); drop put8(r.bytes, r.used + i, (is (x < 0i64) : 0i64 : x) =>! uint8); }
+    r.used = r.used + n;
+    pass NIL;
+};
+// Reads the lines of Intel's and Motorola's formats.
+func:read_lines = Read_(Block:b, int64:n) never fails {
+    Read_:r = Read_{ good: false, starts: raw list_init::<uint64>(4i64), places: raw list_init::<int64>(4i64), lens: raw list_init::<int64>(4i64), bytes: raw block_new((n / 2i64) + 16i64), used: 0i64 };
+    uint64:base = 0u64;
+    int64:at = 0i64;
+    while (at < n) unbounded {                                  // each round reads a line
+        uint8:c = raw get8(b, at);
+        if (c == 13u8 || c == 10u8) { at = at + 1i64; continue; }
+        int64:ends = at;
+        while (ends < n) decreases n - ends { uint8:x = raw get8(b, ends); if (x == 10u8 || x == 13u8) { break; } ends = ends + 1i64; }
+        if (c == 58u8) {
+            int64:len = raw hex_at(b, at + 1i64, 2i64, ends);
+            int64:low = raw hex_at(b, at + 3i64, 4i64, ends);
+            int64:kind = raw hex_at(b, at + 7i64, 2i64, ends);
+            if (len < 0i64 || low < 0i64 || kind < 0i64 || at + 9i64 + (len * 2i64) + 2i64 > ends) { pass r; }
+            if (kind == 0i64) { drop add_bytes(@r, base +% (low =>! uint64), b, at + 9i64, len); }
+            else if (kind == 2i64) { base = ((raw hex_at(b, at + 9i64, 4i64, ends)) =>! uint64) << 4u64; }
+            else if (kind == 4i64) { base = ((raw hex_at(b, at + 9i64, 4i64, ends)) =>! uint64) << 16u64; }
+        }
+        else if (c == 83u8) {
+            int64:kind = raw hex_at(b, at + 1i64, 1i64, ends);
+            int64:len = raw hex_at(b, at + 2i64, 2i64, ends);
+            if (kind < 0i64 || len < 3i64 || at + 4i64 + (len * 2i64) > ends) { pass r; }
+            if (kind >= 1i64 && kind <= 3i64) {
+                int64:width = kind + 1i64;
+                int64:address = raw hex_at(b, at + 4i64, width * 2i64, ends);
+                if (address < 0i64) { pass r; }
+                drop add_bytes(@r, address =>! uint64, b, at + 4i64 + (width * 2i64), len - width - 1i64);
+            }
+        }
+        else { pass r; }
+        r.good = true;
+        at = ends;
+    }
+    pass r;
+};
+
+func:restore_piece = NIL(Desk->:d, string:name, uint64:start, Block:b, int64:at, int64:len, uint64:offset, uint64:low, uint64:high) never fails {
+    uint64:ends = start +% (len =>! uint64);
+    if (low >= ends || (high > 0u64 && high <= start)) { pass NIL; }
+    int64:first = is (low > start) : (low - start) =>! int64 : 0i64;
+    int64:n = len - first;
+    if (high > 0u64 && high < ends) { n = n - ((ends - high) =>! int64); }
+    drop say(d, "Restoring section ");
+    drop say(d, name);
+    drop say(d, " (");
+    drop say_hex(d, start);
+    drop say(d, " to ");
+    drop say_hex(d, ends);
+    uint64:to = start +% (first =>! uint64) +% offset;
+    if (offset != 0u64 || low != 0u64 || high != 0u64) { drop say(d, ") into memory ("); drop say_hex(d, to); drop say(d, " to "); drop say_hex(d, to +% (n =>! uint64)); }
+    drop say_line(d, ")");
+    drop write_back(d, to, b, at + first, n);
+    pass NIL;
+};
+func:write_back = NIL(Desk->:d, uint64:to, Block:b, int64:at, int64:n) never fails {
+    if (n <= 0i64) { pass NIL; }
+    if (!(raw change_memory(d, to, b, at, n))) { d.failed = false; drop warn(d, "restore: memory write failed ((undocumented errno -1))."); pass NIL; }
+    drop changed_program(d);
+    pass NIL;
+};
+
+func:restore = NIL(Desk->:d, string:words) never fails {
+    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass NIL; }
+    int64:at = 0i64;
+    string:name = raw copy_of(raw next_word(words, @at));
+    if (name.len == 0i64) { drop wrong(d, Code.CliWords, "Missing filename."); pass NIL; }
+    int64:next = at;
+    bool:plain = raw same(raw next_word(words, @next), "binary");
+    if (plain) { at = next; }
+    uint64:offset = 0u64;
+    uint64:low = 0u64;
+    uint64:high = 0u64;
+    string:w = raw copy_of(raw next_word(words, @at));
+    if (w.len > 0i64) { offset = raw address_of_words(d, w); if (d.failed) { pass NIL; } }
+    w = raw copy_of(raw next_word(words, @at));
+    if (w.len > 0i64) {
+        low = raw address_of_words(d, w);
+        if (d.failed) { pass NIL; }
+        w = raw copy_of(raw from(words, at));
+        if (w.len > 0i64) {
+            high = raw address_of_words(d, w);
+            if (d.failed) { pass NIL; }
+            if (low >= high) { drop wrong(d, Code.CliWords, "Start must be less than end."); pass NIL; }
+        }
+    }
+    FileBytes:f = raw file_bytes(raw absolute(name));
+    if (f.fault != 0i64) { drop wrong(d, Code.FileAccess, "Failed to open "); drop put(@d.said, name); drop put(@d.said, ": "); drop put(@d.said, raw errno_words(0i64 - f.fault)); if (!plain) { drop put_byte(@d.said, 46u8); } pass NIL; }
+    defer { drop file_free(@f); }
+    if (plain) {
+        int64:n = f.len;
+        if (low >= (n =>! uint64)) { drop wrong_name(d, Code.CliWords, "Start address is greater than length of binary file ", name, "."); pass NIL; }
+        if (high != 0u64 && high < (n =>! uint64)) { n = high =>! int64; }
+        n = n - (low =>! int64);
+        uint64:to = offset +% low;
+        drop say(d, "Restoring binary file ");
+        drop say(d, name);
+        drop say(d, " into memory (");
+        drop say_hex(d, to);
+        drop say(d, " to ");
+        drop say_hex(d, to +% (n =>! uint64));
+        drop say_line(d, ")");
+        drop write_back(d, to, f.held, low =>! int64, n);
+        pass NIL;
+    }
+    Read_:r = raw read_lines(f.held, f.len);
+    if (!r.good) { drop block_free(@r.bytes); drop wrong_name(d, Code.FileKind, "'", name, "' is not a recognized file format."); pass NIL; }
+    for (int64:i in 0i64...r.starts.count) {
+        Buf:o = raw buf_new();
+        drop put(@o, ".sec");
+        drop put_signed(@o, i + 1i64);
+        drop restore_piece(d, raw buf_take(@o), r.starts[i], r.bytes, r.places[i], r.lens[i], offset, low, high);
+    }
+    drop block_free(@r.bytes);
+    pass NIL;
+};
+
+// --- compare-sections ----------------------------------------------------------------------------------------------------------------------
+
+func:compare_sections = NIL(Desk->:d, string:words) never fails {
+    if (d.program.i == 0i64) { drop wrong(d, Code.RunNoProgram, "command cannot be used without an exec file"); pass NIL; }
+    bool:fixed_only = raw same(words, "-r");
+    bool:some = false;
+    int64:different = 0i64;
+    uint64:bias = d.s.images[d.program.i].bias;
+    Block:b = raw block_new(65536i64);
+    defer { drop block_free(@b); }
+    for (int64:n in 1i64...d.f.sections.count) {
+        Section:c = d.f.sections[n];
+        if (c.image.i != d.program.i || c.kind == SHT_NOBITS || (c.flags & SHF_ALLOC) == 0u64 || c.len == 0i64) { continue; }
+        if (fixed_only && (c.flags & SHF_WRITE) != 0u64) { continue; }
+        string:name = raw section_name(@d.s, @d.f, n);
+        if (words.len > 0i64 && !fixed_only && !(raw same(name, words))) { continue; }
+        some = true;
+        uint64:low = c.address +% bias;
+        drop say(d, "Section ");
+        drop say(d, name);
+        drop say(d, ", range ");
+        drop say_hex(d, low);
+        drop say(d, " -- ");
+        drop say_hex(d, low +% (c.len =>! uint64));
+        Block:own = raw section_block(@d.s, @d.f, n);
+        bool:same_ = true;
+        int64:at = 0i64;
+        while (at < c.len && same_) decreases c.len - at {
+            int64:k = is (c.len - at < 65536i64) : c.len - at : 65536i64;
+            if ((raw memory(d, low +% (at =>! uint64), b, 0i64, k)) != k) { same_ = false; break; }
+            for (int64:i in 0i64...k) { if ((raw get8(b, i)) != (raw get8(own, at + i))) { same_ = false; } }
+            at = at + k;
+        }
+        if (!same_) { different = different + 1i64; }
+        drop say_line(d, is (same_) : ": matched." : ": MIS-MATCHED!");
+    }
+    if (different > 0i64) { drop warn(d, "One or more sections of the target image do not match the loaded file"); }
+    if (words.len > 0i64 && !some) { drop say(d, "No loaded section named '"); drop say(d, words); drop say_line(d, "'."); }
+    pass NIL;
+};
+
+pub func:dump_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_DUMP_MEMORY) { drop dump_memory(d, words, Kind_.Plain, false); },
+        (C_DUMP_BINARY_MEMORY) { drop dump_memory(d, words, Kind_.Plain, false); },
+        (C_DUMP_IHEX_MEMORY) { drop dump_memory(d, words, Kind_.Intel, false); },
+        (C_DUMP_SREC_MEMORY) { drop dump_memory(d, words, Kind_.Motorola, false); },
+        (C_DUMP_TEKHEX_MEMORY) { drop dump_memory(d, words, Kind_.Tektronix, false); },
+        (C_DUMP_VERILOG_MEMORY) { drop dump_memory(d, words, Kind_.Verilog, false); },
+        (C_DUMP_VALUE) { drop dump_value(d, words, Kind_.Plain, false); },
+        (C_DUMP_BINARY_VALUE) { drop dump_value(d, words, Kind_.Plain, false); },
+        (C_DUMP_IHEX_VALUE) { drop dump_value(d, words, Kind_.Intel, false); },
+        (C_DUMP_SREC_VALUE) { drop dump_value(d, words, Kind_.Motorola, false); },
+        (C_DUMP_TEKHEX_VALUE) { drop dump_value(d, words, Kind_.Tektronix, false); },
+        (C_DUMP_VERILOG_VALUE) { drop dump_value(d, words, Kind_.Verilog, false); },
+        (C_APPEND_MEMORY) { drop dump_memory(d, words, Kind_.Plain, true); },
+        (C_APPEND_BINARY_MEMORY) { drop dump_memory(d, words, Kind_.Plain, true); },
+        (C_APPEND_VALUE) { drop dump_value(d, words, Kind_.Plain, true); },
+        (C_APPEND_BINARY_VALUE) { drop dump_value(d, words, Kind_.Plain, true); },
+        (C_RESTORE) { drop restore(d, words); },
+        (C_COMPARE_SECTIONS) { drop compare_sections(d, words); },
+        (*) { pass false; }
+    }
+    pass true;
+};

@@ -1,0 +1,267 @@
+// The commands that show registers: info registers, info all-registers, info float and info vector (plan doc 02 §5, WP-20).
+
+mod:registers;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../stack/frames.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/floats.npk".*;
+use "../value/print_value.npk".*;
+use "../value/register_value.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./running.npk".*;
+
+fixed int64:NAME_WIDTH = 15i64;
+fixed int64:FIRST_WIDTH = 20i64;
+
+// One line: the name, the bits, and what they mean. False if this processor doesn't have the register.
+func:show_register = bool(Desk->:d, string:name, Face:f) never fails {
+    if (!f.good) { pass false; }
+    Mark:m = raw values_mark(d);
+    ValueId:v = raw register_value(d, f, raw chosen_frame(d), false);
+    if (v.i == 0i64) { drop values_drop(d, m); pass false; }
+    int64:from_ = d.out.len;
+    drop put(@d.out, name);
+    drop pad(@d.out, from_, NAME_WIDTH);
+    int64:second = d.out.len;
+    Look:l = raw look_now(d);
+    l.quiet_address = true;
+    TypeKind:k = raw value_kind(d, v);
+    if (d.s.values[v.i].whereabouts == Whereabouts.Gone) { drop put(@d.out, is (d.vals.more[v.i].missing) : "<unavailable>" : "<not saved>"); }
+    else if (!(raw fetched(d, v))) { drop put(@d.out, "*value not available*"); d.failed = false; }
+    else if (k == TypeKind.Float) {
+        drop put_inner(d, @d.out, v, @l, 0i64);
+        drop put_rest(@d.out, second);
+        drop put(@d.out, "(raw 0x");
+        drop put_raw(d, @d.out, v, 10i64);
+        drop put_byte(@d.out, 41u8);
+    } else {
+        l.format = 120u8;
+        drop put_inner(d, @d.out, v, @l, 0i64);
+        if (k != TypeKind.Union && k != TypeKind.Array) {
+            l.format = 0u8;
+            drop put_rest(@d.out, second);
+            drop put_inner(d, @d.out, v, @l, 0i64);
+        }
+    }
+    drop put_byte(@d.out, 10u8);
+    drop values_drop(d, m);
+    pass true;
+};
+// The column of the second value. What's too long for the first one keeps a blank behind it.
+func:put_rest = NIL(Buf->:o, int64:from_) never fails {
+    if (o.len - from_ >= FIRST_WIDTH) { drop put_byte(o, 32u8); } else { drop pad(o, from_, FIRST_WIDTH); }
+    pass NIL;
+};
+func:put_raw = NIL(Desk->:d, Buf->:o, ValueId:v, int64:n) never fails {
+    drop put_hex_digits(o, (raw bits_of(d, v)) & ((1u128 << ((n * 8i64) =>! uint128)) - 1u128), n * 2i64);
+    pass NIL;
+};
+func:put_hex_digits = NIL(Buf->:o, uint128:bits, int64:least) never fails {
+    int64:count = least;
+    while (count < 32i64) decreases 32i64 - count { if ((bits >> ((count * 4i64) =>! uint128)) == 0u128) { break; } count = count + 1i64; }
+    for (int64:i in 0i64...count) {
+        uint64:x = ((bits >> ((((count - 1i64) - i) * 4i64) =>! uint128)) & 15u128) =>! uint64;
+        drop put_byte(o, (is (x < 10u64) : 48u64 + x : 87u64 + x) =>! uint8);
+    }
+    pass NIL;
+};
+
+// --- groups --------------------------------------------------------------------------------------------------------------------------
+
+fixed string[9]:GROUPS = ["general", "float", "system", "vector", "all", "save", "restore", "sse", "mmx"];
+fixed int64:ALL = 4i64;
+
+func:in_group = bool(int64:r, int64:group) pure never fails {
+    bool:plain = r <= GS || (r >= K0 && r < ZMM0H) || r == FS_BASE || r == GS_BASE;
+    bool:real = r >= ST0 && r < XMM0;
+    bool:other = (r >= XMM0 && r < K0 && r != MXCSR) || (r >= ZMM0H && r < PKRU);            // the wide ones have names of their own
+    if (group == 0i64) { pass plain || r == PL3_SSP; }
+    if (group == 1i64) { pass real; }
+    if (group == 2i64) { pass r == ORIG_RAX; }
+    if (group == 3i64) { pass r == MXCSR; }
+    if (group == ALL) { pass !other && r != ORIG_RAX; }
+    if (group == 7i64) { pass (r >= XMM0 && r <= MXCSR) || (r >= XMM16 && r < YMM16H); }
+    pass group < 7i64;
+};
+func:numbered = bool(Desk->:d, string:front, int64:n) never fails {
+    Buf:b = raw buf_new();
+    drop put(@b, front);
+    drop put_signed(@b, n);
+    string:name = raw buf_take(@b);
+    pass raw show_register(d, name, raw face_of(name));
+};
+func:show_group = NIL(Desk->:d, int64:group) never fails {
+    if (group == 8i64) { pass NIL; }                           // those of MMX are the lower parts of st0 to st7, and gdb has none of them
+    for (int64:r in 0i64...REG_COUNT) {
+        if (REG_NAMES[r].len == 0i64 || !(raw in_group(r, group))) { continue; }
+        string:name = raw copy_of(string_from_bytes(REG_NAMES[r].ptr, REG_NAMES[r].len));
+        discard(raw show_register(d, name, raw face_of(name)));
+    }
+    if (group != 3i64 && group != ALL) { pass NIL; }
+    // The widest that this processor has
+    bool:widest = raw numbered(d, "zmm", 0i64);
+    bool:wide = widest;
+    if (!wide) { wide = raw numbered(d, "ymm", 0i64); }
+    if (!wide) { discard(raw numbered(d, "xmm", 0i64)); }
+    for (int64:i in 1i64...32i64) {
+        if (!widest && i >= 16i64) { continue; }
+        discard(raw numbered(d, is (widest) : "zmm" : is (wide) : "ymm" : "xmm", i));
+    }
+    pass NIL;
+};
+
+func:info_registers = NIL(Desk->:d, string:words, int64:group) never fails {
+    if (!(raw runs(d))) { drop wrong(d, Code.RunRegister, "The program has no registers now."); pass NIL; }
+    int64:at = 0i64;
+    if ((raw trim(words)).len == 0i64) { drop show_group(d, group); pass NIL; }
+    while (at < words.len) unbounded {                         // each round takes a word
+        string:w = raw copy_of(raw next_word(words, @at));
+        if (w.len == 0i64) { break; }
+        if (raw begins(w, "$")) { w = raw copy_of(raw from(w, 1i64)); }
+        if (w.len == 0i64) { drop wrong(d, Code.CliWords, "Missing register name"); pass NIL; }
+        Face:f = raw face_of(w);
+        if (raw show_register(d, w, f)) { continue; }
+        int64:g = 0i64 - 1i64;
+        for (int64:i in 0i64...9i64) { if (g < 0i64 && (raw begins(string_from_bytes(GROUPS[i].ptr, GROUPS[i].len), w))) { g = i; } }
+        if (g < 0i64) { drop wrong_name(d, Code.RunRegister, "Invalid register `", w, "'"); pass NIL; }
+        drop show_group(d, g);
+    }
+    pass NIL;
+};
+
+// --- the unit for floating point --------------------------------------------------------------------------------------------------------------------------
+
+func:number_of_register = uint128(Desk->:d, int64:r) never fails {
+    string:name = raw copy_of(string_from_bytes(REG_NAMES[r].ptr, REG_NAMES[r].len));
+    ValueId:v = raw register_value(d, raw face_of(name), raw chosen_frame(d), false);
+    if (v.i == 0i64) { pass 0u128; }
+    pass raw bits_of(d, v);
+};
+// Names of bits that are set, and blanks for the others.
+func:put_bits_named = NIL(Buf->:o, uint64:bits, string:names, int64:first) never fails {
+    int64:at = 0i64;
+    for (int64:i in 0i64...8i64) {
+        if (at >= names.len) { continue; }
+        string:n = raw next_word(names, @at);
+        drop put_byte(o, 32u8);
+        if (((bits >> ((first + i) =>! uint64)) & 1u64) == 1u64) { drop put(o, n); } else { drop put_times(o, 32u8, n.len); }
+    }
+    pass NIL;
+};
+func:put_real_wide = NIL(Buf->:o, uint128:bits) never fails {
+    Buf:b = raw buf_new();
+    defer { drop buf_free(@b); }
+    Real:r = raw real_from(bits, EXTENDED);
+    if (!r.minus) { drop put_byte(@b, 43u8); }
+    drop put_real(@b, r, 19i64);
+    drop put(o, raw buf_view(@b));
+    drop put_times(o, 32u8, 27i64 - b.len);
+    pass NIL;
+};
+// The value of a register that holds something, in words. `tag` is what the unit would say of it.
+func:put_slot = NIL(Buf->:o, uint128:bits, int64:tag) never fails {
+    uint64:rest = (bits & ((1u128 << 64u128) - 1u128)) =>! uint64;
+    uint64:power = ((bits >> 64u128) & 32767u128) =>! uint64;
+    bool:minus = ((bits >> 79u128) & 1u128) == 1u128;
+    bool:whole = (rest >> 63u64) == 1u64;
+    uint64:behind = rest & 9223372036854775807u64;
+    drop put_byte(o, 32u8);
+    if (power == 32767u64 && whole) {
+        if (behind == 0u64) { drop put(o, is (minus) : "-Inf" : "+Inf"); }
+        else if (minus && behind == 4611686018427387904u64) { drop put(o, "Real Indefinite (QNaN)"); }
+        else { drop put(o, is (((rest >> 62u64) & 1u64) == 1u64) : "QNaN" : "SNaN"); }
+    }
+    else if (power > 0u64 && whole) { drop put_real_wide(o, bits); }
+    else if (power == 0u64) {
+        // An exponent of 0 counts like 1
+        drop put_real_wide(o, is (whole) : bits | (1u128 << 64u128) : bits);
+        if (tag == 2i64) { drop put(o, is (whole) : " Pseudo-denormal" : " Denormal"); }
+    }
+    else { drop put(o, "Unsupported"); }
+    pass NIL;
+};
+fixed string[4]:TAGS = ["Valid  ", "Zero   ", "Special", "Empty  "];
+
+func:info_float = NIL(Desk->:d) never fails {
+    if (!(raw runs(d))) { drop wrong(d, Code.RunRegister, "The program has no registers now."); pass NIL; }
+    Mark:m = raw values_mark(d);
+    uint64[8]:words = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    for (int64:i in 0i64...8i64) { words[i] = (raw number_of_register(d, FCTRL + i)) =>! uint64; }
+    uint64:control = words[0i64] & 65535u64;
+    uint64:status = words[1i64] & 65535u64;
+    uint64:tags = words[2i64] & 65535u64;
+    int64:top = ((status >> 11u64) & 7u64) =>! int64;
+    Buf->:o = @d.out;
+    for (int64:k in 0i64...8i64) {
+        int64:n = 7i64 - k;
+        int64:tag = ((tags >> ((n * 2i64) =>! uint64)) & 3u64) =>! int64;
+        uint128:bits = (raw number_of_register(d, ST0 + (((n + 8i64) - top) & 7i64))) & ((1u128 << 80u128) - 1u128);
+        drop put(o, is (n == top) : "=>R" : "  R");
+        drop put_signed(o, n);
+        drop put(o, ": ");
+        drop put(o, string_from_bytes(TAGS[tag].ptr, TAGS[tag].len));
+        drop put(o, " 0x");
+        drop put_hex_digits(o, bits, 20i64);
+        if (tag != 3i64) { drop put_slot(o, bits, tag); }
+        drop put_byte(o, 10u8);
+    }
+    drop put(o, "\nStatus Word:         0x");
+    drop put_hex_digits(o, status => uint128, 4i64);
+    drop put(o, "  ");
+    drop put_bits_named(o, status, "IE DE ZE OE UE PE", 0i64);
+    drop put(o, "  ");
+    drop put_bits_named(o, status, "ES", 7i64);
+    drop put(o, "  ");
+    drop put_bits_named(o, status, "SF", 6i64);
+    drop put(o, "  ");
+    drop put_bits_named(o, status, "C0 C1 C2", 8i64);
+    drop put_bits_named(o, status, "C3", 14i64);
+    drop put(o, "\n                       TOP: ");
+    drop put_signed(o, top);
+    drop put(o, "\nControl Word:        0x");
+    drop put_hex_digits(o, control => uint128, 4i64);
+    drop put(o, "  ");
+    drop put_bits_named(o, control, "IM DM ZM OM UM PM", 0i64);
+    drop put(o, "\n                       PC: ");
+    uint64:digits_ = (control >> 8u64) & 3u64;
+    drop put(o, is (digits_ == 0u64) : "Single Precision (24-bits)" : is (digits_ == 1u64) : "Reserved" : is (digits_ == 2u64) : "Double Precision (53-bits)" : "Extended Precision (64-bits)");
+    drop put(o, "\n                       RC: ");
+    uint64:way = (control >> 10u64) & 3u64;
+    drop put(o, is (way == 0u64) : "Round to nearest" : is (way == 1u64) : "Round down" : is (way == 2u64) : "Round up" : "Round toward zero");
+    drop put(o, "\nTag Word:            0x");
+    drop put_hex_digits(o, tags => uint128, 4i64);
+    drop put(o, "\nInstruction Pointer: 0x");
+    drop put_hex_digits(o, words[3i64] => uint128, 2i64);
+    drop put(o, ":0x");
+    drop put_hex_digits(o, words[4i64] => uint128, 8i64);
+    drop put(o, "\nOperand Pointer:     0x");
+    drop put_hex_digits(o, words[5i64] => uint128, 2i64);
+    drop put(o, ":0x");
+    drop put_hex_digits(o, words[6i64] => uint128, 8i64);
+    drop put(o, "\nOpcode:              0x");
+    // The unit leaves the upper five bits away, which are the same in all of its instructions
+    drop put_hex_digits(o, is (words[7i64] == 0u64) : 0u128 : (words[7i64] | 55296u64) => uint128, 4i64);
+    drop put_byte(o, 10u8);
+    drop values_drop(d, m);
+    pass NIL;
+};
+
+pub func:register_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_INFO_REGISTERS) { drop info_registers(d, words, 0i64); },
+        (C_INFO_ALL_REGISTERS) { drop info_registers(d, words, ALL); },
+        (C_INFO_FLOAT) { drop info_float(d); },
+        (C_INFO_VECTOR) { if (!(raw runs(d))) { drop wrong(d, Code.RunRegister, "The program has no registers now."); } else { drop show_group(d, 3i64); } },
+        (*) { pass false; }
+    }
+    pass true;
+};

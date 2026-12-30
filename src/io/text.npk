@@ -201,6 +201,15 @@ pub func:flush_to = bool(Buf->:b, int64:file) never fails {
     pass good;
 };
 
+// Puts all of it into a new file. False if that can't be.
+pub func:put_into_file = bool(string:path, Buf->:b) never fails {
+    int64:file = raw k_open(path, OPEN_NEW);
+    if (file < 0i64) { pass false; }
+    bool:good = raw flush_to(b, file);
+    drop k_close(file);
+    pass good;
+};
+
 func:put_text_bytes = NIL(Block:to, Buf->:b) never fails {
     if (b.len > to.len) { !!! OutOfBounds; }
     discard(mcpy(#wild_ptr<int8>(to.at), b.ptr, b.len));

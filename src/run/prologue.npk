@@ -1,0 +1,92 @@
+// Where a function has set itself up, so that its variables can be read: breakpoints go there (plan doc 02 §7, WP-24).
+
+mod:prologue;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/lines.npk".*;
+use "../source/spots.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+
+// Behind what a function with a frame pointer begins with: endbr64, push %rbp, mov %rsp,%rbp. Without these, its beginning.
+pub func:behind_push = uint64(Desk->:d, uint64:at) never fails {
+    Block:b = Block{ at: d.b.at + 64800i64, len: 32i64 };
+    drop block_clear(b, 0i64, 32i64);
+    discard(raw memory(d, at, b, 0i64, 16i64));
+    int64:p = is ((raw get32(b, 0i64)) == 0FA1E0FF3hexu32) : 4i64 : 0i64;
+    if ((raw get8(b, p)) == 64u8 && (raw get8(b, p + 1i64)) == 85u8) { p = p + 1i64; }
+    if ((raw get8(b, p)) != 85u8) { pass at; }
+    p = p + 1i64;
+    uint32:next = (raw get32(b, p)) & 16777215u32;
+    if (next == 0E58948hexu32 || next == 0EC8B48hexu32) { p = p + 3i64; }
+    else if ((next & 65535u32) == 0E589hexu32 || (next & 65535u32) == 0EC8Bhexu32) { p = p + 2i64; }
+    else { pass at; }                                          // it's only saved, so there's no frame pointer
+    pass at + (p =>! uint64);
+};
+
+// Behind all that a function with a frame pointer does first: other registers that it pushes, and the room that it makes. Without one
+// it's the beginning itself.
+pub func:behind_start = uint64(Desk->:d, uint64:at) never fails {
+    uint64:from_ = raw behind_push(d, at);
+    if (from_ == at) { pass at; }
+    Block:b = Block{ at: d.b.at + 64800i64, len: 48i64 };
+    drop block_clear(b, 0i64, 48i64);
+    discard(raw memory(d, from_, b, 0i64, 40i64));
+    int64:p = 0i64;
+    while (p < 32i64) decreases 32i64 - p {
+        uint8:first = raw get8(b, p);
+        uint8:second = raw get8(b, p + 1i64);
+        if (first >= 80u8 && first < 88u8) { p = p + 1i64; }
+        else if (first == 65u8 && second >= 80u8 && second < 88u8) { p = p + 2i64; }
+        else { break; }
+    }
+    uint32:next = (raw get32(b, p)) & 16777215u32;
+    if (next == 0EC8348hexu32) { p = p + 4i64; } else if (next == 0EC8148hexu32) { p = p + 7i64; }
+    pass from_ +% (p =>! uint64);
+};
+
+func:made_by_clang = bool(Desk->:d, Here:h) never fails {
+    if (h.in_unit.i == 0i64) { pass false; }
+    if (h.in_unit.i >= d.dw.names.count) { pass false; }
+    string:maker = raw said_text(d.dw.names[h.in_unit.i].maker);
+    pass (raw find(maker, "clang", 0i64)) >= 0i64 || (raw find(maker, "rustc", 0i64)) >= 0i64;
+};
+
+// Where the work of a function begins.
+pub func:after_prologue = uint64(Desk->:d, uint64:start) never fails {
+    Here:h = raw here_at(d, start);
+    uint64:bias = start -% h.address;
+    FunctionRow:f = raw function_here(d, h);
+    if ((raw made_by_clang(d, h)) && h.line.good) {
+        // It says itself where that is, or it's the second row of lines
+        UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, h.in_unit);
+        uint64:second = 0u64;
+        int64:lines = 0i64;
+        for (int64:i in l.first...(l.first + l.count)) {
+            LineRow:r = d.src.rows[i];
+            if (r.address < h.address || r.address >= f.high || r.ends || r.joined) { continue; }
+            if (r.behind_prologue) { pass r.address +% bias; }
+            if (r.address > h.address && r.line != 0i32 && lines == 0i64) { second = r.address; lines = 1i64; }
+        }
+        if (second != 0u64) { pass second +% bias; }
+    }
+    pass raw step_place(d, start);
+};
+// Where `step` stops in a function that it goes into: behind the frame pointer, and at the beginning of a line.
+pub func:step_place = uint64(Desk->:d, uint64:start) never fails {
+    Here:h = raw here_at(d, start);
+    uint64:bias = start -% h.address;
+    FunctionRow:f = raw function_here(d, h);
+    uint64:p = raw behind_start(d, start);
+    Here:at = raw here_at(d, p);
+    if (!at.line.good || at.in_unit.i == 0i64) { pass p; }
+    if (at.address != at.line.low && at.line.high < f.high) { pass at.line.high +% bias; }
+    pass p;
+};

@@ -1,0 +1,30 @@
+// What's known of the frames of the chosen thread, beside their rows in Session.frames (plan doc 02 §6).
+//
+// Frame number n of the stack is row n + 1 of both lists. They're thrown away when the program runs or is changed.
+
+mod:frame_store;
+
+use "../contracts/handles.npk".*;
+
+#[derive(Copy)]
+pub enum:Kept = { Unknown; Known; InMemory; };                 // of a register as the frame has it: lost, its value, or where it's saved
+#[derive(Copy)]
+pub struct:KeptReg = { Kept:how; uint64:value; };
+pub fixed KeptReg:LOST = KeptReg{ how: Kept.Unknown, value: 0u64 };
+
+pub struct:FrameMore = {
+    KeptReg[17]:regs;            // RAX to R15 and RIP, numbered as in x64_spec.npk
+    uint64:cfa;                  // the stack pointer in front of the call
+    bool:has_cfa;
+    bool:interrupted;            // its pc is the next instruction to run, and not one behind a call
+    int64:physical;              // the row of the frame that has the registers: itself, or the one that this one was folded into
+    DieRef:folded_at;            // the DW_TAG_inlined_subroutine that this frame is
+    int64:call;                  // it stands for a call of ours: its number and 1, or 0
+    uint64:pushed;               // a bit for each register that the next frame further in has saved itself
+    bool:guessed;                // no table said how to go on from here
+};
+impl:FrameMore:Copy = { };
+pub func:no_frame_more = FrameMore() pure never fails {
+    KeptReg[17]:r = [LOST, LOST, LOST, LOST, LOST, LOST, LOST, LOST, LOST, LOST, LOST, LOST, LOST, LOST, LOST, LOST, LOST];
+    pass FrameMore{ regs: r, cfa: 0u64, has_cfa: false, interrupted: false, physical: 0i64, folded_at: NO_DIE, call: 0i64, pushed: 0u64, guessed: false };
+};

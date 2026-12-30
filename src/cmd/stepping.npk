@@ -1,0 +1,457 @@
+// step, next, stepi, nexti, finish, until, advance, return, jump and skip (PORT-13, plan doc 03 §5, WP-25).
+
+mod:stepping;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../live/registers.npk".*;
+use "../target/target.npk".*;
+use "../source/files.npk".*;
+use "../source/spots.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/lines.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/places.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/abi.npk".*;
+use "../value/print_value.npk".*;
+use "../expr/eval.npk".*;
+use "../expr/call.npk".*;
+use "../run/run_store.npk".*;
+use "../run/stops.npk".*;
+use "../run/going.npk".*;
+use "../run/steps.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./typed.npk".*;
+use "./framing.npk".*;
+use "./going_commands.npk".*;
+use "./running.npk".*;
+
+func:how_often = int64(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { pass 1i64; }
+    ValueId:v = raw value_of_words(d, words);
+    if (d.failed) { pass 0i64; }
+    pass (raw number_in(d, v)) =>! int64;
+};
+
+// The function whose code runs, whatever was folded into it.
+func:function_of = DieRef(Desk->:d) never fails { discard(raw has_frame(d, 0i64)); pass d.s.frames[d.frames[1i64].physical].entry; };
+func:same_entry = bool(DieRef:a, DieRef:b) pure never fails { pass a.of.i == b.of.i && a.at == b.at; };
+
+func:step_lines = NIL(Desk->:d, string:words, StepKind:kind) never fails {
+    if (!(raw needs_process(d))) { pass NIL; }
+    int64:count = raw how_often(d, words);
+    if (d.failed) { pass NIL; }
+    ThreadId:before = d.s.here_thread;
+    drop choose_innermost(d);
+    bool:in_line = false;
+    for (int64:i in 0i64...count) {
+        // A function that begins right here, and was folded in, is gone into without a move
+        DieRef:from_ = raw function_of(d);
+        if (d.run.hidden_folded > 0i64) {
+            if (kind == StepKind.Into) { d.run.hidden_folded = d.run.hidden_folded - 1i64; drop forget_frames(d); d.run.why = Why.Step; in_line = false; continue; }
+        }
+        Begun_:b = raw begin_step(d);
+        drop note_inside(d);
+        bool:done = raw step_line(d, kind, @b, false);
+        if (d.failed) { pass NIL; }
+        if (!done) { drop report_stop(d, before, false); pass NIL; }
+        d.run.why = Why.Step;
+        drop hide_folded(d);
+        drop list_clear(@d.run.inside);
+        if (d.run.went_in && d.run.hidden_folded > 0i64) { d.run.hidden_folded = d.run.hidden_folded - 1i64; drop forget_frames(d); }
+        discard(raw has_frame(d, 0i64));
+        int64:row = d.frames[1i64].physical;
+        in_line = d.frames[row].cfa == b.cfa && row - 1i64 == b.folded && (raw same_entry(from_, raw function_of(d)));
+    }
+    if (count > 0i64) { drop report_stop(d, before, in_line); }
+    pass NIL;
+};
+func:note_inside = NIL(Desk->:d) never fails {
+    drop list_clear(@d.run.inside);
+    for (int64:i in 1i64...d.frames[1i64].physical) { drop list_push(@d.run.inside, d.frames[i].folded_at); }
+    pass NIL;
+};
+func:choose_innermost = NIL(Desk->:d) never fails { d.s.here_frame = NO_FRAME; pass NIL; };
+
+func:step_insns = NIL(Desk->:d, string:words, bool:over) never fails {
+    if (!(raw needs_process(d))) { pass NIL; }
+    int64:count = raw how_often(d, words);
+    if (d.failed) { pass NIL; }
+    ThreadId:before = d.s.here_thread;
+    drop choose_innermost(d);
+    bool:in_line = false;
+    for (int64:i in 0i64...count) {
+        DieRef:from_ = raw function_of(d);
+        DieRef:shown = d.s.frames[1i64].entry;
+        Begun_:b = raw begin_step(d);
+        if (!(raw step_insn(d, over))) { drop report_stop(d, before, false); pass NIL; }
+        d.run.why = Why.Step;
+        discard(raw has_frame(d, 0i64));
+        int64:row = d.frames[1i64].physical;
+        in_line = (raw same_entry(from_, raw function_of(d))) && (raw same_entry(shown, d.s.frames[1i64].entry)) && d.s.frames[1i64].function == b.function && (d.frames[row].cfa == b.cfa || !d.frames[row].has_cfa);
+    }
+    if (count > 0i64) { drop report_stop(d, before, in_line); }
+    pass NIL;
+};
+
+// --- finish ------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:show_returned = NIL(Desk->:d, ValueId:v) never fails {
+    if (!(raw is_on(d, S_PRINT_FINISH))) {
+        int64:number = raw put_in_history(d, v);
+        drop say(d, "Value returned is $");
+        drop say_number(d, number);
+        drop say_line(d, " = <not displayed>");
+        pass NIL;
+    }
+    Look:l = raw look_now(d);
+    Buf:o = raw buf_new();
+    drop put_value(d, @o, v, @l);
+    if (d.failed) { drop buf_free(@o); pass NIL; }
+    int64:n = raw put_in_history(d, v);
+    drop say(d, "Value returned is $");
+    drop say_number(d, n);
+    drop say(d, " = ");
+    drop say_line(d, raw buf_take(@o));
+    pass NIL;
+};
+
+func:finish = NIL(Desk->:d) never fails {
+    if (!(raw needs_process(d))) { pass NIL; }
+    ThreadId:before = d.s.here_thread;
+    FrameId:f = raw chosen_frame(d);
+    int64:level = d.s.frames[f.i].level;
+    if (!(raw has_frame(d, level + 1i64))) { drop wrong(d, Code.RunNoProgram, "\"finish\" not meaningful in the outermost frame."); pass NIL; }
+    if (!d.s.options.batch) {
+        drop say(d, "Run till exit from ");
+        drop show_frame(d, f, SAY_PLACE);
+    }
+    int64:own = d.frames[f.i].physical;
+    FrameId:up = FrameId{ i: f.i + 1i64 };
+    if (own != f.i) {
+        // Out of a folded function: it has no return, so it's done when the code around it goes on
+        uint64:cfa = d.frames[own].cfa;
+        int64:depth = own - f.i;
+        // Each round does one instruction, or a whole call
+        while (true) unbounded {
+            if (!(raw step_insn(d, true))) { drop report_stop(d, before, false); pass NIL; }
+            drop forget_frames(d);
+            discard(raw has_frame(d, 0i64));
+            int64:row = d.frames[1i64].physical;
+            if (d.frames[row].cfa != cfa || row - 1i64 < depth) { break; }
+        }
+        d.run.why = Why.Step;
+        drop report_stop(d, before, false);
+        pass NIL;
+    }
+    // What jumped on isn't on the stack any more, so its caller is the one to come back to
+    while (d.s.frames[up.i].kind == FrameKind.Jumped) unbounded { if (!(raw has_frame(d, d.s.frames[up.i].level + 1i64))) { break; } up = FrameId{ i: up.i + 1i64 }; }        // the stack has an end
+    DieRef:function = d.s.frames[f.i].entry;
+    TypeId:t = NO_TYPE;
+    if (function.of.i != 0i64) { t = d.s.types[(raw plain_type(d, raw type_of(d, function))).i].target; }
+    if (d.s.frames[up.i].kind == FrameKind.Called) {
+        drop finish_call(d, t, before);
+        pass NIL;
+    }
+    uint64:back = d.s.frames[up.i].pc;
+    uint64:cfa = d.frames[d.frames[up.i].physical].cfa;
+    if (!(raw run_to(d, back, cfa, false))) { drop report_stop(d, before, false); pass NIL; }
+    drop report_stop(d, before, false);
+    if (!(raw runs(d))) { pass NIL; }
+    if (t.i != 0i64 && d.s.types[(raw plain_type(d, t)).i].kind != TypeKind.Void) {
+        ValueId:v = raw returned_value(d, t, (raw t_register(@d.s, @d.g, d.s.here_thread, RAX)).first);
+        if (!d.failed) { drop show_returned(d, v); }
+    }
+    pass NIL;
+};
+
+// Back from a function that we called and that had stopped: everything is as it was in front of the call then.
+func:finish_call = NIL(Desk->:d, TypeId:t, ThreadId:before) never fails {
+    int64:k = d.run.calls.count - 1i64;
+    uint64:home = d.run.calls[k].home;
+    uint64:memory_at = d.run.calls[k].memory_at;
+    if (!(raw run_to(d, home, 0u64, true))) { drop report_stop(d, before, false); pass NIL; }
+    ValueId:v = NO_VALUE;
+    bool:has_value = t.i != 0i64;
+    if (has_value) { has_value = d.s.types[(raw plain_type(d, t)).i].kind != TypeKind.Void; }
+    if (has_value) { v = raw returned_value(d, t, is (memory_at != 0u64) : memory_at : (raw t_register(@d.s, @d.g, d.s.here_thread, RAX)).first); if (d.failed) { pass NIL; } }
+    drop end_call(d, k);
+    d.run.why = Why.Step;
+    drop report_stop(d, before, false);
+    if (has_value) { drop show_returned(d, v); }
+    pass NIL;
+};
+
+// --- until, advance, jump, return ---------------------------------------------------------------------------------------------------------------------------------------------
+
+func:until_place = NIL(Desk->:d, string:words) never fails {
+    if (!(raw needs_process(d))) { pass NIL; }
+    ThreadId:before = d.s.here_thread;
+    FrameId:f = raw chosen_frame(d);
+    Where:w = raw read_where(d, words, 0i64, false);
+    if (!w.good) { pass NIL; }
+    if (w.next < words.len) { drop wrong(d, Code.NamePlace, "Junk at end of arguments."); pass NIL; }
+    List<Spot>:places = raw stop_places(d, @w.spots, w.line);
+    if (places.count == 0i64) { drop no_code(d, w.line); pass NIL; }
+    for (int64:i in 0i64...places.count) { drop list_push(@d.run.goals, raw goal_anywhere(places[i].address, places[i].entry)); }
+    // Or when the function goes back. `main` has a caller too, though the stack isn't shown so far
+    FrameMore:up = raw no_frame_more();
+    int64:row = d.frames[f.i].physical;
+    if (raw step_out(d, row, @up)) {
+        RegSaid:back = raw kept_value(d, @up, RIP);
+        if (back.good && back.value != 0u64 && d.frames[row].has_cfa) { drop list_push(@d.run.goals, raw goal_behind(back.value, d.frames[row].cfa)); }
+    }
+    drop let_run(d, false, false);
+    drop report_stop(d, before, false);
+    pass NIL;
+};
+pub func:no_code = NIL(Desk->:d, int64:line) never fails {
+    drop wrong(d, Code.NamePlace, "No compiled code for line ");
+    drop put_signed(@d.said, line);
+    drop put(@d.said, " in the current file.");
+    pass NIL;
+};
+func:until = NIL(Desk->:d, string:words) never fails {
+    if (words.len > 0i64) { drop until_place(d, words); pass NIL; }
+    if (!(raw needs_process(d))) { pass NIL; }
+    ThreadId:before = d.s.here_thread;
+    drop choose_innermost(d);
+    DieRef:from_ = raw function_of(d);
+    Begun_:b = raw begin_step(d);
+    if (!(raw step_line(d, StepKind.Over, @b, true))) { if (!d.failed) { drop report_stop(d, before, false); } pass NIL; }
+    d.run.why = Why.Step;
+    drop hide_folded(d);
+    discard(raw has_frame(d, 0i64));
+    int64:row = d.frames[1i64].physical;
+    drop report_stop(d, before, d.frames[row].cfa == b.cfa && row - 1i64 == b.folded && (raw same_entry(from_, raw function_of(d))));
+    pass NIL;
+};
+
+func:jump = NIL(Desk->:d, string:words) never fails {
+    if (!(raw needs_process(d))) { pass NIL; }
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (starting address)."); pass NIL; }
+    Where:w = raw read_where(d, words, 0i64, false);
+    if (!w.good) { pass NIL; }
+    if (w.next < words.len) { drop wrong_name(d, Code.NamePlace, "Junk at end of line specification: ", raw from(words, w.next), ""); pass NIL; }
+    List<Spot>:places = raw stop_places(d, @w.spots, w.line);
+    if (places.count == 0i64) { drop no_code(d, w.line); pass NIL; }
+    if (places.count > 1i64) { drop wrong_name(d, Code.NamePlace, "Unreasonable jump request", "", ""); pass NIL; }
+    // Out of the function that stands here, nobody knows what its variables would be
+    Here:h = raw here_at(d, raw register_of(d, d.s.here_thread, RIP));
+    Here:to = raw here_at(d, places[0i64].address);
+    FunctionRow:own = raw function_here(d, h);
+    FunctionRow:other = raw function_here(d, to);
+    if (own.entry.of.i != 0i64 && (own.entry.at != other.entry.at || own.entry.of.i != other.entry.of.i)) {
+        Buf:q = raw buf_new();
+        drop put(@q, "Line ");
+        drop put_signed(@q, places[0i64].line);
+        drop put(@q, " is not in `");
+        drop put(@q, raw function_name(d, own));
+        drop put(@q, "'.  Jump anyway? ");
+        if (!(raw yes_to(d, raw buf_take(@q)))) { pass NIL; }
+    }
+    if (!d.s.options.batch) { drop say(d, "Continuing at "); drop say_hex(d, places[0i64].address); drop say_line(d, "."); }
+    drop set_pc(d, d.s.here_thread, places[0i64].address);
+    drop forget_frames(d);
+    d.run.fresh = true;
+    drop go_on(d);
+    pass NIL;
+};
+
+// Takes the chosen frame off the stack: its caller goes on as if the function had returned.
+func:return_ = NIL(Desk->:d, string:words) never fails {
+    if (!(raw needs_process(d))) { pass NIL; }
+    FrameId:f = raw chosen_frame(d);
+    int64:level = d.s.frames[f.i].level;
+    if (d.frames[f.i].physical != f.i) { drop wrong(d, Code.RunCall, "Can not force return from an inlined function."); pass NIL; }
+    if (!(raw has_frame(d, level + 1i64))) { drop wrong(d, Code.RunCall, "Can not force return from the outermost frame"); pass NIL; }
+    DieRef:function = d.s.frames[f.i].entry;
+    TypeId:t = NO_TYPE;
+    if (function.of.i != 0i64) { t = d.s.types[(raw plain_type(d, raw type_of(d, function))).i].target; }
+    ValueId:v = NO_VALUE;
+    if (words.len > 0i64) {
+        v = raw value_of_words(d, words);
+        if (d.failed) { pass NIL; }
+        if (t.i == 0i64) { t = raw value_type(d, v); if (function.of.i == 0i64) { drop wrong(d, Code.ExprTypes, "Return value type not available for selected stack frame.\nPlease use an explicit cast of the value to return."); pass NIL; } }
+        if (d.s.types[(raw plain_type(d, t)).i].kind == TypeKind.Void) { v = NO_VALUE; } else { v = raw cast_to(d, t, v); }
+        if (d.failed) { pass NIL; }
+        if (v.i != 0i64) { if (!(raw fetched(d, v))) { pass NIL; } }
+    }
+    string:name = raw frame_function(d, f);
+    Buf:q = raw buf_new();
+    if (name.len > 0i64 && function.of.i != 0i64) { drop put(@q, "Make "); drop put(@q, name); drop put(@q, " return now? "); } else { drop put(@q, "Make selected stack frame return now? "); }
+    if (!(raw yes_to(d, raw buf_take(@q)))) { pass NIL; }
+    // The registers that the caller had
+    int64:row = f.i + 1i64;
+    while (row < d.frames.count) decreases d.frames.count - row { if (d.frames[row].physical == row) { break; } row = row + 1i64; }
+    FrameMore:up = d.frames[row];
+    uint64[17]:to = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    bool[17]:known = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false];
+    for (int64:i in 0i64...17i64) { RegSaid:x = raw kept_value(d, @up, i); to[i] = x.value; known[i] = x.good; }
+    if (v.i != 0i64) { drop put_result(d, t, v, @to); }
+    for (int64:i in 0i64...17i64) { if (known[i] || (i == RAX && v.i != 0i64)) { discard(raw t_set_register(@d.s, @d.g, d.s.here_thread, i, RegBytes{ len: 8i64, first: to[i], second: 0u64, third: 0u64, fourth: 0u64 })); } }
+    drop forget_frames(d);
+    d.s.here_frame = NO_FRAME;
+    if (!d.s.options.batch) { drop show_frame(d, raw chosen_frame(d), SAY_PLACE | SAY_LINE); }
+    pass NIL;
+};
+func:put_result = NIL(Desk->:d, TypeId:t, ValueId:v, uint64[17]->:to) never fails {
+    Classes:c = raw classes_of(d, t);
+    Value:x = d.s.values[v.i];
+    Block:tmp = Block{ at: d.b.at + 64512i64, len: 16i64 };
+    drop block_clear(tmp, 0i64, 16i64);
+    if (x.len > 16i64 || c.first == Class.Memory) { pass NIL; }
+    drop block_copy(tmp, 0i64, d.vals.room, x.bytes_at, x.len);
+    int64:whole = 0i64;
+    int64:real = 0i64;
+    for (int64:i in 0i64...2i64) {
+        Class:k = is (i == 0i64) : c.first : c.second;
+        uint64:bits = raw get64(tmp, i * 8i64);
+        if (k == Class.Whole) {
+            if (x.len < 8i64 && (raw is_number_kind(raw value_kind(d, v)))) { bits = ((raw number_in(d, v)) =>! uint128) =>! uint64; }
+            (<-to)[is (whole == 0i64) : RAX : RDX] = bits;
+            whole = whole + 1i64;
+        }
+        else if (k == Class.Real) { RegBytes:r = raw t_register(@d.s, @d.g, d.s.here_thread, XMM0 + real); r.first = bits; discard(raw t_set_register(@d.s, @d.g, d.s.here_thread, XMM0 + real, r)); real = real + 1i64; }
+        else if (k == Class.Old) { RegBytes:r = raw t_register(@d.s, @d.g, d.s.here_thread, ST0); r.first = raw get64(tmp, 0i64); r.second = raw get64(tmp, 8i64); discard(raw t_set_register(@d.s, @d.g, d.s.here_thread, ST0, r)); }
+    }
+    pass NIL;
+};
+
+// --- skip -----------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:here_function = string(Desk->:d) never fails {
+    if (!(raw runs(d))) { pass ""; }
+    pass raw frame_function(d, raw chosen_frame(d));
+};
+func:skip = NIL(Desk->:d, string:words, int64:kind) never fails {
+    string:file = "";
+    string:function = "";
+    bool:glob = false;
+    bool:pattern = false;
+    bool:options = false;
+    int64:at = 0i64;
+    // [-file F] [-gfile G] [-function F] [-rfunction R]
+    while (kind == 0i64 && at < words.len) unbounded {         // each round takes a word
+        int64:i = at;
+        string:w = raw copy_of(raw next_word(words, @i));
+        if (!(raw begins(w, "-")) || w.len < 2i64) { break; }
+        string:v = raw copy_of(raw next_word(words, @i));
+        bool:to_file = (raw same(w, "-file")) || (raw same(w, "-fi"));
+        bool:to_glob = (raw same(w, "-gfile")) || (raw same(w, "-gfi"));
+        bool:to_function = (raw same(w, "-function")) || (raw same(w, "-fu"));
+        bool:to_pattern = (raw same(w, "-rfunction")) || (raw same(w, "-rfu"));
+        if (!to_file && !to_glob && !to_function && !to_pattern) { drop wrong_name(d, Code.CliWords, "Invalid skip option: ", w, ""); pass NIL; }
+        if (v.len == 0i64) { drop wrong_name(d, Code.CliWords, "Missing value for ", w, " option."); pass NIL; }
+        if (to_file || to_glob) { file = move(v); glob = to_glob; } else { function = move(v); pattern = to_pattern; }
+        options = true;
+        at = i;
+    }
+    string:rest = raw copy_of(raw from(words, at));
+    if (options && rest.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid argument: ", rest, ""); pass NIL; }
+    if (!options && kind == 2i64) {
+        file = move(rest);
+        if (file.len == 0i64) {
+            if (!(raw runs(d))) { drop wrong(d, Code.CliWords, "No default file now."); pass NIL; }
+            FrameLine:l = raw frame_line(d, raw chosen_frame(d));
+            if (l.file == 0i64) { drop wrong(d, Code.CliWords, "No default file now."); pass NIL; }
+            file = raw shown_name(d, l.file);
+        }
+    }
+    else if (!options) {
+        function = move(rest);
+        if (function.len == 0i64) { function = raw here_function(d); if (function.len == 0i64) { drop wrong(d, Code.CliWords, "No default function now."); pass NIL; } }
+    }
+    if (function.len > 0i64) { drop say(d, is (pattern) : "Function(s) " : "Function "); drop say(d, function); if (file.len > 0i64) { drop say(d, is (glob) : " in file(s) " : " in file "); drop say(d, file); } }
+    else { drop say(d, is (glob) : "File(s) " : "File "); drop say(d, file); }
+    drop say_line(d, " will be skipped when stepping.");
+    drop list_push(@d.run.skip_files, move(file));
+    drop list_push(@d.run.skip_functions, move(function));
+    drop list_push(@d.run.skip_glob, glob);
+    drop list_push(@d.run.skip_pattern, pattern);
+    drop list_push(@d.run.skip_state, 1i64);
+    pass NIL;
+};
+func:info_skip = NIL(Desk->:d, string:words) never fails {
+    int64:n = 0i64;
+    for (int64:i in 0i64...d.run.skip_state.count) { if (d.run.skip_state[i] != 0i64 && (raw named_in(words, i + 1i64))) { n = n + 1i64; } }
+    if (n == 0i64) {
+        if (words.len == 0i64) { drop say_line(d, "Not skipping any files or functions."); } else { drop say(d, "No skiplist entries found with number "); drop say(d, words); drop say_line(d, "."); }
+        pass NIL;
+    }
+    drop say_line(d, "Num   Enb Glob File                 RE Function");
+    for (int64:i in 0i64...d.run.skip_state.count) {
+        if (d.run.skip_state[i] == 0i64 || !(raw named_in(words, i + 1i64))) { continue; }
+        string:file = raw copy_of(string_from_bytes(d.run.skip_files[i].ptr, d.run.skip_files[i].len));
+        string:function = raw copy_of(string_from_bytes(d.run.skip_functions[i].ptr, d.run.skip_functions[i].len));
+        int64:from_ = d.out.len;
+        drop say_number(d, i + 1i64);
+        drop pad(@d.out, from_, 6i64);
+        drop say(d, is (d.run.skip_state[i] == 1i64) : "y" : "n");
+        drop say(d, is (d.run.skip_glob[i]) : "      y " : "      n ");
+        from_ = d.out.len;
+        drop say(d, raw either(file.len > 0i64, file, "<none>"));
+        drop pad(@d.out, from_, 20i64);
+        drop say(d, is (d.run.skip_pattern[i]) : "  y " : "  n ");
+        drop say_line(d, raw either(function.len > 0i64, function, "<none>"));
+    }
+    pass NIL;
+};
+// Whether a list of numbers names this one. An empty list means all.
+func:named_in = bool(string:words, int64:n) never fails {
+    if (words.len == 0i64) { pass true; }
+    int64:at = 0i64;
+    while (at < words.len) unbounded {                         // each round takes a word
+        string:w = raw next_word(words, @at);
+        Number:a = raw digits(w, 0i64, 10u64);
+        if (!a.good) { continue; }
+        Number:b = raw digits(w, a.len + 1i64, 10u64);
+        int64:last = is (b.good && (raw byte_at(w, a.len)) == 45u8) : b.value =>! int64 : a.value =>! int64;
+        if (n >= (a.value =>! int64) && n <= last) { pass true; }
+    }
+    pass false;
+};
+func:change_skips = NIL(Desk->:d, string:words, int64:how) never fails {
+    bool:some = false;
+    for (int64:i in 0i64...d.run.skip_state.count) {
+        if (d.run.skip_state[i] == 0i64 || !(raw named_in(words, i + 1i64))) { continue; }
+        some = true;
+        d.run.skip_state[i] = how;
+    }
+    if (!some && words.len > 0i64) { drop wrong_name(d, Code.CliWords, "No skiplist entries found with number ", words, "."); }
+    pass NIL;
+};
+
+pub func:stepping_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_STEP) { drop step_lines(d, words, StepKind.Into); },
+        (C_NEXT) { drop step_lines(d, words, StepKind.Over); },
+        (C_STEPI) { drop step_insns(d, words, false); },
+        (C_NEXTI) { drop step_insns(d, words, true); },
+        (C_FINISH) { drop finish(d); },
+        (C_UNTIL) { drop until(d, words); },
+        (C_ADVANCE) { if (words.len == 0i64) { if (raw needs_process(d)) { drop wrong(d, Code.CliWords, "Argument required (a location)."); } } else { drop until_place(d, words); } },
+        (C_JUMP) { drop jump(d, words); },
+        (C_RETURN) { drop return_(d, words); },
+        (C_SKIP) { drop skip(d, words, 0i64); },
+        (C_SKIP_FUNCTION) { drop skip(d, words, 1i64); },
+        (C_SKIP_FILE) { drop skip(d, words, 2i64); },
+        (C_SKIP_DELETE) { drop change_skips(d, words, 0i64); },
+        (C_SKIP_ENABLE) { drop change_skips(d, words, 1i64); },
+        (C_SKIP_DISABLE) { drop change_skips(d, words, 2i64); },
+        (C_INFO_SKIP) { drop info_skip(d, words); },
+        (*) { pass false; }
+    }
+    pass true;
+};

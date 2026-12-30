@@ -1,0 +1,701 @@
+// Commands about the stack: backtrace, frame, up and down, info frame, info locals, info args (PORT-13, plan doc 02 §6, WP-23).
+
+mod:framing;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../base/pattern.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../live/registers.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/lines.npk".*;
+use "../dwarf/placed.npk".*;
+use "../dwarf/places.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../source/files.npk".*;
+use "../source/spots.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/arith.npk".*;
+use "../value/print_type.npk".*;
+use "../value/print_value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/eval.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./running.npk".*;
+use "../run/prologue.npk".*;
+
+// --- where a frame is ------------------------------------------------------------------------------------------------------------------------------------------
+
+// The line that calls a folded function.
+func:call_line = FrameLine(Desk->:d, DieRef:e) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    Saying:line = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CALL_LINE);
+    Saying:file = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CALL_FILE);
+    if (line.what == Said.Nothing) { pass FrameLine{ file: 0i64, line: 0i64, exact: false }; }
+    UnitLines:l = raw files_of(@d.s, @d.names, @d.dw, @d.src, e.of);
+    pass FrameLine{ file: raw file_number(@d.src, l, file.number =>! int64), line: line.number =>! int64, exact: true };
+};
+// The outermost of the functions that begin right here and aren't gone into yet.
+func:outermost_beginning = DieRef(Desk->:d) never fails {
+    Here:h = raw here_at(d, d.s.frames[1i64].pc);
+    FunctionRow:f = raw function_here(d, h);
+    if (f.entry.of.i == 0i64) { pass NO_DIE; }
+    pass raw folded_number(d, f.entry, h.address, d.run.hidden_folded);
+};
+
+// The source line that a frame stands at. For one that has another function folded into it, that's where it's called from.
+#[derive(Copy)]
+pub struct:FrameLine = { int64:file; int64:line; bool:exact; };        // `exact`: the pc is where the line begins
+pub func:frame_line = FrameLine(Desk->:d, FrameId:f) never fails {
+    FrameLine:none = FrameLine{ file: 0i64, line: 0i64, exact: false };
+    if (d.s.frames[f.i].kind == FrameKind.Called) { pass none; }
+    if (f.i == 1i64 && d.run.hidden_folded > 0i64) {
+        // It stands at the call of a function that was folded in, which hasn't begun yet
+        DieRef:e = raw outermost_beginning(d);
+        if (e.of.i != 0i64) { pass raw call_line(d, e); }
+    }
+    Here:h = raw here_at(d, raw look_at(d, f));
+    if (f.i > 1i64) {
+        FrameMore:inner = d.frames[f.i - 1i64];
+        if (inner.folded_at.of.i != 0i64 && inner.physical == d.frames[f.i].physical) {
+            pass raw call_line(d, inner.folded_at);
+        }
+    }
+    if (h.line.line == 0i64) { pass FrameLine{ file: h.line.file, line: 0i64, exact: false }; }
+    pass FrameLine{ file: h.line.file, line: h.line.line, exact: h.address == h.line.low && h.line.statement && d.frames[f.i].interrupted };
+};
+
+// --- a frame in one line ----------------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:FrameLook = { int64:arguments; int64:info; int64:entries; bool:past_main; };        // the places among the choices of the settings
+pub func:frame_look = FrameLook(Desk->:d) never fails {
+    pass FrameLook{ arguments: raw number_of(d, S_PRINT_FRAME_ARGUMENTS), info: raw number_of(d, S_PRINT_FRAME_INFO), entries: raw number_of(d, S_PRINT_ENTRY_VALUES), past_main: raw is_on(d, S_BACKTRACE_PAST_MAIN) };
+};
+fixed string[4]:ARGUMENT_WAYS = ["all", "scalars", "none", "presence"];
+fixed string[7]:ENTRY_WAYS = ["no", "only", "preferred", "if-needed", "both", "compact", "default"];
+fixed string[6]:INFO_WAYS = ["auto", "source-line", "location", "source-and-location", "location-and-address", "short-location"];
+
+func:way = string(Desk->:d, int64:setting) never fails { pass raw copy_of(raw text_value(d, setting)); };
+
+// What's in front of a value of an argument or a variable: errors are said where the value would be.
+func:put_shown = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
+    if (!d.failed) {
+        int64:was = o.len;
+        drop put_inner(d, o, v, l, 0i64);
+        if (d.failed) { o.len = was; }
+    }
+    if (d.failed) {
+        d.failed = false;
+        string:why = raw buf_copy(@d.said);
+        if (raw same(why, "value has been optimized out")) { drop put(o, "<optimized out>"); pass NIL; }
+        if (raw same(why, "value is not available")) { drop put(o, "<unavailable>"); pass NIL; }
+        drop put(o, "<error reading variable: ");
+        drop put(o, why);
+        drop put_byte(o, 62u8);
+    }
+    pass NIL;
+};
+
+// The value that a parameter had when its function was called, if it came in a register and the caller's code tells.
+func:value_at_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    Saying:where_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOCATION);
+    if (where_.what == Said.Nothing) { pass NO_VALUE; }
+    uint64:start = d.s.frames[f.i].function;
+    if (start == 0u64) { pass NO_VALUE; }
+    drop with_caller(d, f);
+    Asking:a = raw asking_at(d, w, f);
+    // Where it is at the function's beginning
+    Block:b = is (where_.what == Said.Bytes) : raw said_bytes(where_) : raw listed_at(d, @a, (where_.number & 9223372036854775807u64) =>! int64, start -% a.bias);
+    if (b.len == 0i64 || (where_.what == Said.Bytes && b.len != 1i64)) { pass NO_VALUE; }
+    uint64:first = (raw get8(b, 0i64)) => uint64;
+    if (!(first >= OP_REG0 && first < OP_REG0 + 32u64)) { pass NO_VALUE; }
+    bool:was = d.failed;
+    // Of what lies in the function, folded or not, the function's own call counts
+    a.frame = FrameId{ i: d.frames[f.i].physical };
+    RegSaid:v = raw entry_value(d, @a, Block{ at: b.at, len: 1i64 });
+    d.failed = was;
+    if (!v.good) { pass NO_VALUE; }
+    TypeId:t = raw type_of_entry(d, e);
+    if ((raw type_size(d, t)) > 8i64) { pass NO_VALUE; }
+    pass raw value_of_bits(d, t, v.value => uint128);
+};
+
+func:is_scalar = bool(Desk->:d, TypeId:t) never fails {
+    TypeId:p = raw plain_type(d, t);
+    TypeKind:k = d.s.types[p.i].kind;
+    if (raw is_reference_kind(k)) { pass raw is_scalar(d, d.s.types[p.i].target); }
+    pass !(raw is_struct_kind(k)) && k != TypeKind.Array;
+};
+
+// Whether an entry in a function's list is one of its parameters, also a folded one.
+func:is_parameter = bool(Desk->:d, DieRef:e) never fails { pass (raw tag_at(d, e)) == TAG_FORMAL_PARAMETER; };
+
+func:arguments_of_frame = NIL(Desk->:d, FrameId:f, List<DieRef>->:out) never fails {
+    DieRef:e = d.s.frames[f.i].entry;
+    if (e.of.i == 0i64) { pass NIL; }
+    List<DieRef>:all = raw list_init::<DieRef>(8i64);
+    drop names_of_block(d, e, @all);
+    for (int64:i in 0i64...all.count) { if (raw is_parameter(d, all[i])) { drop list_push(out, all[i]); } }
+    pass NIL;
+};
+
+// `n=7, m=8`
+func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:entries) never fails {
+    List<DieRef>:all = raw list_init::<DieRef>(8i64);
+    drop arguments_of_frame(d, f, @all);
+    if ((raw same(arguments, "presence")) && all.count > 0i64) { drop put(o, "..."); pass NIL; }
+    Look:l = raw look_now(d);
+    l.plain_only = raw same(arguments, "scalars");
+    for (int64:i in 0i64...all.count) {
+        if (i > 0i64) { drop put(o, ", "); }
+        string:name = raw name_at(d, all[i]);
+        if (raw same(arguments, "none")) { drop put(o, name); drop put(o, "=..."); continue; }
+        Mark:m = raw values_mark(d);
+        ValueId:v = raw value_of_entry(d, all[i], f);
+        string:why = "";
+        bool:bad = d.failed;
+        if (!bad && d.s.values[v.i].whereabouts != Whereabouts.Gone) { discard(raw fetched(d, v)); bad = d.failed; }
+        bool:gone = bad || d.s.values[v.i].whereabouts == Whereabouts.Gone;
+        string:said_ = raw buf_copy(@d.said);
+        d.failed = false;
+        ValueId:at_entry = NO_VALUE;
+        if (!(raw same(entries, "no"))) { at_entry = raw value_at_entry(d, all[i], f); d.failed = false; }
+        bool:has_entry = at_entry.i != 0i64;
+        bool:equal = has_entry && !gone && (raw same_bytes(d, v, at_entry));
+        bool:shows = true;
+        bool:shows_entry = false;
+        bool:both_names = false;
+        if ((raw same(entries, "default")) || (raw same(entries, "compact"))) {
+            if (has_entry && equal) { both_names = true; }
+            else if (has_entry && gone) { shows = false; shows_entry = true; }
+            else if (has_entry && (raw same(entries, "default"))) { shows_entry = true; }
+        }
+        else if (raw same(entries, "only")) { shows = false; shows_entry = true; }
+        else if (raw same(entries, "preferred")) { shows = !has_entry; shows_entry = has_entry; }
+        else if (raw same(entries, "if-needed")) { shows = !(gone && has_entry); shows_entry = !shows; }
+        else if (raw same(entries, "both")) { shows_entry = true; }
+        if (shows) {
+            drop put(o, name);
+            if (both_names) { drop put_byte(o, 61u8); drop put(o, name); drop put(o, "@entry"); }
+            drop put_byte(o, 61u8);
+            if (bad) { d.failed = true; drop buf_clear(@d.said); drop put(@d.said, said_); }
+            if (!bad && l.plain_only && !(raw is_scalar(d, raw value_type(d, v)))) { drop put(o, "..."); }
+            else { drop put_shown(d, o, v, @l); }
+        }
+        if (shows_entry) {
+            if (shows) { drop put(o, ", "); }
+            drop put(o, name);
+            drop put(o, "@entry=");
+            if (!has_entry) { drop put(o, "<optimized out>"); } else { drop put_shown(d, o, at_entry, @l); }
+        }
+        drop values_drop(d, m);
+    }
+    pass NIL;
+};
+
+pub fixed int64:SAY_LINE = 1i64;                               // the source line
+pub fixed int64:SAY_PLACE = 2i64;                              // `#0  main () at x.c:3`
+// `#1  0x… in down (depth=0) at calls.c:16`, and the source line below it.
+pub func:put_frame = NIL(Desk->:d, FrameId:f, bool:level, int64:given, string:arguments, string:info, string:entries) never fails {
+    Frame:x = d.s.frames[f.i];
+    if (x.kind == FrameKind.Called || x.kind == FrameKind.Handler) {
+        if (level) { drop put_byte(@d.out, 35u8); int64:from_ = d.out.len; drop put_signed(@d.out, x.level); drop pad(@d.out, from_, 3i64); }
+        drop put(@d.out, is (x.kind == FrameKind.Called) : "<function called from gdb>\n" : "<signal handler called>\n");
+        pass NIL;
+    }
+    FrameLine:at = raw frame_line(d, f);
+    int64:what = given;
+    if (raw same(info, "source-line")) { what = SAY_LINE; }
+    else if ((raw same(info, "location")) || (raw same(info, "short-location")) || (raw same(info, "location-and-address"))) { what = SAY_PLACE; }
+    else if (raw same(info, "source-and-location")) { what = SAY_LINE | SAY_PLACE; }
+    bool:address = raw is_on(d, S_PRINT_ADDRESS);
+    bool:has_line = at.line > 0i64;
+    if ((what & SAY_PLACE) != 0i64 || !has_line) {
+        if (level) {
+            drop put_byte(@d.out, 35u8);
+            int64:from_ = d.out.len;
+            drop put_signed(@d.out, x.level);
+            drop pad(@d.out, from_, 3i64);
+        }
+        bool:shows = !at.exact || !has_line || (raw same(info, "location-and-address"));
+        if (address && shows) { drop put_address(@d.out, x.pc); drop put(@d.out, " in "); }
+        string:name = raw frame_function(d, f);
+        drop put(@d.out, raw either(name.len > 0i64, name, "??"));
+        drop put(@d.out, " (");
+        drop put_arguments(d, @d.out, f, arguments, entries);
+        drop put_byte(@d.out, 41u8);
+        if (!(raw same(info, "short-location"))) {
+            if (has_line) { drop put(@d.out, " at "); drop put(@d.out, raw frame_file(d, at.file)); drop put_byte(@d.out, 58u8); drop put_signed(@d.out, at.line); }
+            else {
+                ImageId:i = raw image_at(@d.s, raw look_at(d, f));
+                if (i.i != 0i64) { if (d.s.images[i.i].kind == ImageKind.Library) { drop put(@d.out, " from "); drop put(@d.out, raw name_text(@d.s, d.s.images[i.i].path)); } }
+            }
+        }
+        drop put_byte(@d.out, 10u8);
+    }
+    if ((what & SAY_LINE) != 0i64 && has_line) {
+        // Amid a line, the address says so
+        if (what == SAY_LINE && address && !at.exact) { drop put_address(@d.out, x.pc); drop put_byte(@d.out, 9u8); }
+        drop show_frame_line(d, at.file, at.line);
+    }
+    pass NIL;
+};
+func:frame_file = string(Desk->:d, int64:file) never fails {
+    string:how = raw text_value(d, S_FILENAME_DISPLAY);
+    if (raw same(how, "absolute")) { pass raw full_name(d, file); }
+    string:n = raw shown_name(d, file);
+    if (raw same(how, "basename")) { int64:k = n.len; while (k > 0i64) decreases k { if ((raw byte_at(n, k - 1i64)) == 47u8) { break; } k = k - 1i64; } pass raw copy_of(raw from(n, k)); }
+    pass n;
+};
+// Shows the line where something stands. `list` goes on around it.
+pub func:show_frame_line = NIL(Desk->:d, int64:file, int64:line) never fails {
+    drop say_source_line(d, file, line);
+    int64:o = raw open_source(d, file);
+    int64:size = raw number_of(d, S_LISTSIZE);
+    if (size < 0i64) { size = 10i64; }
+    int64:first = line - (size / 2i64);
+    if (first < 1i64) { first = 1i64; }
+    // What `list` shows next is the lines around this one
+    d.shown = Shown{ file: file, first: line, last: 0i64, at_end: false, line: line, told: line };
+    discard(raw is_open(d, o));
+    pass NIL;
+};
+pub func:show_frame = NIL(Desk->:d, FrameId:f, int64:what) never fails {
+    FrameLine:at = raw frame_line(d, f);
+    if ((what & SAY_LINE) != 0i64 && at.line > 0i64) { drop put_frame(d, f, true, what, raw way(d, S_PRINT_FRAME_ARGUMENTS), raw way(d, S_PRINT_FRAME_INFO), raw way(d, S_PRINT_ENTRY_VALUES)); pass NIL; }
+    drop put_frame(d, f, true, what, raw way(d, S_PRINT_FRAME_ARGUMENTS), raw way(d, S_PRINT_FRAME_INFO), raw way(d, S_PRINT_ENTRY_VALUES));
+    pass NIL;
+};
+
+// Where the program stands when it has stopped.
+pub func:show_stop = NIL(Desk->:d) never fails {
+    FrameId:f = raw chosen_frame(d);
+    drop put_frame(d, f, false, SAY_LINE | SAY_PLACE, raw way(d, S_PRINT_FRAME_ARGUMENTS), raw way(d, S_PRINT_FRAME_INFO), raw way(d, S_PRINT_ENTRY_VALUES));
+    pass NIL;
+};
+
+// Only the line, for a step that stayed in its function.
+pub func:show_line_only = NIL(Desk->:d) never fails {
+    FrameId:f = raw chosen_frame(d);
+    drop put_frame(d, f, false, SAY_LINE, raw way(d, S_PRINT_FRAME_ARGUMENTS), raw way(d, S_PRINT_FRAME_INFO), raw way(d, S_PRINT_ENTRY_VALUES));
+    pass NIL;
+};
+
+// --- locals ----------------------------------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+struct:Filter = { bool:quiet; bool:by_name; bool:by_type; };
+func:wanted = bool(Desk->:d, DieRef:e, Filter:how, Pattern->:name, Pattern->:type_) never fails {
+    if (how.by_name) { if (!(raw fits(name, raw name_at(d, e)))) { pass false; } }
+    if (how.by_type) { if (!(raw fits(type_, raw type_text(d, raw type_of_entry(d, e))))) { pass false; } }
+    pass true;
+};
+
+// Whether a declaration only says that something is elsewhere.
+func:is_elsewhere = bool(Desk->:d, DieRef:e) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    pass raw is_so(@d.dw.abbrevs, @w, p.entry, AT_DECLARATION);
+};
+
+func:put_variable = NIL(Desk->:d, DieRef:e, FrameId:f, int64:indent) never fails {
+    Look:l = raw look_now(d);
+    Mark:m = raw values_mark(d);
+    drop put_times(@d.out, 32u8, indent);
+    drop put(@d.out, raw name_at(d, e));
+    drop put(@d.out, " = ");
+    ValueId:v = raw value_of_entry(d, e, f);
+    drop put_shown(d, @d.out, v, @l);
+    drop put_byte(@d.out, 10u8);
+    drop values_drop(d, m);
+    pass NIL;
+};
+
+// The variables of all blocks around a frame's place, from inside to outside. How many there were.
+func:put_locals = int64(Desk->:d, FrameId:f, int64:indent, Filter:how, Pattern->:name, Pattern->:type_) never fails {
+    Scene:s = raw scene_of(d, f);
+    List<DieRef>:blocks = raw blocks_of(d, @s);
+    int64:shown = 0i64;
+    int64:i = blocks.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        List<DieRef>:names = raw list_init::<DieRef>(8i64);
+        drop constants_of_block(d, blocks[i], @names);
+        drop names_of_block(d, blocks[i], @names);
+        for (int64:k in 0i64...names.count) {
+            if ((raw is_parameter(d, names[k])) || (raw is_elsewhere(d, names[k]))) { continue; }
+            if ((raw name_at(d, names[k])).len == 0i64) { continue; }
+            if (!(raw wanted(d, names[k], how, name, type_))) { continue; }
+            drop put_variable(d, names[k], f, indent);
+            shown = shown + 1i64;
+        }
+    }
+    pass shown;
+};
+
+// `info locals` and `info args`: [-q] [-t TYPE] [PATTERN]
+func:list_variables = NIL(Desk->:d, string:words, bool:args) never fails {
+    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "No frame selected."); pass NIL; }
+    FrameId:f = raw chosen_frame(d);
+    Filter:how = Filter{ quiet: false, by_name: false, by_type: false };
+    string:type_words = "";
+    int64:at = 0i64;
+    while (at < words.len) unbounded {                         // each round takes a word
+        int64:i = at;
+        string:w = raw copy_of(raw next_word(words, @i));
+        if (raw same(w, "-q")) { how.quiet = true; at = i; continue; }
+        if ((raw same(w, "-t")) && i < words.len) { how.by_type = true; type_words = raw copy_of(raw next_word(words, @i)); at = i; continue; }
+        if (raw same(w, "--")) { at = i; }
+        break;
+    }
+    string:name_words = raw copy_of(raw from(words, at));
+    how.by_name = name_words.len > 0i64;
+    Pattern:name = raw pattern_of(name_words, false);
+    Pattern:type_ = raw pattern_of(type_words, false);
+    // A file of its own without functions, such as one in assembly, just has none
+    if (d.s.frames[f.i].entry.of.i == 0i64) {
+        if (!how.quiet) { drop say_line(d, is ((raw here_at(d, raw look_at(d, f))).in_unit.i == 0i64) : "No symbol table info available." : is (args) : "No arguments." : "No locals."); }
+        pass NIL;
+    }
+    int64:n = 0i64;
+    if (args) {
+        List<DieRef>:all = raw list_init::<DieRef>(8i64);
+        drop arguments_of_frame(d, f, @all);
+        for (int64:i in 0i64...all.count) { if (raw wanted(d, all[i], how, @name, @type_)) { drop put_variable(d, all[i], f, 0i64); n = n + 1i64; } }
+    }
+    else { n = raw put_locals(d, f, 0i64, how, @name, @type_); }
+    if (n == 0i64 && !how.quiet) {
+        if (how.by_name || how.by_type) { drop say_line(d, is (args) : "No matching arguments." : "No matching locals."); }
+        else { drop say_line(d, is (args) : "No arguments." : "No locals."); }
+    }
+    pass NIL;
+};
+
+// --- backtrace ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:option_value = string(Desk->:d, string:words, int64->:at, string:option, string:choices) never fails {
+    string:w = raw copy_of(raw next_word(words, at));
+    if (w.len == 0i64) { drop wrong_name(d, Code.CliWords, "-", option, " requires an argument"); pass ""; }
+    int64:from_ = 0i64;
+    string:found = "";
+    int64:count = 0i64;
+    while (from_ < choices.len) unbounded {                    // each round takes a choice
+        string:c = raw copy_of(raw next_word(choices, @from_));
+        if (raw same(c, w)) { pass c; }
+        if (raw begins(c, w)) { found = raw copy_of(c); count = count + 1i64; }
+    }
+    if (count == 1i64) { pass found; }
+    drop wrong_name(d, Code.CliWords, is (count == 0i64) : "Undefined item: \"" : "Ambiguous item \"", w, "\".");
+    pass "";
+};
+
+func:backtrace = NIL(Desk->:d, string:words) never fails {
+    string:arguments = raw way(d, S_PRINT_FRAME_ARGUMENTS);
+    string:info = raw way(d, S_PRINT_FRAME_INFO);
+    string:entries = raw way(d, S_PRINT_ENTRY_VALUES);
+    string:past = raw copy_of(raw text_value(d, S_BACKTRACE_PAST_MAIN));
+    bool:past_changed = false;
+    bool:full = false;
+    int64:at = 0i64;
+    while (at < words.len) unbounded {                         // each round takes a word
+        int64:i = at;
+        string:w = raw copy_of(raw next_word(words, @i));
+        if (raw same(w, "--")) { at = i; break; }
+        if ((raw begins(w, "-")) && !(raw is_digit(raw byte_at(w, 1i64)))) {
+            string:o = raw copy_of(raw from(w, 1i64));
+            if (o.len >= 2i64 && (raw begins("full", o))) { full = true; }
+            else if ((raw begins("hide", o)) || (raw begins("no-filters", o)) || (raw begins("raw-frame-arguments", o))) { }
+            else if (o.len >= 7i64 && (raw begins("frame-arguments", o))) { arguments = raw option_value(d, words, @i, "frame-arguments", "all scalars none presence"); }
+            else if (o.len >= 7i64 && (raw begins("frame-info", o))) { info = raw option_value(d, words, @i, "frame-info", "auto source-line location source-and-location location-and-address short-location"); }
+            else if ((raw begins("entry-values", o))) { entries = raw option_value(d, words, @i, "entry-values", "no only preferred if-needed both compact default"); }
+            else if ((raw begins("past-main", o)) || (raw begins("past-entry", o))) {
+                bool:main_ = raw begins("past-main", o);
+                int64:k = i;
+                string:v = raw copy_of(raw next_word(words, @k));
+                bool:yes = true;
+                if ((raw same(v, "on")) || (raw same(v, "off"))) { yes = raw same(v, "on"); i = k; }
+                if (main_) { drop set_value(d, S_BACKTRACE_PAST_MAIN, is (yes) : "on" : "off"); past_changed = true; drop forget_frames(d); }
+            }
+            else { drop wrong_name(d, Code.CliWords, "Unrecognized option at: ", raw from(words, at), ""); }
+            if (d.failed) { break; }
+            at = i;
+            continue;
+        }
+        if (raw same(w, "full")) { full = true; at = i; continue; }
+        if ((raw same(w, "no-filters")) || (raw same(w, "hide"))) { at = i; continue; }
+        break;
+    }
+    if (!d.failed) { drop show_stack(d, raw copy_of(raw from(words, at)), full, arguments, info, entries); }
+    if (past_changed) { bool:bad = d.failed; drop set_value(d, S_BACKTRACE_PAST_MAIN, past); d.failed = bad; drop changed_program(d); }
+    pass NIL;
+};
+
+func:show_stack = NIL(Desk->:d, string:count_words, bool:full, string:arguments, string:info, string:entries) never fails {
+    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "No stack."); pass NIL; }
+    FrameId:chosen = raw chosen_frame(d);
+    int64:count = 0i64;
+    bool:counted = count_words.len > 0i64;
+    if (counted) {
+        ValueId:v = raw value_of_words(d, count_words);
+        if (d.failed) { pass NIL; }
+        count = (raw number_in(d, v)) =>! int64;
+        if (d.failed) { pass NIL; }
+    }
+    int64:level = 0i64;
+    int64:last = 9223372036854775807i64;
+    if (counted && count >= 0i64) { last = count - 1i64; }
+    else if (counted) {
+        int64:n = 0i64;
+        while (raw has_frame(d, n)) unbounded { n = n + 1i64; }           // until the stack ends
+        level = is (n + count < 0i64) : 0i64 : n + count;
+    }
+    Pattern:any_ = raw pattern_of("", false);
+    while (level <= last) unbounded {                          // until the stack ends
+        if (!(raw has_frame(d, level))) { break; }
+        FrameId:f = FrameId{ i: level + 1i64 };
+        drop put_frame(d, f, true, SAY_PLACE, arguments, info, entries);
+        if (full) {
+            if (d.s.frames[f.i].entry.of.i == 0i64) { drop say_line(d, "No symbol table info available."); }
+            else if ((raw put_locals(d, f, 8i64, Filter{ quiet: false, by_name: false, by_type: false }, @any_, @any_)) == 0i64) { drop say_line(d, "No locals."); }
+        }
+        level = level + 1i64;
+    }
+    if (level > last && !d.s.options.batch && d.s.options.interface == Interface.Text) { if (raw has_frame(d, level)) { drop say_line(d, "(More stack frames follow...)"); } }
+    else if (d.stack_ends.len > 0i64 && !counted) { drop say(d, "Backtrace stopped: "); drop say_line(d, d.stack_ends); }
+    pass NIL;
+};
+
+// --- choosing a frame --------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:choose = NIL(Desk->:d, int64:level, bool:quiet) never fails {
+    d.s.here_frame = FrameId{ i: level + 1i64 };
+    if (!quiet) { drop show_frame(d, d.s.here_frame, SAY_LINE | SAY_PLACE); }
+    pass NIL;
+};
+func:needs_frame = bool(Desk->:d) never fails {
+    if (raw runs(d)) { if ((raw chosen_frame(d)).i != 0i64) { pass true; } }
+    drop wrong(d, Code.RunNoProgram, "No stack.");
+    pass false;
+};
+func:number_of_words = int64(Desk->:d, string:words, int64:other) never fails {
+    if (words.len == 0i64) { pass other; }
+    ValueId:v = raw value_of_words(d, words);
+    if (d.failed) { pass 0i64; }
+    pass (raw number_in(d, v)) =>! int64;
+};
+func:up_by = NIL(Desk->:d, string:words, bool:down, bool:quiet) never fails {
+    if (!(raw needs_frame(d))) { pass NIL; }
+    int64:by = raw number_of_words(d, words, 1i64);
+    if (d.failed) { pass NIL; }
+    if (down) { by = 0i64 - by; }
+    int64:here_ = d.s.frames[d.s.here_frame.i].level;
+    int64:to = here_ + by;
+    if (to < 0i64) {
+        if (here_ == 0i64 && down) { drop wrong(d, Code.RunNoProgram, "Bottom (innermost) frame selected; you cannot go down."); pass NIL; }
+        to = 0i64;
+    }
+    int64:level = here_;
+    if (to > here_) {
+        while (level < to) decreases to - level { if (!(raw has_frame(d, level + 1i64))) { break; } level = level + 1i64; }
+        if (level == here_ ) { drop wrong(d, Code.RunNoProgram, "Initial frame selected; you cannot go up."); pass NIL; }
+    }
+    else { level = to; }
+    drop choose(d, level, quiet);
+    pass NIL;
+};
+
+// Finds the frame that words mean: a number, `level N`, `function NAME` or `address A`. -1 with an error.
+func:frame_meant = int64(Desk->:d, string:words, int64:way_) never fails {
+    if (way_ == 1i64) {                                        // by function
+        if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Missing function name argument"); pass 0i64 - 1i64; }
+        List<Spot>:spots = raw list_init::<Spot>(2i64);
+        drop places_of_name(d, words, false, @spots);
+        d.failed = false;
+        Named:n = raw symbol_named(@d.s, @d.f, words);
+        if (spots.count == 0i64 && n.symbol.i == 0i64) { drop wrong_name(d, Code.NameUnknown, "Function \"", words, "\" not defined."); pass 0i64 - 1i64; }
+        int64:level = 0i64;
+        while (raw has_frame(d, level)) unbounded { if (raw same(raw frame_function(d, FrameId{ i: level + 1i64 }), words)) { pass level; } level = level + 1i64; }       // until the stack ends
+        drop wrong_name(d, Code.RunNoProgram, "No frame for function \"", words, "\".");
+        pass 0i64 - 1i64;
+    }
+    ValueId:v = raw value_of_words(d, words);
+    if (d.failed) { pass 0i64 - 1i64; }
+    if (way_ == 2i64) {                                        // by the address of its frame
+        uint64:at = raw address_in(d, v);
+        if (d.failed) { pass 0i64 - 1i64; }
+        int64:level = 0i64;
+        while (raw has_frame(d, level)) unbounded { if (d.frames[d.frames[level + 1i64].physical].cfa == at) { pass level; } level = level + 1i64; }                // until the stack ends
+        drop wrong(d, Code.RunNoProgram, "No frame at address ");
+        drop put(@d.said, words);
+        drop put_byte(@d.said, 46u8);
+        pass 0i64 - 1i64;
+    }
+    int64:n = (raw number_in(d, v)) =>! int64;
+    if (d.failed) { pass 0i64 - 1i64; }
+    if (n < 0i64 || !(raw has_frame(d, n))) { drop wrong(d, Code.RunNoProgram, "No frame at level "); drop put(@d.said, words); drop put_byte(@d.said, 46u8); pass 0i64 - 1i64; }
+    pass n;
+};
+func:frame_command = NIL(Desk->:d, string:words, int64:way_, bool:info) never fails {
+    if (!(raw needs_frame(d))) { pass NIL; }
+    int64:level = d.s.frames[d.s.here_frame.i].level;
+    if (words.len > 0i64 || way_ != 0i64) { level = raw frame_meant(d, words, way_); }
+    if (level < 0i64 || d.failed) { pass NIL; }
+    if (info) { drop info_frame(d, level); } else { drop choose(d, level, false); }
+    pass NIL;
+};
+
+// --- info frame --------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:put_at = NIL(Desk->:d, uint64:a) never fails { drop put_hex(@d.out, a); pass NIL; };
+// Where the arguments of old would be.
+func:base_of = uint64(Desk->:d, FrameId:f, FrameMore->:own) never fails {
+    pass (raw first_steps(d, d.s.frames[f.i].function, d.s.frames[f.i].pc, (raw kept_value(d, own, RSP)).value, (raw kept_value(d, own, RBP)).value)).base;
+};
+// Whether the rules say that nobody called this frame, such as the first one of a program. gdb gives it the address 0 then.
+func:is_outermost = bool(Desk->:d, int64:row) never fails {
+    if (d.s.frames[row].kind != FrameKind.Normal) { pass false; }
+    FrameMore:up = raw no_frame_more();
+    if (!(raw step_out(d, row, @up))) { pass false; }
+    pass up.regs[RIP].how == Kept.Unknown;
+};
+func:frame_address = uint64(Desk->:d, int64:row) never fails { pass is (raw is_outermost(d, row)) : 0u64 : d.frames[row].cfa; };
+func:info_frame = NIL(Desk->:d, int64:level) never fails {
+    FrameId:f = FrameId{ i: level + 1i64 };
+    bool:more = raw has_frame(d, level + 1i64);
+    drop with_caller(d, f);
+    int64:row = d.frames[f.i].physical;
+    FrameMore:own = d.frames[row];
+    bool:folded = row != f.i;
+    drop say(d, "Stack level ");
+    drop say_number(d, level);
+    drop say(d, ", frame at ");
+    bool:first = raw is_outermost(d, row);
+    drop put_at(d, is (first) : 0u64 : own.cfa);
+    drop say(d, ":\n rip = ");
+    drop put_at(d, d.s.frames[f.i].pc);
+    string:name = raw frame_function(d, f);
+    if (d.s.frames[f.i].entry.of.i == 0i64) {
+        // By the very address here, also behind a call
+        Named:n = raw symbol_at(@d.s, @d.f, d.s.frames[f.i].pc, false);
+        name = raw either(n.symbol.i == 0i64, "", raw symbol_name(@d.s, @d.f, n.image, n.symbol));
+    }
+    if (name.len > 0i64) { drop say(d, " in "); drop say(d, name); }
+    FrameLine:at = raw frame_line(d, f);
+    if (at.line > 0i64) { drop say(d, " ("); drop say(d, raw frame_file(d, at.file)); drop say(d, ":"); drop say_number(d, at.line); drop say(d, ")"); }
+    drop say(d, "; saved rip = ");
+    // The caller's, whether or not that's a frame that's shown
+    FrameMore:up = raw no_frame_more();
+    bool:known = raw step_out(d, row, @up);
+    // Behind a call of ours is the program as it was
+    bool:ours = d.s.frames[f.i].kind == FrameKind.Called;
+    if (ours && more) { up = d.frames[f.i + 1i64]; up.pushed = 0u64; known = true; }
+    RegSaid:back = is (known) : raw kept_value(d, @up, RIP) : RegSaid{ good: false, value: 0u64 };
+    if (more && !folded && d.s.frames[f.i + 1i64].kind == FrameKind.Jumped) { back.value = d.s.frames[f.i + 1i64].pc; }
+    // It may be that the way out is known to be wrong
+    string:ends = raw copy_of(raw either(first, "outermost", raw either(!more && !folded, string_from_bytes(d.stack_ends.ptr, d.stack_ends.len), "")));
+    if (back.good && ends.len == 0i64) { drop put_at(d, back.value); } else { drop say(d, "<not saved>"); }
+    drop say(d, "\n");
+    if (folded) { drop say(d, " inlined into frame "); drop say_number(d, level + 1i64); drop say(d, "\n"); }
+    else {
+        bool:some = false;
+        if (ends.len > 0i64) { drop say(d, " Outermost frame: "); drop say_line(d, ends); }
+        else if (more) { drop say(d, " called by frame at "); drop put_at(d, raw frame_address(d, d.frames[f.i + 1i64].physical)); some = true; }
+        if (level > 0i64) {
+            // The next one in that's a frame of the stack
+            drop say(d, is (some) : ", caller of frame at " : " caller of frame at ");
+            drop put_at(d, d.frames[d.frames[f.i - 1i64].physical].cfa);
+            some = true;
+        }
+        if (some) { drop say(d, "\n"); }
+    }
+    // Assembler has lines, but says nothing of its functions
+    UnitId:unit_ = d.s.frames[f.i].entry.of;
+    if (unit_.i == 0i64) { Here:h = raw here_at(d, raw look_at(d, f)); if (h.line.good) { unit_ = h.in_unit; } }
+    if (unit_.i != 0i64) { drop say(d, " source language "); drop say(d, raw language_word(d.s.units[unit_.i].language)); drop say(d, ".\n"); }
+    uint64:base = raw base_of(d, f, @own);
+    if (folded || ours) { drop say(d, " Arglist at unknown address.\n Locals at unknown address,"); }
+    else {
+        drop say(d, " Arglist at ");
+        drop put_at(d, base);
+        drop say(d, ", args: ");
+        drop put_arguments(d, @d.out, f, raw way(d, S_PRINT_FRAME_ARGUMENTS), raw way(d, S_PRINT_ENTRY_VALUES));
+        drop say(d, "\n Locals at ");
+        drop put_at(d, base);
+        drop say(d, ",");
+    }
+    if (folded) { drop say_line(d, " Previous frame's sp in rsp"); pass NIL; }
+    bool:jumped = more && d.s.frames[f.i + 1i64].kind == FrameKind.Jumped;
+    drop say(d, " Previous frame's sp is ");
+    drop put_at(d, is (jumped) : own.cfa -% 8u64 : is (ours) : (raw kept_value(d, @up, RSP)).value : own.cfa);
+    drop say(d, "\n");
+    if (known) {
+        bool:some = false;
+        int64[17]:order = [RAX, RBX, RCX, RDX, RSI, RDI, RBP, RSP, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64, RIP];
+        for (int64:i in 0i64...17i64) {
+            KeptReg:k = up.regs[order[i]];
+            if (k.how != Kept.InMemory || (jumped && order[i] == RIP)) { continue; }
+            // Only what this very function has saved, and not what one further in has
+            if (((up.pushed >> (order[i] =>! uint64)) & 1u64) == 0u64) { continue; }
+            drop say(d, is (some) : ", " : " Saved registers:\n  ");
+            drop say(d, string_from_bytes(REG_NAMES[order[i]].ptr, REG_NAMES[order[i]].len));
+            drop say(d, " at ");
+            drop put_at(d, k.value);
+            some = true;
+        }
+        if (some) { drop say(d, "\n"); }
+    }
+    pass NIL;
+};
+func:language_word = string(uint64:n) pure never fails {
+    if (n == 4u64 || n == 26u64 || n == 33u64 || n == 43u64 || n == 58u64) { pass "c++"; }
+    if (n == 28u64) { pass "rust"; }
+    if (n == 32769u64) { pass "asm"; }
+    if (raw is_c(n)) { pass "c"; }
+    pass "minimal";
+};
+
+// --- the commands -------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:stack_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_BACKTRACE) { drop backtrace(d, words); },
+        (C_FRAME) { drop frame_command(d, words, 0i64, false); },
+        (C_FRAME_LEVEL) { drop frame_command(d, words, 3i64, false); },
+        (C_FRAME_FUNCTION) { drop frame_command(d, words, 1i64, false); },
+        (C_FRAME_ADDRESS) { drop frame_command(d, words, 2i64, false); },
+        (C_INFO_FRAME) { drop frame_command(d, words, 0i64, true); },
+        (C_INFO_FRAME_LEVEL) { drop frame_command(d, words, 3i64, true); },
+        (C_INFO_FRAME_FUNCTION) { drop frame_command(d, words, 1i64, true); },
+        (C_INFO_FRAME_ADDRESS) { drop frame_command(d, words, 2i64, true); },
+        (C_UP) { drop up_by(d, words, false, false); },
+        (C_UP_SILENTLY) { drop up_by(d, words, false, true); },
+        (C_DOWN) { drop up_by(d, words, true, false); },
+        (C_DOWN_SILENTLY) { drop up_by(d, words, true, true); },
+        (C_INFO_LOCALS) { drop list_variables(d, words, false); },
+        (C_INFO_ARGS) { drop list_variables(d, words, true); },
+        (*) { pass false; }
+    }
+    pass true;
+};

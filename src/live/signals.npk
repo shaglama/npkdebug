@@ -1,0 +1,33 @@
+// The names of signals, and which one a word means (plan doc 03 §7, WP-27).
+
+mod:signals;
+
+use "../io/text.npk".*;
+use "./signal_names.npk".*;
+
+func:column = string(int64:row, int64:n) never fails {
+    string:s = string_from_bytes(SIGNALS[row].ptr, SIGNALS[row].len);
+    int64:from_ = 0i64;
+    for (int64:i in 0i64...n) { from_ = (raw find_byte(s, 124u8, from_)) + 1i64; }
+    int64:ends = raw find_byte(s, 124u8, from_);
+    pass raw copy_of(raw part(s, from_, is (ends < 0i64) : s.len : ends));
+};
+pub func:signal_name = string(int64:row) never fails { pass raw column(row, 0i64); };
+pub func:signal_words = string(int64:row) never fails { pass raw column(row, 3i64); };
+pub func:signal_letters = string(int64:row) never fails { pass raw column(row, 1i64); };
+// The kernel's number of a row, or -1.
+pub func:signal_number = int64(int64:row) never fails {
+    string:n = raw column(row, 2i64);
+    if (raw begins(n, "-")) { pass 0i64 - 1i64; }
+    pass (raw digits(n, 0i64, 10u64)).value =>! int64;
+};
+// The row of a number of the kernel's, or -1.
+pub func:signal_row = int64(int64:number) never fails {
+    if (number <= 0i64) { pass 0i64 - 1i64; }
+    for (int64:i in 0i64...SIGNAL_ROWS) { if ((raw signal_number(i)) == number) { pass i; } }
+    pass 0i64 - 1i64;
+};
+pub func:signal_called = int64(string:name) never fails {
+    for (int64:i in 0i64...SIGNAL_ROWS) { if (raw same(raw signal_name(i), name)) { pass i; } }
+    pass 0i64 - 1i64;
+};

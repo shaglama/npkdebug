@@ -1,0 +1,286 @@
+// Call frame information: where each function has saved the registers of its caller (plan doc 02 §6, WP-22).
+//
+// .eh_frame and .debug_frame have a row for each piece of code, and programs of small steps that say how the rules change
+// from one instruction to the next.
+
+mod:rules;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../cmd/table.npk".*;
+use "./rules_store.npk".*;
+
+// --- the rows ------------------------------------------------------------------------------------------------------------------------------
+
+struct:Section_ = { Block:bytes; uint64:address; bool:old_way; };       // where it is in the file's addresses
+
+func:frame_section = Section_(Desk->:d, ImageId:i, bool:old_way) never fails {
+    ImageId:from_ = i;
+    int64:n = raw section_named(@d.s, @d.f, i, is (old_way) : ".debug_frame" : ".eh_frame");
+    if (n == 0i64 && old_way && d.s.images[i.i].debug.i != 0i64) { from_ = d.s.images[i.i].debug; n = raw section_named(@d.s, @d.f, from_, ".debug_frame"); }
+    if (n == 0i64) { pass Section_{ bytes: NO_BLOCK, address: 0u64, old_way: old_way }; }
+    pass Section_{ bytes: raw section_block(@d.s, @d.f, n), address: d.f.sections[n].address, old_way: old_way };
+};
+
+// What several rows have in common.
+#[derive(Copy)]
+struct:Common = {
+    bool:good;
+    int64:code_factor;
+    int64:data_factor;
+    uint64:back;                 // the column of the return address
+    uint64:how;                  // how addresses are written, EH_PE_
+    bool:has_length;             // rows have a piece of their own behind the addresses
+    bool:of_signal;
+    int64:program;               // its steps
+    int64:ends;
+};
+
+func:encoded = uint64(uint8[]:b, Cur->:r, uint64:how, uint64:here_, uint64:base) never fails {
+    uint64:v = 0u64;
+    uint64:form = how & 15u64;
+    if (form == EH_PE_ABSPTR || form == EH_PE_UDATA8 || form == EH_PE_SDATA8) { v = raw r64(b, r); }
+    else if (form == EH_PE_ULEB128) { v = raw r_uleb(b, r); }
+    else if (form == EH_PE_UDATA2) { v = (raw r16(b, r)) => uint64; }
+    else if (form == EH_PE_UDATA4) { v = (raw r32(b, r)) => uint64; }
+    else if (form == EH_PE_SLEB128) { v = (raw r_sleb(b, r)) =>! uint64; }
+    else if (form == EH_PE_SDATA2) { v = (raw r_signed(b, r, 2i64)) =>! uint64; }
+    else if (form == EH_PE_SDATA4) { v = (raw r_signed(b, r, 4i64)) =>! uint64; }
+    else { r.bad = true; }
+    if ((how & 112u64) == EH_PE_PCREL) { v = v +% here_; }
+    else if ((how & 112u64) == EH_PE_DATAREL) { v = v +% base; }
+    pass v;
+};
+
+func:read_common = Common(Section_->:s, int64:at) never fails {
+    Common:c = Common{ good: false, code_factor: 1i64, data_factor: 1i64, back: 16u64, how: EH_PE_ABSPTR, has_length: false, of_signal: false, program: 0i64, ends: 0i64 };
+    uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(s.bytes.at), s.bytes.len);
+    if (at < 0i64) { pass c; }
+    Cur:r = raw cur_of(b, at, b.len);
+    int64:wide = 4i64;
+    uint64:len = (raw r32(b, @r)) => uint64;
+    if (len == 4294967295u64) { len = raw r64(b, @r); wide = 8i64; }
+    if (r.bad || len > ((b.len - r.at) =>! uint64)) { pass c; }
+    c.ends = r.at + (len =>! int64);
+    drop skip(@r, wide);                                       // that it is one
+    uint8:version = raw r8(b, @r);
+    TextAt:words = raw r_text(b, @r);
+    string:w = raw copy_of(raw view(b, words));
+    if (version >= 4u8) { drop skip(@r, 2i64); }
+    c.code_factor = ((raw r_uleb(b, @r)) & 65535u64) =>! int64;
+    c.data_factor = raw r_sleb(b, @r);
+    c.back = is (version == 1u8) : ((raw r8(b, @r)) => uint64) : (raw r_uleb(b, @r));
+    c.program = r.at;
+    if ((raw byte_at(w, 0i64)) == 122u8) {
+        c.has_length = true;
+        uint64:n = raw r_uleb(b, @r);
+        if (n > ((c.ends - r.at) =>! uint64)) { pass c; }
+        c.program = r.at + (n =>! int64);
+        for (int64:i in 1i64...w.len) {
+            uint8:x = raw byte_at(w, i);
+            if (x == 82u8) { c.how = (raw r8(b, @r)) => uint64; }                                                    // R
+            else if (x == 76u8) { drop skip(@r, 1i64); }                                                             // L
+            else if (x == 80u8) { uint64:h = (raw r8(b, @r)) => uint64; discard(raw encoded(b, @r, h & 15u64, 0u64, 0u64)); }      // P
+            else if (x == 83u8) { c.of_signal = true; }                                                              // S
+        }
+    }
+    else if (w.len > 0i64) { pass c; }                         // an older way that nobody writes any more
+    c.good = !r.bad && c.program <= c.ends;
+    pass c;
+};
+
+func:rows_of_section = NIL(Desk->:d, Section_->:s) never fails {
+    if (s.bytes.len == 0i64) { pass NIL; }
+    uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(s.bytes.at), s.bytes.len);
+    Common:c = Common{ good: false, code_factor: 1i64, data_factor: 1i64, back: 16u64, how: 0u64, has_length: false, of_signal: false, program: 0i64, ends: 0i64 };
+    int64:common_at = 0i64 - 1i64;
+    int64:at = 0i64;
+    while (at < b.len) decreases b.len - at {
+        Cur:r = raw cur_of(b, at, b.len);
+        bool:wide = false;
+        uint64:len = (raw r32(b, @r)) => uint64;
+        if (len == 4294967295u64) { len = raw r64(b, @r); wide = true; }
+        if (r.bad || len > ((b.len - r.at) =>! uint64)) { break; }
+        if (len == 0u64) { at = r.at; if (!s.old_way) { continue; } continue; }
+        int64:next = r.at + (len =>! int64);
+        int64:own = r.at;
+        uint64:id = is (wide) : raw r64(b, @r) : ((raw r32(b, @r)) => uint64);
+        bool:is_common = is (s.old_way) : id == (is (wide) : ~0u64 : 4294967295u64) : id == 0u64;
+        if (!is_common) {
+            int64:where_ = is (s.old_way) : (id & 9223372036854775807u64) =>! int64 : own - ((id & 9223372036854775807u64) =>! int64);
+            if (where_ != common_at) { c = raw read_common(s, where_); common_at = where_; }
+            if (c.good) {
+                uint64:low = raw encoded(b, @r, c.how, s.address +% (r.at =>! uint64), 0u64);
+                uint64:size = raw encoded(b, @r, c.how & 15u64, 0u64, 0u64);
+                if (!r.bad && size > 0u64 && low != 0u64) { drop list_push(@d.rules.rows, RuleRow{ low: low, high: low +% size, at: at, common: where_, old_way: s.old_way }); }
+            }
+        }
+        at = next;
+    }
+    pass NIL;
+};
+
+func:sort_rules = NIL(List<RuleRow>->:l, int64:first) never fails {
+    int64:n = (<-l).count - first;
+    List<RuleRow>:other = raw list_init::<RuleRow>(n + 1i64);
+    for (int64:i in 0i64...n) { drop list_push(@other, (<-l)[first + i]); }
+    int64:step = 1i64;
+    while (step < n) decreases n - step {
+        int64:lo = 0i64;
+        while (lo < n) decreases n - lo {
+            int64:mid = is (lo + step < n) : lo + step : n;
+            int64:hi = is (mid + step < n) : mid + step : n;
+            int64:a = lo;
+            int64:b = mid;
+            for (int64:k in lo...hi) {
+                bool:left_one = a < mid;
+                if (left_one && b < hi) { left_one = !((<-l)[first + b].low < (<-l)[first + a].low); }
+                if (left_one) { other[k] = (<-l)[first + a]; a = a + 1i64; } else { other[k] = (<-l)[first + b]; b = b + 1i64; }
+            }
+            lo = hi;
+        }
+        for (int64:i in 0i64...n) { (<-l)[first + i] = other[i]; }
+        step = step * 2i64;
+    }
+    pass NIL;
+};
+
+// The row that has an address of an image's file. `at` is -1 if there's none.
+pub func:rule_row = RuleRow(Desk->:d, ImageId:i, uint64:address) never fails {
+    RuleRow:none = RuleRow{ low: 0u64, high: 0u64, at: 0i64 - 1i64, common: 0i64, old_way: false };
+    while (d.rules.images.count <= i.i) decreases (i.i - d.rules.images.count) + 1i64 { drop list_push(@d.rules.images, ImageRules{ ready: false, first: 0i64, count: 0i64 }); }
+    ImageRules:x = d.rules.images[i.i];
+    if (!x.ready) {
+        x.ready = true;
+        x.first = d.rules.rows.count;
+        Section_:s = raw frame_section(d, i, false);
+        drop rows_of_section(d, @s);
+        Section_:o = raw frame_section(d, i, true);
+        drop rows_of_section(d, @o);
+        x.count = d.rules.rows.count - x.first;
+        drop sort_rules(@d.rules.rows, x.first);
+        d.rules.images[i.i] = x;
+    }
+    int64:lo = x.first;
+    int64:hi = x.first + x.count;
+    while (lo < hi) decreases hi - lo {
+        int64:mid = lo + ((hi - lo) / 2i64);
+        if (d.rules.rows[mid].low <= address) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    if (lo == x.first) { pass none; }
+    RuleRow:r = d.rules.rows[lo - 1i64];
+    pass is (address < r.high) : r : none;
+};
+
+// --- the rules at an address --------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:Rule = { Same; Undefined; AtOffset; IsOffset; InRegister; AtExpression; IsExpression; };
+#[derive(Copy)]
+pub struct:RegRule = { Rule:how; int64:n; Block:expression; };
+fixed RegRule:SAME = RegRule{ how: Rule.Same, n: 0i64, expression: Block{ at: 0i64, len: 0i64 } };
+
+pub struct:RuleSet = {
+    bool:good;
+    RegRule[17]:regs;            // by the numbers of x64_spec.npk; RIP is the return address
+    bool:by_expression;
+    int64:base;                  // the CFA is this register and
+    int64:offset;                // so much
+    Block:expression;
+    bool:of_signal;
+};
+impl:RuleSet:Copy = { };
+
+func:no_rules = RuleSet() pure never fails {
+    RegRule[17]:r = [SAME, SAME, SAME, SAME, SAME, SAME, SAME, SAME, SAME, SAME, SAME, SAME, SAME, SAME, SAME, SAME, SAME];
+    pass RuleSet{ good: false, regs: r, by_expression: false, base: RSP, offset: 0i64, expression: NO_BLOCK, of_signal: false };
+};
+
+func:set_rule = NIL(RuleSet->:x, uint64:column, uint64:back, RegRule:r) never fails {
+    int64:reg = is (column == back) : RIP : raw reg_from_dwarf(column);
+    if (reg >= 0i64 && reg <= RIP) { x.regs[reg] = r; }
+    pass NIL;
+};
+
+// Follows the steps from `at` up to `ends`, or until the place is behind `address`.
+func:run_steps = NIL(uint8[]:b, Common->:c, Section_->:s, int64:at, int64:ends, uint64:low, uint64:address, RuleSet->:x, RuleSet->:start) never fails {
+    Cur:r = raw cur_of(b, at, ends);
+    uint64:here_ = low;
+    List<RuleSet>:kept = raw list_init::<RuleSet>(2i64);
+    while (r.at < ends && !r.bad) unbounded {                  // each step takes a byte or more
+        uint64:op = (raw r8(b, @r)) => uint64;
+        uint64:more = op & 63u64;
+        uint64:first = op & 192u64;
+        if (first == CFA_ADVANCE_LOC) { here_ = here_ +% (more *% (c.code_factor =>! uint64)); if (here_ > address) { break; } continue; }
+        if (first == CFA_OFFSET) { int64:n = ((raw r_uleb(b, @r)) =>! int64) *% c.data_factor; drop set_rule(x, more, c.back, RegRule{ how: Rule.AtOffset, n: n, expression: NO_BLOCK }); continue; }
+        if (first == CFA_RESTORE) { int64:reg = raw reg_from_dwarf(more); if (more == c.back) { reg = RIP; } if (reg >= 0i64 && reg <= RIP) { x.regs[reg] = start.regs[reg]; } continue; }
+        if (op == CFA_NOP) { continue; }
+        if (op == CFA_SET_LOC) { here_ = raw encoded(b, @r, c.how, s.address +% (r.at =>! uint64), 0u64); if (here_ > address) { break; } }
+        else if (op == CFA_ADVANCE_LOC1) { here_ = here_ +% (((raw r8(b, @r)) => uint64) *% (c.code_factor =>! uint64)); if (here_ > address) { break; } }
+        else if (op == CFA_ADVANCE_LOC2) { here_ = here_ +% (((raw r16(b, @r)) => uint64) *% (c.code_factor =>! uint64)); if (here_ > address) { break; } }
+        else if (op == CFA_ADVANCE_LOC4) { here_ = here_ +% (((raw r32(b, @r)) => uint64) *% (c.code_factor =>! uint64)); if (here_ > address) { break; } }
+        else if (op == CFA_OFFSET_EXTENDED) { uint64:n = raw r_uleb(b, @r); int64:o = ((raw r_uleb(b, @r)) =>! int64) *% c.data_factor; drop set_rule(x, n, c.back, RegRule{ how: Rule.AtOffset, n: o, expression: NO_BLOCK }); }
+        else if (op == CFA_OFFSET_EXTENDED_SF) { uint64:n = raw r_uleb(b, @r); int64:o = (raw r_sleb(b, @r)) *% c.data_factor; drop set_rule(x, n, c.back, RegRule{ how: Rule.AtOffset, n: o, expression: NO_BLOCK }); }
+        else if (op == CFA_GNU_NEGATIVE_OFFSET_EXTENDED) { uint64:n = raw r_uleb(b, @r); int64:o = 0i64 -% (((raw r_uleb(b, @r)) =>! int64) *% c.data_factor); drop set_rule(x, n, c.back, RegRule{ how: Rule.AtOffset, n: o, expression: NO_BLOCK }); }
+        else if (op == CFA_VAL_OFFSET) { uint64:n = raw r_uleb(b, @r); int64:o = ((raw r_uleb(b, @r)) =>! int64) *% c.data_factor; drop set_rule(x, n, c.back, RegRule{ how: Rule.IsOffset, n: o, expression: NO_BLOCK }); }
+        else if (op == CFA_VAL_OFFSET_SF) { uint64:n = raw r_uleb(b, @r); int64:o = (raw r_sleb(b, @r)) *% c.data_factor; drop set_rule(x, n, c.back, RegRule{ how: Rule.IsOffset, n: o, expression: NO_BLOCK }); }
+        else if (op == CFA_RESTORE_EXTENDED) { uint64:n = raw r_uleb(b, @r); int64:reg = raw reg_from_dwarf(n); if (n == c.back) { reg = RIP; } if (reg >= 0i64 && reg <= RIP) { x.regs[reg] = start.regs[reg]; } }
+        else if (op == CFA_UNDEFINED) { drop set_rule(x, raw r_uleb(b, @r), c.back, RegRule{ how: Rule.Undefined, n: 0i64, expression: NO_BLOCK }); }
+        else if (op == CFA_SAME_VALUE) { drop set_rule(x, raw r_uleb(b, @r), c.back, SAME); }
+        else if (op == CFA_REGISTER) { uint64:n = raw r_uleb(b, @r); uint64:o = raw r_uleb(b, @r); drop set_rule(x, n, c.back, RegRule{ how: Rule.InRegister, n: raw reg_from_dwarf(o), expression: NO_BLOCK }); }
+        else if (op == CFA_REMEMBER_STATE) { if (kept.count > 64i64) { break; } drop list_push(@kept, <-x); }
+        else if (op == CFA_RESTORE_STATE) { if (kept.count == 0i64) { break; } <-x = raw list_pop(@kept); }
+        else if (op == CFA_DEF_CFA) { x.by_expression = false; x.base = raw reg_from_dwarf(raw r_uleb(b, @r)); x.offset = (raw r_uleb(b, @r)) =>! int64; }
+        else if (op == CFA_DEF_CFA_SF) { x.by_expression = false; x.base = raw reg_from_dwarf(raw r_uleb(b, @r)); x.offset = (raw r_sleb(b, @r)) *% c.data_factor; }
+        else if (op == CFA_DEF_CFA_REGISTER) { x.by_expression = false; x.base = raw reg_from_dwarf(raw r_uleb(b, @r)); }
+        else if (op == CFA_DEF_CFA_OFFSET) { x.offset = (raw r_uleb(b, @r)) =>! int64; }
+        else if (op == CFA_DEF_CFA_OFFSET_SF) { x.offset = (raw r_sleb(b, @r)) *% c.data_factor; }
+        else if (op == CFA_DEF_CFA_EXPRESSION || op == CFA_EXPRESSION || op == CFA_VAL_EXPRESSION) {
+            uint64:n = is (op == CFA_DEF_CFA_EXPRESSION) : 0u64 : (raw r_uleb(b, @r));
+            uint64:len = raw r_uleb(b, @r);
+            if (r.bad || len > ((ends - r.at) =>! uint64)) { r.bad = true; break; }
+            Block:e = Block{ at: s.bytes.at + r.at, len: len =>! int64 };
+            drop skip(@r, len =>! int64);
+            if (op == CFA_DEF_CFA_EXPRESSION) { x.by_expression = true; x.expression = e; }
+            else { drop set_rule(x, n, c.back, RegRule{ how: is (op == CFA_EXPRESSION) : Rule.AtExpression : Rule.IsExpression, n: 0i64, expression: e }); }
+        }
+        else if (op == CFA_GNU_ARGS_SIZE) { discard(raw r_uleb(b, @r)); }
+        else { r.bad = true; }
+    }
+    x.good = !r.bad;
+    pass NIL;
+};
+
+// The rules that count at an address of an image's file. They aren't good if no row has it.
+pub func:rules_at = RuleSet(Desk->:d, ImageId:i, uint64:address) never fails {
+    RuleSet:x = raw no_rules();
+    RuleRow:row = raw rule_row(d, i, address);
+    if (row.at < 0i64) { pass x; }
+    Section_:s = raw frame_section(d, i, row.old_way);
+    uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(s.bytes.at), s.bytes.len);
+    Common:c = raw read_common(@s, row.common);
+    if (!c.good) { pass x; }
+    RuleSet:start = x;
+    drop run_steps(b, @c, @s, c.program, c.ends, 0u64, ~0u64, @x, @start);
+    if (!x.good) { pass x; }
+    start = x;
+    Cur:r = raw cur_of(b, row.at, b.len);
+    uint64:len = (raw r32(b, @r)) => uint64;
+    bool:wide = len == 4294967295u64;
+    if (wide) { len = raw r64(b, @r); }
+    int64:ends = r.at + (len =>! int64);
+    drop skip(@r, is (wide) : 8i64 : 4i64);
+    uint64:low = raw encoded(b, @r, c.how, s.address +% (r.at =>! uint64), 0u64);
+    discard(raw encoded(b, @r, c.how & 15u64, 0u64, 0u64));
+    if (c.has_length) { uint64:n = raw r_uleb(b, @r); if (n > ((ends - r.at) =>! uint64)) { x.good = false; pass x; } drop skip(@r, n =>! int64); }
+    drop run_steps(b, @c, @s, r.at, ends, low, address, @x, @start);
+    x.of_signal = c.of_signal;
+    pass x;
+};

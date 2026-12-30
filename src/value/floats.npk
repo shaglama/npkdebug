@@ -1,0 +1,501 @@
+// Floating point in all formats that a program can have: 16 bits in two ways, 32, 64, 80 and 128 (plan doc 02 §4, WP-15).
+//
+// A number is taken apart into its sign, its exponent and 128 bits, the highest of which is set. Sums, products and
+// quotients are worked out with all these bits and one that says that there was more, and are rounded once, to the format
+// that they're put into. So they're what the processor would say. Decimal digits come from whole numbers of any length, so
+// that each one is right.
+
+mod:floats;
+
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+
+#[derive(Copy)]
+pub struct:Format = { int64:exponent_bits; int64:fraction_bits; bool:first_bit; int64:digits; };      // `first_bit`: the 1 in front is written down; `digits` tell a number from its neighbours
+
+pub fixed Format:HALF     = Format{ exponent_bits: 5i64, fraction_bits: 10i64, first_bit: false, digits: 5i64 };
+pub fixed Format:BRAIN    = Format{ exponent_bits: 8i64, fraction_bits: 7i64, first_bit: false, digits: 4i64 };
+pub fixed Format:SINGLE   = Format{ exponent_bits: 8i64, fraction_bits: 23i64, first_bit: false, digits: 9i64 };
+pub fixed Format:DOUBLE   = Format{ exponent_bits: 11i64, fraction_bits: 52i64, first_bit: false, digits: 17i64 };
+pub fixed Format:EXTENDED = Format{ exponent_bits: 15i64, fraction_bits: 63i64, first_bit: true, digits: 21i64 };
+pub fixed Format:QUAD     = Format{ exponent_bits: 15i64, fraction_bits: 112i64, first_bit: false, digits: 36i64 };
+
+#[derive(Copy)]
+pub enum:RealKind = { Zero; Finite; Infinite; NoNumber; Broken; };      // Broken: bits that the processor itself doesn't take for a number
+#[derive(Copy)]
+pub struct:Real = {
+    RealKind:kind;
+    bool:minus;
+    int64:exponent;              // of the highest bit: 1.0 has 0
+    uint128:bits;                // the highest one is set; of NoNumber, what's written behind its first bit
+};
+pub fixed Real:REAL_ZERO = Real{ kind: RealKind.Zero, minus: false, exponent: 0i64, bits: 0u128 };
+
+func:top = uint128() pure never fails { pass 1u128 << 127u128; };
+func:no_number = Real() pure never fails { pass Real{ kind: RealKind.NoNumber, minus: true, exponent: 0i64, bits: 0u128 }; };
+
+// Moves the bits up until the highest one is set.
+func:lifted = Real(bool:minus, int64:exponent, uint128:bits) pure never fails {
+    if (bits == 0u128) { pass Real{ kind: RealKind.Zero, minus: minus, exponent: 0i64, bits: 0u128 }; }
+    uint128:b = bits;
+    int64:e = exponent;
+    if ((b >> 64u128) == 0u128) { b = b << 64u128; e = e - 64i64; }
+    if ((b >> 96u128) == 0u128) { b = b << 32u128; e = e - 32i64; }
+    if ((b >> 112u128) == 0u128) { b = b << 16u128; e = e - 16i64; }
+    for (int64:i in 0i64...16i64) { if ((b >> 127u128) == 0u128) { b = b << 1u128; e = e - 1i64; } }
+    pass Real{ kind: RealKind.Finite, minus: minus, exponent: e, bits: b };
+};
+
+// Moves down by `n`; what falls out leaves its mark in the lowest bit.
+func:lowered = uint128(uint128:b, int64:n) pure never fails {
+    if (n <= 0i64) { pass b; }
+    if (n >= 128i64) { pass is (b == 0u128) : 0u128 : 1u128; }
+    uint128:k = n =>! uint128;
+    uint128:rest = b & ((1u128 << k) - 1u128);
+    pass (b >> k) | (is (rest == 0u128) : 0u128 : 1u128);
+};
+
+// --- reading and writing formats ------------------------------------------------------------------------------------------------------------
+
+func:bias_of = int64(Format:f) pure never fails { pass (1i64 << (f.exponent_bits - 1i64)) - 1i64; };
+
+// The number that's written in `raw_bits` in a format.
+pub func:real_from = Real(uint128:raw_bits, Format:f) pure never fails {
+    uint128:fraction_mask = (1u128 << (f.fraction_bits =>! uint128)) - 1u128;
+    int64:sign_at = f.fraction_bits + f.exponent_bits + (is (f.first_bit) : 1i64 : 0i64);
+    bool:minus = ((raw_bits >> (sign_at =>! uint128)) & 1u128) == 1u128;
+    int64:most = (1i64 << f.exponent_bits) - 1i64;
+    int64:e = ((raw_bits >> ((sign_at - f.exponent_bits) =>! uint128)) =>! int64) & most;
+    uint128:fraction = raw_bits & fraction_mask;
+    uint128:first = is (f.first_bit) : ((raw_bits >> (f.fraction_bits =>! uint128)) & 1u128) : is (e == 0i64) : 0u128 : 1u128;
+    if (f.first_bit && (e != 0i64) != (first == 1u128)) { pass Real{ kind: RealKind.Broken, minus: minus, exponent: 0i64, bits: 0u128 }; }
+    if (e == most) {
+        if (fraction == 0u128) { pass Real{ kind: RealKind.Infinite, minus: minus, exponent: 0i64, bits: 0u128 }; }
+        // With its first bit, if it's written down: gdb shows it
+        pass Real{ kind: RealKind.NoNumber, minus: minus, exponent: 0i64, bits: fraction | (is (f.first_bit) : first << (f.fraction_bits =>! uint128) : 0u128) };
+    }
+    int64:exponent = (is (e == 0i64) : 1i64 : e) - (raw bias_of(f));
+    pass raw lifted(minus, exponent + (127i64 - f.fraction_bits), fraction | (first << (f.fraction_bits =>! uint128)));
+};
+
+// Rounds to a format, to the nearest and to the even one if two are as near.
+pub func:real_to = uint128(Real:r, Format:f) pure never fails {
+    int64:sign_at = f.fraction_bits + f.exponent_bits + (is (f.first_bit) : 1i64 : 0i64);
+    uint128:sign = is (r.minus) : 1u128 << (sign_at =>! uint128) : 0u128;
+    int64:most = (1i64 << f.exponent_bits) - 1i64;
+    uint128:first = is (f.first_bit) : 1u128 << (f.fraction_bits =>! uint128) : 0u128;
+    uint128:exponent_at = (sign_at - f.exponent_bits) =>! uint128;
+    if (r.kind == RealKind.Zero) { pass sign; }
+    if (r.kind == RealKind.Infinite) { pass sign | ((most =>! uint128) << exponent_at) | first; }
+    if (r.kind == RealKind.NoNumber) {
+        uint128:payload = r.bits & ((1u128 << (f.fraction_bits =>! uint128)) - 1u128);
+        if (payload == 0u128) { payload = 1u128 << ((f.fraction_bits - 1i64) =>! uint128); }
+        pass sign | ((most =>! uint128) << exponent_at) | first | payload;
+    }
+    int64:e = r.exponent + (raw bias_of(f));
+    int64:drop_bits = 127i64 - f.fraction_bits;
+    if (e <= 0i64) { drop_bits = drop_bits + (1i64 - e); e = 0i64; }
+    uint128:kept = 0u128;
+    if (drop_bits <= 128i64) {
+        // Two bits more than are kept say how to round
+        uint128:b = raw lowered(r.bits, drop_bits - 2i64);
+        kept = b >> 2u128;
+        uint128:rest = b & 3u128;
+        if (rest == 3u128 || (rest == 2u128 && (kept & 1u128) == 1u128)) { kept = kept + 1u128; }
+    }
+    uint128:one = 1u128 << (f.fraction_bits =>! uint128);
+    if (kept >= (one << 1u128)) { kept = kept >> 1u128; e = e + 1i64; }
+    if (e == 0i64 && kept >= one) { e = 1i64; }                               // rounded up to the first ordinary number
+    if (e >= most) { pass sign | ((most =>! uint128) << exponent_at) | first; }
+    pass sign | ((e =>! uint128) << exponent_at) | (is (f.first_bit) : kept : kept & (one - 1u128));
+};
+pub func:rounded = Real(Real:r, Format:f) pure never fails { pass raw real_from(raw real_to(r, f), f); };
+
+// --- whole numbers ------------------------------------------------------------------------------------------------------------------------------
+
+pub func:real_of_unsigned = Real(uint128:n, bool:minus) pure never fails { pass raw lifted(minus, 127i64, n); };
+pub func:real_of_signed = Real(int128:n) pure never fails {
+    if (n < 0i128) { pass raw lifted(true, 127i64, 0u128 -% (n =>! uint128)); }
+    pass raw lifted(false, 127i64, n =>! uint128);
+};
+// Without what's behind the point. One that doesn't fit gives what the processor gives: the lowest number of 64 bits.
+pub func:whole_of = int128(Real:r) pure never fails {
+    if (r.kind == RealKind.Zero || (r.kind == RealKind.Finite && r.exponent < 0i64)) { pass 0i128; }
+    if (r.kind != RealKind.Finite || r.exponent > 126i64) { pass is (r.minus && r.kind != RealKind.NoNumber) : 0i128 - (1i128 << 63i128) : 9223372036854775807i128; }
+    int128:n = (r.bits >> ((127i64 - r.exponent) =>! uint128)) =>! int128;
+    pass is (r.minus) : 0i128 - n : n;
+};
+
+// --- arithmetic ------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:real_minus = Real(Real:r) pure never fails { Real:x = r; x.minus = !r.minus; pass x; };
+
+pub func:real_sum = Real(Real:a, Real:b) pure never fails {
+    if (a.kind == RealKind.NoNumber) { pass a; }
+    if (b.kind == RealKind.NoNumber) { pass b; }
+    if (a.kind == RealKind.Infinite) { if (b.kind == RealKind.Infinite && a.minus != b.minus) { pass raw no_number(); } pass a; }
+    if (b.kind == RealKind.Infinite) { pass b; }
+    if (b.kind == RealKind.Zero) { if (a.kind == RealKind.Zero && a.minus != b.minus) { pass REAL_ZERO; } pass a; }
+    if (a.kind == RealKind.Zero) { pass b; }
+    Real:x = a;                                                 // the larger one
+    Real:y = b;
+    if (b.exponent > a.exponent || (b.exponent == a.exponent && b.bits > a.bits)) { x = b; y = a; }
+    // One bit of room above
+    uint128:p = raw lowered(x.bits, 1i64);
+    uint128:q = raw lowered(y.bits, (x.exponent - y.exponent) + 1i64);
+    if (x.minus == y.minus) { pass raw lifted(x.minus, x.exponent + 1i64, p + q); }
+    if (p == q) { pass REAL_ZERO; }
+    pass raw lifted(x.minus, x.exponent + 1i64, p - q);
+};
+pub func:real_difference = Real(Real:a, Real:b) pure never fails { pass raw real_sum(a, raw real_minus(b)); };
+
+pub func:real_product = Real(Real:a, Real:b) pure never fails {
+    bool:minus = a.minus != b.minus;
+    if (a.kind == RealKind.NoNumber) { pass a; }
+    if (b.kind == RealKind.NoNumber) { pass b; }
+    if (a.kind == RealKind.Infinite || b.kind == RealKind.Infinite) {
+        if (a.kind == RealKind.Zero || b.kind == RealKind.Zero) { pass raw no_number(); }
+        pass Real{ kind: RealKind.Infinite, minus: minus, exponent: 0i64, bits: 0u128 };
+    }
+    if (a.kind == RealKind.Zero || b.kind == RealKind.Zero) { pass Real{ kind: RealKind.Zero, minus: minus, exponent: 0i64, bits: 0u128 }; }
+    // Four products of halves
+    uint128:low_mask = (1u128 << 64u128) - 1u128;
+    uint128:ah = a.bits >> 64u128;
+    uint128:al = a.bits & low_mask;
+    uint128:bh = b.bits >> 64u128;
+    uint128:bl = b.bits & low_mask;
+    uint128:middle = ((al * bl) >> 64u128) + ((ah * bl) & low_mask) + ((al * bh) & low_mask);
+    uint128:high = (ah * bh) + ((ah * bl) >> 64u128) + ((al * bh) >> 64u128) + (middle >> 64u128);
+    uint128:low = (middle << 64u128) | ((al *% bl) & low_mask);
+    pass raw lifted(minus, a.exponent + b.exponent + 1i64, high | (is (low == 0u128) : 0u128 : 1u128));
+};
+
+pub func:real_quotient = Real(Real:a, Real:b) pure never fails {
+    bool:minus = a.minus != b.minus;
+    if (a.kind == RealKind.NoNumber) { pass a; }
+    if (b.kind == RealKind.NoNumber) { pass b; }
+    if (a.kind == RealKind.Infinite) { if (b.kind == RealKind.Infinite) { pass raw no_number(); } pass Real{ kind: RealKind.Infinite, minus: minus, exponent: 0i64, bits: 0u128 }; }
+    if (b.kind == RealKind.Infinite) { pass Real{ kind: RealKind.Zero, minus: minus, exponent: 0i64, bits: 0u128 }; }
+    if (b.kind == RealKind.Zero) { if (a.kind == RealKind.Zero) { pass raw no_number(); } pass Real{ kind: RealKind.Infinite, minus: minus, exponent: 0i64, bits: 0u128 }; }
+    if (a.kind == RealKind.Zero) { pass Real{ kind: RealKind.Zero, minus: minus, exponent: 0i64, bits: 0u128 }; }
+    // One bit after the other. Both are halved, so that a remainder can be doubled
+    uint128:rest = a.bits >> 1u128;
+    uint128:by = b.bits >> 1u128;
+    uint128:lost = (a.bits & 1u128) | (b.bits & 1u128);
+    uint128:q = 0u128;
+    int64:e = a.exponent - b.exponent;
+    if (rest < by) { rest = rest << 1u128; e = e - 1i64; }
+    for (int64:i in 0i64...127i64) {
+        q = q << 1u128;
+        if (rest >= by) { rest = rest - by; q = q | 1u128; }
+        rest = rest << 1u128;
+    }
+    pass raw lifted(minus, e + 1i64, q | (is (rest == 0u128 && lost == 0u128) : 0u128 : 1u128));
+};
+
+// -1, 0 or 1, and 2 if one of them is no number.
+pub func:real_compared = int64(Real:a, Real:b) pure never fails {
+    if (a.kind == RealKind.NoNumber || b.kind == RealKind.NoNumber) { pass 2i64; }
+    Real:d = REAL_ZERO;
+    if (a.kind == RealKind.Infinite && b.kind == RealKind.Infinite) { pass is (a.minus == b.minus) : 0i64 : is (a.minus) : 0i64 - 1i64 : 1i64; }
+    d = raw real_difference(a, b);
+    pass is (d.kind == RealKind.Zero) : 0i64 : is (d.minus) : 0i64 - 1i64 : 1i64;
+};
+
+// --- whole numbers of any length: 32 bits in each place, the lowest first ---------------------------------------------------------------------------
+
+func:big_of = List<uint32>(uint128:n) never fails {
+    List<uint32>:b = raw list_init::<uint32>(8i64);
+    uint128:rest = n;
+    while (rest != 0u128) decreases rest { drop list_push(@b, (rest & 4294967295u128) =>! uint32); rest = rest >> 32u128; }
+    pass b;
+};
+func:big_times = NIL(List<uint32>->:b, uint32:n) never fails {
+    uint64:carry = 0u64;
+    for (int64:i in 0i64...(<-b).count) { uint64:x = (((<-b)[i] => uint64) * (n => uint64)) + carry; (<-b)[i] = (x & 4294967295u64) =>! uint32; carry = x >> 32u64; }
+    if (carry != 0u64) { drop list_push(b, carry =>! uint32); }
+    pass NIL;
+};
+func:big_plus = NIL(List<uint32>->:b, uint32:n) never fails {
+    uint64:carry = n => uint64;
+    for (int64:i in 0i64...(<-b).count) { if (carry == 0u64) { break; } uint64:x = ((<-b)[i] => uint64) + carry; (<-b)[i] = (x & 4294967295u64) =>! uint32; carry = x >> 32u64; }
+    if (carry != 0u64) { drop list_push(b, carry =>! uint32); }
+    pass NIL;
+};
+func:big_up = NIL(List<uint32>->:b, int64:n) never fails {                             // times 2 to the n
+    int64:whole = n / 32i64;
+    int64:part_ = n % 32i64;
+    if (part_ > 0i64) { drop big_times(b, 1u32 << (part_ =>! uint32)); }
+    if (whole > 0i64 && (<-b).count > 0i64) {
+        int64:count = (<-b).count;
+        for (int64:i in 0i64...whole) { drop list_push(b, 0u32); }
+        int64:i = count;
+        while (i > 0i64) decreases i { i = i - 1i64; (<-b)[i + whole] = (<-b)[i]; }
+        for (int64:k in 0i64...(is (whole < count) : whole : whole)) { (<-b)[k] = 0u32; }
+    }
+    pass NIL;
+};
+func:big_times_ten_to = NIL(List<uint32>->:b, int64:n) never fails {
+    int64:left_ = n;
+    while (left_ >= 9i64) decreases left_ { drop big_times(b, 1000000000u32); left_ = left_ - 9i64; }
+    uint32:p = 1u32;
+    for (int64:i in 0i64...left_) { p = p * 10u32; }
+    if (p > 1u32) { drop big_times(b, p); }
+    pass NIL;
+};
+func:big_less = bool(List<uint32>->:a, List<uint32>->:b) never fails {
+    int64:n = is ((<-a).count > (<-b).count) : (<-a).count : (<-b).count;
+    int64:i = n;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        uint32:x = is (i < (<-a).count) : (<-a)[i] : 0u32;
+        uint32:y = is (i < (<-b).count) : (<-b)[i] : 0u32;
+        if (x != y) { pass x < y; }
+    }
+    pass false;
+};
+func:big_take = NIL(List<uint32>->:a, List<uint32>->:b) never fails {                    // a - b, and b isn't more
+    int64:borrow = 0i64;
+    for (int64:i in 0i64...(<-a).count) {
+        int64:x = (((<-a)[i] => int64) - (is (i < (<-b).count) : (<-b)[i] => int64 : 0i64)) - borrow;
+        borrow = is (x < 0i64) : 1i64 : 0i64;
+        (<-a)[i] = (is (x < 0i64) : x + 4294967296i64 : x) =>! uint32;
+    }
+    pass NIL;
+};
+func:big_is_nothing = bool(List<uint32>->:a) never fails { for (int64:i in 0i64...(<-a).count) { if ((<-a)[i] != 0u32) { pass false; } } pass true; };
+
+// --- decimal digits -----------------------------------------------------------------------------------------------------------------------------------
+
+pub struct:Digits = { string:text; int64:exponent; };                 // 1.25 is "125" and 0
+
+// The first digits of a finite number that isn't 0, rounded: `count` of them, or as many as there are up to `behind` places
+// behind the point if `count` is 0.
+pub func:digits_of = Digits(Real:r, int64:count, int64:behind) never fails {
+    List<uint32>:top_ = raw big_of(r.bits);
+    List<uint32>:under = raw big_of(1u128);
+    int64:e = r.exponent - 127i64;
+    if (e >= 0i64) { drop big_up(@top_, e); } else { drop big_up(@under, 0i64 - e); }
+    // About log10; one too many or too few is put right below
+    int64:k = (r.exponent * 30103i64) / 100000i64;
+    if (r.exponent < 0i64) { k = k - 1i64; }
+    if (k >= 0i64) { drop big_times_ten_to(@under, k); } else { drop big_times_ten_to(@top_, 0i64 - k); }
+    while (raw big_less(@top_, @under)) unbounded { drop big_times(@top_, 10u32); k = k - 1i64; }          // at most twice
+    List<uint32>:ten = raw list_init::<uint32>(under.count + 1i64);
+    for (int64:i in 0i64...under.count) { drop list_push(@ten, under[i]); }
+    drop big_times(@ten, 10u32);
+    if (!(raw big_less(@top_, @ten))) { drop big_times(@under, 10u32); k = k + 1i64; }
+    int64:n = is (count > 0i64) : count : k + 1i64 + behind;
+    Buf:o = raw buf_new();
+    if (n < 0i64) { pass Digits{ text: raw buf_take(@o), exponent: k }; }
+    for (int64:i in 0i64...n) {
+        uint8:digit = 48u8;
+        for (int64:x in 0i64...9i64) { if (raw big_less(@top_, @under)) { break; } drop big_take(@top_, @under); digit = digit + 1u8; }
+        drop put_byte(@o, digit);
+        if (raw big_is_nothing(@top_)) {
+            for (int64:x in (i + 1i64)...n) { drop put_byte(@o, 48u8); }
+            pass Digits{ text: raw buf_take(@o), exponent: k };
+        }
+        drop big_times(@top_, 10u32);
+    }
+    // The rest decides: more than half goes up, and just half goes to the even digit
+    drop big_times(@under, 5u32);
+    bool:more = raw big_less(@under, @top_);
+    bool:half = !more && !(raw big_less(@top_, @under));
+    bool:odd = false;
+    if (o.len > 0i64) { odd = ((raw byte_at(raw buf_view(@o), o.len - 1i64)) & 1u8) == 1u8; }
+    string:text = raw buf_take(@o);
+    if (more || (half && odd)) {
+        Buf:up = raw buf_new();
+        int64:nines = 0i64;
+        while (nines < text.len) decreases text.len - nines { if ((raw byte_at(text, (text.len - nines) - 1i64)) != 57u8) { break; } nines = nines + 1i64; }
+        if (nines == text.len) { drop put_byte(@up, 49u8); drop put_times(@up, 48u8, is (count > 0i64) : text.len - 1i64 : text.len); k = k + 1i64; }
+        else {
+            drop put(@up, raw part(text, 0i64, (text.len - nines) - 1i64));
+            drop put_byte(@up, (raw byte_at(text, (text.len - nines) - 1i64)) + 1u8);
+            drop put_times(@up, 48u8, nines);
+        }
+        pass Digits{ text: raw buf_take(@up), exponent: k };
+    }
+    pass Digits{ text: move(text), exponent: k };
+};
+
+func:put_exponent = NIL(Buf->:o, int64:e) never fails {
+    drop put(o, is (e < 0i64) : "e-" : "e+");
+    int64:n = is (e < 0i64) : 0i64 - e : e;
+    if (n < 10i64) { drop put_byte(o, 48u8); }
+    drop put_signed(o, n);
+    pass NIL;
+};
+func:not_finite = bool(Buf->:o, Real:r) never fails {
+    if (r.kind == RealKind.Broken) { drop put(o, "<invalid float value>"); pass true; }
+    if (r.kind == RealKind.Infinite) { if (r.minus) { drop put_byte(o, 45u8); } drop put(o, "inf"); pass true; }
+    if (r.kind == RealKind.NoNumber) {
+        if (r.minus) { drop put_byte(o, 45u8); }
+        drop put(o, "nan(0x");
+        if ((r.bits >> 64u128) != 0u128) { drop put_base(o, (r.bits >> 64u128) =>! uint64, 16u64, 1i64); drop put_base(o, (r.bits & ((1u128 << 64u128) - 1u128)) =>! uint64, 16u64, 16i64); }
+        else { drop put_base(o, r.bits =>! uint64, 16u64, 1i64); }
+        drop put_byte(o, 41u8);
+        pass true;
+    }
+    pass false;
+};
+
+// Like %g: as short as it goes with `count` digits.
+pub func:put_real = NIL(Buf->:o, Real:r, int64:count) never fails {
+    if (raw not_finite(o, r)) { pass NIL; }
+    if (r.minus) { drop put_byte(o, 45u8); }
+    if (r.kind == RealKind.Zero) { drop put_byte(o, 48u8); pass NIL; }
+    int64:want = is (count < 1i64) : 1i64 : count;
+    Digits:d = raw digits_of(r, want, 0i64);
+    int64:n = d.text.len;
+    while (n > 1i64) decreases n { if ((raw byte_at(d.text, n - 1i64)) != 48u8) { break; } n = n - 1i64; }
+    if (d.exponent < 0i64 - 4i64 || d.exponent >= want) {
+        drop put(o, raw part(d.text, 0i64, 1i64));
+        if (n > 1i64) { drop put_byte(o, 46u8); drop put(o, raw part(d.text, 1i64, n)); }
+        drop put_exponent(o, d.exponent);
+        pass NIL;
+    }
+    if (d.exponent < 0i64) { drop put(o, "0."); drop put_times(o, 48u8, (0i64 - d.exponent) - 1i64); drop put(o, raw part(d.text, 0i64, n)); pass NIL; }
+    int64:front = d.exponent + 1i64;
+    drop put(o, raw part(d.text, 0i64, is (front < n) : front : n));
+    if (front > n) { drop put_times(o, 48u8, front - n); }
+    if (n > front) { drop put_byte(o, 46u8); drop put(o, raw part(d.text, front, n)); }
+    pass NIL;
+};
+// Like %f, with `behind` places behind the point.
+pub func:put_fixed = NIL(Buf->:o, Real:r, int64:behind) never fails {
+    if (r.kind == RealKind.NoNumber) { drop put(o, is (r.minus) : "-nan" : "nan"); pass NIL; }
+    if (raw not_finite(o, r)) { pass NIL; }
+    if (r.minus) { drop put_byte(o, 45u8); }
+    Digits:d = Digits{ text: "", exponent: 0i64 - 1i64 };
+    if (r.kind == RealKind.Finite) { d = raw digits_of(r, 0i64, behind); }
+    int64:front = d.exponent + 1i64;
+    if (front <= 0i64 || d.text.len == 0i64) { drop put_byte(o, 48u8); } else { drop put(o, raw part(d.text, 0i64, front)); }
+    if (behind > 0i64) {
+        drop put_byte(o, 46u8);
+        int64:zeros = is (d.text.len == 0i64) : behind : is (front < 0i64) : 0i64 - front : 0i64;
+        if (zeros > behind) { zeros = behind; }
+        drop put_times(o, 48u8, zeros);
+        if (zeros < behind) { drop put(o, raw part(d.text, is (front < 0i64) : 0i64 : front, d.text.len)); }
+    }
+    pass NIL;
+};
+// Like %e.
+pub func:put_scientific = NIL(Buf->:o, Real:r, int64:behind) never fails {
+    if (r.kind == RealKind.NoNumber) { drop put(o, is (r.minus) : "-nan" : "nan"); pass NIL; }
+    if (raw not_finite(o, r)) { pass NIL; }
+    if (r.minus) { drop put_byte(o, 45u8); }
+    Digits:d = Digits{ text: "", exponent: 0i64 };
+    if (r.kind == RealKind.Zero) { Buf:z = raw buf_new(); drop put_times(@z, 48u8, behind + 1i64); d.text = raw buf_take(@z); }
+    else { d = raw digits_of(r, behind + 1i64, 0i64); }
+    drop put(o, raw part(d.text, 0i64, 1i64));
+    if (behind > 0i64) { drop put_byte(o, 46u8); drop put(o, raw from(d.text, 1i64)); }
+    drop put_exponent(o, d.exponent);
+    pass NIL;
+};
+
+// --- reading decimal digits --------------------------------------------------------------------------------------------------------------------------------
+
+pub struct:RealSaid = { bool:good; Real:value; int64:len; };          // `len` is how much of the text it took
+
+// Reads 0x1.8p3.
+func:real_of_hex = RealSaid(string:t, int64:from_) never fails {
+    int64:i = from_ + 2i64;
+    uint128:bits = 0u128;
+    int64:scale = 0i64;
+    bool:point = false;
+    bool:taken = false;
+    while (i < t.len) decreases t.len - i {
+        uint8:c = raw byte_at(t, i);
+        uint8:low = c | 32u8;
+        if (c == 46u8 && !point) { point = true; i = i + 1i64; continue; }
+        uint128:x = is (raw is_digit(c)) : (c - 48u8) => uint128 : is (low >= 97u8 && low <= 102u8) : (low - 87u8) => uint128 : 99u128;
+        if (x > 15u128) { break; }
+        taken = true;
+        if ((bits >> 124u128) != 0u128) { if (x != 0u128) { bits = bits | 1u128; } if (!point) { scale = scale + 4i64; } }
+        else { bits = (bits << 4u128) | x; if (point) { scale = scale - 4i64; } }
+        i = i + 1i64;
+    }
+    if (!taken) { pass RealSaid{ good: false, value: REAL_ZERO, len: 0i64 }; }
+    if (((raw byte_at(t, i)) | 32u8) == 112u8) {
+        int64:k = i + 1i64;
+        bool:minus = (raw byte_at(t, k)) == 45u8;
+        if (minus || (raw byte_at(t, k)) == 43u8) { k = k + 1i64; }
+        Number:x = raw digits(t, k, 10u64);
+        if (x.len > 0i64) {
+            int64:v = is (!x.good || x.value > 100000u64) : 100000i64 : x.value =>! int64;
+            scale = is (minus) : scale - v : scale + v;
+            i = k + x.len;
+        }
+    }
+    pass RealSaid{ good: true, value: is (bits == 0u128) : REAL_ZERO : raw lifted(false, 127i64 + scale, bits), len: i - from_ };
+};
+
+// Reads 12.5e-3. The number is as near as 126 bits come, so that it's rounded once when it's put into a format.
+pub func:real_of_text = RealSaid(string:t, int64:from_) never fails {
+    if ((raw byte_at(t, from_)) == 48u8 && ((raw byte_at(t, from_ + 1i64)) == 120u8 || (raw byte_at(t, from_ + 1i64)) == 88u8)) { pass raw real_of_hex(t, from_); }
+    RealSaid:none = RealSaid{ good: false, value: REAL_ZERO, len: 0i64 };
+    List<uint32>:n = raw list_init::<uint32>(8i64);
+    int64:i = from_;
+    int64:taken = 0i64;
+    int64:scale = 0i64;
+    bool:point = false;
+    while (i < t.len) decreases t.len - i {
+        uint8:c = raw byte_at(t, i);
+        if (c == 46u8 && !point) { point = true; }
+        else if (raw is_digit(c)) { if (taken < 5000i64) { drop big_times(@n, 10u32); drop big_plus(@n, (c - 48u8) => uint32); if (point) { scale = scale - 1i64; } } else if (!point) { scale = scale + 1i64; } taken = taken + 1i64; }
+        else { break; }
+        i = i + 1i64;
+    }
+    if (taken == 0i64) { pass none; }
+    uint8:e = raw byte_at(t, i);
+    if (e == 101u8 || e == 69u8) {
+        int64:k = i + 1i64;
+        bool:minus = (raw byte_at(t, k)) == 45u8;
+        if (minus || (raw byte_at(t, k)) == 43u8) { k = k + 1i64; }
+        Number:x = raw digits(t, k, 10u64);
+        if (x.good || x.len > 0i64) {
+            int64:v = is (!x.good || x.value > 20000u64) : 20000i64 : x.value =>! int64;
+            scale = is (minus) : scale - v : scale + v;
+            i = k + x.len;
+        }
+    }
+    int64:len = i - from_;
+    if (raw big_is_nothing(@n)) { pass RealSaid{ good: true, value: REAL_ZERO, len: len }; }
+    List<uint32>:under = raw big_of(1u128);
+    if (scale >= 0i64) { drop big_times_ten_to(@n, scale); } else { drop big_times_ten_to(@under, 0i64 - scale); }
+    // How many bits each has, for a quotient of 127 and a mark for the rest
+    int64:exponent = (raw big_bits(@n)) - (raw big_bits(@under));
+    int64:shift = 127i64 - exponent;
+    if (shift > 0i64) { drop big_up(@n, shift); } else { drop big_up(@under, 0i64 - shift); }
+    // The quotient has 127 or 128 bits now: one after the other, from the highest down
+    uint128:q = 0u128;
+    drop big_up(@under, 127i64);
+    for (int64:k in 0i64...128i64) {
+        q = q << 1u128;
+        if (!(raw big_less(@n, @under))) { drop big_take(@n, @under); q = q | 1u128; }
+        drop big_half(@under);
+    }
+    Real:r = raw lifted(false, exponent, q);
+    if (!(raw big_is_nothing(@n))) { r.bits = r.bits | 1u128; }
+    pass RealSaid{ good: true, value: r, len: len };
+};
+func:big_bits = int64(List<uint32>->:b) never fails {
+    int64:i = (<-b).count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        uint32:x = (<-b)[i];
+        if (x == 0u32) { continue; }
+        int64:n = 0i64;
+        for (int64:k in 0i64...32i64) { if ((x >> (k =>! uint32)) != 0u32) { n = k + 1i64; } }
+        pass (i * 32i64) + n;
+    }
+    pass 0i64;
+};
+func:big_half = NIL(List<uint32>->:b) never fails {
+    uint32:carry = 0u32;
+    int64:i = (<-b).count;
+    while (i > 0i64) decreases i { i = i - 1i64; uint32:x = (<-b)[i]; (<-b)[i] = (x >> 1u32) | carry; carry = (x & 1u32) << 31u32; }
+    pass NIL;
+};

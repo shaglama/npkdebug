@@ -1,0 +1,227 @@
+// printf, and what dprintf says (PORT-13, plan doc 02 §4, WP-15).
+
+mod:printing;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../dwarf/types.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/floats.npk".*;
+use "../value/print_value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "../expr/helpers.npk".*;
+use "./table.npk".*;
+use "./running.npk".*;
+use "./plain.npk".*;
+
+// One `%…` of a format.
+#[derive(Copy)]
+struct:Item = { bool:good; bool:left_; bool:plus; bool:blank; bool:zero; bool:other; int64:width; int64:precision; int64:longs; int64:shorts; uint8:letter; int64:next; };
+
+func:read_item = Item(string:f, int64:from_) never fails {
+    Item:x = Item{ good: true, left_: false, plus: false, blank: false, zero: false, other: false, width: 0i64, precision: 0i64 - 1i64, longs: 0i64, shorts: 0i64, letter: 0u8, next: from_ };
+    int64:i = from_;
+    while (i < f.len) decreases f.len - i {
+        uint8:c = raw byte_at(f, i);
+        if (c == 45u8) { x.left_ = true; } else if (c == 43u8) { x.plus = true; } else if (c == 32u8) { x.blank = true; } else if (c == 48u8) { x.zero = true; } else if (c == 35u8) { x.other = true; } else { break; }
+        i = i + 1i64;
+    }
+    Number:w = raw digits(f, i, 10u64);
+    if (w.good) { x.width = (w.value & 65535u64) =>! int64; i = i + w.len; }
+    if ((raw byte_at(f, i)) == 46u8) {
+        i = i + 1i64;
+        Number:p = raw digits(f, i, 10u64);
+        x.precision = is (p.good) : (p.value & 65535u64) =>! int64 : 0i64;
+        if (p.good) { i = i + p.len; }
+    }
+    while (i < f.len) decreases f.len - i {
+        uint8:c = raw byte_at(f, i);
+        if (c == 108u8 || c == 106u8 || c == 122u8 || c == 116u8 || c == 76u8) { x.longs = x.longs + 1i64; } else if (c == 104u8 && x.shorts == 0i64) { x.shorts = 1i64; } else { break; }
+        i = i + 1i64;
+    }
+    x.letter = raw byte_at(f, i);
+    x.next = i + 1i64;
+    x.good = i < f.len;
+    pass x;
+};
+func:put_padded = NIL(Buf->:o, string:s, Item->:x, bool:number) never fails {
+    int64:room = x.width - s.len;
+    if (room <= 0i64) { drop put(o, s); pass NIL; }
+    if (x.left_) { drop put(o, s); drop put_times(o, 32u8, room); pass NIL; }
+    if (x.zero && number) {
+        uint8:c = raw byte_at(s, 0i64);
+        int64:front = is (c == 45u8 || c == 43u8 || c == 32u8) : 1i64 : 0i64;
+        if ((raw begins(raw from(s, front), "0x"))) { front = front + 2i64; }
+        drop put(o, raw part(s, 0i64, front));
+        drop put_times(o, 48u8, room);
+        drop put(o, raw from(s, front));
+        pass NIL;
+    }
+    drop put_times(o, 32u8, room);
+    drop put(o, s);
+    pass NIL;
+};
+
+func:put_one = NIL(Desk->:d, Buf->:o, Item->:x, ValueId:v) never fails {
+    uint8:c = x.letter;
+    Buf:t = raw buf_new();
+    if (c == 100u8 || c == 105u8 || c == 117u8 || c == 120u8 || c == 88u8 || c == 111u8) {
+        int128:n = raw number_in(d, v);
+        if (d.failed) { drop buf_free(@t); pass NIL; }
+        int64:size = is (x.longs > 0i64) : 8i64 : is (x.shorts == 1i64) : 2i64 : is (x.shorts > 1i64) : 1i64 : 4i64;
+        bool:sign = c == 100u8 || c == 105u8;
+        int128:m = raw signed_from(n =>! uint128, size, sign);
+        Buf:digits_ = raw buf_new();
+        bool:minus = m < 0i128;
+        uint128:amount = is (minus) : 0u128 -% (m =>! uint128) : m =>! uint128;
+        if (c == 120u8 || c == 88u8) { drop put_base(@digits_, amount =>! uint64, 16u64, 0i64); } else if (c == 111u8) { drop put_base(@digits_, amount =>! uint64, 8u64, 0i64); } else { drop put_big(@digits_, amount); }
+        string:ds = raw buf_take(@digits_);
+        if (minus) { drop put_byte(@t, 45u8); } else if (sign && x.plus) { drop put_byte(@t, 43u8); } else if (sign && x.blank) { drop put_byte(@t, 32u8); }
+        if (x.other && amount != 0u128) { if (c == 120u8) { drop put(@t, "0x"); } else if (c == 88u8) { drop put(@t, "0X"); } else if (c == 111u8) { drop put_byte(@t, 48u8); } }
+        if (x.precision > ds.len) { drop put_times(@t, 48u8, x.precision - ds.len); }
+        for (int64:i in 0i64...ds.len) { uint8:b = raw byte_at(ds, i); drop put_byte(@t, is (c == 88u8 && b >= 97u8) : b - 32u8 : b); }
+        Item:own = <-x;
+        if (x.precision >= 0i64) { own.zero = false; }
+        drop put_padded(o, raw buf_take(@t), @own, true);
+        pass NIL;
+    }
+    if (c == 99u8) {
+        int128:n = raw number_in(d, v);
+        if (d.failed) { drop buf_free(@t); pass NIL; }
+        if (x.longs > 0i64) { drop put_code(@t, ((n =>! uint128) & 2097151u128) =>! uint32); } else if (((n =>! uint128) & 255u128) != 0u128) { drop put_byte(@t, ((n =>! uint128) & 255u128) =>! uint8); }
+        drop put_padded(o, raw buf_take(@t), x, false);
+        pass NIL;
+    }
+    if (c == 115u8) {
+        TypeKind:k = raw value_kind(d, v);
+        if (k == TypeKind.Array && d.s.values[v.i].whereabouts != Whereabouts.Memory) { }
+        else if (k != TypeKind.Array && k != TypeKind.Pointer && !(raw is_number_kind(k))) { drop wrong(d, Code.ExprTypes, "Value can't be converted to integer."); drop buf_free(@t); pass NIL; }
+        if (k != TypeKind.Array) {
+            uint64:a = raw address_in(d, v);
+            if (d.failed) { drop buf_free(@t); pass NIL; }
+            if (a == 0u64) { drop put_padded(o, "(null)", x, false); drop buf_free(@t); pass NIL; }
+        }
+        TextSaid:s = raw text_in(d, v, 1099511627776i64);
+        if (d.failed) { drop buf_free(@t); pass NIL; }
+        int64:n = is (x.precision >= 0i64 && x.precision < s.len) : x.precision : s.len;
+        drop put(@t, raw text_at(s.bytes, 0i64, n));
+        drop block_free(@s.bytes);
+        drop put_padded(o, raw buf_take(@t), x, false);
+        pass NIL;
+    }
+    if (c == 112u8) {
+        uint64:a = raw address_in(d, v);
+        if (d.failed) { drop buf_free(@t); pass NIL; }
+        if (a == 0u64) { drop put(@t, "(nil)"); } else { drop put_hex(@t, a); }
+        drop put_padded(o, raw buf_take(@t), x, false);
+        pass NIL;
+    }
+    if (c == 86u8) {
+        Look:l = raw look_now(d);
+        drop put_value(d, o, v, @l);
+        drop buf_free(@t);
+        pass NIL;
+    }
+    // Floating point. The bits of a whole number are taken for one, as with /f
+    Real:r = raw real_in(d, v);
+    if (raw is_number_kind(raw value_kind(d, v))) {
+        int64:n = d.s.values[v.i].len;
+        if (n == 4i64 || n == 8i64) { r = raw real_from(raw bits_of(d, v), is (n == 4i64) : SINGLE : DOUBLE); }
+    }
+    if (d.failed) { drop buf_free(@t); pass NIL; }
+    if (x.longs == 0i64) { r = raw rounded(r, DOUBLE); }
+    if (!r.minus) { if (x.plus) { drop put_byte(@t, 43u8); } else if (x.blank) { drop put_byte(@t, 32u8); } }
+    int64:p = is (x.precision < 0i64) : 6i64 : x.precision;
+    if (c == 102u8 || c == 70u8) { drop put_fixed(@t, r, p); }
+    else if (c == 101u8 || c == 69u8) { drop put_scientific(@t, r, p); }
+    else { drop put_real(@t, r, is (p == 0i64) : 1i64 : p); }
+    string:s = raw buf_take(@t);
+    if (c == 69u8 || c == 71u8 || c == 70u8) { Buf:u = raw buf_new(); for (int64:i in 0i64...s.len) { uint8:b = raw byte_at(s, i); drop put_byte(@u, is (b >= 97u8 && b <= 122u8) : b - 32u8 : b); } s = raw buf_take(@u); }
+    drop put_padded(o, s, x, r.kind == RealKind.Finite || r.kind == RealKind.Zero);
+    pass NIL;
+};
+
+// `"FORMAT", A, B, …`
+pub func:print_formatted = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (format-control string and values to print)."); pass NIL; }
+    if ((raw byte_at(words, 0i64)) != 34u8) { drop wrong(d, Code.CliWords, "Bad format string, missing '\"'."); pass NIL; }
+    int64:i = 1i64;
+    while (i < words.len) unbounded { uint8:c = raw byte_at(words, i); if (c == 34u8) { break; } i = i + (is (c == 92u8) : 2i64 : 1i64); }          // each round takes one or two
+    if (i >= words.len) { drop wrong(d, Code.CliWords, "Bad format string, non-terminated '\"'."); pass NIL; }
+    string:f = raw copy_of(raw part(words, 1i64, i));
+    // How many values it asks for, before any is worked out
+    int64:count = 0i64;
+    int64:k = 0i64;
+    while (k < f.len) unbounded {                              // each round takes one or more
+        uint8:c = raw byte_at(f, k);
+        if (c == 92u8) {
+            if ((raw find_byte("\\abefnrtv\"", raw byte_at(f, k + 1i64), 0i64)) < 0i64) {
+                Buf:m = raw buf_new();
+                drop put(@m, "Unrecognized escape character \\");
+                drop put_byte(@m, raw byte_at(f, k + 1i64));
+                drop put(@m, " in format string.");
+                drop wrong(d, Code.CliWords, raw buf_take(@m));
+                pass NIL;
+            }
+            k = k + 2i64;
+            continue;
+        }
+        if (c != 37u8) { k = k + 1i64; continue; }
+        if ((raw byte_at(f, k + 1i64)) == 37u8) { k = k + 2i64; continue; }
+        Item:x = raw read_item(f, k + 1i64);
+        if (!x.good) { drop wrong(d, Code.CliWords, "Incomplete format specifier at end of format string"); pass NIL; }
+        if ((raw find_byte("dioxXucspfeEgGV", x.letter, 0i64)) < 0i64) {
+            Buf:m = raw buf_new();
+            drop put(@m, "Unrecognized format specifier '");
+            drop put_byte(@m, x.letter);
+            drop put(@m, "' in printf");
+            drop wrong(d, Code.CliWords, raw buf_take(@m));
+            pass NIL;
+        }
+        count = count + 1i64;
+        k = x.next;
+    }
+    i = i + 1i64;
+    while (i < words.len) decreases words.len - i { if (!(raw is_blank(raw byte_at(words, i)))) { break; } i = i + 1i64; }
+    if (i < words.len && (raw byte_at(words, i)) != 44u8) { drop wrong(d, Code.CliWords, "Invalid argument syntax"); pass NIL; }
+    List<ValueId>:given = raw list_init::<ValueId>(4i64);
+    if (i < words.len) {
+        Scene:s = raw scene_here(d);
+        i = i + 1i64;
+        while (i < words.len) unbounded {                      // each round reads an expression
+            Tree:t = raw read_expression(d, words, i, s, false);
+            if (d.failed) { pass NIL; }
+            ValueId:v = raw worked(d, @t, t.root, false);
+            if (d.failed) { pass NIL; }
+            drop list_push(@given, v);
+            i = t.taken;
+            if (i < words.len && (raw byte_at(words, i)) == 44u8) { i = i + 1i64; continue; }
+            break;
+        }
+    }
+    if (given.count != count) { drop wrong(d, Code.CliWords, "Wrong number of arguments for specified format-string"); pass NIL; }
+    Buf:o = raw buf_new();
+    int64:n = 0i64;
+    k = 0i64;
+    while (k < f.len && !d.failed) unbounded {                 // each round takes one or more
+        uint8:c = raw byte_at(f, k);
+        if (c == 92u8) { k = k + 1i64; int64:e = is ((raw byte_at(f, k)) == 101u8) : 27i64 : raw escaped(f, @k); if (e == 27i64) { k = k + 1i64; } drop put_byte(@o, (e & 255i64) =>! uint8); continue; }
+        if (c != 37u8) { drop put_byte(@o, c); k = k + 1i64; continue; }
+        if ((raw byte_at(f, k + 1i64)) == 37u8) { drop put_byte(@o, 37u8); k = k + 2i64; continue; }
+        Item:x = raw read_item(f, k + 1i64);
+        drop put_one(d, @o, @x, given[n]);
+        n = n + 1i64;
+        k = x.next;
+    }
+    if (d.failed) { drop buf_free(@o); pass NIL; }
+    drop say(d, raw buf_take(@o));
+    pass NIL;
+};

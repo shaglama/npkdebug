@@ -51,24 +51,24 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-08` | 2 | `done` | `src/dwarf/units.npk`, `src/dwarf/forms.npk`, `src/dwarf/entries.npk`, `src/dwarf/ranges.npk` | `PORT-01, PORT-05 -> NONE` | `WP-07` | `AT-07` |
 | `WP-09` | 2 | `done` | `src/dwarf/index.npk`, `src/dwarf/index_threads.npk` | `PORT-05 -> PORT-06` | `WP-08` | `AT-07`, `AT-08` |
 | `WP-10` | 2 | `done` | `src/dwarf/lines.npk`, `src/source/files.npk`, `src/source/spots.npk`, `src/source/list.npk`, `src/base/pattern.npk` | `PORT-06, PORT-13 -> NONE` | `WP-09` | `AT-08` |
-| `WP-11` | 2 | `open` | `src/dwarf/types.npk`, `src/value/print_type.npk`, `src/value/layout.npk` | `PORT-06, PORT-13 -> NONE` | `WP-09` | `AT-08` |
-| `WP-12` | 2 | `open` | `src/dwarf/scopes.npk`, `src/dwarf/places.npk`, `src/cmd/names.npk` | `PORT-04, PORT-06 -> PORT-07` | `WP-10`, `WP-11` | `AT-07`, `AT-08` |
+| `WP-11` | 2 | `open` | `src/dwarf/types.npk`, `src/dwarf/type_store.npk`, `src/value/print_type.npk`, `src/value/layout.npk` | `PORT-06, PORT-13 -> NONE` | `WP-09` | `AT-08` |
+| `WP-12` | 2 | `open` | `src/dwarf/scopes.npk`, `src/dwarf/places.npk`, `src/dwarf/placed.npk`, `src/dwarf/describe.npk`, `src/expr/scene.npk`, `src/cmd/names.npk` | `PORT-04, PORT-06 -> PORT-07` | `WP-10`, `WP-11` | `AT-07`, `AT-08` |
 | `WP-13` | 2 | `open` | `src/dwarf/split.npk`, `src/dwarf/macros.npk`, `src/expr/macro_expand.npk` | `PORT-06 -> NONE` | `WP-12` | `AT-08` |
 | `WP-14` | 2 | `open` | `tests/dwarf.py`, `tests/type_maker.py`, `tests/malformed.py` | `PORT-06, PORT-07 -> NONE` | `WP-13` | `AT-11`, `AT-12` |
-| `WP-15` | 3 | `open` | `src/value/value.npk`, `src/value/print_value.npk`, `src/value/formats.npk`, `src/value/floats.npk`, `src/value/strings.npk`, `src/value/history.npk` | `PORT-07, PORT-13 -> PORT-08` | `WP-14` | `AT-07`, `AT-08` |
-| `WP-16` | 3 | `open` | `src/expr/lexer.npk`, `src/expr/parser.npk`, `src/expr/type_names.npk` | `PORT-06 -> NONE` | `WP-14` | `AT-07` |
-| `WP-17` | 3 | `open` | `src/expr/eval.npk`, `src/expr/numbers.npk`, `src/expr/assign.npk`, `src/expr/functions.npk`, `src/expr/variables.npk` | `PORT-04, PORT-08 -> PORT-09` | `WP-15`, `WP-16` | `AT-08` |
-| `WP-18` | 3 | `open` | `src/cmd/memory.npk`, `src/cmd/display.npk`, `src/cmd/find.npk`, `src/cmd/dump.npk` | `PORT-04, PORT-09 -> NONE` | `WP-17` | `AT-08` |
-| `WP-19` | 3 | `open` | `src/live/call.npk`, `src/value/abi.npk` | `PORT-04, PORT-09 -> NONE` | `WP-17` | `AT-08` |
-| `WP-20` | 4 | `open` | `src/insn/decode.npk`, `src/insn/table.npk`, `src/insn/registers.npk`, `scripts/gen_insns.py` | `PORT-01 -> PORT-10` | `WP-05` | `AT-07` |
+| `WP-15` | 3 | `open` | `src/value/value.npk`, `src/value/value_store.npk`, `src/value/print_value.npk`, `src/value/floats.npk`, `src/value/register_value.npk`, `src/cmd/values.npk`, `src/cmd/printing.npk`, `tests/talks.py` | `PORT-07, PORT-13 -> PORT-08` | `WP-14` | `AT-07`, `AT-08` |
+| `WP-16` | 3 | `open` | `src/expr/tree.npk`, `src/expr/parser.npk` | `PORT-06 -> NONE` | `WP-14` | `AT-07` |
+| `WP-17` | 3 | `open` | `src/expr/eval.npk`, `src/value/arith.npk`, `src/expr/helpers.npk` | `PORT-04, PORT-08 -> PORT-09` | `WP-15`, `WP-16` | `AT-08` |
+| `WP-18` | 3 | `open` | `src/cmd/examine.npk`, `src/cmd/display.npk`, `src/cmd/find.npk`, `src/cmd/dump.npk`, `src/cmd/regions.npk` | `PORT-04, PORT-09 -> NONE` | `WP-17` | `AT-08` |
+| `WP-19` | 3 | `open` | `src/expr/call.npk`, `src/value/abi.npk`, `tests/calls.py` | `PORT-04, PORT-09 -> NONE` | `WP-17` | `AT-08` |
+| `WP-20` | 4 | `open` | `src/insn/decode.npk`, `src/insn/table.npk`, `src/insn/registers.npk`, `src/cmd/registers.npk`, `scripts/gen_insns.py` | `PORT-01 -> PORT-10` | `WP-05` | `AT-07` |
 | `WP-21` | 4 | `open` | `src/insn/att.npk`, `src/insn/intel.npk`, `src/cmd/disassemble.npk`, `tests/insns.py` | `PORT-10, PORT-13 -> NONE` | `WP-10`, `WP-20` | `AT-08`, `AT-13` |
-| `WP-22` | 4 | `open` | `src/stack/unwind.npk`, `src/stack/rules.npk`, `src/stack/guess.npk`, `tests/unwind.py` | `PORT-04, PORT-05, PORT-10 -> NONE` | `WP-14`, `WP-20` | `AT-14` |
-| `WP-23` | 4 | `open` | `src/stack/frames.npk`, `src/stack/folded.npk`, `src/stack/show.npk`, `src/cmd/frames.npk` | `PORT-07, PORT-08 -> PORT-11` | `WP-17`, `WP-22` | `AT-08` |
-| `WP-24` | 5 | `open` | `src/stops/stops.npk`, `src/stops/where.npk`, `src/stops/conditions.npk`, `src/cmd/breakpoints.npk` | `PORT-04, PORT-06, PORT-09 -> PORT-12` | `WP-21`, `WP-23` | `AT-08` |
-| `WP-25` | 5 | `open` | `src/stops/steps.npk`, `src/stops/ways_out.npk`, `src/stops/skip.npk` | `PORT-10, PORT-11, PORT-12 -> NONE` | `WP-19`, `WP-24` | `AT-08` |
-| `WP-26` | 5 | `open` | `src/live/watch.npk`, `src/stops/watched.npk` | `PORT-09, PORT-12 -> NONE` | `WP-24` | `AT-08` |
-| `WP-27` | 5 | `open` | `src/live/signals.npk`, `src/live/syscalls.npk`, `src/live/syscall_names.npk`, `src/live/siginfo.npk`, `scripts/gen_syscalls.py` | `PORT-12 -> NONE` | `WP-25`, `WP-26` | `AT-08` |
-| `WP-28` | 5 | `open` | `src/live/libraries.npk`, `src/live/probes.npk` | `PORT-05, PORT-12 -> NONE` | `WP-25` | `AT-08` |
+| `WP-22` | 4 | `open` | `src/stack/rules.npk`, `src/stack/rules_store.npk`, `tests/unwind.py` | `PORT-04, PORT-05, PORT-10 -> NONE` | `WP-14`, `WP-20` | `AT-14` |
+| `WP-23` | 4 | `open` | `src/stack/frames.npk`, `src/stack/frame_store.npk`, `src/cmd/framing.npk` | `PORT-07, PORT-08 -> PORT-11` | `WP-17`, `WP-22` | `AT-08` |
+| `WP-24` | 5 | `open` | `src/run/stops.npk`, `src/run/prologue.npk`, `src/run/run_store.npk`, `src/run/going.npk`, `src/cmd/breaks.npk`, `src/cmd/going_commands.npk` | `PORT-04, PORT-06, PORT-09 -> PORT-12` | `WP-21`, `WP-23` | `AT-08` |
+| `WP-25` | 5 | `open` | `src/run/steps.npk`, `src/run/skip.npk`, `src/cmd/stepping.npk` | `PORT-10, PORT-11, PORT-12 -> NONE` | `WP-19`, `WP-24` | `AT-08` |
+| `WP-26` | 5 | `open` | `src/live/watch.npk`, `src/run/watched.npk` | `PORT-09, PORT-12 -> NONE` | `WP-24` | `AT-08` |
+| `WP-27` | 5 | `open` | `src/live/signals.npk`, `src/live/signal_names.npk`, `src/live/syscalls.npk`, `src/live/syscall_names.npk`, `src/value/signal_value.npk`, `scripts/gen_signals.py`, `scripts/gen_syscalls.py` | `PORT-12 -> NONE` | `WP-25`, `WP-26` | `AT-08` |
+| `WP-28` | 5 | `open` | `src/live/libraries.npk`, `src/image/probes.npk` | `PORT-05, PORT-12 -> NONE` | `WP-25` | `AT-08` |
 | `WP-29` | 5 | `open` | `src/live/threads.npk`, `src/live/thread_local.npk`, `src/cmd/threads.npk` | `PORT-11, PORT-12 -> NONE` | `WP-27`, `WP-28` | `AT-08` |
 | `WP-30` | 5 | `open` | `src/live/forks.npk`, `src/live/attach.npk`, `src/cmd/inferiors.npk`, `src/cmd/proc.npk`, `tests/stress.py` | `PORT-12 -> NONE` | `WP-29` | `AT-08`, `AT-16` |
 | `WP-31` | 5 | `open` | `src/target/core.npk`, `src/target/core_out.npk`, `tests/diff_gdb.py` | `PORT-04, PORT-11 -> NONE` | `WP-30` | `AT-08`, `AT-15` |

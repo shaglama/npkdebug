@@ -19,6 +19,9 @@ use "../image/symbols.npk".*;
 use "../image/separate.npk".*;
 use "../image/xz.npk".*;
 use "../dwarf/units.npk".*;
+use "./running.npk".*;
+use "../live/libraries.npk".*;
+use "../run/stops.npk".*;
 use "./gdb_names.npk".*;
 use "./table.npk".*;
 use "./settings.npk".*;
@@ -30,7 +33,7 @@ pub func:has_symbols = bool(Desk->:d) never fails {
 };
 
 // Nobody finds anything in this image any more. Its row stays, for a row's number is never used twice.
-func:forget_image = NIL(Desk->:d, ImageId:i) never fails {
+pub func:forget_image = NIL(Desk->:d, ImageId:i) never fails {
     if (i.i == 0i64) { pass NIL; }
     drop forget_units(@d.dw, i);
     Image:m = d.s.images[i.i];
@@ -113,6 +116,16 @@ pub func:read_units = NIL(Desk->:d, ImageId:i) never fails {
     int64:file = raw open_debug(@d.s, @d.f, @d.dw, i, i);
     ImageId:other = d.s.images[i.i].debug;
     if (file == 0i64 && other.i != 0i64) { file = raw open_debug(@d.s, @d.f, @d.dw, other, i); }
+    pass NIL;
+};
+
+// The program that's debugged has become another one, and nobody is asked.
+pub func:exchange_program = NIL(Desk->:d, string:path) never fails {
+    bool:was = d.s.options.batch;
+    d.s.options.batch = true;
+    drop load_program(d, path);
+    d.s.options.batch = was;
+    d.failed = false;
     pass NIL;
 };
 
@@ -332,6 +345,14 @@ pub func:say_symbol_at = NIL(Desk->:d, uint64:at, string:words) never fails {
     pass NIL;
 };
 
+// What was known by the old files is looked up in the new ones.
+func:files_are_new = NIL(Desk->:d) never fails {
+    if (!(raw runs(d))) { drop forget_libraries(d); }
+    d.shown = NOTHING_SHOWN;
+    drop renew_for_files(d);
+    pass NIL;
+};
+
 // --- commands -------------------------------------------------------------------------------------------------------------------
 
 pub func:files_command = bool(Desk->:d, int64:id, string:words) never fails {
@@ -339,13 +360,14 @@ pub func:files_command = bool(Desk->:d, int64:id, string:words) never fails {
         (C_FILE) {
             if (words.len == 0i64) { drop forget_program(d, d.s.images.count); }
             else { drop load_program(d, words); }
+            if (!d.failed) { drop files_are_new(d); }
         },
         (C_EXEC_FILE) {
             // The symbols stay, for they were read
             if (words.len == 0i64) { d.program = NO_IMAGE; d.program_path = ""; }
-            else { drop load_program(d, words); }
+            else { drop load_program(d, words); if (!d.failed) { drop files_are_new(d); } }
         },
-        (C_SYMBOL_FILE) { drop symbol_file(d, words); },
+        (C_SYMBOL_FILE) { drop symbol_file(d, words); if (!d.failed) { drop files_are_new(d); } },
         (C_ADD_SYMBOL_FILE) { drop add_symbol_file(d, words); },
         (C_REMOVE_SYMBOL_FILE) { drop remove_symbol_file(d, words); },
         (C_INFO_FILES) { drop info_files(d); },

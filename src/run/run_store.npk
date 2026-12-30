@@ -1,0 +1,104 @@
+// What's known of the program's going and stopping, beside the tables of the session (plan doc 03 §2, WP-24 to WP-27).
+
+mod:run_store;
+
+use "../contracts/handles.npk".*;
+use "../live/registers.npk".*;
+
+#[derive(Copy)]
+pub struct:SignalWay = { bool:stops; bool:said; bool:passed; };      // what `handle` says of a signal
+
+#[derive(Copy)]
+pub enum:Why = {
+    Nothing;                     // it hasn't stopped yet
+    Place;                       // at breakpoints: rows `hits`
+    Signal;                      // number `signal`
+    Trap;                        // the goal of a step or of another command
+    Step;                        // one instruction is done
+    Ended;                       // the program is gone
+};
+
+// A place where the program has to stop for a command of ours, such as the end of a function.
+#[derive(Copy)]
+pub struct:Goal = {
+    uint64:address;
+    uint64:cfa;                  // counts for the frame with this CFA
+    uint64:sp;                   // or, if this isn't 0, when a function has just gone back and left the stack pointer here
+    bool:any_frame;              // or for all
+    DieRef:function;             // the copy of a folded function that was asked for
+    bool:inserted;
+    uint8:covered;
+};
+pub func:goal_anywhere = Goal(uint64:address, DieRef:function) pure never fails { pass Goal{ address: address, cfa: 0u64, sp: 0u64, any_frame: true, function: function, inserted: false, covered: 0u8 }; };
+pub func:goal_of_frame = Goal(uint64:address, uint64:cfa) pure never fails { pass Goal{ address: address, cfa: cfa, sp: 0u64, any_frame: false, function: NO_DIE, inserted: false, covered: 0u8 }; };
+pub func:goal_behind = Goal(uint64:address, uint64:sp) pure never fails { pass Goal{ address: address, cfa: 0u64, sp: sp, any_frame: false, function: NO_DIE, inserted: false, covered: 0u8 }; };
+
+// A function that we called and that hasn't returned: what the stack looks like there, and where its registers are kept.
+#[derive(Copy)]
+pub struct:OpenCall = { uint64:home; uint64:sp; ThreadId:by; TypeId:type; uint64:memory_at; int64:signal; };
+
+// An expression that's shown at every stop.
+#[derive(Copy)]
+pub struct:Display = {
+    int64:number;
+    bool:enabled;
+    int64:count;
+    uint8:format;                // a letter, or 0
+    uint8:size;                  // not 0 if it's memory that's looked at
+    DieRef:block;                // it only means something inside of this one
+};
+
+// What the user says of a part of memory.
+#[derive(Copy)]
+pub enum:Way_ = { Both; ReadOnly; WriteOnly; };
+#[derive(Copy)]
+pub struct:Region_ = { int64:number; uint64:low; uint64:high; bool:enabled; Way_:way; int64:width; bool:cache; };        // up to in front of `high`, which is 0 for the end of all
+
+pub struct:RunStore = {
+    List<Region_>:regions;       // by their addresses
+    int64:last_region;
+    bool:own_regions;            // they count, and all else can't be read
+    List<Display>:displays;
+    List<string>:display_words;  // in the same order
+    int64:last_display;
+    List<SignalWay>:ways;        // a row for each of signal_names.npk, from the first `run` or `handle` on
+    List<int64>:hits;            // rows of Session.stops that were hit at the last stop, by their number
+    List<int64>:hit_places;      // which of their locations, from 1 on
+    List<Goal>:goals;
+    Why:why;
+    int64:signal;                // the kernel's number of the one that stopped it
+    int64:most_threads;          // the highest number that a thread had
+    bool:condition_failed;       // the stop is because a condition couldn't be worked out
+    List<DieRef>:inside;         // the folded functions that a step began in: it's still in them, wherever their code goes on
+    bool:went_in;                // the last step went into a folded function that begins here
+    int64:hidden_folded;         // so many folded functions begin right here, and weren't entered yet
+    List<OpenCall>:calls;        // the last one is the innermost
+    List<RegBytes>:call_regs;    // REG_COUNT for each
+    List<string>:skip_files;     // what `step` doesn't go into: a file, a function, or both
+    List<string>:skip_functions;
+    List<bool>:skip_glob;
+    List<bool>:skip_pattern;
+    List<int64>:skip_state;      // 0 deleted, 1 on, 2 off
+    ImageId:linker;              // the dynamic linker, once it's there
+    uint64:link_list;            // where it keeps its list
+    bool:has_probes;             // it stops only when the list is whole
+    List<int64>:libraries;       // rows of Session.images, in its order
+    List<int64>:lost;            // rows of Session.stops that had places in a library which has gone
+    bool:library_event;          // the stop is because of `set stop-on-solib-events`
+    string:event_words;          // what a catchpoint tells
+    List<int64>:left_;           // rows of first threads that have left, while others go on: their process ends later
+    List<int64>:early;           // threads and processes that stopped before anybody said that they were made
+    List<uint64>:bases;          // fs_base of each thread, for the time when it's gone
+    ThreadId:goal_thread;        // whom the goals are for
+    DieRef:goal_function;        // that of the goal which was reached
+    bool:goal_was_return;        // it was where `until` and `advance` stop when the function goes back: folded functions there count as gone into
+    uint64:late_trap;            // where a trap was taken away while a thread may have run into it
+    bool:fresh;                  // the program comes to where it stands for the first time, so a trap there counts
+    bool:lent;                   // the memory belongs to a child of `vfork` too
+    int64:reloaded;              // counts how often the program's files came anew, for places that have to be looked up again
+};
+pub func:run_store_new = RunStore() never fails {
+    pass RunStore{ regions: raw list_init::<Region_>(2i64), last_region: 0i64, own_regions: false, displays: raw list_init::<Display>(4i64), display_words: raw list_init::<string>(4i64), last_display: 0i64, ways: raw list_init::<SignalWay>(160i64), hits: raw list_init::<int64>(4i64), hit_places: raw list_init::<int64>(4i64), goals: raw list_init::<Goal>(4i64), why: Why.Nothing, signal: 0i64,
+                   most_threads: 0i64, condition_failed: false, inside: raw list_init::<DieRef>(4i64), went_in: false, hidden_folded: 0i64, calls: raw list_init::<OpenCall>(2i64), call_regs: raw list_init::<RegBytes>(4i64), skip_files: raw list_init::<string>(2i64), skip_functions: raw list_init::<string>(2i64), skip_glob: raw list_init::<bool>(2i64),
+                   skip_pattern: raw list_init::<bool>(2i64), skip_state: raw list_init::<int64>(2i64), linker: NO_IMAGE, link_list: 0u64, has_probes: false, libraries: raw list_init::<int64>(8i64), lost: raw list_init::<int64>(2i64), library_event: false, event_words: "", left_: raw list_init::<int64>(1i64), early: raw list_init::<int64>(4i64), bases: raw list_init::<uint64>(8i64), goal_thread: NO_THREAD, goal_function: NO_DIE, goal_was_return: false, late_trap: 0u64, fresh: false, lent: false, reloaded: 0i64 };
+};

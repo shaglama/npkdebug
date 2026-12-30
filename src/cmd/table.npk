@@ -18,6 +18,12 @@ use "../image/image.npk".*;
 use "../dwarf/units.npk".*;
 use "../dwarf/lines.npk".*;
 use "../dwarf/scopes.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../dwarf/placed.npk".*;
+use "../stack/frame_store.npk".*;
+use "../value/value_store.npk".*;
+use "../run/run_store.npk".*;
+use "../stack/rules_store.npk".*;
 use "../target/target.npk".*;
 use "./gdb_names.npk".*;
 use "./input.npk".*;
@@ -52,6 +58,7 @@ pub struct:OpenSource = {
 // Where `list` goes on. `file` is 0 as long as nothing was shown.
 #[derive(Copy)]
 pub struct:Shown = { int64:file; int64:first; int64:last; bool:at_end; int64:line; int64:told; };       // the line that +3 counts from, and the one that `info line` tells next
+pub fixed Shown:NOTHING_SHOWN = Shown{ file: 0i64, first: 0i64, last: 0i64, at_end: false, line: 0i64, told: 0i64 };
 
 pub struct:Desk = {
     Session:s;
@@ -59,6 +66,14 @@ pub struct:Desk = {
     DebugInfo:dw;
     Sources:src;
     Functions:functions;
+    TypeStore:types;
+    ValueStore:vals;
+    RunStore:run;
+    List<PieceAt>:pieces;        // of values that lie here and there
+    RulesStore:rules;            // how the stack is gone up, for each image
+    bool:stack_done;             // no frame is further out than those that are there
+    string:stack_ends;           // why it ends where it shouldn't
+    List<FrameMore>:frames;      // row n + 1 is frame n; row 0 is nobody's
     List<OpenSource>:opened;     // source files that were read
     List<string>:substitutes;    // of `set substitute-path`: pairs of beginnings
     string:searched;             // the last pattern of `search`
@@ -163,6 +178,15 @@ pub func:warn = NIL(Desk->:d, string:text) never fails {
     drop put_byte(@w, 10u8);
     discard(raw flush_to(@w, 2i64));
     drop buf_free(@w);
+    pass NIL;
+};
+
+// Throws all frames away: the program has run, or a register was changed.
+pub func:forget_frames = NIL(Desk->:d) never fails {
+    drop list_truncate(@d.s.frames, 1i64);
+    drop list_truncate(@d.frames, 1i64);
+    d.s.here_frame = NO_FRAME;
+    d.stack_ends = "";
     pass NIL;
 };
 
@@ -335,13 +359,17 @@ pub func:refuse_command = NIL(Desk->:d, int64:id) never fails {
 // --- lines to be done ------------------------------------------------------------------------------------------------------------
 
 pub func:desk_new = Desk() never fails {
-    pass Desk{ s: raw session_init(), f: raw files_new(), dw: raw debug_new(), src: raw sources_new(), functions: raw functions_new(), opened: raw list_init::<OpenSource>(8i64), substitutes: raw list_init::<string>(4i64),
-               searched: "", shown: Shown{ file: 0i64, first: 0i64, last: 0i64, at_end: false, line: 0i64, told: 0i64 }, g: raw target_new(), names: raw name_table(), b: raw block_new(65536i64), out: raw buf_new(),
+    pass Desk{ s: raw session_init(), f: raw files_new(), dw: raw debug_new(), src: raw sources_new(), functions: raw functions_new(), types: raw types_new(), vals: raw value_store_new(), run: raw run_store_new(), pieces: raw list_init::<PieceAt>(8i64), rules: raw rules_new(),
+               stack_done: false, stack_ends: "",
+               frames: raw list_init::<FrameMore>(16i64), opened: raw list_init::<OpenSource>(8i64), substitutes: raw list_init::<string>(4i64),
+               searched: "", shown: NOTHING_SHOWN, g: raw target_new(), names: raw name_table(), b: raw block_new(65536i64), out: raw buf_new(),
                said: raw buf_new(), failed: false, code: Code.CliCommand, values: raw list_init::<string>(SETTING_COUNT),
                numbers: raw list_init::<int64>(SETTING_COUNT), lines: raw list_init::<Line>(16i64), quit: false, program: NO_IMAGE, program_path: "",
                environment: raw list_init::<string>(64i64), input: raw input_new(), own: raw list_init::<Own>(8i64), before: "", again: "", history: raw list_init::<string>(64i64), shown_history: 0i64, page: 0i64,
                page_width: 80i64, page_used: 0i64, unfinished: "", page_left: false, shell_result: 0i64 - 1i64 };
 };
+// The first row of each list that nobody means.
+pub func:desk_begin = NIL(Desk->:d) never fails { drop list_push(@d.frames, raw no_frame_more()); pass NIL; };
 pub func:desk_free = NIL(Desk->:d) never fails {
     drop buf_free(@d.out);
     drop buf_free(@d.said);

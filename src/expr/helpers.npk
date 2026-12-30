@@ -1,0 +1,257 @@
+// What the debugger itself knows and can do inside of expressions: $_strlen(s), $_thread and so on (plan doc 02 §3, WP-17).
+
+mod:helpers;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../base/pattern.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../stack/frames.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/running.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/arith.npk".*;
+use "../value/print_value.npk".*;
+use "../value/register_value.npk".*;
+use "../value/signal_value.npk".*;
+use "../run/going.npk".*;
+use "./parser.npk".*;
+
+func:refuse = ValueId(Desk->:d, string:what) never fails { drop wrong(d, Code.ExprTypes, what); pass NO_VALUE; };
+
+// The text that a value holds or points to, up to its zero.
+#[derive(Copy)]
+pub struct:TextSaid = { bool:good; Block:bytes; int64:len; };
+pub func:text_in = TextSaid(Desk->:d, ValueId:v, int64:most) never fails {
+    TextSaid:none = TextSaid{ good: false, bytes: NO_BLOCK, len: 0i64 };
+    TypeKind:k = raw value_kind(d, v);
+    if (k == TypeKind.Array && d.s.values[v.i].whereabouts != Whereabouts.Memory) {
+        if (!(raw fetched(d, v))) { pass none; }
+        Block:own = raw value_block(d, v);
+        Block:b = raw block_new(own.len + 1i64);
+        drop block_copy(b, 0i64, own, 0i64, own.len);
+        drop put8(b, own.len, 0u8);
+        int64:n = 0i64;
+        while (n < own.len) decreases own.len - n { if ((raw get8(b, n)) == 0u8) { break; } n = n + 1i64; }
+        pass TextSaid{ good: true, bytes: b, len: n };
+    }
+    ValueId:p = raw decayed(d, v);
+    if (d.failed) { pass none; }
+    uint64:at = raw address_in(d, p);
+    if (d.failed) { pass none; }
+    Block:b = raw block_new(4096i64);
+    int64:have = 0i64;
+    while (have < most) unbounded {                            // each round reads some more, up to `most`
+        int64:n = 4096i64 - (((at +% (have =>! uint64)) & 4095u64) =>! int64);
+        if (have + n + 1i64 > b.len) { Block:c = raw block_new((have + n + 1i64) * 2i64); drop block_copy(c, 0i64, b, 0i64, have); drop block_free(@b); b = c; }
+        int64:got = raw memory(d, at +% (have =>! uint64), b, have, n);
+        if (got <= 0i64) { drop no_access(d, at +% (have =>! uint64)); drop block_free(@b); pass none; }
+        for (int64:i in 0i64...got) { if ((raw get8(b, have + i)) == 0u8) { pass TextSaid{ good: true, bytes: b, len: have + i }; } }
+        have = have + got;
+    }
+    drop put8(b, have, 0u8);
+    pass TextSaid{ good: true, bytes: b, len: have };
+};
+
+// These take patterns as Python writes them, from the beginning of the text on: groups and choices have no backslash there.
+func:python_pattern = string(string:t) never fails {
+    Buf:o = raw buf_new();
+    drop put(@o, "^\\(");
+    int64:i = 0i64;
+    while (i < t.len) unbounded {                              // each round takes one or two
+        uint8:c = raw byte_at(t, i);
+        uint8:n = raw byte_at(t, i + 1i64);
+        if (c == 92u8 && i + 1i64 < t.len) {
+            if (n == 40u8 || n == 41u8 || n == 124u8 || n == 123u8 || n == 125u8) { drop put_byte(@o, n); } else { drop put_byte(@o, c); drop put_byte(@o, n); }
+            i = i + 2i64;
+            continue;
+        }
+        if (c == 40u8 || c == 41u8 || c == 124u8 || c == 123u8 || c == 125u8) { drop put_byte(@o, 92u8); }
+        drop put_byte(@o, c);
+        i = i + 1i64;
+    }
+    drop put(@o, "\\)");
+    pass raw buf_take(@o);
+};
+
+func:frames_match = ValueId(Desk->:d, List<ValueId>->:given, bool:all_of_them, bool:pattern) never fails {
+    int64:count = (<-given).count;
+    if (count < 1i64 || count > 2i64) { pass raw refuse(d, "You must provide one or two arguments."); }
+    TextSaid:name = raw text_in(d, (<-given)[0i64], 65536i64);
+    if (d.failed) { pass NO_VALUE; }
+    int64:steps = 1i64;
+    if (count == 2i64) { steps = (raw number_in(d, (<-given)[1i64])) =>! int64; if (steps < 0i64) { drop block_free(@name.bytes); pass raw refuse(d, "nframes must be >= 0"); } }
+    string:asked = raw copy_of(raw text_at(name.bytes, 0i64, name.len));
+    drop block_free(@name.bytes);
+    FrameId:f = raw chosen_frame(d);
+    if (f.i == 0i64) { pass raw refuse(d, "No frame selected."); }
+    int64:level = d.s.frames[f.i].level;
+    Pattern:p = raw pattern_of(raw python_pattern(asked), false);
+    bool:yes = false;
+    for (int64:i in 0i64...(steps + 1i64)) {
+        if (!(raw has_frame(d, level + i))) { break; }
+        if (!all_of_them && i < steps) { continue; }
+        string:own = raw frame_function(d, FrameId{ i: level + i + 1i64 });
+        if (pattern) { if (raw fits(@p, own)) { yes = true; } } else if (raw same(own, asked)) { yes = true; }
+        if (yes) { break; }
+    }
+    pass raw value_of_int(d, T_INT, is (yes) : 1i64 : 0i64);
+};
+
+pub func:helped = ValueId(Desk->:d, string:name, List<ValueId>->:given) never fails {
+    int64:n = (<-given).count;
+    if (raw same(name, "_isvoid")) {
+        if (n != 1i64) { pass raw refuse(d, "You must provide one argument for $_isvoid."); }
+        pass raw value_of_int(d, T_INT, is ((raw value_kind(d, (<-given)[0i64])) == TypeKind.Void) : 1i64 : 0i64);
+    }
+    if (raw same(name, "_strlen")) {
+        if (n != 1i64) { pass raw refuse(d, "You must provide one argument."); }
+        TextSaid:s = raw text_in(d, (<-given)[0i64], 1099511627776i64);
+        if (d.failed) { pass NO_VALUE; }
+        drop block_free(@s.bytes);
+        pass raw value_of_int(d, T_INT, s.len);
+    }
+    if ((raw same(name, "_streq")) || (raw same(name, "_regex"))) {
+        if (n != 2i64) { pass raw refuse(d, "You must provide two arguments."); }
+        TextSaid:a = raw text_in(d, (<-given)[0i64], 16777216i64);
+        if (d.failed) { pass NO_VALUE; }
+        TextSaid:b = raw text_in(d, (<-given)[1i64], 16777216i64);
+        if (d.failed) { drop block_free(@a.bytes); pass NO_VALUE; }
+        string:x = raw copy_of(raw text_at(a.bytes, 0i64, a.len));
+        string:y = raw copy_of(raw text_at(b.bytes, 0i64, b.len));
+        drop block_free(@a.bytes);
+        drop block_free(@b.bytes);
+        bool:yes = false;
+        if (raw same(name, "_streq")) { yes = raw same(x, y); }
+        else { Pattern:p = raw pattern_of(raw python_pattern(y), false); if (p.fault.len > 0i64) { pass raw refuse(d, "Invalid regular expression."); } yes = raw fits(@p, x); }
+        pass raw value_of_int(d, T_INT, is (yes) : 1i64 : 0i64);
+    }
+    if (raw same(name, "_memeq")) {
+        if (n != 3i64) { pass raw refuse(d, "You must provide three arguments."); }
+        int64:count = (raw number_in(d, (<-given)[2i64])) =>! int64;
+        if (d.failed) { pass NO_VALUE; }
+        if (count < 0i64) { pass raw refuse(d, "length must be non-negative"); }
+        if (count == 0i64) { pass raw value_of_int(d, T_INT, 1i64); }
+        TextSaid:a = raw bytes_at(d, (<-given)[0i64], count);
+        if (d.failed) { pass NO_VALUE; }
+        TextSaid:b = raw bytes_at(d, (<-given)[1i64], count);
+        if (d.failed) { drop block_free(@a.bytes); pass NO_VALUE; }
+        bool:yes = true;
+        for (int64:i in 0i64...count) { if ((raw get8(a.bytes, i)) != (raw get8(b.bytes, i))) { yes = false; } }
+        drop block_free(@a.bytes);
+        drop block_free(@b.bytes);
+        pass raw value_of_int(d, T_INT, is (yes) : 1i64 : 0i64);
+    }
+    if (raw same(name, "_as_string")) {
+        if (n != 1i64) { pass raw refuse(d, "You must provide one argument."); }
+        Buf:o = raw buf_new();
+        ValueId:v = raw followed_reference(d, (<-given)[0i64]);
+        TypeId:p = raw plain_type(d, raw value_type(d, v));
+        if (d.s.types[p.i].kind == TypeKind.Enumeration) { int128:x = raw number_in(d, v); if (!d.failed) { drop put_enum(d, @o, p, x); } }
+        else { Look:l = raw look_now(d); drop put_value(d, @o, v, @l); }
+        if (d.failed) { drop buf_free(@o); pass NO_VALUE; }
+        pass raw value_of_text(d, raw buf_take(@o));
+    }
+    if ((raw same(name, "_creal")) || (raw same(name, "_cimag"))) {
+        if (n != 1i64) { pass raw refuse(d, is (raw same(name, "_creal")) : "You must provide one argument for $_creal." : "You must provide one argument for $_cimag."); }
+        if ((raw value_kind(d, (<-given)[0i64])) != TypeKind.Complex) { pass raw refuse(d, "expected a complex number"); }
+        pass is (raw same(name, "_creal")) : raw real_half(d, (<-given)[0i64]) : raw other_half(d, (<-given)[0i64]);
+    }
+    if (raw same(name, "_any_caller_is")) { pass raw frames_match(d, given, true, false); }
+    if (raw same(name, "_caller_is")) { pass raw frames_match(d, given, false, false); }
+    if (raw same(name, "_any_caller_matches")) { pass raw frames_match(d, given, true, true); }
+    if (raw same(name, "_caller_matches")) { pass raw frames_match(d, given, false, true); }
+    if ((raw begins(name, "_gdb_setting")) || (raw begins(name, "_gdb_maint_setting"))) {
+        if (n != 1i64) { pass raw refuse(d, "You must provide an argument to $_gdb_setting"); }
+        TextSaid:s = raw text_in(d, (<-given)[0i64], 65536i64);
+        if (d.failed) { pass NO_VALUE; }
+        string:asked = raw copy_of(raw text_at(s.bytes, 0i64, s.len));
+        drop block_free(@s.bytes);
+        Buf:list = raw buf_new();
+        SettingAt:at = raw find_setting(asked, @list);
+        drop buf_free(@list);
+        if (at.id < 0i64) { pass raw refuse(d, "First argument of $_gdb_setting must be a valid setting of the 'show' command."); }
+        if (raw ends_in(name, "_str")) { pass raw value_of_text(d, raw copy_of(raw text_value(d, at.id))); }
+        string:value = raw copy_of(raw text_value(d, at.id));
+        if (raw same(value, "unlimited")) { pass raw value_of_int(d, T_INT, 0i64); }
+        if (raw same(value, "on")) { pass raw value_of_int(d, T_INT, 1i64); }
+        if (raw same(value, "off")) { pass raw value_of_int(d, T_INT, 0i64); }
+        Number:x = raw digits(value, 0i64, 10u64);
+        if (x.good && x.len == value.len) { pass raw value_of_int(d, T_INT, x.value =>! int64); }
+        pass raw value_of_text(d, value);
+    }
+    drop wrong_name(d, Code.CliNotYet, "npkdebug doesn't have '$", name, "' yet");
+    pass NO_VALUE;
+};
+// Bytes that a value points to, or has itself.
+func:bytes_at = TextSaid(Desk->:d, ValueId:v, int64:n) never fails {
+    TextSaid:none = TextSaid{ good: false, bytes: NO_BLOCK, len: 0i64 };
+    Block:b = raw block_new(n + 1i64);
+    if ((raw value_kind(d, v)) == TypeKind.Array && d.s.values[v.i].whereabouts != Whereabouts.Memory) {
+        if (raw fetched(d, v)) { Block:own = raw value_block(d, v); drop block_copy(b, 0i64, own, 0i64, is (n < own.len) : n : own.len); pass TextSaid{ good: true, bytes: b, len: n }; }
+        drop block_free(@b);
+        pass none;
+    }
+    ValueId:p = raw decayed(d, v);
+    uint64:at = is (d.failed) : 0u64 : raw address_in(d, p);
+    if (d.failed) { drop block_free(@b); pass none; }
+    int64:got = raw memory(d, at, b, 0i64, n);
+    if (got < n) { drop no_access(d, at +% ((is (got < 0i64) : 0i64 : got) =>! uint64)); drop block_free(@b); pass none; }
+    pass TextSaid{ good: true, bytes: b, len: n };
+};
+
+pub fixed string[7]:WORKED_OUT = ["_gthread", "_inferior", "_inferior_thread_count", "_linker_namespace", "_linker_namespace_count", "_siginfo", "_thread"];
+// $name: what the debugger knows at this moment, one of its functions, or what somebody put there.
+pub func:convenience = ValueId(Desk->:d, string:name) never fails {
+    ThreadId:t = d.s.here_thread;
+    if (raw same(name, "_thread")) { pass raw value_of_int(d, T_INT, d.s.threads[t.i].number); }
+    if (raw same(name, "_gthread")) { pass raw value_of_int(d, T_INT, d.s.threads[t.i].number); }
+    if (raw same(name, "_inferior")) { pass raw value_of_int(d, T_INT, is (d.s.here_process.i == 0i64) : 1i64 : d.s.processes[d.s.here_process.i].number); }
+    if (raw same(name, "_inferior_thread_count")) { pass raw value_of_int(d, T_INT, raw threads_alive(d)); }
+    if (raw same(name, "_linker_namespace")) { if (!(raw runs(d))) { pass raw refuse(d, "No registers."); } pass raw value_of_int(d, T_INT, 0i64); }
+    if (raw same(name, "_linker_namespace_count")) { pass raw value_of_int(d, T_INT, is (raw runs(d)) : 1i64 : 0i64); }
+    if (raw same(name, "_siginfo")) { pass raw signal_value(d); }
+    int64:helper = raw helper_number(name);
+    if (helper >= 0i64) {
+        if (d.vals.helper_type.i == 0i64) { d.vals.helper_type = raw made_type(d, TypeKind.Unknown, "<internal function>", 0i64, false); }
+        ValueId:v = raw zero_value(d, d.vals.helper_type);
+        ValueMore:m = d.vals.more[v.i];
+        m.inside = helper;
+        d.vals.more[v.i] = m;
+        pass v;
+    }
+    pass raw variable_value(d, name);
+};
+
+// What terminals of this name can show. The ones that aren't known have eight colours.
+func:colours_of = string(Desk->:d) never fails {
+    string:term = raw from_environment(d, "TERM");
+    string:more = raw from_environment(d, "COLORTERM");
+    Buf:b = raw buf_new();
+    drop put(@b, "monochrome");
+    bool:none = term.len == 0i64 || (raw same(term, "dumb")) || (raw begins(term, "vt")) || (raw same(term, "unknown"));
+    bool:most = (raw find(term, "256color", 0i64)) >= 0i64 || (raw find(term, "direct", 0i64)) >= 0i64;
+    if (!none) { drop put(@b, ",ansi_8color"); }
+    if (most || (raw find(term, "16color", 0i64)) >= 0i64) { drop put(@b, ",aixterm_16color"); }
+    if (most) { drop put(@b, ",xterm_256color"); }
+    if ((raw same(more, "truecolor")) || (raw same(more, "24bit"))) { drop put(@b, ",rgb_24bit"); }
+    pass raw buf_take(@b);
+};
+// The variables that are there from the start.
+pub func:variables_begin = NIL(Desk->:d) never fails {
+    Mark:m = raw values_mark(d);
+    drop set_variable(d, "_colorsupport", raw value_of_text(d, raw colours_of(d)));
+    drop set_variable_int(d, "_gdb_major", 17i64);
+    drop set_variable_int(d, "_gdb_minor", 1i64);
+    drop values_drop(d, m);
+    pass NIL;
+};

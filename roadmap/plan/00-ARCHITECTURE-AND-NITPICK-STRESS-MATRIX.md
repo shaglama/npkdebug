@@ -78,7 +78,7 @@ A port is what one part of the program offers to the others. It's frozen when it
 | `PORT-09` | `ExpressionsV1`: from text to a tree, and from a tree and a frame to a value | `WP-17` | `src/expr/eval.npk` |
 | `PORT-10` | `InstructionsV1`: from bytes to one instruction: its length, what it reads, writes and jumps to, and its text | `WP-20` | `src/insn/decode.npk` |
 | `PORT-11` | `FramesV1`: the stack as a list of frames, with folded functions and handlers of signals | `WP-23` | `src/stack/frames.npk` |
-| `PORT-12` | `StopsV1`: what stops the program, and what's decided when it does | `WP-24` | `src/stops/stops.npk` |
+| `PORT-12` | `StopsV1`: what stops the program, and what's decided when it does | `WP-24` | `src/run/stops.npk` |
 | `PORT-13` | `CommandsV1`: the table of commands and settings, and the rows and events that a front end writes | `WP-06` | `src/cmd/table.npk` |
 | `PORT-14` | `TapeV1`: the events of a recording, positions in it, and going to one | `WP-47` | `src/tape/player.npk` |
 

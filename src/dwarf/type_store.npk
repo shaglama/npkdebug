@@ -1,0 +1,35 @@
+// What's known of types beside their rows in Session.types (plan doc 01 §5, WP-11).
+
+mod:type_store;
+
+use "../contracts/handles.npk".*;
+
+#[derive(Copy)]
+pub struct:TypeMore = {
+    bool:parts_ready;            // its fields, values or parameters were read
+    bool:vector;                 // an array that's a register
+    bool:bit_flags;              // an enum whose values are bits
+    bool:no_words;               // a function whose parameters nobody declared
+    bool:more_words;             // one that takes any number of them
+    bool:splits;                 // a function pointer or the like needs no brackets here
+    int64:encoding;              // ATE_, of a number
+    DieRef:length;               // where the length of an array is said that only a running program knows
+    TypeId:pointer;              // the type that points to it, once somebody has asked
+    TypeId:whole;                // for a declaration: the definition, once it's found
+    bool:looked;                 // and whether it was looked for
+};
+pub fixed TypeMore:NO_MORE = TypeMore{ parts_ready: false, vector: false, bit_flags: false, no_words: false, more_words: false, splits: false, encoding: 0i64,
+                                       length: DieRef{ of: UnitId{ i: 0i64 }, at: 0i64 }, pointer: TypeId{ i: 0i64 }, whole: TypeId{ i: 0i64 }, looked: false };
+
+pub struct:TypeStore = {
+    List<TypeMore>:more;         // a row for each of Session.types
+    List<int64>:slots;           // the type of an entry, by a hash of its place
+    int64:used;
+    List<int64>:known;           // types that need no debug information, by their number in types.npk
+};
+pub func:types_new = TypeStore() never fails {
+    TypeStore:t = TypeStore{ more: raw list_init::<TypeMore>(256i64), slots: raw list_init::<int64>(512i64), used: 0i64, known: raw list_init::<int64>(32i64) };
+    drop list_push(@t.more, NO_MORE);
+    for (int64:i in 0i64...512i64) { drop list_push(@t.slots, 0i64); }
+    pass t;
+};

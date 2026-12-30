@@ -8,6 +8,7 @@ use "./contracts/diag_catalog.npk".*;
 use "./io/text.npk".*;
 use "./live/start.npk".*;
 use "./driver/cli.npk".*;
+use "./expr/helpers.npk".*;
 use "./cmd/gdb_names.npk".*;
 use "./cmd/table.npk".*;
 use "./cmd/settings.npk".*;
@@ -61,10 +62,12 @@ async func:main = int32(cstring[]:argv) {
     if (a.wrong.len > 0i64) { drop say_and_end(string_concat("npkdebug: ", a.wrong), 2i64); exit EXIT_USAGE; }
     if (a.version) { drop say_and_end(VERSION, 1i64); exit EXIT_OK; }
     Desk:d = raw desk_new();
+    drop desk_begin(@d);
     d.s.options = move(a.options);
     drop environment_begin(@d);
     drop settings_begin(@d);
     if (d.s.options.batch) { drop set_value(@d, S_HEIGHT, "unlimited"); drop set_value(@d, S_WIDTH, "unlimited"); }
+    drop variables_begin(@d);
     drop do_work(@d, true);
     if (d.s.options.program.len > 0i64 && !d.quit) {
         string:program = raw copy_of(string_from_bytes(d.s.options.program.ptr, d.s.options.program.len));
@@ -87,9 +90,17 @@ async func:main = int32(cstring[]:argv) {
     drop desk_free(@d);
     exit code;
 };
+// The last words, with nothing that could go wrong again.
+func:say_defect = NIL() never fails {
+    fixed string:words = "npkdebug: something is wrong in npkdebug itself, and it can't go on. Please report what you did.\n";
+    Result<int64>:r = sys(1i64, 2i64, words.ptr =>! uint8->, words.len);
+    if (r.is_error) { }
+    pass NIL;
+};
 // A trap of our own. The terminal may still be the editor's.
 func:failsafe = int32(Error:e) {
     drop terminal_sane();
+    drop say_defect();
     pick (e) {
         (RequiresViolated)  { exit EXIT_DEFECT; },
         (EnsuresViolated)   { exit EXIT_DEFECT; },

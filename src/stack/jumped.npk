@@ -1,0 +1,101 @@
+// Functions whose last call was a jump: they aren't on the stack any more, but the caller's code tells that they were there
+// (plan doc 02 §6, WP-23).
+
+mod:jumped;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/places.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../source/spots.npk".*;
+use "../cmd/table.npk".*;
+
+#[derive(Copy)]
+pub struct:Jump = { DieRef:function; uint64:pc; uint64:start; };        // the function, where it would have gone on, and where it begins
+
+// Where the function begins that a call names, in memory. 0 if nobody knows.
+pub func:goal_of = uint64(Desk->:d, Walk->:w, Entry:site) never fails {
+    Saying:v = raw said_by(@d.dw.abbrevs, w, site, AT_CALL_ORIGIN);
+    if (v.what == Said.Nothing) { v = raw said_by(@d.dw.abbrevs, w, site, AT_ABSTRACT_ORIGIN); }
+    if (v.what == Said.Nothing) { pass 0u64; }
+    DieRef:to = raw led_to(@d.s, @d.dw, w, v);
+    if (to.of.i == 0i64) { pass 0u64; }
+    Place:p = raw place_of(@d.s, @d.dw, to);
+    Walk:tw = p.walk;
+    uint64:start = raw function_start(@d.dw, @tw, p.entry);
+    if (start != 0u64) { pass start +% d.s.images[tw.dwarf.about.i].bias; }
+    // Only declared there
+    string:name = raw copy_of(raw said_text(raw entry_name(@d.s, @d.dw, to)));
+    Named:y = raw symbol_named(@d.s, @d.f, name);
+    pass is (y.symbol.i == 0i64) : 0u64 : y.address;
+};
+
+func:entry_with_start = FunctionRow(Desk->:d, uint64:start) never fails { Here:h = raw here_at(d, start); pass raw function_here(d, h); };
+
+// Goes over the jumps out of a function, to the one that began at `goal`. How many ways there are is in `ways`, and the first one
+// in `out`, from outside to inside.
+func:search = NIL(Desk->:d, uint64:from_, uint64:goal, List<Jump>->:way, List<Jump>->:out, int64->:ways, int64:depth) never fails {
+    if (depth > 16i64 || (<-ways) > 1i64) { pass NIL; }
+    FunctionRow:f = raw entry_with_start(d, from_);
+    if (f.entry.of.i == 0i64) { pass NIL; }
+    Place:p = raw place_of(@d.s, @d.dw, f.entry);
+    Walk:w = p.walk;
+    uint64:bias = d.s.images[w.dwarf.about.i].bias;
+    int64:at = raw behind(@d.dw.abbrevs, @w, p.entry);
+    int64:ends = raw sibling(@d.dw.abbrevs, @w, p.entry);
+    while (at < ends) decreases ends - at {
+        Entry:e = raw entry_at(@d.dw.abbrevs, @w, at);
+        if ((e.tag == TAG_CALL_SITE || e.tag == TAG_GNU_CALL_SITE) && ((raw is_so(@d.dw.abbrevs, @w, e, AT_CALL_TAIL_CALL)) || (raw is_so(@d.dw.abbrevs, @w, e, AT_GNU_TAIL_CALL)))) {
+            uint64:to = raw goal_of(d, @w, e);
+            Saying:back = raw said_by(@d.dw.abbrevs, @w, e, AT_CALL_RETURN_PC);
+            if (back.what == Said.Nothing) { back = raw said_by(@d.dw.abbrevs, @w, e, AT_LOW_PC); }
+            if (to != 0u64 && to != from_) {
+                // A function that jumps to itself, or in a circle, tells nothing
+                bool:circle = false;
+                for (int64:i in 0i64...(<-way).count) { if ((<-way)[i].start == to) { circle = true; } }
+                drop list_push(way, Jump{ function: f.entry, pc: back.number +% bias, start: from_ });
+                if (to == goal) {
+                    (<-ways) = (<-ways) + 1i64;
+                    if ((<-ways) == 1i64) { drop list_clear(out); for (int64:i in 0i64...(<-way).count) { drop list_push(out, (<-way)[i]); } }
+                }
+                else if (!circle) { drop search(d, to, goal, way, out, ways, depth + 1i64); }
+                discard(raw list_pop(way));
+            }
+        }
+        int64:next = raw behind(@d.dw.abbrevs, @w, e);
+        if (next <= at) { break; }
+        at = next;
+    }
+    pass NIL;
+};
+
+// The functions between a caller and the function that came back to it, from inside to outside. Without the only one way that
+// there can be, it's none.
+pub func:jumps_between = List<Jump>(Desk->:d, uint64:back, uint64:callee) never fails {
+    List<Jump>:out = raw list_init::<Jump>(2i64);
+    if (callee == 0u64) { pass out; }
+    Here:h = raw here_at(d, back -% 1u64);
+    FunctionRow:f = raw function_here(d, h);
+    if (f.entry.of.i == 0i64) { pass out; }
+    CallSite:c = raw call_from(d, f.entry, back);
+    if (c.entry.tag == 0u64) { pass out; }
+    uint64:to = raw goal_of(d, @c.walk, c.entry);
+    if (to == 0u64 || to == callee) { pass out; }
+    List<Jump>:way = raw list_init::<Jump>(2i64);
+    int64:ways = 0i64;
+    drop search(d, to, callee, @way, @out, @ways, 0i64);
+    if (ways != 1i64) { drop list_clear(@out); pass out; }
+    // Inside first
+    int64:n = out.count;
+    for (int64:i in 0i64...(n / 2i64)) { Jump:x = out[i]; out[i] = out[n - 1i64 - i]; out[n - 1i64 - i] = x; }
+    pass out;
+};

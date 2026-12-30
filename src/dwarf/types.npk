@@ -1,0 +1,542 @@
+// Types from debug information, and those that expressions make (plan doc 01 §5, WP-11).
+//
+// An entry becomes a row of Session.types when somebody asks for it, once. Its fields, values or parameters come when they're
+// asked for. A structure that's only declared is looked for in the other files, as `set opaque-type-resolution` has it.
+
+mod:types;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+use "./forms.npk".*;
+use "./units.npk".*;
+use "./entries.npk".*;
+use "./index.npk".*;
+use "./type_store.npk".*;
+
+pub fixed TypeId:VOID = TypeId{ i: 1i64 };        // the first row that's made, see `known_type`
+
+// --- rows ----------------------------------------------------------------------------------------------------------------------------------
+
+func:blank_type = Type(TypeKind:kind) pure never fails {
+    pass Type{ kind: kind, has_sign: false, declared_only: false, name: NO_NAME, size: 0i64, target: NO_TYPE, first_part: 0i64, part_count: 0i64, entry: NO_DIE };
+};
+pub func:new_type = TypeId(Desk->:d, Type:t) never fails {
+    drop list_push(@d.s.types, t);
+    drop list_push(@d.types.more, NO_MORE);
+    pass TypeId{ i: d.s.types.count - 1i64 };
+};
+pub func:kind_of_type = TypeKind(Desk->:d, TypeId:t) never fails { pass d.s.types[t.i].kind; };
+pub func:type_name = string(Desk->:d, TypeId:t) never fails { pass raw copy_of(raw name_text(@d.s, d.s.types[t.i].name)); };
+
+// The types that need no debug information.
+pub fixed int64:T_VOID = 0i64;
+pub fixed int64:T_INT = 1i64;
+pub fixed int64:T_UINT = 2i64;
+pub fixed int64:T_LONG = 3i64;
+pub fixed int64:T_ULONG = 4i64;
+pub fixed int64:T_LLONG = 5i64;
+pub fixed int64:T_ULLONG = 6i64;
+pub fixed int64:T_BIG = 7i64;
+pub fixed int64:T_UBIG = 8i64;
+pub fixed int64:T_CHAR = 9i64;
+pub fixed int64:T_SCHAR = 10i64;
+pub fixed int64:T_UCHAR = 11i64;
+pub fixed int64:T_SHORT = 12i64;
+pub fixed int64:T_USHORT = 13i64;
+pub fixed int64:T_BOOL = 14i64;
+pub fixed int64:T_FLOAT = 15i64;
+pub fixed int64:T_DOUBLE = 16i64;
+pub fixed int64:T_LDOUBLE = 17i64;
+pub fixed int64:T_INT64 = 18i64;
+pub fixed int64:T_WIDE = 19i64;
+pub fixed int64:T_CHAR16 = 20i64;
+pub fixed int64:T_CHAR32 = 21i64;
+pub fixed int64:T_QUAD = 22i64;
+pub fixed int64:T_HALF = 23i64;
+pub fixed int64:T_TEXT = 24i64;                  // code that has no debug information
+pub fixed int64:T_DATA = 25i64;                  // and data
+pub fixed int64:T_NOTHING = 26i64;               // of a convenience variable without a value
+pub fixed int64:T_INT32 = 27i64;
+pub fixed int64:T_INT16 = 28i64;
+pub fixed int64:T_INT8 = 29i64;
+pub fixed int64:T_COUNT = 30i64;
+
+// Their names, kinds, sizes, signs and encodings, in the same order
+fixed string[30]:PLAIN_NAMES = [
+    "void", "int", "unsigned int", "long", "unsigned long", "long long", "unsigned long long", "__int128",
+    "unsigned __int128", "char", "signed char", "unsigned char", "short", "unsigned short", "bool", "float",
+    "double", "long double", "int64_t", "wchar_t", "char16_t", "char32_t", "_Float128", "_Float16",
+    "<text variable, no debug info>", "<data variable, no debug info>", "void", "int32_t", "int16_t", "int8_t"
+];
+fixed TypeKind[30]:PLAIN_KINDS = [
+    TypeKind.Void, TypeKind.Integer, TypeKind.Integer, TypeKind.Integer, TypeKind.Integer, TypeKind.Integer, TypeKind.Integer,
+    TypeKind.Integer, TypeKind.Integer, TypeKind.Character, TypeKind.Character, TypeKind.Character, TypeKind.Integer, TypeKind.Integer,
+    TypeKind.Boolean, TypeKind.Float, TypeKind.Float, TypeKind.Float, TypeKind.Integer, TypeKind.Character, TypeKind.Character,
+    TypeKind.Character, TypeKind.Float, TypeKind.Float, TypeKind.Function, TypeKind.Unknown, TypeKind.Void, TypeKind.Integer,
+    TypeKind.Integer, TypeKind.Integer
+];
+fixed int64[30]:PLAIN_SIZES = [
+    1i64, 4i64, 4i64, 8i64, 8i64, 8i64, 8i64, 16i64, 16i64, 1i64, 1i64, 1i64, 2i64, 2i64, 1i64,
+    4i64, 8i64, 16i64, 8i64, 4i64, 2i64, 4i64, 16i64, 2i64, 1i64, 0i64, 0i64, 4i64, 2i64, 1i64
+];
+fixed bool[30]:PLAIN_SIGNS = [
+    false, true, false, true, false, true, false, true, false, true, true, false, true, false, false,
+    true, true, true, true, true, false, false, true, true, false, false, false, true, true, true
+];
+fixed int64[30]:PLAIN_CODES = [
+    0i64, 5i64, 7i64, 5i64, 7i64, 5i64, 7i64, 5i64, 7i64, 6i64, 6i64, 8i64, 5i64, 7i64, 2i64,
+    4i64, 4i64, 4i64, 5i64, 5i64, 16i64, 16i64, 4i64, 4i64, 0i64, 0i64, 0i64, 5i64, 5i64, 5i64
+];
+
+pub func:known_type = TypeId(Desk->:d, int64:n) never fails {
+    if (d.types.known.count == 0i64) {
+        for (int64:i in 0i64...T_COUNT) {
+            Type:t = raw blank_type(PLAIN_KINDS[i]);
+            string:name = raw copy_of(string_from_bytes(PLAIN_NAMES[i].ptr, PLAIN_NAMES[i].len));
+            t.name = raw name_id(@d.s, @d.names, name);
+            t.size = PLAIN_SIZES[i];
+            t.has_sign = PLAIN_SIGNS[i];
+            TypeId:id = raw new_type(d, t);
+            TypeMore:m = NO_MORE;
+            m.encoding = PLAIN_CODES[i];
+            m.parts_ready = true;
+            m.no_words = true;
+            d.types.more[id.i] = m;
+            drop list_push(@d.types.known, id.i);
+        }
+        // Whatever has no debug information gives back who knows what
+        Type:text = d.s.types[d.types.known[T_TEXT]];
+        text.target = TypeId{ i: d.types.known[T_INT] };
+        d.s.types[d.types.known[T_TEXT]] = text;
+    }
+    pass TypeId{ i: d.types.known[n] };
+};
+
+pub func:pointer_to = TypeId(Desk->:d, TypeId:t) never fails {
+    if (d.types.more[t.i].pointer.i != 0i64) { pass d.types.more[t.i].pointer; }
+    Type:p = raw blank_type(TypeKind.Pointer);
+    p.size = 8i64;
+    p.target = t;
+    TypeId:id = raw new_type(d, p);
+    TypeMore:m = d.types.more[t.i];
+    m.pointer = id;
+    d.types.more[t.i] = m;
+    pass id;
+};
+pub func:array_of = TypeId(Desk->:d, TypeId:t, int64:n) never fails {
+    Type:a = raw blank_type(TypeKind.Array);
+    a.target = t;
+    a.part_count = 1i64;
+    a.first_part = d.s.type_parts.count;
+    drop list_push(@d.s.type_parts, raw part_of(NO_NAME, NO_TYPE, 0i64, n));
+    TypeId:id = raw new_type(d, a);
+    TypeMore:m = NO_MORE;
+    m.parts_ready = true;
+    d.types.more[id.i] = m;
+    pass id;
+};
+pub func:with_quality = TypeId(Desk->:d, TypeKind:kind, TypeId:t) never fails { Type:q = raw blank_type(kind); q.target = t; pass raw new_type(d, q); };
+pub func:function_type = TypeId(Desk->:d, TypeId:to, List<TypeId>->:takes, bool:more_words, bool:no_words) never fails {
+    Type:f = raw blank_type(TypeKind.Function);
+    f.size = 1i64;
+    f.target = to;
+    f.first_part = d.s.type_parts.count;
+    f.part_count = (<-takes).count;
+    for (int64:i in 0i64...(<-takes).count) { drop list_push(@d.s.type_parts, raw part_of(NO_NAME, (<-takes)[i], 0i64, 0i64)); }
+    TypeId:id = raw new_type(d, f);
+    TypeMore:m = NO_MORE;
+    m.parts_ready = true;
+    m.more_words = more_words;
+    m.no_words = no_words;
+    d.types.more[id.i] = m;
+    pass id;
+};
+func:part_of = TypePart(NameId:name, TypeId:t, int64:at, int64:len) pure never fails {
+    pass TypePart{ name: name, type: t, at: at, len: len, bit_at: 0i32, bit_len: 0i32, access: 0u8, base: false, shared: false, virtual_base: false };
+};
+
+// --- from entries -----------------------------------------------------------------------------------------------------------------------------
+
+func:slot_for = int64(Desk->:d, DieRef:e) never fails {
+    int64:mask = d.types.slots.count - 1i64;
+    int64:i = (((((e.at =>! uint64) *% 05851F42D4C957F2Dhexu64) ^ ((e.of.i =>! uint64) *% 02545F4914F6CDD1Dhexu64)) >> 20u64) =>! int64) & mask;
+    for (int64:turn in 0i64...d.types.slots.count) {
+        int64:t = d.types.slots[i];
+        if (t == 0i64) { pass i; }
+        DieRef:o = d.s.types[t].entry;
+        if (o.at == e.at && o.of.i == e.of.i) { pass i; }
+        i = (i + 1i64) & mask;
+    }
+    pass i;
+};
+func:remember_type = NIL(Desk->:d, DieRef:e, TypeId:t) never fails {
+    if ((d.types.used * 2i64) >= d.types.slots.count) {
+        int64:n = d.types.slots.count * 2i64;
+        d.types.slots = raw list_init::<int64>(n);
+        for (int64:i in 0i64...n) { drop list_push(@d.types.slots, 0i64); }
+        for (int64:i in 1i64...d.s.types.count) { if (d.s.types[i].entry.of.i != 0i64 && i != t.i) { d.types.slots[raw slot_for(d, d.s.types[i].entry)] = i; } }
+    }
+    d.types.slots[raw slot_for(d, e)] = t.i;
+    d.types.used = d.types.used + 1i64;
+    pass NIL;
+};
+
+// The names of numbers as gdb says them: `long unsigned int` is `unsigned long`.
+func:short_name = string(string:n) never fails {
+    if (raw same(n, "long int")) { pass "long"; }
+    if (raw same(n, "short int")) { pass "short"; }
+    if (raw same(n, "long unsigned int")) { pass "unsigned long"; }
+    if (raw same(n, "short unsigned int")) { pass "unsigned short"; }
+    if (raw same(n, "long long int")) { pass "long long"; }
+    if (raw same(n, "long long unsigned int")) { pass "unsigned long long"; }
+    pass raw copy_of(n);
+};
+
+func:number_said = int64(Saying:v, int64:other) pure never fails { pass is (v.what == Said.Nothing || v.what == Said.Bytes) : other : v.number =>! int64; };
+
+func:length_of = NIL(Desk->:d, Walk->:w, Entry:e, TypePart->:p, TypeMore->:m, DieRef:here_) never fails {
+    Saying:count = raw said_by(@d.dw.abbrevs, w, e, AT_COUNT);
+    Saying:upper = raw said_by(@d.dw.abbrevs, w, e, AT_UPPER_BOUND);
+    Saying:lower = raw said_by(@d.dw.abbrevs, w, e, AT_LOWER_BOUND);
+    int64:first = raw number_said(lower, 0i64);
+    p.at = first;
+    if (count.what == Said.Number || count.what == Said.Signed) { p.len = count.number =>! int64; pass NIL; }
+    if (upper.what == Said.Number || upper.what == Said.Signed) {
+        int64:last = upper.number =>! int64;
+        // An array without elements ends in front of its first one, and some compilers write that down with 32 bits
+        if (upper.what == Said.Number && (upper.number == 4294967295u64 || upper.number == ~0u64)) { last = first - 1i64; }
+        p.len = (last - first) + 1i64;
+        pass NIL;
+    }
+    p.len = 0i64 - 1i64;
+    if (count.what != Said.Nothing || upper.what != Said.Nothing) { m.length = here_; }
+    pass NIL;
+};
+
+// Makes the array of an entry: each dimension is an array of those behind it.
+func:array_from = TypeId(Desk->:d, Walk->:w, Entry:e, DieRef:here_, TypeId:element) never fails {
+    List<TypePart>:sizes = raw list_init::<TypePart>(2i64);
+    List<TypeMore>:more = raw list_init::<TypeMore>(2i64);
+    Entry:c = raw first_child(@d.dw.abbrevs, w, e);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        if (c.tag == TAG_SUBRANGE_TYPE || c.tag == TAG_ENUMERATION_TYPE) {
+            TypePart:p = raw part_of(NO_NAME, NO_TYPE, 0i64, 0i64 - 1i64);
+            TypeMore:m = NO_MORE;
+            m.parts_ready = true;
+            drop length_of(d, w, c, @p, @m, DieRef{ of: here_.of, at: c.at });
+            drop list_push(@sizes, p);
+            drop list_push(@more, m);
+        }
+        c = raw next_sibling(@d.dw.abbrevs, w, c);
+    }
+    if (sizes.count == 0i64) { TypeMore:m = NO_MORE; m.parts_ready = true; drop list_push(@sizes, raw part_of(NO_NAME, NO_TYPE, 0i64, 0i64 - 1i64)); drop list_push(@more, m); }
+    bool:vector = raw is_so(@d.dw.abbrevs, w, e, AT_GNU_VECTOR);
+    TypeId:inner = element;
+    int64:k = sizes.count;
+    while (k > 0i64) decreases k {
+        k = k - 1i64;
+        Type:a = raw blank_type(TypeKind.Array);
+        a.target = inner;
+        a.first_part = d.s.type_parts.count;
+        a.part_count = 1i64;
+        drop list_push(@d.s.type_parts, sizes[k]);
+        if (k == 0i64) { a.entry = here_; a.name = raw said_name(d, w, e); }
+        inner = raw new_type(d, a);
+        TypeMore:m = more[k];
+        m.vector = vector;
+        d.types.more[inner.i] = m;
+    }
+    pass inner;
+};
+
+func:said_name = NameId(Desk->:d, Walk->:w, Entry:e) never fails {
+    Saying:n = raw said_by(@d.dw.abbrevs, w, e, AT_NAME);
+    if (n.what != Said.Text || n.len == 0i64) { pass NO_NAME; }
+    string:own = raw copy_of(raw said_text(n));
+    pass raw name_id(@d.s, @d.names, own);
+};
+
+// The type that an entry's DW_AT_type says, or void.
+pub func:type_said = TypeId(Desk->:d, Walk->:w, Entry:e) never fails {
+    DieRef:to = raw led_to(@d.s, @d.dw, w, raw said_by(@d.dw.abbrevs, w, e, AT_TYPE));
+    if (to.of.i == 0i64) { pass raw known_type(d, T_VOID); }
+    pass raw type_of(d, to);
+};
+
+pub func:type_of = TypeId(Desk->:d, DieRef:e) never fails {
+    if (e.of.i == 0i64) { pass raw known_type(d, T_VOID); }
+    discard(raw known_type(d, T_VOID));
+    int64:there = d.types.slots[raw slot_for(d, e)];
+    if (there != 0i64) { pass TypeId{ i: there }; }
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    Entry:x = p.entry;
+    uint64:tag = x.tag;
+    if (tag == TAG_ARRAY_TYPE) {
+        // The element first, for it can't be made of the array
+        TypeId:a = raw array_from(d, @w, x, e, raw type_said(d, @w, x));
+        drop remember_type(d, e, a);
+        pass a;
+    }
+    Type:t = raw blank_type(TypeKind.Unknown);
+    TypeMore:m = NO_MORE;
+    t.entry = e;
+    t.name = raw said_name(d, @w, x);
+    t.size = raw number_said(raw said_by(@d.dw.abbrevs, @w, x, AT_BYTE_SIZE), 0i64);
+    t.declared_only = raw is_so(@d.dw.abbrevs, @w, x, AT_DECLARATION);
+    bool:has_target = true;
+    if (tag == TAG_BASE_TYPE) {
+        has_target = false;
+        uint64:how = (raw said_by(@d.dw.abbrevs, @w, x, AT_ENCODING)).number;
+        m.encoding = (how & 255u64) =>! int64;
+        t.has_sign = how == ATE_SIGNED || how == ATE_SIGNED_CHAR || how == ATE_FLOAT || how == ATE_DECIMAL_FLOAT || how == ATE_COMPLEX_FLOAT;
+        t.kind = is (how == ATE_BOOLEAN) : TypeKind.Boolean : is (how == ATE_FLOAT) : TypeKind.Float : is (how == ATE_COMPLEX_FLOAT) : TypeKind.Complex
+               : is (how == ATE_DECIMAL_FLOAT) : TypeKind.Decimal : is (how == ATE_SIGNED_CHAR || how == ATE_UNSIGNED_CHAR || how == ATE_UTF) : TypeKind.Character : TypeKind.Integer;
+        string:n = raw copy_of(raw name_text(@d.s, t.name));
+        // `wchar_t` is a number to the compiler
+        if (raw same(n, "wchar_t")) { t.kind = TypeKind.Character; }
+        string:short_one = raw short_name(n);
+        t.name = raw name_id(@d.s, @d.names, short_one);
+        m.parts_ready = true;
+        if (t.kind == TypeKind.Complex) { t.target = raw known_type(d, is (t.size <= 8i64) : T_FLOAT : is (t.size == 16i64) : T_DOUBLE : is ((raw find(n, "128", 0i64)) >= 0i64) : T_QUAD : T_LDOUBLE); }
+    }
+    else if (tag == TAG_UNSPECIFIED_TYPE) { t.kind = TypeKind.Void; has_target = false; t.size = 1i64; }
+    else if (tag == TAG_POINTER_TYPE) { t.kind = TypeKind.Pointer; t.size = 8i64; }
+    else if (tag == TAG_REFERENCE_TYPE) { t.kind = TypeKind.Reference; t.size = 8i64; }
+    else if (tag == TAG_RVALUE_REFERENCE_TYPE) { t.kind = TypeKind.RvalueReference; t.size = 8i64; }
+    else if (tag == TAG_PTR_TO_MEMBER_TYPE) { t.kind = TypeKind.MemberPointer; if (t.size == 0i64) { t.size = 8i64; } }
+    else if (tag == TAG_CONST_TYPE) { t.kind = TypeKind.Const; }
+    else if (tag == TAG_VOLATILE_TYPE) { t.kind = TypeKind.Volatile; }
+    else if (tag == TAG_RESTRICT_TYPE) { t.kind = TypeKind.Restrict; }
+    else if (tag == TAG_ATOMIC_TYPE) { t.kind = TypeKind.Atomic; }
+    else if (tag == TAG_TYPEDEF || tag == TAG_SUBRANGE_TYPE || tag == TAG_TEMPLATE_ALIAS) { t.kind = TypeKind.Named; }
+    else if (tag == TAG_STRUCTURE_TYPE) { t.kind = TypeKind.Structure; has_target = false; }
+    else if (tag == TAG_CLASS_TYPE || tag == TAG_INTERFACE_TYPE) { t.kind = TypeKind.Class; has_target = false; }
+    else if (tag == TAG_UNION_TYPE) { t.kind = TypeKind.Union; has_target = false; }
+    else if (tag == TAG_ENUMERATION_TYPE) { t.kind = TypeKind.Enumeration; }
+    else if (tag == TAG_SUBROUTINE_TYPE || tag == TAG_SUBPROGRAM) {
+        t.kind = TypeKind.Function;
+        t.size = 1i64;
+        t.name = NO_NAME;
+        m.no_words = !(raw is_so(@d.dw.abbrevs, @w, x, AT_PROTOTYPED)) && (raw is_c(w.head.language));
+    }
+    else { has_target = false; }
+    if (has_target && t.kind == TypeKind.Enumeration) { has_target = raw says(@d.dw.abbrevs, @w, x, AT_TYPE); }
+    // The code of a function that's also folded into others leads to what's said of all its copies
+    if (tag == TAG_SUBPROGRAM) {
+        DieRef:origin = raw led_to(@d.s, @d.dw, @w, raw said_by(@d.dw.abbrevs, @w, x, AT_ABSTRACT_ORIGIN));
+        if (origin.of.i != 0i64) { TypeId:other = raw type_of(d, origin); drop remember_type(d, e, other); pass other; }
+    }
+    // A type of a unit of its own is only named here
+    if (t.declared_only) {
+        DieRef:real = raw led_to(@d.s, @d.dw, @w, raw said_by(@d.dw.abbrevs, @w, x, AT_SIGNATURE));
+        if (real.of.i != 0i64) { TypeId:other = raw type_of(d, real); drop remember_type(d, e, other); pass other; }
+    }
+    // The row is there before the type that it leads to, for that one may lead back
+    TypeId:id = raw new_type(d, t);
+    d.types.more[id.i] = m;
+    drop remember_type(d, e, id);
+    if (has_target) {
+        TypeId:to = raw type_said(d, @w, x);
+        Type:again = d.s.types[id.i];
+        again.target = to;
+        d.s.types[id.i] = again;
+        if (again.kind == TypeKind.Pointer && d.types.more[to.i].pointer.i == 0i64) { TypeMore:o = d.types.more[to.i]; o.pointer = id; d.types.more[to.i] = o; }
+    }
+    pass id;
+};
+
+// --- what a type is, behind its names -------------------------------------------------------------------------------------------------------------
+
+pub func:is_quality = bool(TypeKind:k) pure never fails { pass k == TypeKind.Const || k == TypeKind.Volatile || k == TypeKind.Restrict || k == TypeKind.Atomic; };
+
+// Without names and qualities. A declaration gives its definition, if there is one.
+pub func:plain_type = TypeId(Desk->:d, TypeId:t) never fails {
+    TypeId:x = t;
+    for (int64:turn in 0i64...64i64) {
+        TypeKind:k = d.s.types[x.i].kind;
+        if (k == TypeKind.Named || (raw is_quality(k))) { x = d.s.types[x.i].target; continue; }
+        break;
+    }
+    if (d.s.types[x.i].declared_only) { pass raw definition_of(d, x); }
+    pass x;
+};
+// Without qualities only.
+pub func:unqualified = TypeId(Desk->:d, TypeId:t) never fails {
+    TypeId:x = t;
+    for (int64:turn in 0i64...16i64) { if (!(raw is_quality(d.s.types[x.i].kind))) { break; } x = d.s.types[x.i].target; }
+    pass x;
+};
+
+pub func:definition_of = TypeId(Desk->:d, TypeId:t) never fails {
+    TypeMore:m = d.types.more[t.i];
+    if (m.looked) { pass is (m.whole.i == 0i64) : t : m.whole; }
+    m.looked = true;
+    d.types.more[t.i] = m;
+    string:name = raw type_name(d, t);
+    if (name.len == 0i64) { pass t; }
+    TypeId:w = raw tag_named(d, name, d.s.types[t.i].kind, NO_UNIT);
+    if (w.i != 0i64 && w.i != t.i) { m.whole = w; d.types.more[t.i] = m; pass w; }
+    pass t;
+};
+
+func:fits_kind = bool(TypeKind:have, TypeKind:want) pure never fails {
+    if (want == TypeKind.Structure || want == TypeKind.Class) { pass have == TypeKind.Structure || have == TypeKind.Class; }
+    pass have == want;
+};
+// `struct NAME`, `union NAME` or `enum NAME`: that of a unit before those of others. NO_TYPE if there's none.
+pub func:tag_named = TypeId(Desk->:d, string:name, TypeKind:kind, UnitId:near) never fails {
+    TypeId:best = NO_TYPE;
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        List<Found>:found = raw list_init::<Found>(4i64);
+        drop find_names(@d.s, @d.dw, f, name, @found);
+        for (int64:i in 0i64...found.count) {
+            if (found[i].kind != NameKind.Tag) { continue; }
+            if (best.i != 0i64 && found[i].entry.of.i != near.i) { continue; }
+            TypeId:t = raw type_of(d, found[i].entry);
+            if (!(raw fits_kind(d.s.types[t.i].kind, kind))) { continue; }
+            best = t;
+            if (found[i].entry.of.i == near.i) { pass best; }
+        }
+    }
+    pass best;
+};
+// A name of `typedef`, or of a number that a unit knows. In C++ the name of a class is one too.
+pub func:type_named = TypeId(Desk->:d, string:name, UnitId:near) never fails {
+    TypeId:best = NO_TYPE;
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        List<Found>:found = raw list_init::<Found>(4i64);
+        drop find_names(@d.s, @d.dw, f, name, @found);
+        for (int64:i in 0i64...found.count) {
+            bool:counts = found[i].kind == NameKind.Type || (found[i].kind == NameKind.Tag && !(raw is_c(d.s.units[found[i].entry.of.i].language)));
+            if (!counts || (best.i != 0i64 && found[i].entry.of.i != near.i)) { continue; }
+            best = raw type_of(d, found[i].entry);
+            if (found[i].entry.of.i == near.i) { pass best; }
+        }
+    }
+    pass best;
+};
+
+// --- parts -------------------------------------------------------------------------------------------------------------------------------------------------
+
+// The place of a field: a number, or an expression that adds one.
+func:field_place = int64(Saying:v) never fails {
+    if (v.what != Said.Bytes) { pass raw number_said(v, 0i64); }
+    Block:b = raw said_bytes(v);
+    if (b.len < 2i64 || (raw get8(b, 0i64)) != (OP_PLUS_UCONST =>! uint8)) { pass 0i64; }
+    uint8[]:x = raw bytes_in(b);
+    Cur:r = raw cur_of(x, 1i64, x.len);
+    pass (raw r_uleb(x, @r)) =>! int64;
+};
+
+func:field_of = TypePart(Desk->:d, Walk->:w, Entry:e) never fails {
+    TypePart:p = raw part_of(raw said_name(d, w, e), raw type_said(d, w, e), 0i64, 0i64);
+    p.access = ((raw said_by(@d.dw.abbrevs, w, e, AT_ACCESSIBILITY)).number & 3u64) =>! uint8;
+    p.base = e.tag == TAG_INHERITANCE;
+    p.virtual_base = p.base && (raw said_by(@d.dw.abbrevs, w, e, AT_VIRTUALITY)).number != 0u64;
+    Saying:place = raw said_by(@d.dw.abbrevs, w, e, AT_DATA_MEMBER_LOCATION);
+    p.at = raw field_place(place);
+    Saying:size = raw said_by(@d.dw.abbrevs, w, e, AT_BIT_SIZE);
+    if (size.what != Said.Nothing) {
+        p.bit_len = (size.number & 255u64) =>! int32;
+        Saying:at = raw said_by(@d.dw.abbrevs, w, e, AT_DATA_BIT_OFFSET);
+        int64:bit = 0i64;
+        if (at.what != Said.Nothing) { bit = at.number =>! int64; }
+        else {
+            // The old way counts from the highest bit of a piece of so many bytes
+            int64:from_top = raw number_said(raw said_by(@d.dw.abbrevs, w, e, AT_BIT_OFFSET), 0i64);
+            int64:bytes = raw number_said(raw said_by(@d.dw.abbrevs, w, e, AT_BYTE_SIZE), raw type_size(d, p.type));
+            bit = (p.at * 8i64) + (((bytes * 8i64) - from_top) - (p.bit_len => int64));
+        }
+        p.at = bit / 8i64;
+        p.bit_at = (bit % 8i64) =>! int32;
+    }
+    pass p;
+};
+
+// Reads the fields of a structure, the values of an enum, or the parameters of a function, if that isn't done yet.
+pub func:read_parts = NIL(Desk->:d, TypeId:t) never fails {
+    if (d.types.more[t.i].parts_ready) { pass NIL; }
+    TypeMore:m = d.types.more[t.i];
+    m.parts_ready = true;
+    d.types.more[t.i] = m;
+    Type:x = d.s.types[t.i];
+    if (x.entry.of.i == 0i64) { pass NIL; }
+    Place:p = raw place_of(@d.s, @d.dw, x.entry);
+    Walk:w = p.walk;
+    List<TypePart>:parts = raw list_init::<TypePart>(8i64);
+    bool:flags = true;
+    uint64:bits = 0u64;
+    Entry:c = raw first_child(@d.dw.abbrevs, @w, p.entry);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        if (x.kind == TypeKind.Enumeration) {
+            if (c.tag == TAG_ENUMERATOR) {
+                Saying:v = raw said_by(@d.dw.abbrevs, @w, c, AT_CONST_VALUE);
+                int64:n = v.number =>! int64;
+                if (v.what == Said.Number && x.size < 8i64 && x.has_sign) { n = v.number =>! int64; }
+                drop list_push(@parts, raw part_of(raw said_name(d, @w, c), NO_TYPE, n, 0i64));
+                // Bits that belong to one name only make flags. Several in a name have to stand side by side
+                uint64:u = n =>! uint64;
+                uint64:low = u & (0u64 -% u);
+                if (n < 0i64 || (u & bits) != 0u64 || (u != 0u64 && ((u +% low) & u) != 0u64)) { flags = false; }
+                bits = bits | u;
+            }
+        }
+        else if (x.kind == TypeKind.Function) {
+            if (c.tag == TAG_FORMAL_PARAMETER) { drop list_push(@parts, raw part_of(raw said_name(d, @w, c), raw type_said(d, @w, c), 0i64, 0i64)); }
+            else if (c.tag == TAG_UNSPECIFIED_PARAMETERS) { m.more_words = true; }
+        }
+        else if (c.tag == TAG_MEMBER || c.tag == TAG_INHERITANCE || c.tag == TAG_VARIABLE) {
+            TypePart:f = raw field_of(d, @w, c);
+            f.shared = c.tag == TAG_VARIABLE || (raw is_so(@d.dw.abbrevs, @w, c, AT_DECLARATION)) || (raw is_so(@d.dw.abbrevs, @w, c, AT_EXTERNAL));
+            if (f.shared) { f.at = c.at; }                         // where a shared one is, its entry knows
+            drop list_push(@parts, f);
+        }
+        c = raw next_sibling(@d.dw.abbrevs, @w, c);
+    }
+    m = d.types.more[t.i];
+    m.parts_ready = true;
+    m.bit_flags = x.kind == TypeKind.Enumeration && flags && parts.count > 0i64;
+    if (x.kind == TypeKind.Function && x.entry.at != 0i64) { m.more_words = m.more_words || (raw has_more_words(d, @w, p.entry)); }
+    d.types.more[t.i] = m;
+    x = d.s.types[t.i];
+    x.first_part = d.s.type_parts.count;
+    x.part_count = parts.count;
+    if (x.kind == TypeKind.Enumeration) { for (int64:i in 0i64...parts.count) { if (parts[i].at < 0i64) { x.has_sign = true; } } }
+    for (int64:i in 0i64...parts.count) { drop list_push(@d.s.type_parts, parts[i]); }
+    d.s.types[t.i] = x;
+    pass NIL;
+};
+func:has_more_words = bool(Desk->:d, Walk->:w, Entry:e) never fails {
+    Entry:c = raw first_child(@d.dw.abbrevs, w, e);
+    while (c.tag != 0u64) unbounded { if (c.tag == TAG_UNSPECIFIED_PARAMETERS) { pass true; } c = raw next_sibling(@d.dw.abbrevs, w, c); }
+    pass false;
+};
+
+pub func:part_count = int64(Desk->:d, TypeId:t) never fails { drop read_parts(d, t); pass d.s.types[t.i].part_count; };
+pub func:type_part = TypePart(Desk->:d, TypeId:t, int64:n) never fails { pass d.s.type_parts[d.s.types[t.i].first_part + n]; };
+
+// --- sizes ---------------------------------------------------------------------------------------------------------------------------------------------------
+
+// How many elements an array has, or -1 if that isn't known without a running program.
+pub func:array_len = int64(Desk->:d, TypeId:t) never fails { pass is (d.s.types[t.i].part_count == 0i64) : 0i64 - 1i64 : (raw type_part(d, t, 0i64)).len; };
+
+pub func:type_size = int64(Desk->:d, TypeId:t) never fails {
+    TypeId:x = raw plain_type(d, t);
+    if (d.s.types[x.i].kind == TypeKind.Array) {
+        int64:n = raw array_len(d, x);
+        int64:each = raw type_size(d, d.s.types[x.i].target);
+        if (n <= 0i64 || each <= 0i64 || n > 1099511627776i64 / (is (each < 1i64) : 1i64 : each)) { pass 0i64; }
+        pass n * each;
+    }
+    pass d.s.types[x.i].size;
+};

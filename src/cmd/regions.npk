@@ -1,0 +1,159 @@
+// Regions of memory that the user describes: which may be read, which may be written (plan doc 02 §5, WP-18).
+
+mod:regions;
+
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../expr/eval.npk".*;
+use "../run/run_store.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./typed.npk".*;
+use "./breaks.npk".*;
+
+// How many of `n` bytes from an address on the user lets anybody read, or write.
+pub func:allowed = int64(Desk->:d, uint64:at, int64:n, bool:to_write) never fails {
+    if (!d.run.own_regions || d.run.regions.count == 0i64) { pass n; }
+    int64:done = 0i64;
+    // Each round goes to the end of a region
+    while (done < n) unbounded {
+        uint64:here_ = at +% (done =>! uint64);
+        bool:found = false;
+        uint64:ends = 0u64;
+        for (int64:i in 0i64...d.run.regions.count) {
+            Region_:r = d.run.regions[i];
+            if (!r.enabled || here_ < r.low || (here_ >= r.high && r.high != 0u64)) { continue; }
+            if (r.way == (is (to_write) : Way_.ReadOnly : Way_.WriteOnly)) { pass done; }
+            found = true;
+            ends = r.high;
+        }
+        if (!found) {
+            if (raw is_on(d, S_MEM_INACCESSIBLE_BY_DEFAULT)) { pass done; }
+            // Up to where the next one begins
+            for (int64:i in 0i64...d.run.regions.count) { Region_:r = d.run.regions[i]; if (r.enabled && r.low > here_ && (ends == 0u64 || r.low < ends)) { ends = r.low; } }
+        }
+        if (ends == 0u64 || ends -% here_ >= ((n - done) =>! uint64)) { pass n; }
+        done = done + ((ends -% here_) =>! int64);
+    }
+    pass n;
+};
+
+func:add_region = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (No mem)."); pass NIL; }
+    int64:at = 0i64;
+    string:w = raw copy_of(raw next_word(words, @at));
+    if (raw same(w, "auto")) { d.run.own_regions = false; pass NIL; }
+    uint64:low = raw number_said(d, w);
+    if (d.failed) { pass NIL; }
+    w = raw copy_of(raw next_word(words, @at));
+    if (w.len == 0i64) { drop wrong(d, Code.CliWords, "no hi address"); pass NIL; }
+    uint64:high = raw number_said(d, w);
+    if (d.failed) { pass NIL; }
+    Region_:r = Region_{ number: 0i64, low: low, high: high, enabled: true, way: Way_.Both, width: 0i64, cache: false };
+    while (at < words.len) decreases words.len - at {
+        w = raw copy_of(raw next_word(words, @at));
+        if (raw same(w, "rw")) { r.way = Way_.Both; }
+        else if (raw same(w, "ro")) { r.way = Way_.ReadOnly; }
+        else if (raw same(w, "wo")) { r.way = Way_.WriteOnly; }
+        else if (raw same(w, "8")) { r.width = 8i64; }
+        else if (raw same(w, "16")) { if ((low & 1u64) != 0u64 || (high & 1u64) != 0u64) { drop wrong(d, Code.CliWords, "region bounds not 16 bit aligned"); pass NIL; } r.width = 16i64; }
+        else if (raw same(w, "32")) { if ((low & 3u64) != 0u64 || (high & 3u64) != 0u64) { drop wrong(d, Code.CliWords, "region bounds not 32 bit aligned"); pass NIL; } r.width = 32i64; }
+        else if (raw same(w, "64")) { if ((low & 7u64) != 0u64 || (high & 7u64) != 0u64) { drop wrong(d, Code.CliWords, "region bounds not 64 bit aligned"); pass NIL; } r.width = 64i64; }
+        else if (raw same(w, "cache")) { r.cache = true; }
+        else if (raw same(w, "nocache")) { r.cache = false; }
+        else { drop wrong_name(d, Code.CliWords, "unknown attribute: ", w, ""); pass NIL; }
+    }
+    if (low >= high && high != 0u64) { drop wrong(d, Code.CliWords, "invalid memory region: low >= high"); pass NIL; }
+    int64:place = d.run.regions.count;
+    for (int64:i in 0i64...d.run.regions.count) {
+        Region_:o = d.run.regions[i];
+        if ((low >= o.low && (low < o.high || o.high == 0u64)) || (high > o.low && (high <= o.high || o.high == 0u64)) || (low <= o.low && ((high >= o.high && o.high != 0u64) || high == 0u64))) {
+            drop say_line(d, "overlapping memory region");
+            pass NIL;
+        }
+        if (o.low > low && i < place) { place = i; }
+    }
+    d.run.own_regions = true;
+    d.run.last_region = d.run.last_region + 1i64;
+    r.number = d.run.last_region;
+    int64:k = d.run.regions.count;
+    drop list_push(@d.run.regions, r);
+    while (k > place) decreases k { d.run.regions[k] = d.run.regions[k - 1i64]; k = k - 1i64; }
+    d.run.regions[place] = r;
+    pass NIL;
+};
+func:number_said = uint64(Desk->:d, string:words) never fails {
+    ValueId:v = raw value_of_words(d, words);
+    if (d.failed) { pass 0u64; }
+    v = raw decayed(d, v);
+    if (d.failed) { pass 0u64; }
+    pass raw address_in(d, v);
+};
+
+func:info_regions = NIL(Desk->:d) never fails {
+    drop say_line(d, is (d.run.own_regions) : "Using user-defined memory regions." : "Using memory regions provided by the target.");
+    if (d.run.regions.count == 0i64 || !d.run.own_regions) { drop say_line(d, "There are no memory regions defined."); pass NIL; }
+    drop say_line(d, "Num Enb Low Addr           High Addr          Attrs ");
+    for (int64:i in 0i64...d.run.regions.count) {
+        Region_:r = d.run.regions[i];
+        int64:from_ = d.out.len;
+        drop say_number(d, r.number);
+        drop pad(@d.out, from_, 4i64);
+        drop say(d, is (r.enabled) : "y  \t" : "n  \t");
+        drop put_address(@d.out, r.low);
+        drop say(d, " ");
+        // Nothing lies above the last address
+        if (r.high == 0u64) { drop say(d, "0x10000000000000000"); } else { drop put_address(@d.out, r.high); }
+        drop say(d, is (r.way == Way_.Both) : " rw " : is (r.way == Way_.ReadOnly) : " ro " : " wo ");
+        if (r.width > 0i64) { drop say_number(d, r.width); drop say(d, " "); }
+        drop say_line(d, is (r.cache) : "cache " : "nocache ");
+    }
+    pass NIL;
+};
+
+#[derive(Copy)]
+enum:Doing_ = { Remove; SwitchOn; SwitchOff; };
+func:change_regions = NIL(Desk->:d, string:words, Doing_:what) never fails {
+    if (words.len == 0i64) {
+        if (what == Doing_.Remove) { if (raw yes_to(d, "Delete all memory regions? ")) { drop list_clear(@d.run.regions); } pass NIL; }
+        for (int64:i in 0i64...d.run.regions.count) { Region_:r = d.run.regions[i]; r.enabled = what == Doing_.SwitchOn; d.run.regions[i] = r; }
+        pass NIL;
+    }
+    int64:at = 0i64;
+    while (at < words.len && !d.failed) unbounded {            // each round takes a word
+        Span:x = raw next_span(d, words, @at);
+        if (x.flaw != Flaw.None) { drop say_flaw_of(d, @x, "breakpoint"); if (x.flaw == Flaw.Empty) { break; } continue; }
+        for (int64:n in x.first...(x.last + 1i64)) {
+            int64:row = 0i64 - 1i64;
+            for (int64:i in 0i64...d.run.regions.count) { if (d.run.regions[i].number == n) { row = i; } }
+            if (row < 0i64) { drop say(d, "No memory region number "); drop say_number(d, n); drop say_line(d, "."); continue; }
+            if (what == Doing_.Remove) {
+                for (int64:k in (row + 1i64)...d.run.regions.count) { d.run.regions[k - 1i64] = d.run.regions[k]; }
+                drop list_truncate(@d.run.regions, d.run.regions.count - 1i64);
+                continue;
+            }
+            Region_:r = d.run.regions[row];
+            r.enabled = what == Doing_.SwitchOn;
+            d.run.regions[row] = r;
+        }
+    }
+    pass NIL;
+};
+
+pub func:region_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_MEM) { drop add_region(d, words); },
+        (C_INFO_MEM) { drop info_regions(d); },
+        (C_DELETE_MEM) { drop change_regions(d, words, Doing_.Remove); },
+        (C_ENABLE_MEM) { drop change_regions(d, words, Doing_.SwitchOn); },
+        (C_DISABLE_MEM) { drop change_regions(d, words, Doing_.SwitchOff); },
+        (*) { pass false; }
+    }
+    pass true;
+};

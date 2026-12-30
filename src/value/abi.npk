@@ -1,0 +1,123 @@
+// Where a function of x86-64 takes its arguments and leaves its result (plan doc 03 §12, WP-19).
+//
+// The rules are those of the System V ABI: a type is cut into pieces of eight bytes, and each piece goes into a register for
+// whole numbers or one for floating point, or all of it into memory.
+
+mod:abi;
+
+use "../contracts/handles.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../cmd/table.npk".*;
+use "./value.npk".*;
+use "./floats.npk".*;
+
+#[derive(Copy)]
+pub enum:Class = { Nothing; Whole; Real; RealUp; Old; OldUp; OldPair; Memory; };        // Old: the registers of the 8087
+#[derive(Copy)]
+pub struct:Classes = { Class:first; Class:second; bool:wide; };                      // `wide`: a vector of 32 or 64 bytes, all in one register
+
+func:merged = Class(Class:a, Class:b) pure never fails {
+    if (a == b) { pass a; }
+    if (a == Class.Nothing) { pass b; }
+    if (b == Class.Nothing) { pass a; }
+    if (a == Class.Memory || b == Class.Memory) { pass Class.Memory; }
+    if (a == Class.Whole || b == Class.Whole) { pass Class.Whole; }
+    if (a == Class.Old || a == Class.OldUp || a == Class.OldPair || b == Class.Old || b == Class.OldUp || b == Class.OldPair) { pass Class.Memory; }
+    pass Class.Real;
+};
+
+func:put_class = NIL(Classes->:c, int64:at, Class:x) never fails {
+    if (at < 8i64) { c.first = raw merged(c.first, x); } else if (at < 16i64) { c.second = raw merged(c.second, x); } else { c.first = Class.Memory; }
+    pass NIL;
+};
+
+func:into = NIL(Desk->:d, TypeId:t, int64:at, Classes->:c, int64:depth) never fails {
+    if (depth > 40i64) { c.first = Class.Memory; pass NIL; }
+    TypeId:p = raw plain_type(d, t);
+    Type:x = d.s.types[p.i];
+    int64:size = raw type_size(d, p);
+    if (x.kind == TypeKind.Array && !d.types.more[p.i].vector) {
+        int64:n = raw array_len(d, p);
+        int64:each = raw type_size(d, x.target);
+        for (int64:i in 0i64...(is (n > 16i64) : 16i64 : n)) { drop into(d, x.target, at + (i * each), c, depth + 1i64); }
+        pass NIL;
+    }
+    if (x.kind == TypeKind.Array) { drop put_class(c, at, Class.Real); if (size > 8i64) { drop put_class(c, at + 8i64, Class.RealUp); } pass NIL; }
+    if (raw is_struct_kind(x.kind)) {
+        int64:n = raw part_count(d, p);
+        for (int64:i in 0i64...n) {
+            TypePart:q = raw type_part(d, p, i);
+            if (q.shared) { continue; }
+            // A bit field counts where its bits are
+            if (q.bit_len > 0i32) {
+                int64:first = at + q.at + ((q.bit_at => int64) / 8i64);
+                int64:last = at + q.at + (((q.bit_at => int64) + (q.bit_len => int64) - 1i64) / 8i64);
+                drop put_class(c, first, Class.Whole);
+                drop put_class(c, last, Class.Whole);
+                continue;
+            }
+            // What isn't at a multiple of its size sends all of it to memory
+            int64:own = raw step_of(d, q.type, 0i64);
+            if (own > 0i64) { if (((at + q.at) % own) != 0i64) { c.first = Class.Memory; pass NIL; } }
+            drop into(d, q.type, at + q.at, c, depth + 1i64);
+        }
+        pass NIL;
+    }
+    if (x.kind == TypeKind.Float || x.kind == TypeKind.Decimal) {
+        if (size == 16i64 && (raw format_of(d, p)).first_bit && x.kind == TypeKind.Float) { drop put_class(c, at, Class.Old); drop put_class(c, at + 8i64, Class.OldUp); pass NIL; }
+        drop put_class(c, at, Class.Real);
+        if (size > 8i64) { drop put_class(c, at + 8i64, Class.RealUp); }
+        pass NIL;
+    }
+    if (x.kind == TypeKind.Complex) {
+        if (size == 32i64) { c.first = Class.OldPair; pass NIL; }
+        drop into(d, x.target, at, c, depth + 1i64);
+        drop into(d, x.target, at + (size / 2i64), c, depth + 1i64);
+        pass NIL;
+    }
+    drop put_class(c, at, Class.Whole);
+    if (size > 8i64) { drop put_class(c, at + 8i64, Class.Whole); }
+    pass NIL;
+};
+// What a type's address has to be a multiple of.
+pub func:step_of = int64(Desk->:d, TypeId:t, int64:depth) never fails {
+    if (depth > 40i64) { pass 1i64; }
+    TypeId:p = raw plain_type(d, t);
+    Type:x = d.s.types[p.i];
+    if (x.kind == TypeKind.Array && !d.types.more[p.i].vector) { pass raw step_of(d, x.target, depth + 1i64); }
+    if (x.kind == TypeKind.Complex) { pass raw step_of(d, x.target, depth + 1i64); }
+    if (raw is_struct_kind(x.kind)) {
+        int64:most = 1i64;
+        int64:n = raw part_count(d, p);
+        for (int64:i in 0i64...n) {
+            TypePart:q = raw type_part(d, p, i);
+            if (q.shared) { continue; }
+            int64:o = raw step_of(d, q.type, depth + 1i64);
+            // Nobody says that a structure is packed, but its members show it
+            if (q.bit_len == 0i32 && (q.at % o) != 0i64) { pass 1i64; }
+            if (o > most) { most = o; }
+        }
+        pass is ((x.size % most) != 0i64) : 1i64 : most;
+    }
+    int64:n = raw type_size(d, p);
+    pass is (n < 1i64) : 1i64 : n;
+};
+
+pub func:classes_of = Classes(Desk->:d, TypeId:t) never fails {
+    Classes:c = Classes{ first: Class.Nothing, second: Class.Nothing, wide: false };
+    TypeId:p = raw plain_type(d, t);
+    int64:size = raw type_size(d, p);
+    bool:vector = d.s.types[p.i].kind == TypeKind.Array && d.types.more[p.i].vector;
+    if (vector && (size == 32i64 || size == 64i64)) { c.first = Class.Real; c.second = Class.RealUp; c.wide = true; pass c; }
+    if (size > 16i64 && d.s.types[p.i].kind != TypeKind.Complex) { c.first = Class.Memory; pass c; }
+    drop into(d, p, 0i64, @c, 0i64);
+    if (c.first == Class.Memory || c.second == Class.Memory) { c.first = Class.Memory; c.second = Class.Memory; }
+    // The upper half of one of the old registers needs its lower half in front of it
+    if (c.second == Class.OldUp && c.first != Class.Old) { c.first = Class.Memory; c.second = Class.Memory; }
+    if (c.second == Class.RealUp && c.first != Class.Real) { c.second = Class.Real; }
+    pass c;
+};

@@ -1,0 +1,274 @@
+// Shared libraries: which ones the program has, by the list of its dynamic linker (plan doc 03 §9, WP-28).
+//
+// The linker has probes for each time that its list has changed, or else an empty function that it calls then. Stops of our own wait
+// there.
+
+mod:libraries;
+
+use "../contracts/handles.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/session.npk".*;
+use "../base/pattern.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/names.npk".*;
+use "../io/region.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/elf.npk".*;
+use "../image/symbols.npk".*;
+use "../image/probes.npk".*;
+use "../value/value.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/files.npk".*;
+use "../run/run_store.npk".*;
+use "../run/stops.npk".*;
+use "../run/going.npk".*;
+
+func:word = uint64(Desk->:d, uint64:at) never fails {
+    Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+    if ((raw memory(d, at, b, 0i64, 8i64)) != 8i64) { pass 0u64; }
+    pass raw get64(b, 0i64);
+};
+func:text_of_program = string(Desk->:d, uint64:at) never fails {
+    Block:b = raw block_new(4096i64);
+    // Not over the end of a page
+    int64:room = 4096i64 - ((at & 4095u64) =>! int64);
+    int64:got = raw memory(d, at, b, 0i64, room);
+    int64:n = 0i64;
+    while (n < got) decreases got - n { if ((raw get8(b, n)) == 0u8) { break; } n = n + 1i64; }
+    if (n == room && n < 4096i64 && got == room) { discard(raw memory(d, at +% (room =>! uint64), b, room, 4096i64 - room)); while (n < 4096i64) decreases 4096i64 - n { if ((raw get8(b, n)) == 0u8) { break; } n = n + 1i64; } }
+    string:s = raw copy_of(raw text_at(b, 0i64, n));
+    drop block_free(@b);
+    pass s;
+};
+
+func:add_library = ImageId(Desk->:d, string:path, uint64:bias) never fails {
+    // `set sysroot` puts a folder in front of all paths
+    string:root = raw text_value(d, S_SYSROOT);
+    string:whole = is (root.len > 0i64 && !(raw begins(root, "target:")) && (raw begins(path, "/"))) : string_concat(root, path) : raw copy_of(path);
+    Loaded:l = raw load_image(@d.s, @d.names, @d.f, whole, ImageKind.Library, bias);
+    if (l.image.i == 0i64) {
+        drop warn(d, string_concat(string_concat("Could not load shared library symbols for ", path), ".\nDo you need \"set solib-search-path\" or \"set sysroot\"?"));
+        pass NO_IMAGE;
+    }
+    drop find_debug(d, l.image);
+    drop read_units(d, l.image);
+    pass l.image;
+};
+
+// The library that the kernel itself puts into every program. It's nowhere but in memory.
+func:add_kernel_library = NIL(Desk->:d) never fails {
+    uint64:at = raw auxiliary(d, AUX_SYSINFO_EHDR);
+    if (at == 0u64) { pass NIL; }
+    Block:b = raw block_new(8192i64);
+    int64:got = raw memory(d, at, b, 0i64, 8192i64);
+    if (got < 4096i64) { drop block_free(@b); pass NIL; }
+    b.len = got;
+    Buf:name = raw buf_new();
+    drop put(@name, "system-supplied DSO at ");
+    drop put_hex(@name, at);
+    Loaded:l = raw load_bytes(@d.s, @d.names, @d.f, FileBytes{ fault: 0i64, held: b, len: got, mapped: false, changed: 0i64 }, raw buf_take(@name), ImageKind.Kernel, at);
+    pass NIL;
+};
+
+// At the first instruction of the program: its linker is there, and all else comes later.
+pub func:begin_libraries = NIL(Desk->:d) never fails {
+    drop forget_libraries(d);
+    uint64:base = raw auxiliary(d, AUX_BASE);
+    if (base == 0u64 || d.program.i == 0i64) { pass NIL; }
+    drop add_kernel_library(d);
+    string:path = raw interpreter(d);
+    if (path.len == 0i64) { pass NIL; }
+    ImageId:i = raw add_library(d, path, base);
+    if (i.i == 0i64) { pass NIL; }
+    d.run.linker = i;
+    SymbolId:list = raw symbol_in(@d.s, @d.f, i, "_r_debug");
+    if (list.i == 0i64) { pass NIL; }
+    d.run.link_list = d.s.symbols[list.i].address +% base;
+    List<uint64>:places = raw list_init::<uint64>(3i64);
+    List<Probe>:probes = raw probes_of(@d.s, @d.f, i);
+    for (int64:k in 0i64...probes.count) {
+        if (!(raw same(probes[k].provider, "rtld"))) { continue; }
+        if ((raw same(probes[k].name, "init_complete")) || (raw same(probes[k].name, "reloc_complete")) || (raw same(probes[k].name, "unmap_complete"))) { drop list_push(@places, probes[k].address +% base); }
+    }
+    d.run.has_probes = places.count == 3i64;
+    if (!d.run.has_probes) {
+        drop list_clear(@places);
+        SymbolId:brk = raw symbol_in(@d.s, @d.f, i, "_dl_debug_state");
+        if (brk.i == 0i64) { pass NIL; }
+        drop list_push(@places, d.s.symbols[brk.i].address +% base);
+    }
+    // A stop of our own, which nobody sees
+    drop list_push(@d.s.stops, Stop{ number: 0i64 - 1i64, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64,
+                                     ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: places.count });
+    for (int64:k in 0i64...places.count) {
+        drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: places[k], enabled: true, inserted: false, covered: 0u8, slot: 0i8 - 1i8,
+                                                 process: d.s.here_process, line: 0i64, file: NO_NAME, function: NO_DIE });
+    }
+    pass NIL;
+};
+func:interpreter = string(Desk->:d) never fails {
+    int64:n = raw section_named(@d.s, @d.f, d.program, ".interp");
+    if (n == 0i64) { pass ""; }
+    Block:b = raw section_block(@d.s, @d.f, n);
+    int64:k = 0i64;
+    while (k < b.len) decreases b.len - k { if ((raw get8(b, k)) == 0u8) { break; } k = k + 1i64; }
+    pass raw copy_of(raw text_at(b, 0i64, k));
+};
+
+pub func:forget_libraries = NIL(Desk->:d) never fails {
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].kind == ImageKind.Library || d.s.images[i].kind == ImageKind.Kernel) { drop forget_with_debug(d, ImageId{ i: i }); } }
+    for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number < 0i64) { drop delete_stop(d, i); } }
+    d.run.linker = NO_IMAGE;
+    d.run.link_list = 0u64;
+    drop list_clear(@d.run.libraries);
+    pass NIL;
+};
+func:forget_with_debug = NIL(Desk->:d, ImageId:i) never fails {
+    ImageId:debug = d.s.images[i.i].debug;
+    drop forget_image(d, i);
+    if (debug.i != 0i64) { drop forget_image(d, debug); }
+    pass NIL;
+};
+
+// The linker says that its list has changed. The answer is whether the program has to stay, for a catchpoint.
+pub func:libraries_changed = bool(Desk->:d) never fails {
+    uint64:r = d.run.link_list;
+    if (r == 0u64) { pass false; }
+    // While it's still at work, the list may be broken
+    if (!d.run.has_probes && ((raw word(d, r +% 24u64)) & 4294967295u64) != 0u64) { pass false; }
+    List<int64>:there = raw list_init::<int64>(8i64);           // rows of images
+    List<string>:came = raw list_init::<string>(4i64);
+    uint64:m = raw word(d, r +% 8u64);
+    int64:n = 0i64;
+    while (m != 0u64 && n < 65536i64) decreases 65536i64 - n {
+        uint64:bias = raw word(d, m);
+        uint64:name_at = raw word(d, m +% 8u64);
+        uint64:dynamic = raw word(d, m +% 16u64);
+        m = raw word(d, m +% 24u64);
+        n = n + 1i64;
+        // The first one is the program
+        if (n == 1i64) { continue; }
+        int64:known = 0i64;
+        for (int64:i in 1i64...d.s.images.count) {
+            Image:x = d.s.images[i];
+            if ((x.kind == ImageKind.Library || x.kind == ImageKind.Kernel) && x.file >= 0i64 && x.bias == bias && dynamic -% x.bias < x.high) { known = i; }
+        }
+        if (known == 0i64) {
+            string:name = raw text_of_program(d, name_at);
+            if (name.len == 0i64) { continue; }
+            known = (raw add_library(d, name, bias)).i;
+            if (known == 0i64) { continue; }
+            drop list_push(@d.run.libraries, known);
+            drop list_push(@came, move(name));
+        }
+        else if (d.s.images[known].kind == ImageKind.Library && !(raw is_listed(d, known))) { drop list_push(@d.run.libraries, known); }
+        drop list_push(@there, known);
+    }
+    List<string>:went = raw list_init::<string>(4i64);
+    int64:kept = 0i64;
+    for (int64:i in 0i64...d.run.libraries.count) {
+        int64:row = d.run.libraries[i];
+        bool:here_ = false;
+        for (int64:k in 0i64...there.count) { if (there[k] == row) { here_ = true; } }
+        if (here_) { d.run.libraries[kept] = row; kept = kept + 1i64; continue; }
+        drop list_push(@went, raw copy_of(raw name_text(@d.s, d.s.images[row].path)));
+        drop note_lost(d, ImageId{ i: row });
+        drop forget_with_debug(d, ImageId{ i: row });
+    }
+    drop list_truncate(@d.run.libraries, kept);
+    if (came.count == 0i64 && went.count == 0i64) { pass false; }
+    drop forget_frames(d);
+    drop renew_stops(d);
+    bool:stays = raw caught(d, @came, true);
+    if (raw caught(d, @went, false)) { stays = true; }
+    if (!stays && (raw is_on(d, S_STOP_ON_SOLIB_EVENTS))) { d.run.library_event = true; stays = true; }
+    pass stays;
+};
+// Breakpoints in a library that goes wait until it comes again.
+func:note_lost = NIL(Desk->:d, ImageId:i) never fails {
+    bool:some = false;
+    for (int64:k in 1i64...d.s.locations.count) {
+        Location:l = d.s.locations[k];
+        if (l.stop.i == 0i64 || (raw image_at(@d.s, l.address)).i != i.i) { continue; }
+        if (d.s.stops[l.stop.i].number <= 0i64) { continue; }
+        some = true;
+        drop list_push(@d.run.lost, l.stop.i);
+    }
+    if (!some) { pass NIL; }
+    Buf:o = raw buf_new();
+    drop put(@o, "Temporarily disabling breakpoints for unloaded shared library \"");
+    drop put(@o, raw name_text(@d.s, d.s.images[i.i].path));
+    drop put_byte(@o, 34u8);
+    drop warn(d, raw buf_take(@o));
+    pass NIL;
+};
+func:is_listed = bool(Desk->:d, int64:row) never fails { for (int64:i in 0i64...d.run.libraries.count) { if (d.run.libraries[i] == row) { pass true; } } pass false; };
+
+// Whether a catchpoint is about one of these.
+func:caught = bool(Desk->:d, List<string>->:names, bool:came) never fails {
+    if ((<-names).count == 0i64) { pass false; }
+    bool:stays = false;
+    for (int64:i in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[i];
+        if (t.number <= 0i64 || !t.enabled || t.kind != (is (came) : StopKind.CatchLoad : StopKind.CatchUnload)) { continue; }
+        Pattern:p = raw pattern_of(raw stop_text(d, t.place), false);
+        bool:hit = t.place.i == 0i64;
+        for (int64:k in 0i64...(<-names).count) { if (raw fits(@p, string_from_bytes((<-names)[k].ptr, (<-names)[k].len))) { hit = true; } }
+        if (!hit) { continue; }
+        t.hits = t.hits + 1i64;
+        if (t.ignore > 0i64) { t.ignore = t.ignore - 1i64; d.s.stops[i] = t; continue; }
+        d.s.stops[i] = t;
+        drop list_push(@d.run.hits, i);
+        drop list_push(@d.run.hit_places, 1i64);
+        stays = true;
+    }
+    // What's told at the stop
+    if (stays) {
+        Buf:o = raw buf_new();
+        drop put(@o, is (came) : "  Inferior loaded " : "  Inferior unloaded ");
+        for (int64:k in 0i64...(<-names).count) { if (k > 0i64) { drop put(@o, "\n    "); } drop put(@o, string_from_bytes((<-names)[k].ptr, (<-names)[k].len)); }
+        drop put_byte(@o, 10u8);
+        d.run.event_words = raw buf_take(@o);
+    }
+    pass stays;
+};
+
+// --- info sharedlibrary ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:info_libraries = NIL(Desk->:d, string:words) never fails {
+    Pattern:p = raw pattern_of(words, false);
+    if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; }
+    int64:n = 0i64;
+    bool:bare = false;
+    for (int64:k in 0i64...d.run.libraries.count) {
+        int64:i = d.run.libraries[k];
+        string:path = raw copy_of(raw name_text(@d.s, d.s.images[i].path));
+        if (words.len > 0i64) { if (!(raw fits(@p, path))) { continue; } }
+        if (n == 0i64) { drop say_line(d, "From                To                  Syms Read   Shared Object Library"); }
+        n = n + 1i64;
+        int64:c = raw section_named(@d.s, @d.f, ImageId{ i: i }, ".text");
+        uint64:low = d.f.sections[c].address +% d.s.images[i].bias;
+        drop put_address(@d.out, low);
+        drop say(d, "  ");
+        drop put_address(@d.out, low +% (d.f.sections[c].len =>! uint64));
+        ImageId:debug = d.s.images[i].debug;
+        bool:has = (raw section_named(@d.s, @d.f, ImageId{ i: i }, ".debug_info")) != 0i64;
+        if (!has && debug.i != 0i64) { has = (raw section_named(@d.s, @d.f, debug, ".debug_info")) != 0i64; }
+        drop say(d, is (has) : "  Yes         " : "  Yes (*)     ");
+        if (!has) { bare = true; }
+        drop say_line(d, path);
+    }
+    if (n == 0i64) {
+        if (words.len > 0i64) { drop say(d, "No shared libraries matched.\n"); } else { drop say_line(d, "No shared libraries loaded at this time."); }
+        pass NIL;
+    }
+    if (bare) { drop say_line(d, "(*): Shared library is missing debugging information."); }
+    pass NIL;
+};

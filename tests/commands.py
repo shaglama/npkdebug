@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Asks gdb and npkdebug the same small things and compares every word, errors too (AT-08).
 
-    tests/commands.py [--tool PROGRAM] [names|settings|lines]
+    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|calls|threads]
 
 names      what each beginning of each command's name means, about three thousand of them, by `help`
 settings   what each setting says at the start, takes and refuses, and says then
 lines      the rows of LINES below, each in one run
+talks      long talks about values, types, memory and places to stop (tests/talks.py), each in one run
+calls      540 functions with random parameters, called at -O0 and -O2 (tests/calls.py)
+threads    programs whose threads come and go, 80 times
+
+With --only just those talks are had that have one of the WORDs in their names.
 
 The cases are for people to read, and an error there is in words of one's own. Here the words count. Where npkdebug says
 something else on purpose, it's named below with the reason.
@@ -22,6 +27,10 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "cases"))
 import harness  # noqa: E402
 import run  # noqa: E402
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import calls as calls_  # noqa: E402
+import talks as talks_  # noqa: E402
 
 NAMES = (harness.ROOT / "src/cmd/gdb_names.npk").read_text()
 ENV = dict(os.environ, TERM="xterm-256color", LC_ALL="C.UTF-8")
@@ -196,18 +205,67 @@ def lines(ours):
     return asked, wrong
 
 
+def talks(ours):
+    def one(name):
+        program, talk = talks_.TALKS[name]
+        commands = [*talks_.SETUP, *talk()]
+        told = [ask(tool, commands, program=(str(harness.build(program)),), folder=str(harness.SOURCES), size=len(commands)) for tool in (run.GDB, ours)]
+        rows = [(f"{name}: {c}", x, y) for c, x, y in zip(commands, *([talks_.plain(harness.OF_ITSELF.sub("", t).replace("\n\n", "\n")) for t in part] for part in told))]
+        return len(rows), [r for r in rows if talks_.even(name, r[1]) != talks_.even(name, r[2]) and not any(re.fullmatch(p, r[0].split(": ", 1)[1]) for p, _ in talks_.ALLOWED)]
+
+    asked, wrong = 0, []
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        for n, bad in pool.map(one, talks_.TALKS):
+            asked += n
+            wrong += bad
+    return asked, wrong
+
+
+def threads(ours):
+    """The same programs 40 times each: their threads come, stop and go in another order each time, and this
+    is always the same."""
+    talks_of = {
+        "threads": (["break work", "run", *["continue"] * 3], {"exited normally]": 1, "[New Thread": 2, "hit Breakpoint 1, work": 2, "[Switching to Thread": 2, "shared 31": 1}),
+        # Here the first thread leaves before all others
+        "leaving": (["break count", "run", "print n", "continue", "continue", "print n", "continue"], {"exited normally]": 1, "[New Thread": 3, "hit Breakpoint 1, count (n=1)": 3, "$2 = 1": 1}),
+    }
+
+    def one(asked):
+        name, n = asked
+        commands, want = talks_of[name]
+        try:
+            said = subprocess.run([*ours, "-q", "-nx", "-batch", *(w for c in commands for w in ("-ex", c)), str(harness.build(name))], capture_output=True, text=True, timeout=30).stdout
+        except subprocess.TimeoutExpired:
+            return [(f"{name} {n}", "it ends", "it doesn't in 30 seconds")]
+        return [(f"{name} {n}: {text!r}", str(count), str(said.count(text))) for text, count in want.items() if said.count(text) != count]
+
+    runs = [(name, n) for name in talks_of for n in range(40)]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        return len(runs), [w for bad in pool.map(one, runs) for w in bad]
+
+
+def calls(ours):
+    with tempfile.TemporaryDirectory() as folder:
+        return calls_.run(ours, pathlib.Path(folder))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tool", default=str(harness.ROOT / "build/npkdebug"))
+    parser.add_argument("--all", action="store_true", help="show every difference, and not only the first twelve")
+    parser.add_argument("--only")
     parser.add_argument("parts", nargs="*")
     a = parser.parse_args()
-    parts = {"names": names, "settings": settings, "lines": lines}
+    if a.only:
+        talks_.TALKS = {k: v for k, v in talks_.TALKS.items() if any(w in k for w in a.only.split(","))}
+        assert talks_.TALKS, f"no talk has {a.only} in its name"
+    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "calls": calls, "threads": threads}
     bad = 0
     chosen = a.parts or list(parts)
-    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for part, (asked, wrong) in zip(chosen, pool.map(lambda p: parts[p]([a.tool, *run.GDB[-2:]]), chosen)):
             bad += len(wrong)
-            for command, theirs, ours in wrong[:12]:
+            for command, theirs, ours in wrong if a.all else wrong[:12]:
                 print(f"{part}: {command}\n  gdb:      {theirs[:400]!r}\n  npkdebug: {ours[:400]!r}")
             print(f"{part}: {asked - len(wrong)} of {asked} have gdb's answer")
     return 1 if bad else 0

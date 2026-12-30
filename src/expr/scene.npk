@@ -1,0 +1,488 @@
+// What a name means at a place of the program: the blocks around it, its file, and the rest (PORT-07, plan doc 01 §6, WP-12).
+
+mod:scene;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/ranges.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/placed.npk".*;
+use "../dwarf/places.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../source/spots.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/running.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+
+// Where names are looked up from.
+#[derive(Copy)]
+pub struct:Scene = {
+    FrameId:frame;               // whose variables count, or NO_FRAME
+    UnitId:in_unit;                 // whose own names come before those of others
+    int64:debug;                 // the row of DebugInfo.files that it's in
+    DieRef:function;             // the frame's, also a folded one
+    uint64:address;              // in the file
+};
+pub fixed Scene:NO_SCENE = Scene{ frame: FrameId{ i: 0i64 }, in_unit: UnitId{ i: 0i64 }, debug: 0i64, function: DieRef{ of: UnitId{ i: 0i64 }, at: 0i64 }, address: 0u64 };
+
+pub func:scene_of = Scene(Desk->:d, FrameId:f) never fails {
+    if (f.i == 0i64) { pass NO_SCENE; }
+    Here:h = raw here_at(d, raw look_at(d, f));
+    pass Scene{ frame: f, in_unit: h.in_unit, debug: h.debug, function: d.s.frames[f.i].entry, address: h.address };
+};
+// That of the chosen frame. Without one, the file that `list` shows is where names come from.
+pub func:scene_here = Scene(Desk->:d) never fails {
+    FrameId:f = is (raw runs(d)) : raw chosen_frame(d) : NO_FRAME;
+    if (f.i != 0i64) { pass raw scene_of(d, f); }
+    pass NO_SCENE;
+};
+
+// --- blocks -------------------------------------------------------------------------------------------------------------------------------------
+
+func:has_address = bool(Desk->:d, Walk->:w, Entry:e, uint64:address, List<Range>->:pieces) never fails {
+    drop list_clear(pieces);
+    drop ranges_of(@d.dw.abbrevs, w, e, pieces);
+    for (int64:i in 0i64...pieces.count) { Range:r = (<-pieces)[i]; if (address >= r.low && address < r.high) { pass true; } }
+    pass false;
+};
+func:is_block = bool(uint64:tag) pure never fails { pass tag == TAG_LEXICAL_BLOCK || tag == TAG_TRY_BLOCK || tag == TAG_CATCH_BLOCK; };
+
+func:go_into = NIL(Desk->:d, Walk->:w, Entry:e, UnitId:of, uint64:address, List<DieRef>->:out, int64:depth) never fails {
+    if (depth > 200i64) { pass NIL; }
+    List<Range>:pieces = raw list_init::<Range>(4i64);
+    Entry:c = raw first_child(@d.dw.abbrevs, w, e);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        if ((raw is_block(c.tag)) && (raw has_address(d, w, c, address, @pieces))) {
+            drop list_push(out, DieRef{ of: of, at: c.at });
+            drop go_into(d, w, c, of, address, out, depth + 1i64);
+            pass NIL;
+        }
+        c = raw next_sibling(@d.dw.abbrevs, w, c);
+    }
+    pass NIL;
+};
+// The blocks around a place, from the function inwards.
+pub func:blocks_of = List<DieRef>(Desk->:d, Scene->:s) never fails {
+    List<DieRef>:out = raw list_init::<DieRef>(4i64);
+    if (s.function.of.i == 0i64) { pass out; }
+    drop list_push(@out, s.function);
+    Place:p = raw place_of(@d.s, @d.dw, s.function);
+    Walk:w = p.walk;
+    drop go_into(d, @w, p.entry, s.function.of, s.address, @out, 0i64);
+    pass out;
+};
+
+func:is_data = bool(uint64:tag) pure never fails { pass tag == TAG_VARIABLE || tag == TAG_FORMAL_PARAMETER || tag == TAG_CONSTANT; };
+
+func:names_below = NIL(Desk->:d, Walk->:w, Entry:e, UnitId:of, List<DieRef>->:out, List<DieRef>->:said_already, int64:depth) never fails {
+    Entry:c = raw first_child(@d.dw.abbrevs, w, e);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        DieRef:here_ = DieRef{ of: of, at: c.at };
+        if (raw is_data(c.tag)) {
+            bool:again_ = false;
+            for (int64:i in 0i64...said_already.count) { DieRef:x = (<-said_already)[i]; if (x.at == c.at && x.of.i == of.i) { again_ = true; } }
+            if (!again_) { drop list_push(out, here_); }
+        }
+        // A block without code of its own has nothing but names, and they belong to the one around it
+        else if (depth < 20i64 && (raw is_block(c.tag)) && !(raw says(@d.dw.abbrevs, w, c, AT_LOW_PC)) && !(raw says(@d.dw.abbrevs, w, c, AT_RANGES)) && !(raw says(@d.dw.abbrevs, w, c, AT_ABSTRACT_ORIGIN))) {
+            drop names_below(d, w, c, of, out, said_already, depth + 1i64);
+        }
+        c = raw next_sibling(@d.dw.abbrevs, w, c);
+    }
+    pass NIL;
+};
+// The parameters and variables of a block, in their order. What the compiler left out of a folded function comes last.
+pub func:names_of_block = NIL(Desk->:d, DieRef:block, List<DieRef>->:out) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, block);
+    Walk:w = p.walk;
+    List<DieRef>:none = raw list_init::<DieRef>(1i64);
+    int64:first = (<-out).count;
+    drop names_below(d, @w, p.entry, block.of, out, @none, 0i64);
+    Saying:origin = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_ABSTRACT_ORIGIN);
+    if (origin.what == Said.Nothing) { pass NIL; }
+    DieRef:model = raw led_to(@d.s, @d.dw, @w, origin);
+    if (model.of.i == 0i64) { pass NIL; }
+    List<DieRef>:there = raw list_init::<DieRef>(4i64);
+    for (int64:i in first...(<-out).count) {
+        DieRef:x = (<-out)[i];
+        Entry:e = raw entry_at(@d.dw.abbrevs, @w, x.at);
+        Saying:from_ = raw said_by(@d.dw.abbrevs, @w, e, AT_ABSTRACT_ORIGIN);
+        if (from_.what != Said.Nothing) { drop list_push(@there, raw led_to(@d.s, @d.dw, @w, from_)); }
+    }
+    Place:m = raw place_of(@d.s, @d.dw, model);
+    Walk:mw = m.walk;
+    drop names_below(d, @mw, m.entry, model.of, out, @there, 0i64);
+    pass NIL;
+};
+
+// Puts names of an entry's types, constants and labels among variables that are known already, by their places. Variables that
+// aren't below the entry itself come at the end.
+func:mixed_names = NIL(Desk->:d, DieRef:block, List<DieRef>->:data, List<DieRef>->:out) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, block);
+    Walk:w = p.walk;
+    int64:next = 0i64;
+    Entry:c = raw first_child(@d.dw.abbrevs, @w, p.entry);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        DieRef:here_ = DieRef{ of: block.of, at: c.at };
+        bool:is_one = false;
+        for (int64:i in next...data.count) { DieRef:x = (<-data)[i]; if (x.at == c.at && x.of.i == block.of.i) { is_one = true; } }
+        if (is_one) { while (next < data.count) decreases data.count - next { DieRef:x = (<-data)[next]; drop list_push(out, x); next = next + 1i64; if (x.at == c.at) { break; } } }
+        else if (c.tag == TAG_ENUMERATION_TYPE) {
+            Entry:v = raw first_child(@d.dw.abbrevs, @w, c);
+            while (v.tag != 0u64) unbounded { if (v.tag == TAG_ENUMERATOR) { drop list_push(out, DieRef{ of: block.of, at: v.at }); } v = raw next_sibling(@d.dw.abbrevs, @w, v); }       // and these too
+        }
+        if (c.tag == TAG_TYPEDEF || c.tag == TAG_ENUMERATION_TYPE || c.tag == TAG_STRUCTURE_TYPE || c.tag == TAG_UNION_TYPE || c.tag == TAG_CLASS_TYPE || c.tag == TAG_LABEL) {
+            if ((raw name_at(d, here_)).len > 0i64) { drop list_push(out, here_); }
+        }
+        c = raw next_sibling(@d.dw.abbrevs, @w, c);
+    }
+    while (next < data.count) decreases data.count - next { DieRef:x = (<-data)[next]; drop list_push(out, x); next = next + 1i64; }
+    pass NIL;
+};
+// All that has a name in a block, also types and constants, in gdb's order: the constants of an enum come in front of it. What only
+// the model of a folded function has comes behind its own.
+pub func:all_of_block = NIL(Desk->:d, DieRef:block, List<DieRef>->:out) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, block);
+    Walk:w = p.walk;
+    if (p.entry.tag == TAG_INLINED_SUBROUTINE) { drop list_push(out, block); }
+    DieRef:model = raw led_to(@d.s, @d.dw, @w, raw said_by(@d.dw.abbrevs, @w, p.entry, AT_ABSTRACT_ORIGIN));
+    List<DieRef>:data = raw list_init::<DieRef>(8i64);
+    drop names_of_block(d, block, @data);
+    // Those of the model are the last ones, and their places aren't below the block's own
+    int64:ends = raw sibling(@d.dw.abbrevs, @w, p.entry);
+    List<DieRef>:own = raw list_init::<DieRef>(8i64);
+    List<DieRef>:others = raw list_init::<DieRef>(8i64);
+    for (int64:i in 0i64...data.count) { DieRef:x = data[i]; if (x.of.i == block.of.i && x.at > block.at && x.at < ends) { drop list_push(@own, x); } else { drop list_push(@others, x); } }
+    drop mixed_names(d, block, @own, out);
+    if (model.of.i != 0i64) { drop mixed_names(d, model, @others, out); }
+    pass NIL;
+};
+
+// The constants of the enums that a block has for itself: gdb shows them among its variables.
+pub func:constants_of_block = NIL(Desk->:d, DieRef:block, List<DieRef>->:out) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, block);
+    Walk:w = p.walk;
+    Entry:c = raw first_child(@d.dw.abbrevs, @w, p.entry);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        if (c.tag == TAG_ENUMERATION_TYPE) {
+            Entry:v = raw first_child(@d.dw.abbrevs, @w, c);
+            while (v.tag != 0u64) unbounded { if (v.tag == TAG_ENUMERATOR) { drop list_push(out, DieRef{ of: block.of, at: v.at }); } v = raw next_sibling(@d.dw.abbrevs, @w, v); }       // and these too
+        }
+        c = raw next_sibling(@d.dw.abbrevs, @w, c);
+    }
+    pass NIL;
+};
+
+pub func:tag_at = uint64(Desk->:d, DieRef:e) never fails { Place:p = raw place_of(@d.s, @d.dw, e); pass p.entry.tag; };
+pub func:name_at = string(Desk->:d, DieRef:e) never fails { pass raw copy_of(raw said_text(raw entry_name(@d.s, @d.dw, e))); };
+
+// --- meanings ----------------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:MeaningKind = { Nothing; Data; Constant; Function; TypeName; Symbol; Space; };
+#[derive(Copy)]
+pub struct:Meaning = { MeaningKind:kind; DieRef:entry; Named:symbol; bool:local; };
+pub fixed Meaning:NO_MEANING = Meaning{ kind: MeaningKind.Nothing, entry: DieRef{ of: UnitId{ i: 0i64 }, at: 0i64 },
+                                    symbol: Named{ image: ImageId{ i: 0i64 }, symbol: SymbolId{ i: 0i64 }, address: 0u64, offset: 0u64 }, local: false };
+
+func:is_type_tag = bool(uint64:t) pure never fails {
+    pass t == TAG_TYPEDEF || t == TAG_BASE_TYPE || t == TAG_STRUCTURE_TYPE || t == TAG_CLASS_TYPE || t == TAG_UNION_TYPE || t == TAG_ENUMERATION_TYPE;
+};
+func:is_tag_tag = bool(uint64:t) pure never fails { pass t == TAG_STRUCTURE_TYPE || t == TAG_CLASS_TYPE || t == TAG_UNION_TYPE || t == TAG_ENUMERATION_TYPE; };
+
+// A type or a constant that a function has for itself.
+pub func:own_type = Meaning(Desk->:d, DieRef:block, string:name, bool:tags) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, block);
+    Walk:w = p.walk;
+    bool:plain = raw is_c(d.s.units[block.of.i].language);
+    Entry:c = raw first_child(@d.dw.abbrevs, @w, p.entry);
+    Meaning:m = NO_MEANING;
+    m.local = true;
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        DieRef:here_ = DieRef{ of: block.of, at: c.at };
+        if (raw is_type_tag(c.tag)) {
+            bool:counts = is (raw is_tag_tag(c.tag)) : tags || !plain : !tags;
+            if (counts && (raw same(raw said_text(raw entry_name(@d.s, @d.dw, here_)), name))) { m.kind = MeaningKind.TypeName; m.entry = here_; pass m; }
+            if (c.tag == TAG_ENUMERATION_TYPE && !tags) {
+                Entry:v = raw first_child(@d.dw.abbrevs, @w, c);
+                while (v.tag != 0u64) unbounded {              // and these too
+                    DieRef:at_ = DieRef{ of: block.of, at: v.at };
+                    if (raw same(raw said_text(raw entry_name(@d.s, @d.dw, at_)), name)) { m.kind = MeaningKind.Constant; m.entry = at_; pass m; }
+                    v = raw next_sibling(@d.dw.abbrevs, @w, v);
+                }
+            }
+        }
+        c = raw next_sibling(@d.dw.abbrevs, @w, c);
+    }
+    pass NO_MEANING;
+};
+
+pub func:meaning_of_found = Meaning(Found:f) pure never fails {
+    Meaning:m = NO_MEANING;
+    m.entry = f.entry;
+    m.kind = is (f.kind == NameKind.Function) : MeaningKind.Function : is (f.kind == NameKind.Variable) : MeaningKind.Data : is (f.kind == NameKind.Constant) : MeaningKind.Constant
+             : is (f.kind == NameKind.Space) : MeaningKind.Space : MeaningKind.TypeName;
+    pass m;
+};
+
+// A name of this very block.
+pub func:look_up_in = Meaning(Desk->:d, DieRef:block, string:name) never fails {
+    List<DieRef>:names = raw list_init::<DieRef>(8i64);
+    drop names_of_block(d, block, @names);
+    // Its own come first, and those of blocks that have no code any more behind them
+    for (int64:k in 0i64...names.count) {
+        if (raw same(raw said_text(raw entry_name(@d.s, @d.dw, names[k])), name)) {
+            Meaning:m = NO_MEANING;
+            m.kind = MeaningKind.Data;
+            m.entry = names[k];
+            m.local = true;
+            pass m;
+        }
+    }
+    pass raw own_type(d, block, name, false);
+};
+// A name of a block and the ones around it.
+pub func:look_up_local = Meaning(Desk->:d, Scene->:s, string:name) never fails {
+    List<DieRef>:blocks = raw blocks_of(d, s);
+    int64:i = blocks.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        Meaning:m = raw look_up_in(d, blocks[i], name);
+        if (m.kind != MeaningKind.Nothing) { pass m; }
+    }
+    pass NO_MEANING;
+};
+
+// A name that isn't local: the unit's own before one that everybody sees, and that before one of another file.
+// `tags`: only what stands behind `struct` and the like in C.
+pub func:look_up_global = Meaning(Desk->:d, Scene->:s, string:name) never fails {
+    Meaning:best = NO_MEANING;
+    int64:best_rank = 100i64;
+    List<Found>:found = raw list_init::<Found>(4i64);
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        drop list_clear(@found);
+        drop find_names(@d.s, @d.dw, f, name, @found);
+        for (int64:i in 0i64...found.count) {
+            Found:x = found[i];
+            bool:c_unit = raw is_c(d.s.units[x.entry.of.i].language);
+            if (x.kind == NameKind.Tag && c_unit) { continue; }
+            if ((x.flags & NAME_FOLDED) != 0u64) { continue; }             // nobody can call it, and it has no address
+            int64:rank = is (x.entry.of.i == s.in_unit.i) : 0i64 : is ((x.flags & NAME_GLOBAL) != 0u64) : 10i64 : is (x.kind == NameKind.Type || x.kind == NameKind.Tag || x.kind == NameKind.Constant) : 20i64 : 15i64;
+            if (f == s.debug) { rank = rank * 2i64; } else { rank = (rank * 2i64) + 1i64; }
+            if (x.kind == NameKind.Space) { rank = rank + 50i64; }
+            if ((x.flags & NAME_DECLARED) != 0u64) { rank = rank + 60i64; }            // the definition knows more
+            if (rank < best_rank) { best_rank = rank; best = raw meaning_of_found(x); }
+        }
+        if (best_rank <= 21i64) { break; }
+    }
+    pass best;
+};
+pub func:look_up_symbol = Meaning(Desk->:d, string:name) never fails {
+    Named:n = raw symbol_named(@d.s, @d.f, name);
+    Meaning:m = NO_MEANING;
+    if (n.symbol.i == 0i64) { pass m; }
+    m.kind = MeaningKind.Symbol;
+    m.symbol = n;
+    pass m;
+};
+pub func:look_up = Meaning(Desk->:d, Scene->:s, string:name) never fails {
+    Meaning:m = raw look_up_local(d, s, name);
+    if (m.kind == MeaningKind.Nothing) { m = raw look_up_global(d, s, name); }
+    if (m.kind == MeaningKind.Nothing) { m = raw look_up_symbol(d, name); }
+    pass m;
+};
+// `struct NAME` and the like. NO_TYPE if there's none.
+pub func:look_up_tag = TypeId(Desk->:d, Scene->:s, string:name, TypeKind:kind) never fails {
+    List<DieRef>:blocks = raw blocks_of(d, s);
+    int64:i = blocks.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        Meaning:t = raw own_type(d, blocks[i], name, true);
+        if (t.kind == MeaningKind.TypeName) { pass raw type_of(d, t.entry); }
+    }
+    pass raw tag_named(d, name, kind, s.in_unit);
+};
+
+// The entry that another one lies in, or NO_DIE for one directly below the unit.
+pub func:parent_of = DieRef(Desk->:d, DieRef:e) never fails {
+    Walk:w = raw walk_of(@d.s, @d.dw, e.of);
+    Entry:x = raw first_entry(@d.dw.abbrevs, @w);
+    int64:parent = 0i64;
+    x = raw first_child(@d.dw.abbrevs, @w, x);
+    while (x.tag != 0u64 && x.at < e.at) unbounded {           // entries only go on to higher places
+        int64:next = raw sibling(@d.dw.abbrevs, @w, x);
+        if (x.children && e.at < next) { parent = x.at; x = raw first_child(@d.dw.abbrevs, @w, x); continue; }
+        x = raw next_sibling(@d.dw.abbrevs, @w, x);
+    }
+    pass is (parent == 0i64) : NO_DIE : DieRef{ of: e.of, at: parent };
+};
+
+// --- the value of an entry -------------------------------------------------------------------------------------------------------------------------------
+
+pub func:asking_at = Asking(Desk->:d, Walk:w, FrameId:f) never fails {
+    pass Asking{ walk: w, bias: d.s.images[w.dwarf.about.i].bias, frame: f, has_object: false, object: 0u64, depth: 0i64 };
+};
+
+// The number that a length says: itself, or by an expression, or by a variable that the compiler made for it.
+func:said_length = RegSaid(Desk->:d, Asking->:a, Saying:v) never fails {
+    if (v.what == Said.Number || v.what == Said.Signed) { pass RegSaid{ good: true, value: v.number }; }
+    if (v.what == Said.Entry) {
+        DieRef:e = raw led_to(@d.s, @d.dw, @a.walk, v);
+        if (e.of.i == 0i64) { pass RegSaid{ good: false, value: 0u64 }; }
+        ValueId:x = raw value_of_entry(d, e, a.frame);
+        if (d.failed) { d.failed = false; pass RegSaid{ good: false, value: 0u64 }; }
+        uint64:n = raw address_in(d, x);
+        bool:good = !d.failed;
+        d.failed = false;
+        pass RegSaid{ good: good, value: n };
+    }
+    if (v.what == Said.Bytes) {
+        Placed:p = raw follow(d, a, raw said_bytes(v));
+        if (d.failed) { d.failed = false; pass RegSaid{ good: false, value: 0u64 }; }
+        // An expression that ends with an address gives the number itself, as with an attribute that isn't a place
+        if (p.site == Site.Register) { pass raw frame_register(d, a.frame, p.number =>! int64); }
+        pass RegSaid{ good: p.site == Site.Memory || p.site == Site.Value, value: p.number };
+    }
+    pass RegSaid{ good: false, value: 0u64 };
+};
+// The type with all lengths filled in that only the running program knows.
+pub func:settled = TypeId(Desk->:d, TypeId:t, FrameId:f, int64:depth) never fails {
+    if (depth > 20i64) { pass t; }
+    Type:x = d.s.types[t.i];
+    if (x.kind == TypeKind.Named || (raw is_quality(x.kind))) {
+        TypeId:to = raw settled(d, x.target, f, depth + 1i64);
+        if (to.i == x.target.i) { pass t; }
+        x.target = to;
+        TypeId:own = raw new_type(d, x);
+        TypeMore:m = d.types.more[t.i];
+        m.pointer = NO_TYPE;
+        d.types.more[own.i] = m;
+        pass own;
+    }
+    if (x.kind != TypeKind.Array) { pass t; }
+    TypeId:to = raw settled(d, x.target, f, depth + 1i64);
+    TypeMore:m = d.types.more[t.i];
+    if (m.length.of.i == 0i64 && to.i == x.target.i) { pass t; }
+    TypePart:p = raw type_part(d, t, 0i64);
+    if (m.length.of.i != 0i64) {
+        Place:l = raw place_of(@d.s, @d.dw, m.length);
+        Asking:a = raw asking_at(d, l.walk, f);
+        Saying:count = raw said_by(@d.dw.abbrevs, @a.walk, l.entry, AT_COUNT);
+        Saying:upper = raw said_by(@d.dw.abbrevs, @a.walk, l.entry, AT_UPPER_BOUND);
+        RegSaid:n = raw said_length(d, @a, is (count.what != Said.Nothing) : count : upper);
+        if (n.good) { p.len = is (count.what != Said.Nothing) : n.value =>! int64 : ((n.value =>! int64) -% p.at) +% 1i64; if (p.len < 0i64) { p.len = 0i64; } }
+    }
+    x.target = to;
+    x.first_part = d.s.type_parts.count;
+    drop list_push(@d.s.type_parts, p);
+    TypeId:own = raw new_type(d, x);
+    m.pointer = NO_TYPE;
+    m.length = is (p.len < 0i64) : m.length : NO_DIE;
+    d.types.more[own.i] = m;
+    pass own;
+};
+
+// What a place says of a value: a row of the right kind.
+pub func:value_of_placed = ValueId(Desk->:d, TypeId:t, Placed:p, FrameId:f) never fails {
+    if (p.site == Site.Wrong) { pass NO_VALUE; }
+    int64:n = raw type_size(d, t);
+    Value:v = Value{ type: t, whereabouts: Whereabouts.Gone, address: p.number, bit_at: 0i32, bit_len: 0i32, frame: f, bytes_at: 0i64 - 1i64, len: n };
+    ValueMore:m = NOTHING_MORE;
+    if (p.site == Site.Memory) { pass raw value_at(d, t, p.number); }
+    if (p.site == Site.Gone) { pass raw gone_value(d, t); }
+    if (p.site == Site.Register) { v.whereabouts = Whereabouts.Register; pass raw add_row(d, v, m); }
+    if (p.site == Site.Value) { ValueId:x = raw value_of_bits(d, t, p.number => uint128); pass x; }
+    if (p.site == Site.Bytes) { ValueId:x = raw value_of_bytes(d, t, p.bytes, 0i64, is (n < p.bytes.len) : n : p.bytes.len); pass x; }
+    if (p.site == Site.Pointer) { ValueId:x = raw value_of_address(d, t, 0u64); m.to = p.to; m.inside = p.number =>! int64; d.vals.more[x.i] = m; pass x; }
+    v.whereabouts = Whereabouts.Pieces;
+    v.address = 0u64;
+    m.first_piece = p.first;
+    m.piece_count = p.count;
+    pass raw add_row(d, v, m);
+};
+
+func:value_of_constant = ValueId(Desk->:d, TypeId:t, Saying:v) never fails {
+    if (v.what == Said.Bytes) { Block:b = raw said_bytes(v); int64:n = raw type_size(d, t); pass raw value_of_bytes(d, t, b, 0i64, is (n < b.len) : n : b.len); }
+    if (v.what == Said.Text) { Block:b = raw said_bytes(v); pass raw value_of_text(d, raw said_text(v)); }
+    if (v.what == Said.Signed) { pass raw value_of(d, t, (v.number =>! int64) => int128); }
+    pass raw value_of(d, t, (v.number => uint128) =>! int128);
+};
+
+// The type of a variable, a parameter, a function or a constant.
+pub func:type_of_entry = TypeId(Desk->:d, DieRef:e) never fails {
+    Place:q = raw place_of(@d.s, @d.dw, e);
+    if (q.entry.tag == TAG_ENUMERATOR) { pass raw type_of(d, raw parent_of(d, e)); }
+    if (q.entry.tag == TAG_SUBPROGRAM) { pass raw type_of(d, e); }
+    for (int64:turn in 0i64...6i64) {
+        Walk:w = q.walk;
+        if (raw says(@d.dw.abbrevs, @w, q.entry, AT_TYPE)) { pass raw type_said(d, @w, q.entry); }
+        // Its type may stand at another entry
+        Saying:o = raw said_by(@d.dw.abbrevs, @w, q.entry, AT_ABSTRACT_ORIGIN);
+        if (o.what == Said.Nothing) { o = raw said_by(@d.dw.abbrevs, @w, q.entry, AT_SPECIFICATION); }
+        if (o.what == Said.Nothing) { break; }
+        q = raw place_of(@d.s, @d.dw, raw led_to(@d.s, @d.dw, @w, o));
+    }
+    pass raw known_type(d, T_INT);
+};
+
+// The value of a variable, a parameter, a function or a constant, for a frame.
+pub func:value_of_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    uint64:bias = d.s.images[w.dwarf.about.i].bias;
+    if (p.entry.tag == TAG_ENUMERATOR) {
+        TypeId:t = raw type_of(d, raw parent_of(d, e));
+        pass raw value_of_constant(d, t, raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CONST_VALUE));
+    }
+    if (p.entry.tag == TAG_SUBPROGRAM) {
+        uint64:at = raw function_start(@d.dw, @w, p.entry);
+        if (at == 0u64) {
+            // Folded in everywhere, or only declared here
+            Named:y = raw symbol_named(@d.s, @d.f, raw name_at(d, e));
+            if (y.symbol.i == 0i64) { drop wrong_name(d, Code.ExprNoPlace, "Can't take address of function \"", raw name_at(d, e), "\" which isn't defined."); pass NO_VALUE; }
+            pass raw value_at(d, raw type_of(d, e), y.address);
+        }
+        pass raw value_at(d, raw type_of(d, e), at +% bias);
+    }
+    TypeId:t = raw type_of_entry(d, e);
+    t = raw settled(d, t, f, 0i64);
+    Saying:fixed_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CONST_VALUE);
+    if (fixed_.what != Said.Nothing) { pass raw value_of_constant(d, t, fixed_); }
+    Saying:where_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOCATION);
+    if (where_.what == Said.Nothing) {
+        if ((raw is_so(@d.dw.abbrevs, @w, p.entry, AT_DECLARATION)) || (raw is_so(@d.dw.abbrevs, @w, p.entry, AT_EXTERNAL))) {
+            // It's defined somewhere else
+            string:name = raw name_at(d, e);
+            Scene:s = NO_SCENE;
+            Meaning:m = raw look_up_global(d, @s, name);
+            if (m.kind == MeaningKind.Data && (m.entry.at != e.at || m.entry.of.i != e.of.i)) { pass raw value_of_entry(d, m.entry, f); }
+            Named:y = raw symbol_named(@d.s, @d.f, name);
+            if (y.symbol.i != 0i64) { pass raw value_at(d, t, y.address); }
+            drop wrong_name(d, Code.NameUnknown, "Missing ELF symbol \"", name, "\".");
+            pass NO_VALUE;
+        }
+        pass raw gone_value(d, t);
+    }
+    if (f.i != 0i64) { drop with_caller(d, f); }
+    Asking:a = raw asking_at(d, w, f);
+    Placed:at = raw place_said(d, @a, where_);
+    pass raw value_of_placed(d, t, at, f);
+};
