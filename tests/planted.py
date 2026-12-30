@@ -157,7 +157,7 @@ PLANTED = [
     ("src/value/arith.npk", "pass raw value_of_int(d, T_LONG, by / (step =>! int64));", "pass raw value_of_int(d, T_LONG, by);", "talks"),
     ("src/expr/eval.npk", "if (yes == (x.op == Op.Either)) {", "if (false) {", "talks"),
     # WP-18
-    ("src/cmd/examine.npk", "is (words.len == 0i64) : d.vals.last_count : 1i64", "1i64", "talks"),
+    ("src/cmd/examine.npk", "is (words.len == 0i64 && d.vals.last_count != 0i64) : d.vals.last_count : 1i64", "1i64", "talks"),
     ("src/cmd/examine.npk", "own.format = is (format == 120u8) : 122u8 : format;", "own.format = format;", "talks memory", FEW),
     ("src/cmd/display.npk", "if (!(raw is_inside(d, x.block))) { pass NIL; }", "", "talks displays", FEW),
     ("src/cmd/find.npk", "drop block_copy(b, 0i64, b, PIECE, kept);", "", "talks"),
