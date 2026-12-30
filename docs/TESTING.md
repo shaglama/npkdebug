@@ -34,7 +34,7 @@ Linux on x86-64 with the tools of [`tests/tools.toml`](../tests/tools.toml). Ubu
 | What | Needed for | Where it's looked for |
 | :--- | :--- | :--- |
 | LLVM 20.1.8: `llc`, `opt`, `ld.lld`, `llvm-as`, `clang` | the compiler, one of the programs | `LLVM_BIN`, else `/usr/lib/llvm-20/bin` |
-| gdb 17.1 | `cases-gdb`, `self-test`, `plan` | `PATH` |
+| gdb 17.1 | `cases-gdb`, `cases-dirty`, `self-test`, `plan` | `PATH` |
 | GCC 15.2 with C++ (`g++`) and binutils | the programs that are debugged | `PATH` |
 | Python 3.12 or later | all | `PATH` |
 | NIKOS 2.5.2 | `nikos` | `NIKOS_BIN`, else `~/.local/nikos/bin` |
@@ -52,6 +52,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 | `seed` | AT-01 | The pinned compiler, LLVM and runtime make a program that works, at `-O0` and at `-O2`. |
 | `nikos` | AT-02 | The arithmetic of a debugger can't overflow, divide by zero, shift too far or reach outside an array. |
 | `cases-gdb` | AT-03 | Each case holds for gdb, or says why it doesn't, and then it mustn't. |
+| `cases-dirty` | AT-03 | The same with junk on the stack: no answer shows a variable that has no value yet. |
 | `self-test` | AT-03 | The cases notice 15 debuggers that do something wrong. |
 | `plan` | AT-04 | The plan, the list of commands, the cases, the scripts and all documents agree with each other. |
 | `tracer` | AT-05 | A small program in Nitpick traces others, and lets one go that lives on. |
@@ -100,7 +101,7 @@ In an answer, `{addr}` is an address, `{n}` a number, `{*}` anything up to the n
 tests/cases/run.py --record new.talk > tests/cases/words.talk
 ```
 
-What has to be out of an answer: numbers of processes, addresses, which of two threads comes first, and everything from the insides of the C library, for that's another one on another machine. A difference from gdb also needs a row in doc 02 §9, and the gate `plan` asks for it.
+What has to be out of an answer: numbers of processes, addresses, which of two threads comes first, a variable that the program hasn't given a value yet (`tests/cases/run.py --tool gdb --dirty` finds those), and everything from the insides of the C library, for that's another one on another machine. A difference from gdb also needs a row in doc 02 §9, and the gate `plan` asks for it.
 
 **Every repair comes with a case that fails without it.** That's how npkdebug's regression tests grow.
 
