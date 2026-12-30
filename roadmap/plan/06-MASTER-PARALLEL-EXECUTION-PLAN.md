@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 193 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 199 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `open` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -44,7 +44,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-01` | 1 | `done` | `src/contracts/handles.npk`, `src/contracts/x64_spec.npk`, `src/contracts/dwarf_spec.npk`, `src/contracts/elf_spec.npk`, `src/contracts/linux_spec.npk`, `src/contracts/rows.npk`, `src/contracts/diag_catalog.npk`, `src/contracts/session.npk`, `tests/contracts/` | `NONE -> PORT-01, PORT-02` | `WP-00` | `AT-01`, `AT-02`, `AT-06` |
 | `WP-02` | 1 | `done` | `src/io/calls.npk`, `src/io/block.npk`, `src/io/errors.npk`, `src/io/region.npk`, `src/io/bytes.npk`, `src/io/names.npk`, `src/io/text.npk`, `src/io/paths.npk`, `tests/units/` | `PORT-01, PORT-02 -> PORT-03` | `WP-01` | `AT-07` |
 | `WP-03` | 1 | `done` | `src/target/target.npk`, `src/live/start.npk`, `src/live/trace.npk`, `src/live/wait.npk`, `src/live/registers.npk`, `src/live/memory.npk`, `src/live/traps.npk`, `src/live/processor.npk` | `PORT-01, PORT-02, PORT-03 -> PORT-04` | `WP-02` | `AT-07` |
-| `WP-04` | 1 | `open` | `src/npkdebug.npk`, `src/driver/cli.npk`, `tests/cases/pending.txt` | `PORT-02, PORT-04 -> NONE` | `WP-03` | `AT-08` |
+| `WP-04` | 1 | `done` | `src/npkdebug.npk`, `src/driver/cli.npk`, `tests/cases/pending.txt` | `PORT-02, PORT-04 -> NONE` | `WP-03` | `AT-08` |
 | `WP-05` | 1 | `open` | `tests/proofs.py`, `tests/planted.py`, `docs/FINDINGS.md` | `PORT-01 -> NONE` | `WP-04` | `AT-09`, `AT-10` |
 | `WP-06` | 2 | `open` | `src/cmd/table.npk`, `src/cmd/settings.npk`, `src/cmd/gdb_names.npk`, `src/cmd/help.npk`, `src/cmd/complete.npk`, `src/cmd/line_editor.npk`, `src/front/text.npk`, `scripts/gen_commands.py` | `PORT-02, PORT-03 -> PORT-13` | `WP-05` | `AT-04`, `AT-08` |
 | `WP-07` | 2 | `open` | `src/image/image.npk`, `src/image/elf.npk`, `src/image/symbols.npk`, `src/image/separate.npk`, `src/image/unpack.npk`, `src/image/xz.npk` | `PORT-03, PORT-13 -> PORT-05` | `WP-06` | `AT-08` |

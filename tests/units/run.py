@@ -57,12 +57,13 @@ def io(program, folder):
 
 
 def live(program, folder):
-    calls, bare = harness.build("calls"), harness.build("bare")
+    calls, bare, threads = (harness.build(name) for name in ("calls", "bare", "threads"))
 
     def address(path, name):
         return next(int(line.split()[0], 16) for line in subprocess.run(["nm", path], capture_output=True, text=True, check=True).stdout.splitlines() if line.split()[-1] == name)
 
-    wrong = [run(program, calls, address(calls, "leaf"), address(calls, "total"), bare, address(bare, "again"), folder, folder=folder)]
+    wrong = [run(program, calls, address(calls, "leaf"), address(calls, "total"), bare, address(bare, "again"), folder,
+                 threads, address(threads, "meet"), folder=folder)]
     # The program that was let go writes this after its debugger has ended
     written = pathlib.Path(folder, "written")
     for _ in range(50):

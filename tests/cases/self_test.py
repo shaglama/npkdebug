@@ -7,6 +7,7 @@ has to fail then, and the same case has to hold when nothing is changed. The har
 import concurrent.futures
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 
@@ -29,6 +30,7 @@ FAULTS = [
     ("it doesn't end", "words = [w.replace('print here', 'shell sleep 60') for w in words]", "structures_show_their_fields"),
     ("an error is swallowed", "errors = b''.join(x for x in errors.splitlines(True) if x.startswith(b'-=-'))", "the_input_of_an_expression_can_be_wrong"),
     ("an error is made up", "errors = errors.replace(b'-=-=-4-=-=-\\n', b'-=-=-4-=-=-\\nNo.\\n')", "enums_are_names_or_flags_or_numbers"),
+    ("nothing is built yet", "errors = errors.replace(b'-=-\\n', b'-=-\\nnpkdebug doesn\\'t have it yet\\n')", "watching_what_is_not_there"),
     ("a fault ends with code 1", "code = 1", "enums_are_names_or_flags_or_numbers"),
 ]
 WRAPPER = """#!/usr/bin/env python3
@@ -68,12 +70,21 @@ def main():
                 elif what and not wrong:
                     bad.append(f"{name} doesn't notice that {what}")
 
+        # A case that's said to fail, and passes, is a fault too
+        pending = pathlib.Path(folder, "list")
+        pending.write_text("numbers_are_printed_by_their_type\n")
+        r = subprocess.run([sys.executable, run.__file__, "--tool", wrapper("pending", "pass")[0], "--pending", str(pending), "numbers_are_printed_by_their_type"],
+                           capture_output=True, text=True)
+        if r.returncode != 1 or "take it off" not in r.stdout:
+            bad.append(f"a case that passes stays on the list of those that can't: {r.stdout}{r.stderr}")
+
     # The rules for answers
     for want, got, right in [
         (["a {addr} b"], ["a 0x4011a6 b"], True), (["a {addr} b"], ["a 4011a6 b"], False), (["{n}"], ["12"], True), (["{n}"], ["x"], False),
         (["{...}", "end"], ["1", "2", "end"], True), (["{...}", "end"], ["end"], True), (["{...}", "end"], ["1", "2"], False),
         (["a{*}"], ["a b c"], True), (["a{*}"], ["a", "b"], False), (["a.c"], ["abc"], False),
-        (["a {n}    b"], ["a 12 b"], True), (["a b"], ["a  b"], False), (["  a"], [" a"], False), (["{n}\t{n}"], ["1\t2"], True), (["{n}\t{n}"], ["1 2"], False), ([], ["a"], False), (["a"], [], False),
+        (["a {n}    b"], ["a 12 b"], True), (["a b"], ["a  b"], False), (["a   {addr}"], ["a  0x1"], False), (["  Id   Target Id     Frame"], ["  Id   Target Id  Frame"], True),
+        (["  a"], [" a"], False), (["{n}\t{n}"], ["1\t2"], True), (["{n}\t{n}"], ["1 2"], False), ([], ["a"], False), (["a"], [], False),
     ]:
         if harness.fits(want, got) != right:
             bad.append(f"{want} and {got} should {'' if right else 'not '}fit")

@@ -86,7 +86,7 @@ def main():
     if not cases:
         print("no case has such a name")
         return 2
-    tool = {"gdb": GDB, "npkdebug": OURS}.get(want.tool, [want.tool])
+    tool = {"gdb": GDB, "npkdebug": OURS}.get(want.tool) or [os.path.abspath(want.tool) if "/" in want.tool else want.tool]       # each talk has a folder of its own
     if not shutil.which(tool[0]):
         print(f"there's no {tool[0]}")
         return 2
