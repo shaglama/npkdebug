@@ -14,6 +14,7 @@ use "../dwarf/lines.npk".*;
 use "../source/spots.npk".*;
 use "../cmd/table.npk".*;
 use "../cmd/running.npk".*;
+use "../contracts/dwarf_spec.npk".*;
 
 // Behind what a function with a frame pointer begins with: endbr64, push %rbp, mov %rsp,%rbp. Without these, its beginning.
 pub func:behind_push = uint64(Desk->:d, uint64:at) never fails {
@@ -59,10 +60,18 @@ func:made_by_clang = bool(Desk->:d, Here:h) never fails {
     pass (raw find(maker, "clang", 0i64)) >= 0i64 || (raw find(maker, "rustc", 0i64)) >= 0i64;
 };
 
+// Whoever writes in assembler wants to see all of it, so nothing is a beginning there.
+func:by_assembler = bool(Desk->:d, Here:h) never fails {
+    if (h.in_unit.i == 0i64) { pass false; }
+    uint64:n = d.s.units[h.in_unit.i].language;
+    pass n == LANG_MIPS_ASSEMBLER || n == LANG_ASSEMBLY;
+};
+
 // Where the work of a function begins.
 pub func:after_prologue = uint64(Desk->:d, uint64:start) never fails {
     Here:h = raw here_at(d, start);
     uint64:bias = start -% h.address;
+    if (raw by_assembler(d, h)) { pass start; }
     FunctionRow:f = raw function_here(d, h);
     if ((raw made_by_clang(d, h)) && h.line.good) {
         // It says itself where that is, or it's the second row of lines
@@ -82,6 +91,7 @@ pub func:after_prologue = uint64(Desk->:d, uint64:start) never fails {
 // Where `step` stops in a function that it goes into: behind the frame pointer, and at the beginning of a line.
 pub func:step_place = uint64(Desk->:d, uint64:start) never fails {
     Here:h = raw here_at(d, start);
+    if (raw by_assembler(d, h)) { pass start; }
     uint64:bias = start -% h.address;
     FunctionRow:f = raw function_here(d, h);
     uint64:p = raw behind_start(d, start);

@@ -443,6 +443,32 @@ pub func:type_of_entry = TypeId(Desk->:d, DieRef:e) never fails {
     pass raw known_type(d, T_INT);
 };
 
+// The value that a parameter had when its function was called, if it came in a register and the caller's code tells.
+pub func:value_at_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    Saying:where_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOCATION);
+    if (where_.what == Said.Nothing) { pass NO_VALUE; }
+    uint64:start = d.s.frames[f.i].function;
+    if (start == 0u64) { pass NO_VALUE; }
+    drop with_caller(d, f);
+    Asking:a = raw asking_at(d, w, f);
+    // Where it is at the function's beginning
+    Block:b = is (where_.what == Said.Bytes) : raw said_bytes(where_) : raw listed_at(d, @a, (where_.number & 9223372036854775807u64) =>! int64, start -% a.bias);
+    if (b.len == 0i64 || (where_.what == Said.Bytes && b.len != 1i64)) { pass NO_VALUE; }
+    uint64:first = (raw get8(b, 0i64)) => uint64;
+    if (!(first >= OP_REG0 && first < OP_REG0 + 32u64)) { pass NO_VALUE; }
+    bool:was = d.failed;
+    // Of what lies in the function, folded or not, the function's own call counts
+    a.frame = FrameId{ i: d.frames[f.i].physical };
+    RegSaid:v = raw entry_value(d, @a, Block{ at: b.at, len: 1i64 });
+    d.failed = was;
+    if (!v.good) { pass NO_VALUE; }
+    TypeId:t = raw type_of_entry(d, e);
+    if ((raw type_size(d, t)) > 8i64) { pass NO_VALUE; }
+    pass raw value_of_bits(d, t, v.value => uint128);
+};
+
 // The value of a variable, a parameter, a function or a constant, for a frame.
 pub func:value_of_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
     Place:p = raw place_of(@d.s, @d.dw, e);

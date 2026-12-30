@@ -152,9 +152,12 @@ func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
     drop place_program(d);
     drop begin_libraries(d);
     drop renew_stops(d);
-    if (how == StartHow.NotAtAll) { drop say_line(d, "\nProgram stopped."); drop show_stop(d); drop show_displays(d); pass NIL; }
+    d.run.beginning = true;
+    if (how == StartHow.NotAtAll && !(raw traps_fit(d))) { d.run.beginning = false; pass NIL; }
+    if (how == StartHow.NotAtAll) { d.run.beginning = false; drop say_line(d, "\nProgram stopped."); drop show_stop(d); drop show_displays(d); pass NIL; }
     d.run.fresh = true;
     drop go_on(d);
+    d.run.beginning = false;
     pass NIL;
 };
 
@@ -313,7 +316,7 @@ func:info_program = NIL(Desk->:d) never fails {
             else { drop say_line(d, "It stopped at a breakpoint that has since been deleted."); }
         }
     }
-    else if (d.run.why == Why.Signal) { int64:row = raw signal_row(d.run.signal); drop say(d, "It stopped at signal "); drop say(d, raw signal_name(row)); drop say(d, ", "); drop say(d, raw signal_words(row)); drop say_line(d, "."); }
+    else if (d.run.why == Why.Signal) { int64:row = raw signal_row(d.run.signal); drop say(d, "It stopped with signal "); drop say(d, raw signal_name(row)); drop say(d, ", "); drop say(d, raw signal_words(row)); drop say_line(d, "."); }
     pass NIL;
 };
 

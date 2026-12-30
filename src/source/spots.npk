@@ -281,6 +281,13 @@ func:lies_in_code = bool(Desk->:d, uint64:at) never fails {
 
 pub struct:Where = { List<Spot>:spots; int64:next; bool:good; string:name; int64:line; };      // where the words behind it begin, and what was named
 
+// How many of the places are functions that debug information tells of. They come first.
+pub func:described = int64(Where->:w) never fails {
+    int64:n = 0i64;
+    if (w.name.len > 0i64) { for (int64:i in 0i64...w.spots.count) { if (w.spots[i].entry.of.i != 0i64) { n = n + 1i64; } } }
+    pass n;
+};
+
 func:no_table = NIL(Desk->:d) never fails { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass NIL; };
 func:has_symbols = bool(Desk->:d) never fails { for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].symbol_count > 0i64) { pass true; } } pass false; };
 pub func:has_lines = bool(Desk->:d) never fails { for (int64:f in 1i64...d.dw.files.count) { if (d.dw.files[f].unit_count > 0i64) { pass true; } } pass false; };
@@ -373,32 +380,42 @@ func:line_of_function = bool(Desk->:d, string:name, string:line, Where->:w) neve
 
 // Reads the place at `at` of a text. With `data`, names of variables count too, as `list` has it. If it isn't good, it's said
 // what's wrong.
-// Functions without debug information that have a name: one in each file that has it. Those that others see go before those that
-// belong to one file alone.
+// Functions with a name that no debug information tells of, in all files, by their addresses.
 func:places_of_code = NIL(Desk->:d, string:name, List<Spot>->:out) never fails {
-    for (int64:turn in 0i64...2i64) {
-        for (int64:i in 1i64...d.s.images.count) {
-            Image:m = d.s.images[i];
-            if (m.kind == ImageKind.Debug || m.file < 0i64) { continue; }
-            List<SymbolId>:all = raw list_init::<SymbolId>(2i64);
-            drop symbols_in(@d.s, @d.f, ImageId{ i: i }, name, @all);
-            if (all.count == 0i64 && m.debug.i != 0i64) { drop symbols_in(@d.s, @d.f, m.debug, name, @all); }
-            for (int64:k in 0i64...all.count) {
-                Symbol:y = d.s.symbols[all[k].i];
-                uint64:at = y.address +% m.bias;
-                if ((y.rank < 2u8) != (turn == 0i64) || !(raw lies_in_code(d, at))) { continue; }
-                Spot:x = NO_SPOT;
-                x.address = at;
-                if (y.kind == SymbolKind.Resolver) {
-                    uint64:to = raw chosen_by(d, name, at);
-                    if (to != 0u64) { x.address = to; } else { x.resolver = true; x.by_address = true; }
-                }
-                drop list_push(out, x);
+    int64:first = (<-out).count;
+    for (int64:i in 1i64...d.s.images.count) {
+        Image:m = d.s.images[i];
+        if (m.kind == ImageKind.Debug || m.file < 0i64) { continue; }
+        List<SymbolId>:all = raw list_init::<SymbolId>(2i64);
+        drop symbols_in(@d.s, @d.f, ImageId{ i: i }, name, @all);
+        if (m.debug.i != 0i64) { drop symbols_in(@d.s, @d.f, m.debug, name, @all); }
+        for (int64:k in 0i64...all.count) {
+            Symbol:y = d.s.symbols[all[k].i];
+            uint64:at = y.address +% m.bias;
+            if (!(raw lies_in_code(d, at)) || (raw is_described(d, at))) { continue; }
+            Spot:x = NO_SPOT;
+            x.address = at;
+            if (y.kind == SymbolKind.Resolver) {
+                uint64:to = raw chosen_by(d, name, at);
+                if (to != 0u64) { x.address = to; } else { x.resolver = true; x.by_address = true; }
             }
+            int64:n = (<-out).count;
+            bool:there = false;
+            for (int64:j in first...n) { if ((<-out)[j].address == x.address) { there = true; } }
+            if (there) { continue; }
+            drop list_push(out, x);
+            while (n > first) decreases n { if ((<-out)[n - 1i64].address < x.address) { break; } (<-out)[n] = (<-out)[n - 1i64]; n = n - 1i64; }
+            (<-out)[n] = x;
         }
-        if ((<-out).count > 0i64) { pass NIL; }
     }
     pass NIL;
+};
+// Whether debug information has a function that begins at an address.
+func:is_described = bool(Desk->:d, uint64:at) never fails {
+    Here:h = raw here_at(d, at);
+    if (h.in_unit.i == 0i64) { pass false; }
+    FunctionRow:f = raw function_here(d, h);
+    pass f.entry.of.i != 0i64 && f.start == h.address;
 };
 
 // The function that a resolver has chosen, or 0 as long as nobody knows: it told us, or the program has the address already.
@@ -532,10 +549,10 @@ pub func:read_where = Where(Desk->:d, string:t, int64:at, bool:data) never fails
     string:name = raw unquoted(words);
     w.name = raw copy_of(name);
     drop places_of_name(d, name, data, @w.spots);
+    if (!data) { drop places_of_code(d, name, @w.spots); }
     if (w.spots.count > 0i64) { w.good = true; pass w; }
-    // A symbol without debug information
+    // A symbol without debug information, or a stub for a function whose library isn't there
     Named:y = raw symbol_known_as(@d.s, @d.f, name);
-    if (y.symbol.i != 0i64 && !data) { drop places_of_code(d, name, @w.spots); if (w.spots.count > 0i64) { w.good = true; pass w; } }
     if (y.symbol.i != 0i64 && (data || (raw lies_in_code(d, y.address)))) {
         Spot:x = NO_SPOT;
         x.address = y.address;
@@ -583,6 +600,39 @@ func:address_said = Found_(Desk->:d, string:t, int64:at) never fails {
     if (d.failed) { pass none; }
     uint64:a = raw address_in(d, v);
     pass Found_{ good: !d.failed, at: a, next: tree.taken };
+};
+// What an address that was given as an expression is by now. If it only has numbers and the names of functions, it moves along with
+// them. All else, such as a register, had the value that counts when it was given.
+#[derive(Copy)]
+pub enum:Again = { Stays; Moved; Unknown; };
+pub func:address_again = Again(Desk->:d, string:place, uint64->:to) never fails {
+    bool:was = d.failed;
+    d.failed = false;
+    Again:how = Again.Stays;
+    Mark:m = raw values_mark(d);
+    Scene:s = raw scene_here(d);
+    string:own = raw copy_of(raw part(place, 0i64, raw expression_ends(place, 1i64)));
+    Tree:t = raw read_expression(d, own, 1i64, s, false);
+    if (d.failed) { if (d.code == Code.NameUnknown) { how = Again.Unknown; } }
+    else if (raw only_code(@t)) {
+        ValueId:v = raw decayed(d, raw worked(d, @t, t.root, false));
+        if (!d.failed) { (<-to) = raw address_in(d, v); if (!d.failed) { how = Again.Moved; } }
+    }
+    drop values_drop(d, m);
+    d.failed = was;
+    pass how;
+};
+func:only_code = bool(Tree->:t) never fails {
+    bool:named = false;
+    for (int64:i in 1i64...t.nodes.count) {
+        Node:x = t.nodes[i];
+        if (x.kind == NodeKind.Name) {
+            if (x.meaning.kind != MeaningKind.Function && x.meaning.kind != MeaningKind.Symbol) { pass false; }
+            named = true;
+        }
+        else if (x.kind != NodeKind.Constant && x.kind != NodeKind.Unary && x.kind != NodeKind.Binary && x.kind != NodeKind.Cast && x.kind != NodeKind.TypeName && x.kind != NodeKind.AddressOf) { pass false; }
+    }
+    pass named;
 };
 func:expression_ends = int64(string:t, int64:at) never fails {
     int64:i = at;

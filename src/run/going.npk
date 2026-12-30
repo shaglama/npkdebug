@@ -37,6 +37,9 @@ use "../cmd/files.npk".*;
 use "./run_store.npk".*;
 use "./stops.npk".*;
 
+// Why the SIGTRAP came, if a step has led into the handler of a signal: the kernel puts the signal's own number there
+fixed int64:ENTERED = 5i64;
+
 // --- signals ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
 pub func:signal_ways = NIL(Desk->:d) never fails {
@@ -480,7 +483,8 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
     uint64:pc = raw register_of(d, t, RIP);
     if (s.code == SIGTRAP) {
         int64:code = is (raw read_signal(@d.g.live, d.s.threads[t.i].task)) : raw signal_code(@d.g.live) : 0i64;
-        if (code == TRAP_TRACE || (stepping && code == TRAP_BRKPT && !(raw wants_trap(d, pc -% 1u64)))) {
+        if (code == ENTERED) { d.run.entered = true; }
+        if (code == TRAP_TRACE || code == ENTERED || (stepping && code == TRAP_BRKPT && !(raw wants_trap(d, pc -% 1u64)))) {
             // A place of ours that a step has led to counts as well
             if (raw wants_trap(d, pc)) {
                 d.s.here_thread = t;
@@ -583,7 +587,7 @@ func:one_step = Verdict(Desk->:d, ThreadId:t, bool:wanted) never fails {
         if (d.run.why == Why.Ended) { pass Verdict.Stay; }
         if (h.status.told == Told.Stopped && h.status.code == SIGTRAP && !wanted) {
             int64:code = is (raw read_signal(@d.g.live, d.s.threads[t.i].task)) : raw signal_code(@d.g.live) : 0i64;
-            if (code == TRAP_TRACE || code == TRAP_BRKPT) { pass Verdict.Done; }
+            if (code == TRAP_TRACE || code == ENTERED || code == TRAP_BRKPT) { pass Verdict.Done; }
         }
         pass raw judged(d, h, true);
     }
@@ -626,10 +630,12 @@ pub func:restore_going = NIL(Desk->:d, Going_->:k) never fails {
 // stopped then, no trap is in the program, and the chosen thread is the one that had the reason.
 pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
     d.run.why = Why.Nothing;
+    d.run.entered = false;
     d.run.condition_failed = false;
     drop list_clear(@d.run.hits);
     drop list_clear(@d.run.hit_places);
     drop write_out(d);
+    if (!(raw traps_fit(d))) { drop list_clear(@d.run.goals); pass NIL; }
     ThreadId:t = d.s.here_thread;
     d.run.goal_thread = t;
     d.run.goal_function = NO_DIE;

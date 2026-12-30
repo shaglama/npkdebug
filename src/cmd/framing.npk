@@ -41,6 +41,7 @@ use "./table.npk".*;
 use "./settings.npk".*;
 use "./running.npk".*;
 use "../run/prologue.npk".*;
+use "./disassemble.npk".*;
 
 // --- where a frame is ------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -50,9 +51,9 @@ func:call_line = FrameLine(Desk->:d, DieRef:e) never fails {
     Walk:w = p.walk;
     Saying:line = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CALL_LINE);
     Saying:file = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CALL_FILE);
-    if (line.what == Said.Nothing) { pass FrameLine{ file: 0i64, line: 0i64, exact: false }; }
+    if (line.what == Said.Nothing) { pass FrameLine{ file: 0i64, line: 0i64, exact: false, calls: false }; }
     UnitLines:l = raw files_of(@d.s, @d.names, @d.dw, @d.src, e.of);
-    pass FrameLine{ file: raw file_number(@d.src, l, file.number =>! int64), line: line.number =>! int64, exact: true };
+    pass FrameLine{ file: raw file_number(@d.src, l, file.number =>! int64), line: line.number =>! int64, exact: true, calls: true };
 };
 // The outermost of the functions that begin right here and aren't gone into yet.
 func:outermost_beginning = DieRef(Desk->:d) never fails {
@@ -64,9 +65,9 @@ func:outermost_beginning = DieRef(Desk->:d) never fails {
 
 // The source line that a frame stands at. For one that has another function folded into it, that's where it's called from.
 #[derive(Copy)]
-pub struct:FrameLine = { int64:file; int64:line; bool:exact; };        // `exact`: the pc is where the line begins
+pub struct:FrameLine = { int64:file; int64:line; bool:exact; bool:calls; };        // `exact`: the pc is where the line begins; `calls`: it's where a folded function is called from
 pub func:frame_line = FrameLine(Desk->:d, FrameId:f) never fails {
-    FrameLine:none = FrameLine{ file: 0i64, line: 0i64, exact: false };
+    FrameLine:none = FrameLine{ file: 0i64, line: 0i64, exact: false, calls: false };
     if (d.s.frames[f.i].kind == FrameKind.Called) { pass none; }
     if (f.i == 1i64 && d.run.hidden_folded > 0i64) {
         // It stands at the call of a function that was folded in, which hasn't begun yet
@@ -80,8 +81,8 @@ pub func:frame_line = FrameLine(Desk->:d, FrameId:f) never fails {
             pass raw call_line(d, inner.folded_at);
         }
     }
-    if (h.line.line == 0i64) { pass FrameLine{ file: h.line.file, line: 0i64, exact: false }; }
-    pass FrameLine{ file: h.line.file, line: h.line.line, exact: h.address == h.line.low && h.line.statement && d.frames[f.i].interrupted };
+    if (h.line.line == 0i64) { pass FrameLine{ file: h.line.file, line: 0i64, exact: false, calls: false }; }
+    pass FrameLine{ file: h.line.file, line: h.line.line, exact: h.address == h.line.low && h.line.statement && d.frames[f.i].interrupted, calls: false };
 };
 
 // --- a frame in one line ----------------------------------------------------------------------------------------------------------------------------------------
@@ -114,32 +115,6 @@ func:put_shown = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
         drop put_byte(o, 62u8);
     }
     pass NIL;
-};
-
-// The value that a parameter had when its function was called, if it came in a register and the caller's code tells.
-func:value_at_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
-    Place:p = raw place_of(@d.s, @d.dw, e);
-    Walk:w = p.walk;
-    Saying:where_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOCATION);
-    if (where_.what == Said.Nothing) { pass NO_VALUE; }
-    uint64:start = d.s.frames[f.i].function;
-    if (start == 0u64) { pass NO_VALUE; }
-    drop with_caller(d, f);
-    Asking:a = raw asking_at(d, w, f);
-    // Where it is at the function's beginning
-    Block:b = is (where_.what == Said.Bytes) : raw said_bytes(where_) : raw listed_at(d, @a, (where_.number & 9223372036854775807u64) =>! int64, start -% a.bias);
-    if (b.len == 0i64 || (where_.what == Said.Bytes && b.len != 1i64)) { pass NO_VALUE; }
-    uint64:first = (raw get8(b, 0i64)) => uint64;
-    if (!(first >= OP_REG0 && first < OP_REG0 + 32u64)) { pass NO_VALUE; }
-    bool:was = d.failed;
-    // Of what lies in the function, folded or not, the function's own call counts
-    a.frame = FrameId{ i: d.frames[f.i].physical };
-    RegSaid:v = raw entry_value(d, @a, Block{ at: b.at, len: 1i64 });
-    d.failed = was;
-    if (!v.good) { pass NO_VALUE; }
-    TypeId:t = raw type_of_entry(d, e);
-    if ((raw type_size(d, t)) > 8i64) { pass NO_VALUE; }
-    pass raw value_of_bits(d, t, v.value => uint128);
 };
 
 func:is_scalar = bool(Desk->:d, TypeId:t) never fails {
@@ -193,7 +168,7 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
             else if (has_entry && (raw same(entries, "default"))) { shows_entry = true; }
         }
         else if (raw same(entries, "only")) { shows = false; shows_entry = true; }
-        else if (raw same(entries, "preferred")) { shows = !has_entry; shows_entry = has_entry; }
+        else if (raw same(entries, "preferred")) { shows = !has_entry && !gone; shows_entry = !shows; }
         else if (raw same(entries, "if-needed")) { shows = !(gone && has_entry); shows_entry = !shows; }
         else if (raw same(entries, "both")) { shows_entry = true; }
         if (shows) {
@@ -260,6 +235,7 @@ pub func:put_frame = NIL(Desk->:d, FrameId:f, bool:level, int64:given, string:ar
         if (what == SAY_LINE && address && !at.exact) { drop put_address(@d.out, x.pc); drop put_byte(@d.out, 9u8); }
         drop show_frame_line(d, at.file, at.line);
     }
+    if ((what & SAY_LINE) != 0i64) { if (!at.calls) { drop show_line_code(d, f, at.file, at.line); } }
     pass NIL;
 };
 func:frame_file = string(Desk->:d, int64:file) never fails {
@@ -635,7 +611,8 @@ func:info_frame = NIL(Desk->:d, int64:level) never fails {
     if (unit_.i == 0i64) { Here:h = raw here_at(d, raw look_at(d, f)); if (h.line.good) { unit_ = h.in_unit; } }
     if (unit_.i != 0i64) { drop say(d, " source language "); drop say(d, raw language_word(d.s.units[unit_.i].language)); drop say(d, ".\n"); }
     uint64:base = raw base_of(d, f, @own);
-    if (folded || ours) { drop say(d, " Arglist at unknown address.\n Locals at unknown address,"); }
+    bool:handler = d.s.frames[f.i].kind == FrameKind.Handler;
+    if (folded || ours || handler) { drop say(d, " Arglist at unknown address.\n Locals at unknown address,"); }
     else {
         drop say(d, " Arglist at ");
         drop put_at(d, base);
@@ -647,15 +624,17 @@ func:info_frame = NIL(Desk->:d, int64:level) never fails {
     }
     if (folded) { drop say_line(d, " Previous frame's sp in rsp"); pass NIL; }
     bool:jumped = more && d.s.frames[f.i + 1i64].kind == FrameKind.Jumped;
-    drop say(d, " Previous frame's sp is ");
-    drop put_at(d, is (jumped) : own.cfa -% 8u64 : is (ours) : (raw kept_value(d, @up, RSP)).value : own.cfa);
+    // The kernel has kept the stack pointer with all the others, and it's told where
+    bool:kept = handler && known && up.regs[RSP].how == Kept.InMemory;
+    drop say(d, is (kept) : " Previous frame's sp at " : " Previous frame's sp is ");
+    drop put_at(d, is (kept) : up.regs[RSP].value : is (jumped) : own.cfa -% 8u64 : is (ours) : (raw kept_value(d, @up, RSP)).value : own.cfa);
     drop say(d, "\n");
     if (known) {
         bool:some = false;
         int64[17]:order = [RAX, RBX, RCX, RDX, RSI, RDI, RBP, RSP, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64, RIP];
         for (int64:i in 0i64...17i64) {
             KeptReg:k = up.regs[order[i]];
-            if (k.how != Kept.InMemory || (jumped && order[i] == RIP)) { continue; }
+            if (k.how != Kept.InMemory || (jumped && order[i] == RIP) || (kept && order[i] == RSP)) { continue; }
             // Only what this very function has saved, and not what one further in has
             if (((up.pushed >> (order[i] =>! uint64)) & 1u64) == 0u64) { continue; }
             drop say(d, is (some) : ", " : " Saved registers:\n  ");

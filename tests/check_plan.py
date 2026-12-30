@@ -334,7 +334,7 @@ D0, D2, D6, D7 = ("roadmap/plan/" + n for n in ("00-ARCHITECTURE-AND-NITPICK-STR
                                                    "06-MASTER-PARALLEL-EXECUTION-PLAN.md", "07-WORK-PACKAGE-CARDS.md"))
 # file, what's there, what's put in its place, and words that the checker has to say about it
 PLANTED = [
-    (D6, "`src/cmd/find.npk`, `src/cmd/dump.npk`", "`src/cmd/find.npk`, `src/insn/att.npk`", "belongs to WP-18"),
+    (D6, "`src/cmd/find.npk`, `src/cmd/dump.npk`", "`src/cmd/find.npk`, `src/insn/insn_text.npk`", "belongs to WP-18"),
     (D6, "| `WP-56` | 10 | `open` |", "| `WP-56` | 10 | `done` |", "there's no tests/trophies/rung4_large.py"),
     (D6, "`PORT-04, PORT-08 -> PORT-09`", "`PORT-04, PORT-10 -> PORT-09`", "it takes PORT-10"),
     (D6, "| the ladder; version 0.1.0 | `open` |", "| the ladder; version 0.1.0 | `done` |", "not all of its packages"),

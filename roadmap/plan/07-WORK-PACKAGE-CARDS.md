@@ -266,19 +266,26 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Do.**
 1. `scripts/gen_insns.py`: the table by prefix, map and opcode, from npkasm's. It says which forms it leaves out and why.
 2. `decode.npk` (`PORT-10`): prefixes with REX, REX2, VEX, EVEX and XOP; ModRM, SIB, displacement and immediate; length; what's read, written and jumped to.
-3. `registers.npk`: names by size and prefix. Settle doc 06 §7, point 6.
 
 **Done when** every form of npkasm's table goes from bytes back to the same instruction and operands.
 
-**As built so far.** Only the commands about registers are there (`src/cmd/registers.npk`), with gdb's groups. GitHub's machine has a smaller processor than this one, and there npkdebug saw no `ymm`. The likely reason, which couldn't be tried here: `cpuid` was stepped over, and in a virtual machine the trap of such a step may get lost. Now a trap stands behind it, and the unit test compares the answer with the parts that the kernel names. A register that the processor has and the program doesn't use, such as `pl3_ssp`, is `<unavailable>`.
+**As built so far.** Every form goes back to gdb's words, and all code of the C library, gdb and Clang does. The table is text in the program, one line for each prefix, map and opcode, so nothing has to be made at the start: the first instruction takes no longer than the others. All of the C library takes 1.1 seconds, and gdb needs 3.5. What an instruction reads and writes isn't there yet; whoever needs it first (`WP-44`, `WP-50`) adds it to `PORT-10`.
+
+The commands about registers have gdb's groups. GitHub's machine has a smaller processor than this one, and there npkdebug saw no `ymm`. The likely reason, which couldn't be tried here: `cpuid` was stepped over, and in a virtual machine the trap of such a step may get lost. Now a trap stands behind it, and the unit test compares the answer with the parts that the kernel names. A register that the processor has and the program doesn't use, such as `pl3_ssp`, is `<unavailable>`.
 
 ### WP-21 — The text of instructions
 
 **Read.** `code.talk`. `objdump --help` on the ways of writing.
 
-**Do.** `att.npk` with suffixes only where they're needed, `intel.npk`, `disassemble.npk` with its letters, `x/i`, `disassemble-next-line`, a second opinion in `tests/insns.py`. Gate `insns`.
+**Do.** `insn_text.npk` for both ways of writing, with suffixes only where they're needed, `disassemble.npk` with its letters, `x/i`, `disassemble-next-line`, a second opinion in `tests/insns.py`. Gate `insns`.
 
 **Done when** all code of `clang-20`, `libc.so.6` and gdb itself has the same lengths as with `llvm-objdump`, and the same text as with gdb.
+
+**As built.** gdb's own answers taught the table what no manual says: which prefix is told, and how; that `xacquire` stands only in front of what can be locked; how much of an unknown instruction is skipped. Random bytes in a row found more than single ones, for a difference in length shifts all that follows. What still differs there are bytes that are no instruction, or that REX2 makes strange.
+
+`disassemble /m` goes by the rows of the line table, each up to the next one, and not by the lines where a step would stop. A frame that stands at the call of a folded function shows no code with `disassemble-next-line`.
+
+The talks for this package go through whole programs by instructions, and most of what they found was elsewhere: `break send` missed the C library's `send`, a step out of a stub stopped inside of the linker, a step into a signal's handler was taken for a `SIGTRAP`, and a breakpoint without memory below it let the program run away. All of that is repaired, with talks of its own (`handlers`, `by signal`, `tails`, `doubles`, `no memory`).
 
 ### WP-22 — The way back up
 

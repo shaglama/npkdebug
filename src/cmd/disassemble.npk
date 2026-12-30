@@ -1,0 +1,408 @@
+// Instructions in words: `disassemble`, `x/i` and what's shown at a stop (PORT-13, plan doc 01 §8 and doc 02 §5, WP-21).
+
+mod:disassemble;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/lines.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/places.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../source/files.npk".*;
+use "../source/spots.npk".*;
+use "../value/value.npk".*;
+use "../value/print_value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "../insn/decode.npk".*;
+use "../insn/insn_text.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./running.npk".*;
+use "../dwarf/ranges.npk".*;
+
+// --- one instruction ------------------------------------------------------------------------------------------------------------------
+
+// Room for one behind everything else that's read.
+func:insn_room = Block(Desk->:d) never fails { pass Block{ at: d.b.at + 64640i64, len: 16i64 }; };
+// Reads the instruction at an address. `len` is 0 if there's no memory: then that's said.
+pub func:insn_at = Insn(Desk->:d, uint64:at) never fails {
+    Block:b = raw insn_room(d);
+    int64:got = raw memory(d, at, b, 0i64, LONGEST);
+    Insn:x = raw decode(b, 0i64, got);
+    if (got <= 0i64) { x.len = 0i64; drop no_access(d, at); }
+    pass x;
+};
+// `mov    %eax,%edx`, with the names of addresses behind them.
+pub func:put_insn = NIL(Desk->:d, Buf->:o, Insn->:x, uint64:at) never fails {
+    InsnText:t = raw text_of_insn(x, at, !(raw same(raw text_value(d, S_DISASSEMBLY_FLAVOR), "intel")));
+    drop put(o, t.text);
+    if (t.has_target) { discard(raw put_symbol(d, o, t.target, true)); }
+    if (t.has_comment) { drop put(o, "        # "); drop put_hex(o, t.comment); discard(raw put_symbol(d, o, t.comment, true)); }
+    pass NIL;
+};
+// The place that the chosen frame stands at, or 0.
+pub func:chosen_place = uint64(Desk->:d) never fails {
+    if (!(raw runs(d))) { pass 0u64; }
+    FrameId:f = raw chosen_frame(d);
+    pass is (f.i == 0i64) : 0u64 : d.s.frames[f.i].pc;
+};
+
+// --- x/i ------------------------------------------------------------------------------------------------------------------------------------
+
+// Where the instruction begins that's `count` in front of an address, by what the function has from its beginning on.
+pub func:insns_before = uint64(Desk->:d, uint64:at, int64:count) never fails {
+    uint64:to = at;
+    int64:left_ = count;
+    while (left_ > 0i64) unbounded {                           // each round goes to a lower address, or ends
+        Here:h = raw here_at(d, to -% 1u64);
+        uint64:start = 0u64;
+        FunctionRow:f = raw function_here(d, h);
+        if (f.entry.of.i != 0i64) { start = f.low +% ((to -% 1u64) -% h.address); }
+        else { Named:n = raw symbol_at(@d.s, @d.f, to -% 1u64, true); if (n.symbol.i != 0i64) { start = n.address; } }
+        if (start == 0u64 || start >= to) { pass to; }
+        List<uint64>:places = raw list_init::<uint64>(64i64);
+        uint64:here_ = start;
+        while (here_ < to) unbounded {                         // each round takes an instruction
+            Insn:x = raw insn_at(d, here_);
+            if (x.len == 0i64) { pass to; }
+            drop list_push(@places, here_);
+            here_ = here_ +% (x.len =>! uint64);
+        }
+        if (left_ <= places.count) { pass places[places.count - left_]; }
+        left_ = left_ - places.count;
+        to = start;
+    }
+    pass to;
+};
+// `x/3i ADDRESS`. The answer is the address behind the last one.
+pub func:show_insns = uint64(Desk->:d, uint64:begins_, int64:given, uint64->:last) never fails {
+    int64:count = is (given < 0i64) : 0i64 - given : given;
+    uint64:at = is (given < 0i64) : raw insns_before(d, begins_, count) : begins_;
+    uint64:pc = raw chosen_place(d);
+    bool:stands = raw runs(d);
+    for (int64:i in 0i64...count) {
+        drop say(d, is (stands && at == pc) : "=> " : "   ");
+        drop put_hex(@d.out, at);
+        discard(raw put_symbol(d, @d.out, at, true));
+        drop say(d, ":\t");
+        (<-last) = at;
+        Insn:x = raw insn_at(d, at);
+        if (d.failed) { pass at; }
+        drop put_insn(d, @d.out, @x, at);
+        drop say(d, "\n");
+        at = at +% (x.len =>! uint64);
+    }
+    pass at;
+};
+
+// --- disassemble -----------------------------------------------------------------------------------------------------------------------------------
+
+// `function`: only distances from its beginning are shown, and behind its end none
+struct:Ways = { bool:bytes; bool:by_lines; bool:source; bool:function; uint64:ends; };
+fixed int64:BYTES_WIDTH = 19i64;
+
+func:put_bytes = NIL(Desk->:d, Buf->:o, uint64:at, int64:n) never fails {
+    Block:b = raw insn_room(d);
+    discard(raw memory(d, at, b, 0i64, n));
+    int64:from_ = o.len;
+    for (int64:i in 0i64...n) { if (i > 0i64) { drop put_byte(o, 32u8); } drop put_base(o, (raw get8(b, i)) => uint64, 16u64, 2i64); }
+    drop pad(o, from_, BYTES_WIDTH);
+    drop put_byte(o, 9u8);
+    pass NIL;
+};
+// One line, and how long the instruction is. 0 if there's no memory.
+func:one_line = int64(Desk->:d, uint64:at, uint64:start, Ways->:how, uint64:pc) never fails {
+    drop say(d, is (at == pc && (raw runs(d))) : "=> " : "   ");
+    drop put_address(@d.out, at);
+    if (how.function && at >= how.ends) { }
+    else if (how.function) {
+        drop say(d, " <");
+        if (at >= start) { drop say(d, "+"); drop put_unsigned(@d.out, at -% start); } else { drop say(d, "-"); drop put_unsigned(@d.out, start -% at); }
+        drop say(d, ">");
+    }
+    else {
+        // Here the distance is told also when there's none
+        if (raw put_symbol(d, @d.out, at, true)) {
+            if ((raw symbol_at(@d.s, @d.f, at, false)).offset == 0u64) { d.out.len = d.out.len - 1i64; drop say(d, "+0>"); }
+        }
+    }
+    drop say(d, ":\t");
+    Insn:x = raw insn_at(d, at);
+    if (d.failed) { drop say(d, "\n"); pass 0i64; }
+    if (how.bytes) { drop put_bytes(d, @d.out, at, x.len); x = raw insn_at(d, at); }
+    drop put_insn(d, @d.out, @x, at);
+    drop say(d, "\n");
+    pass x.len;
+};
+func:plain_lines = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:how) never fails {
+    uint64:pc = raw chosen_place(d);
+    uint64:at = low;
+    while (at < high) unbounded {                              // each round takes an instruction
+        int64:n = raw one_line(d, at, start, how, pc);
+        if (n == 0i64) { pass NIL; }
+        at = at +% (n =>! uint64);
+    }
+    pass NIL;
+};
+
+// A stretch of code that comes from one line.
+#[derive(Copy)]
+struct:Stretch = { uint64:low; uint64:high; int64:file; int64:line; };
+func:stretches_of = List<Stretch>(Desk->:d, uint64:low, uint64:high) never fails {
+    List<Stretch>:out = raw list_init::<Stretch>(16i64);
+    uint64:at = low;
+    while (at < high) unbounded {                              // each round goes to the end of a row
+        Here:h = raw here_at(d, at);
+        uint64:ends = high;
+        int64:file = 0i64;
+        int64:line = 0i64;
+        if (h.line.good) {
+            uint64:far = h.line.high +% (at -% h.address);
+            if (far > at && far < ends) { ends = far; }
+            file = h.line.file;
+            line = h.line.line;
+        }
+        else {
+            Insn:x = raw insn_at(d, at);
+            if (d.failed) { pass out; }
+            ends = at +% (x.len =>! uint64);
+        }
+        bool:goes_on = out.count > 0i64;
+        if (goes_on) { goes_on = out[out.count - 1i64].file == file && out[out.count - 1i64].line == line; }
+        if (goes_on) { Stretch:s = out[out.count - 1i64]; s.high = ends; out[out.count - 1i64] = s; }
+        else { drop list_push(@out, Stretch{ low: at, high: ends, file: file, line: line }); }
+        at = ends;
+    }
+    pass out;
+};
+func:has_code = bool(List<Stretch>->:all, int64:file, int64:line) never fails {
+    for (int64:i in 0i64...(<-all).count) { if ((<-all)[i].line == line && (<-all)[i].file == file) { pass true; } }
+    pass false;
+};
+
+// /s: the code in its order, each stretch below its lines. Lines without code that stand in front of one are shown with it.
+func:with_source = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:how) never fails {
+    List<Stretch>:all = raw stretches_of(d, low, high);
+    if (d.failed) { pass NIL; }
+    int64:file = 0i64 - 1i64;
+    int64:line = 0i64;
+    for (int64:i in 0i64...all.count) {
+        Stretch:s = all[i];
+        if (i > 0i64) { drop say(d, "\n"); }
+        if (s.file != file && s.file != 0i64) { drop say(d, raw shown_name(d, s.file)); drop say(d, ":\n"); }
+        if (s.file == 0i64 || s.line == 0i64) { drop say(d, "unknown:\n"); }
+        else {
+            int64:first = s.line;
+            if (i == 0i64) { while (first > 1i64) decreases first { if (!(raw has_code(@all, s.file, first - 1i64))) { break; } first = first - 1i64; } }
+            else if (s.file == file && s.line > line) { while (first - 1i64 > line) decreases first { if (raw has_code(@all, s.file, first - 1i64)) { break; } first = first - 1i64; } }
+            for (int64:n in first...(s.line + 1i64)) { drop say_source_line(d, s.file, n); }
+        }
+        drop plain_lines(d, s.low, s.high, start, how);
+        if (d.failed) { pass NIL; }
+        file = s.file;
+        line = s.line;
+    }
+    pass NIL;
+};
+// The rows of a line table that begin in a stretch of code, as far as they're from the file where that begins. A row goes up to the
+// next one, also behind the stretch, and one with another right behind it has no code. Of a file that's left again at once, no
+// row is left there.
+func:rows_of_file = List<Stretch>(Desk->:d, Here:h, uint64:low, uint64:high) never fails {
+    List<Stretch>:all = raw list_init::<Stretch>(32i64);
+    uint64:bias = low -% h.address;
+    UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, h.in_unit);
+    for (int64:k in l.first...(l.first + l.count)) {
+        LineRow:o = d.src.rows[k];
+        if (o.joined) { continue; }
+        uint64:at = o.address +% bias;
+        if (at < low) { continue; }
+        bool:elsewhere = o.ends || (o.file => int64) != h.line.file;
+        while (elsewhere && all.count > 0i64) decreases all.count { if (all[all.count - 1i64].low != at) { break; } drop list_truncate(@all, all.count - 1i64); }
+        if (all.count > 0i64) { Stretch:s = all[all.count - 1i64]; if (s.high < s.low) { s.high = at; all[all.count - 1i64] = s; } }
+        if (at >= high) { break; }
+        if (!elsewhere) { drop list_push(@all, Stretch{ low: at, high: 0u64, file: h.line.file, line: o.line => int64 }); }
+    }
+    pass all;
+};
+// /m: the lines in their order, each with all of its code.
+func:by_lines = NIL(Desk->:d, Here:h, uint64:low, uint64:high, uint64:start, Ways->:how) never fails {
+    List<Stretch>:all = raw rows_of_file(d, h, low, high);
+    int64:before = 0i64;
+    while (true) unbounded {                                   // each round takes the next line
+        int64:next = 9223372036854775807i64;
+        for (int64:i in 0i64...all.count) { if (all[i].line > before && all[i].line < next) { next = all[i].line; } }
+        if (next == 9223372036854775807i64) { break; }
+        // With all lines since the one before
+        for (int64:n in (is (before > 0i64) : before + 1i64 : next)...(next + 1i64)) { drop say_source_line(d, h.line.file, n); }
+        for (int64:i in 0i64...all.count) {
+            if (all[i].line != next || all[i].high <= all[i].low) { continue; }
+            drop plain_lines(d, all[i].low, all[i].high, start, how);
+            if (d.failed) { pass NIL; }
+        }
+        drop say(d, "\n");
+        before = next;
+    }
+    pass NIL;
+};
+func:show_range = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:how) never fails {
+    Here:h = raw here_at(d, low);
+    if (how.source && h.line.good) { drop with_source(d, low, high, start, how); }
+    else if (how.by_lines && h.line.good) { drop by_lines(d, h, low, high, start, how); }
+    else { drop plain_lines(d, low, high, start, how); }
+    pass NIL;
+};
+
+pub func:disassemble = NIL(Desk->:d, string:given) never fails {
+    Ways:how = Ways{ bytes: false, by_lines: false, source: false, function: false, ends: 0u64 };
+    string:words = raw copy_of(given);
+    bool:one_way = false;
+    bool:other_way = false;
+    if ((raw byte_at(words, 0i64)) == 47u8) {
+        int64:i = 1i64;
+        if (words.len == 1i64) { drop wrong(d, Code.CliWords, "Missing modifier."); pass NIL; }
+        while (i < words.len) decreases words.len - i {
+            uint8:c = raw byte_at(words, i);
+            if (raw is_blank(c)) { break; }
+            if (c == 109u8) { how.by_lines = true; }
+            else if (c == 114u8) { how.bytes = true; one_way = true; }
+            else if (c == 98u8) { how.bytes = true; other_way = true; }
+            else if (c == 115u8) { how.source = true; }
+            else { drop wrong(d, Code.CliWords, "Invalid disassembly modifier."); pass NIL; }
+            i = i + 1i64;
+        }
+        words = raw copy_of(raw trim(raw from(words, i)));
+    }
+    if (how.by_lines && how.source) { drop wrong(d, Code.CliWords, "Cannot specify both /m and /s."); pass NIL; }
+    if (one_way && other_way) { drop wrong(d, Code.CliWords, "Cannot specify both /r and /b."); pass NIL; }
+    uint64:at = 0u64;
+    if (words.len == 0i64) {
+        if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "No frame selected."); pass NIL; }
+        at = raw chosen_place(d);
+    }
+    else {
+        Scene:s = raw scene_here(d);
+        Tree:t = raw read_expression(d, words, 0i64, s, false);
+        if (d.failed) { pass NIL; }
+        ValueId:v = raw worked(d, @t, t.root, false);
+        if (d.failed) { pass NIL; }
+        at = raw place_of_value(d, v);
+        if (d.failed) { pass NIL; }
+        string:rest = raw copy_of(raw trim(raw from(words, t.taken)));
+        if ((raw byte_at(rest, 0i64)) == 44u8) { rest = raw copy_of(raw trim(raw from(rest, 1i64))); if (rest.len > 0i64) { drop show_stretch(d, at, rest, @how); pass NIL; } }
+    }
+    // The function around it, with all its pieces
+    Here:h = raw here_at(d, at);
+    FunctionRow:f = raw function_here(d, h);
+    string:name = "";
+    how.function = true;
+    if (f.entry.of.i != 0i64) {
+        uint64:bias = at -% h.address;
+        name = raw function_name(d, f);
+        drop say(d, "Dump of assembler code for function ");
+        drop say(d, name);
+        drop say(d, ":\n");
+        Place:p = raw place_of(@d.s, @d.dw, f.entry);
+        Walk:w = p.walk;
+        List<Range>:pieces = raw list_init::<Range>(4i64);
+        drop ranges_of(@d.dw.abbrevs, @w, p.entry, @pieces);
+        for (int64:i in 0i64...pieces.count) {
+            if (pieces.count > 1i64) { drop say(d, "Address range "); drop say_hex(d, pieces[i].low +% bias); drop say(d, " to "); drop say_hex(d, pieces[i].high +% bias); drop say(d, ":\n"); }
+            how.ends = pieces[i].high +% bias;
+            drop show_range(d, pieces[i].low +% bias, pieces[i].high +% bias, f.start +% bias, @how);
+            if (d.failed) { pass NIL; }
+        }
+        drop say(d, "End of assembler dump.\n");
+        pass NIL;
+    }
+    Named:n = raw symbol_at(@d.s, @d.f, at, true);
+    if (n.symbol.i == 0i64) { drop wrong(d, Code.NamePlace, is (words.len == 0i64) : "No function contains program counter for selected frame." : "No function contains specified address."); pass NIL; }
+    uint64:size = d.s.symbols[n.symbol.i].size;
+    uint64:start = at -% n.offset;
+    uint64:high = is (size > 0u64) : start +% size : raw next_symbol(d, start);
+    drop say(d, "Dump of assembler code for function ");
+    drop say(d, raw symbol_name(@d.s, @d.f, n.image, n.symbol));
+    drop say(d, ":\n");
+    how.ends = high;
+    drop show_range(d, start, high, start, @how);
+    if (!d.failed) { drop say(d, "End of assembler dump.\n"); }
+    pass NIL;
+};
+// Where the next name begins, or the section ends.
+func:next_symbol = uint64(Desk->:d, uint64:at) never fails {
+    int64:c = raw section_at(@d.s, @d.f, at);
+    ImageId:i = raw image_at(@d.s, at);
+    if (c == 0i64 || i.i == 0i64) { pass at +% 1u64; }
+    uint64:bias = d.s.images[i.i].bias;
+    uint64:best = d.f.sections[c].address +% bias +% (d.f.sections[c].len =>! uint64);
+    for (int64:k in d.s.images[i.i].first_symbol...(d.s.images[i.i].first_symbol + d.s.images[i.i].symbol_count)) {
+        uint64:a = d.s.symbols[k].address +% bias;
+        if (a > at && a < best) { best = a; }
+    }
+    pass best;
+};
+func:place_of_value = uint64(Desk->:d, ValueId:given) never fails {
+    ValueId:v = raw followed_reference(d, given);
+    if (d.failed) { pass 0u64; }
+    v = raw decayed(d, v);
+    if (d.failed) { pass 0u64; }
+    pass raw address_in(d, v);
+};
+// `disassemble FROM,TO` and `FROM,+LENGTH`.
+func:show_stretch = NIL(Desk->:d, uint64:low, string:rest, Ways->:how) never fails {
+    bool:length = (raw byte_at(rest, 0i64)) == 43u8;
+    ValueId:v = raw value_of_words(d, raw copy_of(raw from(rest, is (length) : 1i64 : 0i64)));
+    if (d.failed) { pass NIL; }
+    uint64:high = raw place_of_value(d, v);
+    if (d.failed) { pass NIL; }
+    if (length) { high = high +% low; }
+    drop say(d, "Dump of assembler code from ");
+    drop say_hex(d, low);
+    drop say(d, " to ");
+    drop say_hex(d, high);
+    drop say(d, ":\n");
+    drop show_range(d, low, high, low, how);
+    if (!d.failed) { drop say(d, "End of assembler dump.\n"); }
+    pass NIL;
+};
+
+// --- at a stop ---------------------------------------------------------------------------------------------------------------------------------------------
+
+// `set disassemble-next-line`: the instructions of the line where a frame stands, or the one that's next if no line is known.
+// With `auto` only when there's no source to show.
+pub func:show_line_code = NIL(Desk->:d, FrameId:f, int64:file, int64:line) never fails {
+    int64:how_ = raw number_of(d, S_DISASSEMBLE_NEXT_LINE);
+    if (how_ == 0i64) { pass NIL; }
+    bool:has_source = line > 0i64;
+    if (has_source) { has_source = raw is_open(d, raw open_source(d, file)); }
+    if (how_ < 0i64 && has_source) { pass NIL; }
+    uint64:pc = d.s.frames[f.i].pc;
+    uint64:low = pc;
+    uint64:high = pc +% 1u64;
+    if (line > 0i64) {
+        uint64:at = raw look_at(d, f);
+        Here:h = raw here_at(d, at);
+        if (h.line.good) { low = h.line.low +% (at -% h.address); high = h.line.high +% (at -% h.address); }
+    }
+    Ways:how = Ways{ bytes: true, by_lines: false, source: false, function: false, ends: 0u64 };
+    uint64:here_ = low;
+    while (here_ < high) unbounded {                           // each round takes an instruction
+        int64:n = raw one_line(d, here_, low, @how, pc);
+        if (n == 0i64) { break; }
+        here_ = here_ +% (n =>! uint64);
+    }
+    pass NIL;
+};

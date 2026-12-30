@@ -108,6 +108,50 @@ func:behind_stub = uint64(Desk->:d, uint64:pc) never fails {
     pass is (to.symbol.i == 0i64) : 0u64 : to.address;
 };
 
+// Goes on where a stub leads to, or to the caller if a resolver chooses the function: nobody knows then which one it is. The answer
+// says whether it got to one of them, and `there` whether that's the function.
+func:follow_stub = bool(Desk->:d, uint64:to, bool->:there) never fails {
+    Named:n = raw symbol_at(@d.s, @d.f, to, true);
+    if (n.symbol.i != 0i64) { (<-there) = d.s.symbols[n.symbol.i].kind != SymbolKind.Resolver; } else { (<-there) = true; }
+    if (<-there) { pass raw run_to(d, is (raw has_line(d, to)) : raw step_place(d, to) : to, 0u64, true); }
+    drop forget_frames(d);
+    if (!(raw has_frame(d, 1i64))) { drop let_run(d, false, false); pass false; }
+    pass raw run_to(d, d.s.frames[2i64].pc, d.frames[d.frames[2i64].physical].cfa, false);
+};
+
+// --- signals amid a step --------------------------------------------------------------------------------------------------------------------------------
+
+// Whether the thread is in the code that the handler of a signal returns to.
+func:behind_handler = bool(Desk->:d) never fails { drop forget_frames(d); pass (raw has_frame(d, 0i64)) && d.s.frames[1i64].kind == FrameKind.Handler; };
+// Does what that code does: it gives all registers back.
+func:leave_handler = bool(Desk->:d) never fails {
+    // It has an end: a system call that goes back to where the signal came
+    while (raw behind_handler(d)) unbounded { drop let_run(d, true, true); if (d.run.why != Why.Step) { pass false; } }
+    d.run.why = Why.Step;
+    pass true;
+};
+// One instruction. A signal that isn't worth a stop has all of its handler done in between; one that was there when the command
+// began, `goes_in`, leads into it.
+func:one_insn = bool(Desk->:d, bool:goes_in) never fails {
+    // Each round takes a signal, or does the instruction
+    while (true) unbounded {
+        uint64:pc = raw rip(d);
+        drop let_run(d, true, true);
+        if (d.run.why != Why.Step) { pass false; }
+        if (!d.run.entered || goes_in) { pass true; }
+        uint64:sp = raw rsp(d);
+        uint64:home = raw word_at(d, sp);
+        drop list_push(@d.run.goals, raw goal_behind(home, sp +% 8u64));
+        drop let_run(d, false, false);
+        if (d.run.why != Why.Trap || (raw rip(d)) != home) { pass false; }
+        if (!(raw leave_handler(d))) { pass false; }
+        // It came behind the instruction, or the handler says where to go on
+        if ((raw rip(d)) != pc) { pass true; }
+    }
+    pass true;
+};
+func:has_signal = bool(Desk->:d) never fails { pass d.s.threads[d.s.here_thread.i].signal != 0i64; };
+
 // `skip` says that some functions aren't gone into.
 pub func:is_skipped = bool(Desk->:d, uint64:address) never fails {
     for (int64:i in 0i64...d.run.skip_state.count) {
@@ -176,27 +220,42 @@ pub func:step_line = bool(Desk->:d, StepKind:kind, Begun_->:b, bool:until_) neve
     d.run.went_in = false;
     bool:lines = b.line > 0i64;
     if (!lines) {
-        // Without lines it goes on until the function ends
+        // Without lines it goes on until the function ends, and `until` for one instruction, but not backwards
         Named:n = raw symbol_at(@d.s, @d.f, raw rip(d), true);
-        if (n.symbol.i == 0i64) { drop wrong(d, Code.NamePlace, "Cannot find bounds of current function"); pass false; }
+        if (n.symbol.i == 0i64) { drop wrong(d, Code.NamePlace, is (until_) : "Execution is not within a known function." : "Cannot find bounds of current function"); pass false; }
         int64:size = d.s.symbols[n.symbol.i].size =>! int64;
         b.low = n.address;
         b.high = n.address +% ((is (size <= 0i64) : 1i64 : size) =>! uint64);
-        drop say(d, "Single stepping until exit from function ");
-        drop say(d, raw symbol_name(@d.s, @d.f, n.image, n.symbol));
-        drop say_line(d, ",\nwhich has no line number information.");
+        if (until_) { b.high = (raw rip(d)) +% 1u64; }
+        else {
+            drop say(d, "Single stepping until exit from function ");
+            drop say(d, raw symbol_name(@d.s, @d.f, n.image, n.symbol));
+            drop say_line(d, ",\nwhich has no line number information.");
+        }
     }
-    if (until_ && b.function != 0u64) { b.low = b.function; }           // backwards doesn't count then
+    bool:goes_in = raw has_signal(d);
+    bool:back = false;                                          // the last thing done was to come back from where a stub led to
+    if (!lines && kind == StepKind.Into) {
+        uint64:to = raw behind_stub(d, raw rip(d));
+        if (to != 0u64) {
+            bool:there = false;
+            if (!(raw follow_stub(d, to, @there))) { pass false; }
+            d.run.why = Why.Step;
+            if (there) { pass true; }
+            back = true;
+        }
+    }
+    if (until_ && lines && b.function != 0u64) { b.low = b.function; }           // backwards doesn't count then
     // Each round does an instruction, or all of a function
     while (true) unbounded {
         uint64:pc = raw rip(d);
         uint64:sp = raw rsp(d);
-        drop let_run(d, true, true);
-        if (d.run.why != Why.Step) { pass false; }
+        if (!back) { if (!(raw one_insn(d, goes_in))) { pass false; } }
+        goes_in = false;
         uint64:now = raw rip(d);
         if (d.s.here_thread.i != b.by.i) { pass false; }
-        if (raw has_called(d, pc, sp)) {
-            uint64:back = raw word_at(d, raw rsp(d));
+        if (!back && (raw has_called(d, pc, sp))) {
+            uint64:home = raw word_at(d, raw rsp(d));
             uint64:above = (raw rsp(d)) +% 8u64;
             uint64:target = now;
             uint64:real_ = raw behind_stub(d, now);
@@ -208,15 +267,35 @@ pub func:step_line = bool(Desk->:d, StepKind:kind, Begun_->:b, bool:until_) neve
                 pass true;
             }
             // Over it: it's done when it has returned to this very frame
-            if (!(raw run_back(d, back, above))) { pass false; }
+            if (!(raw run_back(d, home, above))) { pass false; }
             now = raw rip(d);
         }
-        if (now >= b.low && now < b.high && (raw same_frame(d, b))) { continue; }
+        if (!back && now >= b.low && now < b.high && (raw same_frame(d, b))) { continue; }
+        // A jump into a stub, as the last thing that a function does
+        if (kind == StepKind.Into && !back) {
+            uint64:to = raw behind_stub(d, now);
+            if (to != 0u64) {
+                bool:there = false;
+                if (!(raw follow_stub(d, to, @there))) { pass false; }
+                d.run.why = Why.Step;
+                if (there) { pass true; }
+                back = true;
+                now = raw rip(d);
+            }
+        }
+        if (raw behind_handler(d)) {
+            // Back to where the signal came. If nobody knows the lines of that, the step ends there
+            if (!(raw leave_handler(d))) { pass false; }
+            now = raw rip(d);
+            if (!(raw has_line(d, now))) { pass true; }
+            back = true;
+        }
         // A frame further out: the function has returned
         drop forget_frames(d);
         discard(raw has_frame(d, 0i64));
         int64:row = d.frames[1i64].physical;
-        bool:returned = d.frames[row].has_cfa && d.frames[row].cfa > b.cfa;
+        bool:returned = back || (d.frames[row].has_cfa && d.frames[row].cfa > b.cfa);
+        back = false;
         int64:folded = row - 1i64;
         // What it was in and has left counts as new when it comes back
         int64:kept = 0i64;
@@ -257,7 +336,7 @@ pub func:step_line = bool(Desk->:d, StepKind:kind, Begun_->:b, bool:until_) neve
         bool:at_start = at_row && h.line.statement;
         uint64:bias = now -% h.address;
         if (returned) {
-            if (at_start || !lines) { pass true; }
+            if (at_start) { pass true; }
             // Amid the caller's line: it's gone on with up to its end
             b.cfa = d.frames[row].cfa;
             b.folded = folded;
@@ -309,8 +388,7 @@ func:same_frame = bool(Desk->:d, Begun_->:b) never fails {
 pub func:step_insn = bool(Desk->:d, bool:over) never fails {
     uint64:pc = raw rip(d);
     uint64:sp = raw rsp(d);
-    drop let_run(d, true, true);
-    if (d.run.why != Why.Step) { pass false; }
+    if (!(raw one_insn(d, raw has_signal(d)))) { pass false; }
     if (!over || !(raw has_called(d, pc, sp))) { pass true; }
     uint64:back = raw word_at(d, raw rsp(d));
     pass raw run_back(d, back, (raw rsp(d)) +% 8u64);

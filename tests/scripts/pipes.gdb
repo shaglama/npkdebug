@@ -64,3 +64,7 @@ end
 foo
 set trace-commands off
 print 4
+---
+eval "echo %s \n \n", "x"
+eval "echo %s\n\n", "x"
+eval "echo %s  ", "x"

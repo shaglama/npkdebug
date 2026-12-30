@@ -1,0 +1,429 @@
+// An instruction in the words of AT&T and in those of Intel, both as gdb writes them (plan doc 01 §8, WP-21).
+//
+// The names and the order of operands come from table.npk. What's left to say here is what each operand looks like, and which prefixes
+// say something: those that don't belong to the instruction are named in front of it.
+
+mod:insn_text;
+
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "./table.npk".*;
+use "./decode.npk".*;
+
+pub struct:InsnText = {
+    string:text;
+    bool:has_target;             // the last operand is an address, whose symbol comes behind it
+    uint64:target;
+    bool:has_comment;            // an address by its distance from here
+    uint64:comment;
+};
+
+// --- registers --------------------------------------------------------------------------------------------------------------------------------
+
+fixed string[8]:QWORDS = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"];
+fixed string[8]:BYTES_REX = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"];
+fixed string[8]:BYTES_OLD = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"];
+fixed string[8]:SEGMENTS = ["es", "cs", "ss", "ds", "fs", "gs", "?", "?"];
+
+pub func:put_register = NIL(Buf->:o, int64:class_, int64:n, bool:rex, bool:att) never fails {
+    if (att) { drop put_byte(o, 37u8); }
+    if (class_ <= CLASS_QWORD) {
+        if (n >= 8i64) {
+            drop put_byte(o, 114u8);
+            drop put_signed(o, n);
+            if (class_ == CLASS_BYTE) { drop put_byte(o, is (att) : 98u8 : 98u8); }
+            else if (class_ == CLASS_WORD) { drop put_byte(o, 119u8); }
+            else if (class_ == CLASS_DWORD) { drop put_byte(o, 100u8); }
+            pass NIL;
+        }
+        if (class_ == CLASS_BYTE) { drop put(o, is (rex) : string_from_bytes(BYTES_REX[n].ptr, BYTES_REX[n].len) : string_from_bytes(BYTES_OLD[n].ptr, BYTES_OLD[n].len)); pass NIL; }
+        string:q = string_from_bytes(QWORDS[n].ptr, QWORDS[n].len);
+        if (class_ == CLASS_QWORD) { drop put(o, q); pass NIL; }
+        if (class_ == CLASS_DWORD) { drop put_byte(o, 101u8); }
+        drop put(o, raw from(q, 1i64));
+        pass NIL;
+    }
+    if (class_ == CLASS_SEGMENT) { drop put(o, string_from_bytes(SEGMENTS[n & 7i64].ptr, SEGMENTS[n & 7i64].len)); pass NIL; }
+    if (class_ == CLASS_FLOAT) { drop put(o, "st"); if (n > 0i64) { drop put_byte(o, 40u8); drop put_signed(o, n & 7i64); drop put_byte(o, 41u8); } pass NIL; }
+    drop put(o, is (class_ == CLASS_XMM) : "xmm" : is (class_ == CLASS_YMM) : "ymm" : is (class_ == CLASS_ZMM) : "zmm" : is (class_ == CLASS_MM) : "mm" : is (class_ == CLASS_MASK) : "k" : is (class_ == CLASS_CONTROL) : "cr"
+               : is (class_ == CLASS_DEBUG) : (is (att) : "db" : "dr") : is (class_ == CLASS_BOUND) : "bnd" : "tmm");
+    drop put_signed(o, n);
+    pass NIL;
+};
+// The number of an operand's register. A vector has 32, a mask and the old ones 8.
+func:number_there = int64(Insn->:x, int64:place, int64:class_) never fails {
+    int64:n = is (place == IN_REG) : x.reg : is (place == IN_RM) : x.rm : is (place == IN_LOW) : x.low : is (place == IN_VVVV) : x.vvvv : x.last;
+    if (class_ == CLASS_MM || class_ == CLASS_MASK || class_ == CLASS_FLOAT || class_ == CLASS_TILE) { pass n & 7i64; }
+    // An xmm of the old instructions has four bits, as those of the processor itself have, whatever REX2 says
+    if ((class_ == CLASS_XMM || class_ == CLASS_CONTROL || class_ == CLASS_DEBUG) && x.line < MAPS_VEX * 256i64) { pass n & 15i64; }
+    if (place == IN_RM && class_ >= CLASS_XMM && class_ <= CLASS_ZMM && x.line >= MAPS_EVEX * 256i64) { pass (n & 15i64) + (x.scale * 2i64); }
+    pass n;
+};
+
+// --- numbers and addresses ------------------------------------------------------------------------------------------------------------------------
+
+func:put_distance = NIL(Buf->:o, int64:n, bool:plus) never fails {
+    if (n < 0i64) { drop put_byte(o, 45u8); drop put_hex(o, 0u64 -% (n =>! uint64)); pass NIL; }
+    if (plus) { drop put_byte(o, 43u8); }
+    drop put_hex(o, n =>! uint64);
+    pass NIL;
+};
+func:put_index_register = NIL(Buf->:o, Insn->:x, int64:n, bool:att) never fails {
+    int64:vector = raw vector_index(x);
+    int64:class_ = is (vector > 0i64) : CLASS_XMM + (vector - 1i64) : is (x.address32) : CLASS_DWORD : CLASS_QWORD;
+    if (n == NO_REGISTER) { if (att) { drop put_byte(o, 37u8); } drop put(o, is (x.address32) : "eiz" : "riz"); pass NIL; }
+    drop put_register(o, class_, n, true, att);
+    pass NIL;
+};
+// Whether an index is written: the base alone needs none, but one that says nothing is told.
+func:tells_index = bool(Insn->:x) never fails {
+    if (x.index != NO_REGISTER) { pass true; }
+    if (!x.has_sib) { pass false; }
+    if (x.base == NO_REGISTER) { pass x.scale != 1i64; }
+    pass x.scale != 1i64 || (x.base & 7i64) != 4i64;
+};
+func:put_memory = NIL(Buf->:o, Insn->:x, int64:what, bool:att) never fails {
+    int64:base_class = is (x.address32) : CLASS_DWORD : CLASS_QWORD;
+    bool:index = raw tells_index(x);
+    bool:nothing_there = x.base == NO_REGISTER && !index;
+    if (att) {
+        if (x.segment >= 0i64) { drop put_register(o, CLASS_SEGMENT, x.segment, true, true); drop put_byte(o, 58u8); }
+        if (nothing_there) { drop put_hex(o, is (x.address32) : (x.disp =>! uint64) & 4294967295u64 : x.disp =>! uint64); pass NIL; }
+        if (x.disp_size > 0i64) { drop put_distance(o, x.disp, false); }
+        drop put_byte(o, 40u8);
+        if (x.base == IS_RIP) { drop put(o, is (x.address32) : "%eip" : "%rip"); }
+        else if (x.base >= 0i64) { drop put_register(o, base_class, x.base, true, true); }
+        if (index) { drop put_byte(o, 44u8); drop put_index_register(o, x, x.index, true); drop put_byte(o, 44u8); drop put_signed(o, x.scale); }
+        drop put_byte(o, 41u8);
+    }
+    else {
+        // Code that's fetched ahead counts by bytes
+        int64:size = is (x.line == 118hexi64 && x.base == IS_RIP && (x.reg & 7i64) >= 6i64) : 1i64 : what % SIZE_COUNT;
+        drop put(o, string_from_bytes(SIZE_WORDS[size].ptr, SIZE_WORDS[size].len));
+        if (x.segment >= 0i64) { drop put_register(o, CLASS_SEGMENT, x.segment, true, false); drop put_byte(o, 58u8); }
+        else if (nothing_there) { drop put(o, "ds:"); }
+        if (nothing_there) { drop put_hex(o, is (x.address32) : (x.disp =>! uint64) & 4294967295u64 : x.disp =>! uint64); pass NIL; }
+        drop put_byte(o, 91u8);
+        if (x.base == IS_RIP) { drop put(o, is (x.address32) : "eip" : "rip"); }
+        else if (x.base >= 0i64) { drop put_register(o, base_class, x.base, true, false); }
+        if (index) { if (x.base != NO_REGISTER) { drop put_byte(o, 43u8); } drop put_index_register(o, x, x.index, false); drop put_byte(o, 42u8); drop put_signed(o, x.scale); }
+        if (x.base == IS_RIP) { drop put_byte(o, 43u8); drop put_hex(o, x.disp =>! uint64); }
+        else if (x.disp_size > 0i64) { drop put_distance(o, x.disp, true); }
+        drop put_byte(o, 93u8);
+    }
+    int64:times = (raw cell(x, F_TIMES)) & 7i64;
+    if (times > 0i64 && (att || ((raw cell(x, F_TIMES)) & 16i64) != 0i64)) { drop put(o, "{1to"); drop put_signed(o, 1i64 << times); drop put_byte(o, 125u8); }
+    pass NIL;
+};
+
+// --- one operand ----------------------------------------------------------------------------------------------------------------------------------------
+
+fixed string[4]:ROUNDINGS = ["{rn-sae}", "{rd-sae}", "{ru-sae}", "{rz-sae}"];
+
+func:put_operand = NIL(Buf->:o, Insn->:x, int64:place, int64:what, uint64:address, bool:att, InsnText->:t) never fails {
+    if (place >= IN_REG && place <= IN_LAST) {
+        // In AT&T's words a jump to where a register points has a star
+        if (att && place == IN_RM && (raw goes_there(x))) { drop put_byte(o, 42u8); }
+        // There are eight masks, and their places in the prefix have room for more
+        if (what == CLASS_MASK && ((place == IN_REG && x.reg > 7i64) || (place == IN_VVVV && x.vvvv > 7i64))) { drop put(o, "(bad)"); pass NIL; }
+        // There are four of these, though more could be named
+        if (what == CLASS_BOUND && (raw number_there(x, place, what)) > 3i64) { drop put(o, "(bad)"); pass NIL; }
+        // The top of the stack has its number when it's chosen by one
+        if (what == CLASS_FLOAT && (raw number_there(x, place, what)) == 0i64) { drop put(o, is (att) : "%st(0)" : "st(0)"); pass NIL; }
+        drop put_register(o, what, raw number_there(x, place, what), x.rex >= 0i64 || x.line >= MAPS_VEX * 256i64, att);
+    }
+    else if (place == IN_MEMORY) {
+        if (att && (raw goes_there(x))) { drop put_byte(o, 42u8); }
+        drop put_memory(o, x, what, att);
+        if (x.base == IS_RIP) { t.has_comment = true; t.comment = address +% (x.len =>! uint64) +% (x.disp =>! uint64); }
+    }
+    else if (place == IN_IMMEDIATE || place == IN_SECOND) { if (att) { drop put_byte(o, 36u8); } drop put_hex(o, x.imms[is (place == IN_SECOND) : 1i64 : 0i64]); }
+    else if (place == IN_TARGET) { t.has_target = true; t.target = raw target_of(x, address); drop put_hex(o, t.target); }
+    else if (place == IN_ADDRESS) {
+        if (!att) { drop put(o, string_from_bytes(SIZE_WORDS[what % SIZE_COUNT].ptr, SIZE_WORDS[what % SIZE_COUNT].len)); }
+        if (x.segment >= 0i64) { drop put_register(o, CLASS_SEGMENT, x.segment, true, att); drop put_byte(o, 58u8); }
+        else if (!att) { drop put(o, "ds:"); }
+        drop put_hex(o, x.disp =>! uint64);
+    }
+    else if (place == IN_FIXED) { drop put_fixed(o, x, what, att); }
+    else if (place == IN_ROUND) { drop put(o, string_from_bytes(ROUNDINGS[x.length].ptr, ROUNDINGS[x.length].len)); }
+    else if (place == IN_SAE) { drop put(o, "{sae}"); }
+    pass NIL;
+};
+// One that an instruction always has. Such an address follows the prefixes too.
+func:put_fixed = NIL(Buf->:o, Insn->:x, int64:what, bool:att) never fails {
+    string:s = is (att) : string_from_bytes(FIXED_ATT[what].ptr, FIXED_ATT[what].len) : string_from_bytes(FIXED_INTEL[what].ptr, FIXED_INTEL[what].len);
+    int64:bracket = raw find_byte(s, is (att) : 40u8 : 91u8, 0i64);
+    if (bracket < 0i64 || (raw byte_at(s, bracket + 1i64)) == 37u8 && (raw byte_at(s, bracket + 2i64)) == 100u8 || (raw byte_at(s, 0i64)) == 37u8) { drop put(o, s); pass NIL; }
+    // Only what's read can be in another segment
+    bool:source = (raw find(s, "si", bracket)) > 0i64 || (raw find(s, "bx", bracket)) > 0i64;
+    drop put(o, raw part(s, 0i64, bracket));
+    if (x.segment >= 0i64 && source) { drop put_register(o, CLASS_SEGMENT, x.segment, true, att); drop put_byte(o, 58u8); }
+    string:rest = raw from(s, bracket);
+    int64:r = raw find_byte(rest, 114u8, 0i64);
+    if (x.address32 && r >= 0i64) { drop put(o, raw part(rest, 0i64, r)); drop put_byte(o, 101u8); drop put(o, raw from(rest, r + 1i64)); }
+    else { drop put(o, rest); }
+    pass NIL;
+};
+// FF /2 to /5: calls and jumps by a register or through memory. JMPABS and the like say where.
+func:goes_there = bool(Insn->:x) never fails {
+    if (x.line != 255i64) { pass false; }
+    int64:kind = raw cell(x, F_MODRM);
+    pass kind >= 4i64 && kind <= 7i64;
+};
+
+// --- prefixes ------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:is_string = bool(int64:line) pure never fails { pass (line >= 6Chexi64 && line <= 6Fhexi64) || (line >= 0A4hexi64 && line <= 0A7hexi64) || (line >= 0AAhexi64 && line <= 0AFhexi64); };
+func:is_jump = bool(Insn->:x) never fails {
+    int64:l = x.line;
+    pass (l >= 70hexi64 && l <= 7Fhexi64) || (l >= 180hexi64 && l <= 18Fhexi64) || l == 0C2hexi64 || l == 0C3hexi64 || l == 0E8hexi64 || l == 0E9hexi64 || l == 0EBhexi64
+        || (l == 255i64 && (raw goes_there(x)));
+};
+// A0 to A3 with an address of four bytes, for which gdb has other words than for one of eight.
+func:is_near = bool(Insn->:x) never fails { pass x.address32 && x.line >= 0A0hexi64 && x.line <= 0A3hexi64; };
+func:is_condition = bool(int64:l) pure never fails { pass (l >= 70hexi64 && l <= 7Fhexi64) || (l >= 180hexi64 && l <= 18Fhexi64) || (l >= 0E0hexi64 && l <= 0E3hexi64); };
+func:has_memory = bool(Insn->:x) never fails {
+    if (x.memory) { pass true; }
+    for (int64:k in 0i64...(raw cell(x, F_COUNT))) {
+        int64:place = raw cell(x, F_OPERANDS + (k * 2i64));
+        if (place == IN_ADDRESS) { pass true; }
+        if (place == IN_FIXED) { int64:w = raw cell(x, F_OPERANDS + (k * 2i64) + 1i64); if ((raw find_byte(string_from_bytes(FIXED_INTEL[w].ptr, FIXED_INTEL[w].len), 91u8, 0i64)) >= 0i64) { pass true; } }
+    }
+    pass false;
+};
+// Whether another segment means anything: where a string is written to, it doesn't.
+func:has_segment = bool(Insn->:x) never fails {
+    if (x.memory) { pass true; }
+    for (int64:k in 0i64...(raw cell(x, F_COUNT))) {
+        int64:place = raw cell(x, F_OPERANDS + (k * 2i64));
+        if (place == IN_ADDRESS) { pass true; }
+        if (place == IN_FIXED) {
+            int64:w = raw cell(x, F_OPERANDS + (k * 2i64) + 1i64);
+            string:s = string_from_bytes(FIXED_ATT[w].ptr, FIXED_ATT[w].len);
+            if ((raw same(s, "(%rsi)")) || (raw same(s, "(%rbx)"))) { pass true; }
+        }
+    }
+    pass false;
+};
+// Whether an instruction can be locked, and with that begin or end a part that runs without its lock.
+func:can_be_locked = bool(int64:line, int64:field) pure never fails {
+    if (line < 38hexi64) { pass (line & 7i64) <= 1i64; }
+    if (line == 80hexi64 || line == 81hexi64 || line == 83hexi64) { pass field != 7i64; }
+    if (line == 0F6hexi64 || line == 0F7hexi64) { pass field == 2i64 || field == 3i64; }
+    if (line == 0FEhexi64 || line == 0FFhexi64) { pass field <= 1i64; }
+    if (line == 1BAhexi64) { pass field >= 5i64; }
+    if (line == 1C7hexi64) { pass field == 1i64; }
+    pass line == 1ABhexi64 || line == 1B0hexi64 || line == 1B1hexi64 || line == 1B3hexi64 || line == 1BBhexi64 || line == 1C0hexi64 || line == 1C1hexi64;
+};
+// F2 and F3 have such a meaning (XACQUIRE and XRELEASE) with a lock, with an exchange that needs none, and F3 with a store.
+func:elides_lock = bool(Insn->:x, bool:releases) never fails {
+    if (!x.memory) { pass false; }
+    int64:l = x.line;
+    if (l == 86hexi64 || l == 87hexi64) { pass true; }
+    if (releases && (l == 88hexi64 || l == 89hexi64 || ((l == 0C6hexi64 || l == 0C7hexi64) && (x.reg & 7i64) == 0i64))) { pass true; }
+    bool:locked = false;
+    for (int64:i in 0i64...x.front_count) { if (x.fronts[i] == 0F0hexu8) { locked = true; } }
+    pass locked && (raw can_be_locked(l, x.reg & 7i64));
+};
+// The prefixes that aren't a part of the instruction, each with a blank behind it.
+func:put_fronts = NIL(Buf->:o, Insn->:x, bool:att) never fails {
+    int64:pp = (raw cell(x, F_PP)) & 3i64;
+    bool:legacy = x.line < MAPS_VEX * 256i64;
+    // Of all segments the last one goes with the address, though 64-bit code has only two of them
+    int64:segment_at = NO_REGISTER;
+    if (x.segment >= 0i64 && (raw has_segment(x))) {
+        for (int64:i in 0i64...x.front_count) { uint8:c = x.fronts[i]; if (c == 26hexu8 || c == 2Ehexu8 || c == 36hexu8 || c == 3Ehexu8 || c == 64hexu8 || c == 65hexu8) { segment_at = i; } }
+    }
+    bool:used_66 = legacy && (pp == 1i64 || (raw cell(x, F_SIZE)) == 1i64 || (x.line == 90hexi64 && x.wide));
+    for (int64:i in 0i64...x.front_count) {
+        uint8:c = x.fronts[i];
+        // Of several of a kind, the last one counts
+        bool:last = true;
+        for (int64:k in (i + 1i64)...x.front_count) { if (x.fronts[k] == c || (c >= 0F2hexu8 && x.fronts[k] >= 0F2hexu8 && c != 0F0hexu8)) { last = false; } }
+        if (i == segment_at) { continue; }
+        if (c == 66hexu8) { if (!(used_66 && last)) { drop put(o, "data16 "); } }
+        else if (c == 67hexu8) { // Intel has no name of its own for a loop that counts in ecx
+            bool:named = (raw is_there(x, FLAG_ADDRESS32)) && (att || x.line < 0E0hexi64 || x.line > 0E2hexi64);
+            if (!att && (raw cell(x, F_COUNT)) > 0i64 && (raw cell(x, F_OPERANDS)) == IN_FIXED) { if (FIXED_INTEL[raw cell(x, F_OPERANDS + 1i64)].len == 0i64) { named = false; } }
+            if (!last || (raw is_near(x)) || !(raw has_memory(x)) && !named) { drop put(o, "addr32 "); } }
+        else if (c == 0F0hexu8) { drop put(o, "lock "); }
+        else if (c == 0F2hexu8 || c == 0F3hexu8) {
+            if (last && legacy && pp >= 2i64) { continue; }
+            if (c == 0F2hexu8 && (raw is_jump(x))) { drop put(o, "bnd "); continue; }
+            if (last && (raw elides_lock(x, c == 0F3hexu8))) { drop put(o, is (c == 0F2hexu8) : "xacquire " : "xrelease "); continue; }
+            if (legacy && (raw is_string(x.line)) && c == 0F3hexu8 && (x.line & 0FEhexi64) != 0A6hexi64 && (x.line & 0FEhexi64) != 0AEhexi64) { drop put(o, "rep "); continue; }
+            drop put(o, is (c == 0F2hexu8) : "repnz " : "repz ");
+        }
+        else if (c == 64hexu8 || c == 65hexu8) { drop put(o, is (c == 64hexu8) : "fs " : "gs "); }
+        else if (c == 2Ehexu8) { if (!att || !(raw is_condition(x.line)) || !legacy) { drop put(o, "cs "); } }
+        else if (c == 3Ehexu8) {
+            if (att && legacy && (raw is_condition(x.line))) { continue; }
+            drop put(o, is (legacy && (raw goes_there(x)) && ((raw cell(x, F_MODRM)) == 4i64 || (raw cell(x, F_MODRM)) == 6i64)) : "notrack " : "ds ");
+        }
+        else { drop put(o, is (c == 36hexu8) : "ss " : "es "); }
+    }
+    if ((x.rex >= 0i64 || x.rex2 >= 0i64) && !(raw is_pushp(x)) && !(raw is_there(x, FLAG_REX2))) {
+        // What REX says and nobody asks for. If there's anything of that, all of it is told
+        bool:two = x.rex2 >= 0i64;
+        int64:given = is (two) : x.rex2 & 127i64 : x.rex & 15i64;
+        int64:unused = is (x.wide && (raw cell(x, F_SIZE)) != 3i64 && !(raw is_pushp(x))) : 8i64 : 0i64;
+        // REX2 is there for its upper three bits
+        if (two && (given & 70hexi64) == 0i64) { unused = 1i64; }
+        int64:kind = raw cell(x, F_MODRM);
+        if (kind == 0i64 || kind == 10i64) { unused = unused | (given & 66hexi64); if (!(raw is_there(x, FLAG_LOW)) && (x.line | 1i64) != 1A7hexi64) { unused = unused | (given & 11hexi64); } }
+        else {
+            bool:has_reg = false;
+            for (int64:k in 0i64...(raw cell(x, F_COUNT))) { if ((raw cell(x, F_OPERANDS + (k * 2i64))) == IN_REG && (raw cell(x, F_OPERANDS + (k * 2i64) + 1i64)) != CLASS_SEGMENT) { has_reg = true; } }
+            if (!has_reg) { unused = unused | (given & 44hexi64); }
+            if (x.line >= 120hexi64 && x.line <= 123hexi64) { unused = unused | (given & 40hexi64); }
+            if (!x.has_sib) { unused = unused | (given & 22hexi64); }
+            if ((raw cell(x, F_SHIFT)) >= 9i64) { unused = unused | (given & 33hexi64); }
+        }
+        // An empty one makes `spl` of `ah`, and the like
+        bool:bytes = false;
+        for (int64:k in 0i64...(raw cell(x, F_COUNT))) {
+            int64:place = raw cell(x, F_OPERANDS + (k * 2i64));
+            if (place >= IN_REG && place <= IN_LAST && (raw cell(x, F_OPERANDS + (k * 2i64) + 1i64)) == CLASS_BYTE) { if (((raw number_there(x, place, CLASS_BYTE)) & 4i64) != 0i64) { bytes = true; } }
+        }
+        if (unused != 0i64 || !legacy || (given == 0i64 && !bytes)) {
+            if (two) { drop put_rex2(o, x.rex2); } else { drop put_rex(o, given); }
+        }
+    }
+    // The longest vectors tell as well that it's EVEX, also where the length says nothing
+    bool:shorter = x.length != 2i64 || (raw cell(x, F_WL)) % 5i64 != 4i64;
+    if ((raw is_there(x, FLAG_EVEX)) && !x.far_registers && x.mask == 0i64 && !x.b && shorter) { drop put(o, "{evex} "); }
+    if (raw is_there(x, FLAG_VEX)) { drop put(o, "{vex} "); }
+    pass NIL;
+};
+
+// In front of what's nothing, all of them.
+func:put_all_fronts = NIL(Buf->:o, Insn->:x) never fails {
+    for (int64:i in 0i64...x.front_count) {
+        uint8:c = x.fronts[i];
+        drop put(o, is (c == 66hexu8) : "data16 " : is (c == 67hexu8) : "addr32 " : is (c == 0F0hexu8) : "lock " : is (c == 0F2hexu8) : "repnz " : is (c == 0F3hexu8) : "repz " : is (c == 64hexu8) : "fs " : is (c == 65hexu8) : "gs "
+                   : is (c == 2Ehexu8) : "cs " : is (c == 36hexu8) : "ss " : is (c == 3Ehexu8) : "ds " : "es ");
+    }
+    if (x.rex >= 0i64) { drop put_rex(o, x.rex & 15i64); }
+    if (x.rex2 >= 0i64) { drop put_rex2(o, x.rex2); }
+    pass NIL;
+};
+func:put_rex2 = NIL(Buf->:o, int64:bits) never fails { drop put(o, "{rex2 "); drop put_hex(o, bits =>! uint64); drop put(o, "} "); pass NIL; };
+func:put_rex = NIL(Buf->:o, int64:bits) never fails {
+    drop put(o, "rex");
+    if (bits != 0i64) { drop put_byte(o, 46u8); }
+    if ((bits & 8i64) != 0i64) { drop put_byte(o, 87u8); }
+    if ((bits & 4i64) != 0i64) { drop put_byte(o, 82u8); }
+    if ((bits & 2i64) != 0i64) { drop put_byte(o, 88u8); }
+    if ((bits & 1i64) != 0i64) { drop put_byte(o, 66u8); }
+    drop put_byte(o, 32u8);
+    pass NIL;
+};
+
+// --- the whole ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:put_name = NIL(Buf->:o, Insn->:x, bool:att) never fails {
+    // Code can be fetched ahead by its distance only
+    if (x.line == 118hexi64 && x.base == IS_RIP && x.memory && (x.reg & 7i64) >= 6i64) { drop put(o, is ((x.reg & 7i64) == 7i64) : "prefetchit0" : "prefetchit1"); pass NIL; }
+    int64:which = is (att) : F_ATT : F_INTEL;
+    int64:row = ((raw cell(x, which)) * 90i64) + raw cell(x, which + 1i64);
+    string:name = string_from_bytes(INSN_NAMES[row].ptr, INSN_NAMES[row].len);
+    string:middle = raw comparison(x);
+    if (middle.len > 0i64) {
+        int64:cut = raw cell(x, F_CUT);
+        drop put(o, raw part(name, 0i64, cut));
+        drop put(o, middle);
+        drop put(o, raw from(name, cut));
+        pass NIL;
+    }
+    if (raw is_near(x)) { drop put(o, "mov"); pass NIL; }
+    drop put(o, name);
+    if (raw is_pushp(x)) { drop put_byte(o, 112u8); }
+    pass NIL;
+};
+// `pushp` and `popp` of APX: W says that they belong together.
+func:is_pushp = bool(Insn->:x) never fails { pass x.rex2 >= 0i64 && x.wide && x.line >= 50hexi64 && x.line <= 5Fhexi64; };
+// `lt` for `vcmpltps`, whose last byte is no operand then. Empty for a byte that has no name.
+func:comparison = string(Insn->:x) never fails {
+    int64:list = raw cell(x, F_LIST);
+    if (list == 0i64 || x.imms[0i64] > 255u64) { pass ""; }
+    string:all = string_from_bytes(COMPARISONS[list - 1i64].ptr, COMPARISONS[list - 1i64].len);
+    int64:at = 0i64;
+    for (int64:i in 0i64...(x.imms[0i64] =>! int64)) {
+        int64:bar = raw find_byte(all, 124u8, at);
+        if (bar < 0i64) { pass ""; }
+        at = bar + 1i64;
+    }
+    int64:ends = raw find_byte(all, 124u8, at);
+    pass raw copy_of(raw part(all, at, is (ends < 0i64) : all.len : ends));
+};
+// What the prefix of an unknown instruction says of masks and roundings.
+func:put_unknown = NIL(Buf->:o, Insn->:x, bool:att) never fails {
+    if (!x.unknown || (!x.b && !x.zero && x.mask == 0i64)) { pass NIL; }
+    drop put_byte(o, 32u8);
+    if (x.b) {
+        drop put(o, raw part(string_from_bytes(ROUNDINGS[x.length].ptr, ROUNDINGS[x.length].len), 0i64, 4i64));
+        drop put(o, "bad}");
+        if (x.zero || x.mask != 0i64) { drop put_byte(o, 44u8); }
+    }
+    if (x.mask != 0i64) { drop put(o, "{"); drop put_register(o, CLASS_MASK, x.mask, true, att); drop put(o, "}"); }
+    if (x.zero) { drop put(o, is (x.mask != 0i64) : "{z}" : "{bad}"); }
+    pass NIL;
+};
+fixed string[4]:DEFAULTS = ["of", "sf", "zf", "cf"];
+
+// The text of an instruction that was read from `address`.
+pub func:text_of_insn = InsnText(Insn->:x, uint64:address, bool:att) never fails {
+    InsnText:t = InsnText{ text: "", has_target: false, target: 0u64, has_comment: false, comment: 0u64 };
+    Buf:o = raw buf_new();
+    if (!x.good) {
+        drop put_all_fronts(@o, x);
+        if (!x.lonely) { drop put(@o, "(bad)"); drop put_unknown(@o, x, att); }
+        t.text = is (x.lonely) : raw copy_of(raw trim(raw buf_view(@o))) : raw buf_copy(@o);
+        drop buf_free(@o);
+        pass t;
+    }
+    drop put_fronts(@o, x, att);
+    drop put_name(@o, x, att);
+    if (att && x.line < MAPS_VEX * 256i64 && (raw is_condition(x.line))) {
+        // What the program expects of a jump
+        for (int64:i in 0i64...x.front_count) { if (x.fronts[i] == 2Ehexu8) { drop put(@o, ",pn"); } else if (x.fronts[i] == 3Ehexu8) { drop put(@o, ",pt"); } }
+    }
+    int64:count = raw cell(x, F_COUNT);
+    int64:first = 0i64;
+    if (count > 0i64) { if ((raw cell(x, F_OPERANDS)) == IN_FLAGS) { first = 1i64; } }
+    bool:hides = (raw comparison(x)).len > 0i64;
+    bool:same = !att || (raw is_there(x, FLAG_SAME));
+    bool:swapped = att && (raw is_there(x, FLAG_SWAPPED));
+    int64:written = 0i64;
+    for (int64:n in first...count) {
+        int64:k = is (same) : n : (count - 1i64) - (n - first);
+        // Of the two last ones, the other
+        if (swapped && k >= count - 2i64) { k = (count - 1i64) - (k - (count - 2i64)); }
+        int64:place = raw cell(x, F_OPERANDS + (k * 2i64));
+        int64:what = raw cell(x, F_OPERANDS + (k * 2i64) + 1i64);
+        if (hides && place == IN_IMMEDIATE) { continue; }
+        if (place == IN_FIXED && !att) { if (FIXED_INTEL[what].len == 0i64) { continue; } }
+        if (written == 0i64) {
+            if (first == 1i64) {
+                drop put(@o, " {dfv=");
+                bool:some = false;
+                for (int64:i in 0i64...4i64) { if (((x.vvvv >> (3i64 - i)) & 1i64) == 0i64) { if (some) { drop put(@o, ", "); } drop put(@o, string_from_bytes(DEFAULTS[i].ptr, DEFAULTS[i].len)); some = true; } }
+                drop put_byte(@o, 125u8);
+            }
+            if ((raw cell(x, F_ATT)) != 0i64 || (raw cell(x, F_ATT + 1i64)) != 0i64) { drop put_times(@o, 32u8, 6i64 - o.len); }
+            drop put_byte(@o, 32u8);
+        }
+        else if (att || (place != IN_ROUND && place != IN_SAE)) { drop put_byte(@o, 44u8); }
+        written = written + 1i64;
+        drop put_operand(@o, x, place, what, address, att, @t);
+        // The operand that's written to says for which elements, and what comes of the others
+        if (k == first && x.line >= MAPS_EVEX * 256i64 && x.line / 256i64 != MAP_APX) {
+            if (x.mask != 0i64) { drop put(@o, "{"); drop put_register(@o, CLASS_MASK, x.mask, true, att); drop put(@o, "}"); }
+            if (x.zero) { drop put(@o, "{z}"); }
+            if (x.mask != 0i64 && ((raw cell(x, F_TIMES)) & 32i64) != 0i64) { drop put(@o, "/(bad)"); }
+        }
+    }
+    t.text = raw buf_take(@o);
+    pass t;
+};

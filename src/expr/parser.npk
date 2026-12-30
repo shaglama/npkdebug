@@ -686,6 +686,22 @@ func:name = int64(Desk->:d, Reading->:r) never fails {
     drop step(r);
     if (raw is_sign(r, "::")) { drop step(r); pass raw name_within(d, r, w); }
     Meaning:m = raw look_up(d, @r.scene, w);
+    if (raw is_sign(r, "@")) {
+        // NAME@entry, and not a number of elements called `entry`
+        int64:at = r.from_;
+        drop step(r);
+        if (raw is_word_here(r, "entry")) {
+            drop step(r);
+            bool:fits = m.kind == MeaningKind.Data && m.entry.of.i != 0i64;
+            if (fits) { fits = (raw tag_at(d, m.entry)) == TAG_FORMAL_PARAMETER; }
+            if (!fits) { drop wrong_name(d, Code.ExprTypes, "@entry can be used only for function parameters, not for \"", w, "\""); pass 0i64; }
+            int64:n = raw meaning_node(d, r, w, m, r.scene.frame);
+            r.tree.nodes[n].kind = NodeKind.AtEntry;
+            pass n;
+        }
+        r.to = at;
+        drop step(r);
+    }
     if (m.kind == MeaningKind.Nothing || m.kind == MeaningKind.Space) { pass raw not_known(d, w); }
     pass raw meaning_node(d, r, w, m, r.scene.frame);
 };

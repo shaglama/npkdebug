@@ -31,6 +31,7 @@ gates=(
     "cases|tests/cases/run.py --pending tests/cases/pending.txt|AT-08: npkdebug passes the cases that it has to by now"
     "cases-O0|tests/cases/run.py --tool build/npkdebug-O0 --pending tests/cases/pending.txt|AT-08: and so it does when it is built at -O0"
     "terminal|tests/terminal.py|AT-08: the same keys leave the same screen as in gdb"
+    "insns|tests/insns.py|AT-13: instructions have gdb's text and length, and llvm-objdump finds the same"
     "commands|tests/commands.py|AT-08: commands, settings and errors have gdb's words"
     "symbols|tests/symbols.py|AT-08: addresses in many programs have the names that gdb gives them"
     "plan|python3 tests/check_plan.py --self-test|AT-04: plan, ledger, cases, scripts and documents agree"

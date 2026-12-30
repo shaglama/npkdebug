@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 205 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 214 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -60,8 +60,8 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-17` | 3 | `open` | `src/expr/eval.npk`, `src/value/arith.npk`, `src/expr/helpers.npk` | `PORT-04, PORT-08 -> PORT-09` | `WP-15`, `WP-16` | `AT-08` |
 | `WP-18` | 3 | `open` | `src/cmd/examine.npk`, `src/cmd/display.npk`, `src/cmd/find.npk`, `src/cmd/dump.npk`, `src/cmd/regions.npk` | `PORT-04, PORT-09 -> NONE` | `WP-17` | `AT-08` |
 | `WP-19` | 3 | `open` | `src/expr/call.npk`, `src/value/abi.npk`, `tests/calls.py` | `PORT-04, PORT-09 -> NONE` | `WP-17` | `AT-08` |
-| `WP-20` | 4 | `open` | `src/insn/decode.npk`, `src/insn/table.npk`, `src/insn/registers.npk`, `src/cmd/registers.npk`, `scripts/gen_insns.py` | `PORT-01 -> PORT-10` | `WP-05` | `AT-07` |
-| `WP-21` | 4 | `open` | `src/insn/att.npk`, `src/insn/intel.npk`, `src/cmd/disassemble.npk`, `tests/insns.py` | `PORT-10, PORT-13 -> NONE` | `WP-10`, `WP-20` | `AT-08`, `AT-13` |
+| `WP-20` | 4 | `open` | `src/insn/decode.npk`, `src/insn/table.npk`, `src/cmd/registers.npk`, `scripts/gen_insns.py` | `PORT-01 -> PORT-10` | `WP-05` | `AT-07` |
+| `WP-21` | 4 | `open` | `src/insn/insn_text.npk`, `src/cmd/disassemble.npk`, `tests/insns.py` | `PORT-10, PORT-13 -> NONE` | `WP-10`, `WP-20` | `AT-08`, `AT-13` |
 | `WP-22` | 4 | `open` | `src/stack/rules.npk`, `src/stack/rules_store.npk`, `tests/unwind.py` | `PORT-04, PORT-05, PORT-10 -> NONE` | `WP-14`, `WP-20` | `AT-14` |
 | `WP-23` | 4 | `open` | `src/stack/frames.npk`, `src/stack/frame_store.npk`, `src/cmd/framing.npk` | `PORT-07, PORT-08 -> PORT-11` | `WP-17`, `WP-22` | `AT-08` |
 | `WP-24` | 5 | `open` | `src/run/stops.npk`, `src/run/prologue.npk`, `src/run/run_store.npk`, `src/run/going.npk`, `src/cmd/breaks.npk`, `src/cmd/going_commands.npk` | `PORT-04, PORT-06, PORT-09 -> PORT-12` | `WP-21`, `WP-23` | `AT-08` |
@@ -207,8 +207,7 @@ What nobody has tried or decided yet. Whoever settles one moves it to the specif
 | 2 | Other processors, AArch64 above all. Nitpick itself makes x86-64 only | the owner, after 0.1.0 | refused by name |
 | 3 | A signal that waits while a program computes without a system call: is a counted trap at a backward jump quick and safe enough? | `WP-46` | doc 04 §3 |
 | 4 | Do debug registers, `cpuid` traps and `userfaultfd` work on GitHub's machines? | `WP-26`, `WP-46` | the cases with `watch` say yes to the first |
-| 5 | Is the table of instructions quick enough at the start, or does it have to be made at compile time? | `WP-20` | made by a script |
-| 6 | Should `sudo` and the like work below `npkdebug`? The runtime's `NO_NEW_PRIVS` rules it out | §8 | it doesn't, and the manual says so |
+| 5 | Should `sudo` and the like work below `npkdebug`? The runtime's `NO_NEW_PRIVS` rules it out | §8 | it doesn't, and the manual says so |
 
 ## 8. For the sisters
 
