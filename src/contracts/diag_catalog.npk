@@ -1,0 +1,73 @@
+// Every message that has a code, with its severity (PORT-02, plan doc 02 §10, WP-01).
+//
+// tests/check_plan.py compares this list with the table there. A terminal shows the text and what it's about; MI, DAP
+// and --report carry the code as well.
+
+mod:diag_catalog;
+
+#[derive(Copy)]
+pub enum:Severity = { Warning; Error; Fatal; };
+
+pub fixed int32:EXIT_OK     = 0i32;
+pub fixed int32:EXIT_FAILED = 1i32;      // with -batch: the last command failed
+pub fixed int32:EXIT_USAGE  = 2i32;      // something is wrong with the command line
+pub fixed int32:EXIT_DEFECT = 3i32;      // an invariant of ours doesn't hold
+
+#[derive(Copy)]
+pub enum:Code = {
+    CliOption; CliCommand; CliLeftOut; CliWords; CliNotYet;
+    FileAccess; FileKind; FileDebugMissing; FileSourceNewer;
+    DwarfDamaged; DwarfUnknown; DwarfPlace;
+    NameUnknown; NamePlace;
+    ExprSyntax; ExprTypes; ExprNoPlace; ExprDivision;
+    RunNoProgram; RunStart; RunAttach; RunMemory; RunRegister; RunCall;
+    StopUnknown; StopCondition; StopWatch;
+    LinkRemote;
+    TapeNone; TapeRefused; TapeAstray;
+};
+
+pub struct:Message = { string:name; Severity:severity; string:text; };
+
+pub func:message_of = Message(Code:c) pure never fails {
+    pick (c) {
+        (Code.CliOption)        { pass Message{ name: "NPKDEBUG-CLI-001", severity: Severity.Error, text: "unknown option, or its value is missing" }; },
+        (Code.CliCommand)       { pass Message{ name: "NPKDEBUG-CLI-002", severity: Severity.Error, text: "no such command or setting, or it isn't clear which one" }; },
+        (Code.CliLeftOut)       { pass Message{ name: "NPKDEBUG-CLI-003", severity: Severity.Error, text: "npkdebug doesn't have this command of gdb" }; },
+        (Code.CliWords)         { pass Message{ name: "NPKDEBUG-CLI-004", severity: Severity.Error, text: "the command doesn't take these words" }; },
+        (Code.CliNotYet)        { pass Message{ name: "NPKDEBUG-CLI-005", severity: Severity.Error, text: "this command isn't built yet" }; },
+        (Code.FileAccess)       { pass Message{ name: "NPKDEBUG-FILE-001", severity: Severity.Error, text: "the file can't be read or written" }; },
+        (Code.FileKind)         { pass Message{ name: "NPKDEBUG-FILE-002", severity: Severity.Error, text: "it's neither a program nor a core file for x86-64" }; },
+        (Code.FileDebugMissing) { pass Message{ name: "NPKDEBUG-FILE-003", severity: Severity.Warning, text: "the file with the debug information isn't there, or belongs to another program" }; },
+        (Code.FileSourceNewer)  { pass Message{ name: "NPKDEBUG-FILE-004", severity: Severity.Warning, text: "the source is newer than the program" }; },
+        (Code.DwarfDamaged)     { pass Message{ name: "NPKDEBUG-DWARF-001", severity: Severity.Warning, text: "the debug information is damaged, and the rest of this unit is left out" }; },
+        (Code.DwarfUnknown)     { pass Message{ name: "NPKDEBUG-DWARF-002", severity: Severity.Warning, text: "the debug information has a form or version that isn't known" }; },
+        (Code.DwarfPlace)       { pass Message{ name: "NPKDEBUG-DWARF-003", severity: Severity.Error, text: "where the value is can't be worked out" }; },
+        (Code.NameUnknown)      { pass Message{ name: "NPKDEBUG-NAME-001", severity: Severity.Error, text: "there's no such name here" }; },
+        (Code.NamePlace)        { pass Message{ name: "NPKDEBUG-NAME-002", severity: Severity.Error, text: "there's no such line, file, function or type" }; },
+        (Code.ExprSyntax)       { pass Message{ name: "NPKDEBUG-EXPR-001", severity: Severity.Error, text: "that isn't an expression" }; },
+        (Code.ExprTypes)        { pass Message{ name: "NPKDEBUG-EXPR-002", severity: Severity.Error, text: "these types don't go together" }; },
+        (Code.ExprNoPlace)      { pass Message{ name: "NPKDEBUG-EXPR-003", severity: Severity.Error, text: "the value has no place in memory or a register" }; },
+        (Code.ExprDivision)     { pass Message{ name: "NPKDEBUG-EXPR-004", severity: Severity.Error, text: "division by zero" }; },
+        (Code.RunNoProgram)     { pass Message{ name: "NPKDEBUG-RUN-001", severity: Severity.Error, text: "there's no program, or it isn't running" }; },
+        (Code.RunStart)         { pass Message{ name: "NPKDEBUG-RUN-002", severity: Severity.Error, text: "the program can't be started" }; },
+        (Code.RunAttach)        { pass Message{ name: "NPKDEBUG-RUN-003", severity: Severity.Error, text: "the process can't be attached to" }; },
+        (Code.RunMemory)        { pass Message{ name: "NPKDEBUG-RUN-004", severity: Severity.Error, text: "the memory can't be read or written" }; },
+        (Code.RunRegister)      { pass Message{ name: "NPKDEBUG-RUN-005", severity: Severity.Error, text: "there's no such register, or it can't be set" }; },
+        (Code.RunCall)          { pass Message{ name: "NPKDEBUG-RUN-006", severity: Severity.Error, text: "the function that was called in the program stopped or died" }; },
+        (Code.StopUnknown)      { pass Message{ name: "NPKDEBUG-STOP-001", severity: Severity.Error, text: "there's no such breakpoint, or none at this place" }; },
+        (Code.StopCondition)    { pass Message{ name: "NPKDEBUG-STOP-002", severity: Severity.Error, text: "the condition can't be worked out" }; },
+        (Code.StopWatch)        { pass Message{ name: "NPKDEBUG-STOP-003", severity: Severity.Error, text: "the processor can't watch that" }; },
+        (Code.LinkRemote)       { pass Message{ name: "NPKDEBUG-LINK-001", severity: Severity.Error, text: "the other side doesn't answer as the protocol says" }; },
+        (Code.TapeNone)         { pass Message{ name: "NPKDEBUG-TAPE-001", severity: Severity.Error, text: "nothing is recorded" }; },
+        (Code.TapeRefused)      { pass Message{ name: "NPKDEBUG-TAPE-002", severity: Severity.Error, text: "the program does something that can't be recorded" }; },
+        (Code.TapeAstray)       { pass Message{ name: "NPKDEBUG-TAPE-003", severity: Severity.Fatal, text: "the program went another way than when it was recorded" }; }
+    }
+};
+
+pub func:severity_name = string(Severity:s) pure never fails {
+    pick (s) {
+        (Severity.Warning) { pass "Warning"; },
+        (Severity.Error)   { pass "Error"; },
+        (Severity.Fatal)   { pass "Fatal"; }
+    }
+};

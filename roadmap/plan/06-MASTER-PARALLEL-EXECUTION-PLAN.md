@@ -41,7 +41,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | WP | Stage | State | Owned Paths | Ports (`Consumed -> Provided`) | After | Gates |
 | :--- | :---: | :---: | :--- | :--- | :--- | :--- |
 | `WP-00` | 0 | `done` | `scripts/pins.sh`, `scripts/toolchain.sh`, `scripts/build.sh`, `scripts/verify_all.sh`, `tests/tools.toml`, `tests/seed/`, `tests/at01_seed.sh`, `tests/at02_nikos.sh`, `tests/at05_tracer.sh`, `tests/cases/`, `tests/programs/`, `tests/check_plan.py`, `docs/TESTING.md`, `.github/` | `NONE -> NONE` | none | `AT-01`, `AT-02`, `AT-03`, `AT-04`, `AT-05` |
-| `WP-01` | 1 | `open` | `src/contracts/handles.npk`, `src/contracts/x64_spec.npk`, `src/contracts/dwarf_spec.npk`, `src/contracts/elf_spec.npk`, `src/contracts/rows.npk`, `src/contracts/diag_catalog.npk`, `src/contracts/session.npk`, `tests/contracts/` | `NONE -> PORT-01, PORT-02` | `WP-00` | `AT-01`, `AT-02`, `AT-06` |
+| `WP-01` | 1 | `done` | `src/contracts/handles.npk`, `src/contracts/x64_spec.npk`, `src/contracts/dwarf_spec.npk`, `src/contracts/elf_spec.npk`, `src/contracts/linux_spec.npk`, `src/contracts/rows.npk`, `src/contracts/diag_catalog.npk`, `src/contracts/session.npk`, `tests/contracts/` | `NONE -> PORT-01, PORT-02` | `WP-00` | `AT-01`, `AT-02`, `AT-06` |
 | `WP-02` | 1 | `open` | `src/io/calls.npk`, `src/io/errors.npk`, `src/io/region.npk`, `src/io/bytes.npk`, `src/io/names.npk`, `src/io/text.npk`, `src/io/paths.npk`, `tests/units/` | `PORT-01, PORT-02 -> PORT-03` | `WP-01` | `AT-07` |
 | `WP-03` | 1 | `open` | `src/target/target.npk`, `src/live/start.npk`, `src/live/trace.npk`, `src/live/wait.npk`, `src/live/registers.npk`, `src/live/memory.npk`, `src/live/traps.npk` | `PORT-01, PORT-02, PORT-03 -> PORT-04` | `WP-02` | `AT-07` |
 | `WP-04` | 1 | `open` | `src/npkdebug.npk`, `src/driver/cli.npk`, `tests/cases/pending.txt` | `PORT-02, PORT-04 -> NONE` | `WP-03` | `AT-08` |
@@ -112,7 +112,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `AT-03` | `cases-gdb`, `cases-dirty`, `self-test` | `WP-00` | each case holds for gdb, but where it says otherwise, also with junk on the stack; the cases notice 15 faulty debuggers | gdb, thinking |
 | `AT-04` | `plan` | `WP-00` | documents, ledger, cases and scripts agree. From `WP-54` also `docs`: commands, settings, codes, examples | each other, gdb |
 | `AT-05` | `tracer` | `WP-00` | a small tracer in Nitpick counts how often a program comes by a place, and lets one go | by hand |
-| `AT-06` | `contracts` | `WP-01` | the constants are those of the system's headers; every row and enum is as the plan says | the headers |
+| `AT-06` | `contracts` | `WP-01` | the numbers of the contracts are those of the C headers, of gdb, of `llvm-dwarfdump`, `readelf` and `objdump`, and of the processor; the session begins empty | these |
 | `AT-07` | `units` | `WP-02` | the parts of the program that can be called alone do what their tables say, at `-O0` and `-O2` | by hand |
 | `AT-08` | `cases`, `cases-O0` | `WP-04` | the cases hold for `npkdebug`, but those of `pending.txt`, which must fail | doc 05 §2 |
 | `AT-09` | `proofs` | `WP-05` | Z3 decides the contracts of doc 05 §8, and each changed one fails | Z3 |

@@ -8,7 +8,8 @@
 - The ledger has every command that gdb has, and no other, each with a package or a reason; the documents
   count them right.
 - Doc 02 §9 lists just the cases that gdb does otherwise. A case that a document names is there.
-- The codes in doc 02 §10 are numbered without a gap, and each that the documents name is one of them.
+- The codes in doc 02 §10 are numbered without a gap, are those of the program with the same severity, and each
+  that the documents name is one of them.
 - Links and paths in all documents lead somewhere, or a package is going to make them.
 
 With --self-test it then plants a fault for each of these in a copy, and has to find it there. The first half is npkar's, commit f6a4779.
@@ -260,6 +261,12 @@ for name in sorted(table.keys() & marked.keys()):
         fault("doc 02 §9", f"{name} has the reason {table[name]}, and the case says {marked[name]}")
 
 codes = [code(cells[0])[0] for cells in rows(RULES.split("## 10. ")[1], "NPKDEBUG-")]
+severities = {code(cells[0])[0]: cells[1] for cells in rows(RULES.split("## 10. ")[1], "NPKDEBUG-")}
+if packages["WP-01"]["done"]:
+    built = dict(re.findall(r'name: "(NPKDEBUG-[A-Z]+-\d{3})", severity: Severity\.(\w+), text: "[^"]+"', read("src/contracts/diag_catalog.npk")))
+    for c in sorted(severities.keys() | built.keys()):
+        if severities.get(c) != built.get(c):
+            fault("src/contracts/diag_catalog.npk", f"{c} is {built.get(c, 'missing')}, and doc 02 §10 says {severities.get(c, 'nothing')}")
 by_kind = collections.defaultdict(list)
 for c in codes:
     by_kind[c[:-4]].append(int(c[-3:]))
@@ -333,6 +340,7 @@ PLANTED = [
     (D2, "| `case:recording_knows_every_instruction` | D |", "| `case:registers_are_values` | D |", "there's no row for it"),
     (D2, "| `NPKDEBUG-RUN-005` | Error | no register for that, or it can't be set |\n", "", "NPKDEBUG-RUN"),
     (D2, "(`case:find_searches_memory`)", "(`case:find_searches_the_moon`)", "no case find_searches_the_moon"),
+    ("src/contracts/diag_catalog.npk", "NPKDEBUG-TAPE-003\", severity: Severity.Fatal", "NPKDEBUG-TAPE-003\", severity: Severity.Error", "NPKDEBUG-TAPE-003 is Error"),
     (LEDGER, "rbreak\tWP-24\n", "", "gdb's rbreak isn't there"),
     (LEDGER, "rbreak\tWP-24\n", "rbreak\tWP-24\nrbreek\tWP-24\n", "gdb has no such command"),
     (LEDGER, "guile\tout\tpython\n", "guile\tout\n", "guile has neither"),

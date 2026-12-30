@@ -1,0 +1,199 @@
+// The processor: its registers in every way of counting, the traps that stop it, and the places that it can
+// watch (PORT-01, plan doc 01 §8 and §10, doc 03 §4 and §6, WP-01).
+//
+// A register has the number that gdb gives it, which is also its place in what the remote protocol sends. Its parts,
+// such as `eax` and `ymm0`, aren't registers of their own here. tests/contracts/check_headers.py compares all of it
+// with gdb, with <sys/user.h>, with llvm-dwarfdump and with the processor.
+
+mod:x64_spec;
+
+// --- registers ----------------------------------------------------------------------------------------------
+
+pub fixed int64:NO_REG = 0i64 - 1i64;
+
+pub fixed int64:RAX      = 0i64;
+pub fixed int64:RBX      = 1i64;
+pub fixed int64:RCX      = 2i64;
+pub fixed int64:RDX      = 3i64;
+pub fixed int64:RSI      = 4i64;
+pub fixed int64:RDI      = 5i64;
+pub fixed int64:RBP      = 6i64;
+pub fixed int64:RSP      = 7i64;
+pub fixed int64:R8       = 8i64;       // and so on to R15
+pub fixed int64:R15      = 15i64;
+pub fixed int64:RIP      = 16i64;
+pub fixed int64:EFLAGS   = 17i64;
+pub fixed int64:CS       = 18i64;      // then ss, ds, es, fs, gs
+pub fixed int64:GS       = 23i64;
+pub fixed int64:ST0      = 24i64;      // eight of 10 bytes
+pub fixed int64:FCTRL    = 32i64;      // then fstat, ftag, fiseg, fioff, foseg, fooff, fop
+pub fixed int64:FOP      = 39i64;
+pub fixed int64:XMM0     = 40i64;      // 16 of 16 bytes
+pub fixed int64:MXCSR    = 56i64;
+pub fixed int64:YMM0H    = 57i64;      // the upper halves of ymm0 to ymm15
+pub fixed int64:XMM16    = 79i64;      // to xmm31
+pub fixed int64:YMM16H   = 95i64;      // to ymm31h
+pub fixed int64:K0       = 111i64;     // to k7
+pub fixed int64:ZMM0H    = 119i64;     // the upper halves of zmm0 to zmm31, 32 bytes each
+pub fixed int64:PKRU     = 151i64;
+pub fixed int64:PL3_SSP  = 152i64;     // the shadow stack's pointer. The kernel has it in a set of its own, NT_X86_SHSTK
+pub fixed int64:FS_BASE  = 153i64;
+pub fixed int64:GS_BASE  = 154i64;
+pub fixed int64:ORIG_RAX = 155i64;
+pub fixed int64:REG_COUNT = 156i64;
+
+// Without a name: gdb has nothing at this number.
+pub fixed string[156]:REG_NAMES = [
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+    "r15", "rip", "eflags", "cs", "ss", "ds", "es", "fs", "gs", "st0", "st1", "st2", "st3", "st4", "st5",
+    "st6", "st7", "fctrl", "fstat", "ftag", "fiseg", "fioff", "foseg", "fooff", "fop", "xmm0", "xmm1", "xmm2",
+    "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14",
+    "xmm15", "mxcsr", "ymm0h", "ymm1h", "ymm2h", "ymm3h", "ymm4h", "ymm5h", "ymm6h", "ymm7h", "ymm8h", "ymm9h",
+    "ymm10h", "ymm11h", "ymm12h", "ymm13h", "ymm14h", "ymm15h", "", "", "", "", "", "", "xmm16", "xmm17",
+    "xmm18", "xmm19", "xmm20", "xmm21", "xmm22", "xmm23", "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29",
+    "xmm30", "xmm31", "ymm16h", "ymm17h", "ymm18h", "ymm19h", "ymm20h", "ymm21h", "ymm22h", "ymm23h", "ymm24h",
+    "ymm25h", "ymm26h", "ymm27h", "ymm28h", "ymm29h", "ymm30h", "ymm31h", "k0", "k1", "k2", "k3", "k4", "k5",
+    "k6", "k7", "zmm0h", "zmm1h", "zmm2h", "zmm3h", "zmm4h", "zmm5h", "zmm6h", "zmm7h", "zmm8h", "zmm9h",
+    "zmm10h", "zmm11h", "zmm12h", "zmm13h", "zmm14h", "zmm15h", "zmm16h", "zmm17h", "zmm18h", "zmm19h",
+    "zmm20h", "zmm21h", "zmm22h", "zmm23h", "zmm24h", "zmm25h", "zmm26h", "zmm27h", "zmm28h", "zmm29h",
+    "zmm30h", "zmm31h", "pkru", "pl3_ssp", "fs_base", "gs_base", "orig_rax"
+];
+
+// Where a register is in the kernel's `user_regs_struct`, in words of 8 bytes. It has rax to gs, and the last three.
+fixed int64[24]:USER_WORDS = [10i64, 5i64, 11i64, 12i64, 13i64, 14i64, 4i64, 19i64, 9i64, 8i64, 7i64, 6i64, 3i64, 2i64, 1i64, 0i64,
+                              16i64, 18i64, 17i64, 20i64, 23i64, 24i64, 25i64, 26i64];
+pub fixed int64:USER_REGS_LEN = 216i64;       // bytes
+pub fixed int64:DEBUG_REGS_AT = 848i64;       // the eight debug registers in `struct user`, for PEEKUSER
+
+pub func:user_word = int64(int64:reg) pure never fails ensures (result >= 0i64 - 1i64 && result < 27i64) {
+    if (reg >= 0i64 && reg < 24i64) {
+        int64:word = USER_WORDS[reg];
+        if (word >= 0i64 && word < 27i64) { pass word; }
+    }
+    if (reg == FS_BASE) { pass 21i64; }
+    if (reg == GS_BASE) { pass 22i64; }
+    if (reg == ORIG_RAX) { pass 15i64; }
+    pass 0i64 - 1i64;
+};
+
+// DWARF counts them as rax, rdx, rcx, rbx, rsi, rdi, rbp, rsp, r8 to r15, and the return address, which is rip.
+fixed int64[17]:FROM_DWARF = [0i64, 3i64, 2i64, 1i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64, 16i64];
+fixed int64[7]:FROM_DWARF_49 = [17i64, 21i64, 18i64, 19i64, 20i64, 22i64, 23i64];        // rflags, es, cs, ss, ds, fs, gs
+
+pub func:reg_from_dwarf = int64(uint64:n) pure never fails ensures (result >= 0i64 - 1i64 && result < REG_COUNT) {
+    if (n > 125u64) { pass NO_REG; }
+    int64:d = n =>! int64;
+    if (d < 0i64) { pass NO_REG; }
+    if (d < 17i64) { int64:r = FROM_DWARF[d]; if (r < 0i64 || r > RIP) { pass NO_REG; } pass r; }
+    if (d < 33i64) { pass XMM0 + (d - 17i64); }
+    if (d < 41i64) { pass ST0 + (d - 33i64); }
+    if (d < 49i64) { pass ST0 + (d - 41i64); }          // the registers of MMX are the low 8 bytes of these
+    if (d < 56i64) { int64:r = FROM_DWARF_49[d - 49i64]; if (r < EFLAGS || r > GS) { pass NO_REG; } pass r; }
+    if (d == 58i64) { pass FS_BASE; }
+    if (d == 59i64) { pass GS_BASE; }
+    if (d == 64i64) { pass MXCSR; }
+    if (d == 65i64) { pass FCTRL; }
+    if (d == 66i64) { pass FCTRL + 1i64; }
+    if (d >= 67i64 && d < 83i64) { pass XMM16 + (d - 67i64); }
+    if (d >= 118i64 && d < 126i64) { pass K0 + (d - 118i64); }
+    pass NO_REG;
+};
+
+// An instruction counts the first eight as rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi.
+pub func:reg_from_insn = int64(uint64:n) pure never fails requires n < 16u64 ensures (result >= 0i64 && result < 16i64) {
+    if (n == 1u64) { pass RCX; }
+    if (n == 2u64) { pass RDX; }
+    if (n == 3u64) { pass RBX; }
+    if (n == 4u64) { pass RSP; }
+    if (n == 5u64) { pass RBP; }
+    if (n == 6u64) { pass RSI; }
+    if (n == 7u64) { pass RDI; }
+    if (n >= 8u64 && n < 16u64) { pass n =>! int64; }
+    pass RAX;
+};
+
+// --- the area of the wide registers ------------------------------------------------------------------------------
+
+// XSAVE puts the older ones into 512 bytes, then a head of 64. Where the rest begins is the processor's affair: it
+// says so itself (`cpuid`), and a core file has a note of it. 0: it has none of these (doc 03 §3).
+#[derive(Copy)]
+pub struct:XLayout = { int64:ymm; int64:k; int64:zmm_low; int64:zmm_high; int64:pkru; };
+
+pub fixed XLayout:X_OLD = XLayout{ ymm: 0i64, k: 0i64, zmm_low: 0i64, zmm_high: 0i64, pkru: 0i64 };
+pub fixed int64:X_COMPONENTS_AT = 512i64;     // which parts of the area hold something, a bit for each
+pub fixed int64:X_MASK_AT       = 464i64;     // the kernel puts there which ones the processor has
+
+#[derive(Copy)]
+pub struct:RegPlace = { int64:at; int64:len; };      // `len` is 0 if it isn't there
+
+pub fixed RegPlace:NO_PLACE = RegPlace{ at: 0i64, len: 0i64 };
+
+func:x_part = RegPlace(int64:begins, int64:step, int64:n, int64:more, int64:len) pure never fails
+    requires (begins >= 0i64 && begins <= 65536i64 && step >= 0i64 && step <= 64i64 && n >= 0i64 && n < 32i64 && more >= 0i64 && more <= 64i64
+              && len >= 0i64 && len <= 64i64) {
+    if (begins == 0i64) { pass NO_PLACE; }
+    pass RegPlace{ at: begins + (n * step) + more, len: len };
+};
+
+// Where a register that isn't in `user_regs_struct` is in the area. `ftag` has one byte there, in a short form.
+pub func:x_place = RegPlace(int64:reg, XLayout:x) pure never fails
+    requires (x.ymm >= 0i64 && x.ymm <= 65536i64 && x.k >= 0i64 && x.k <= 65536i64 && x.zmm_low >= 0i64 && x.zmm_low <= 65536i64
+              && x.zmm_high >= 0i64 && x.zmm_high <= 65536i64 && x.pkru >= 0i64 && x.pkru <= 65536i64) {
+    if (reg < ST0 || reg > PKRU) { pass NO_PLACE; }
+    if (reg < FCTRL) { pass RegPlace{ at: 32i64 + ((reg - ST0) * 16i64), len: 10i64 }; }
+    if (reg == FCTRL)        { pass RegPlace{ at: 0i64, len: 2i64 }; }
+    if (reg == FCTRL + 1i64) { pass RegPlace{ at: 2i64, len: 2i64 }; }
+    if (reg == FCTRL + 2i64) { pass RegPlace{ at: 4i64, len: 1i64 }; }
+    if (reg == FCTRL + 3i64) { pass RegPlace{ at: 12i64, len: 4i64 }; }
+    if (reg == FCTRL + 4i64) { pass RegPlace{ at: 8i64, len: 4i64 }; }
+    if (reg == FCTRL + 5i64) { pass RegPlace{ at: 20i64, len: 4i64 }; }
+    if (reg == FCTRL + 6i64) { pass RegPlace{ at: 16i64, len: 4i64 }; }
+    if (reg == FOP)          { pass RegPlace{ at: 6i64, len: 2i64 }; }
+    if (reg < MXCSR) { pass RegPlace{ at: 160i64 + ((reg - XMM0) * 16i64), len: 16i64 }; }
+    if (reg == MXCSR) { pass RegPlace{ at: 24i64, len: 4i64 }; }
+    if (reg < YMM0H + 16i64) { pass raw x_part(x.ymm, 16i64, reg - YMM0H, 0i64, 16i64); }
+    if (reg < XMM16) { pass NO_PLACE; }
+    if (reg < YMM16H) { pass raw x_part(x.zmm_high, 64i64, reg - XMM16, 0i64, 16i64); }
+    if (reg < K0) { pass raw x_part(x.zmm_high, 64i64, reg - YMM16H, 16i64, 16i64); }
+    if (reg < ZMM0H) { pass raw x_part(x.k, 8i64, reg - K0, 0i64, 8i64); }
+    if (reg < ZMM0H + 16i64) { pass raw x_part(x.zmm_low, 32i64, reg - ZMM0H, 0i64, 32i64); }
+    if (reg < PKRU) { pass raw x_part(x.zmm_high, 64i64, reg - (ZMM0H + 16i64), 32i64, 32i64); }
+    pass raw x_part(x.pkru, 0i64, 0i64, 0i64, 4i64);
+};
+
+// --- traps ------------------------------------------------------------------------------------------------------
+
+pub fixed uint64:TRAP = 204u64;              // the instruction int3
+
+// The word with a trap in its byte `at`, and the word with that byte as it was `before`.
+pub func:trap_in = uint64(uint64:word, uint64:at) pure never fails requires at < 8u64
+    ensures (((result >> (at * 8u64)) & 255u64) == TRAP && ((result ^ word) & ~(255u64 << (at * 8u64))) == 0u64) {
+    uint64:shift = at * 8u64;
+    pass (word & ~(255u64 << shift)) | (TRAP << shift);
+};
+pub func:trap_out = uint64(uint64:word, uint64:before, uint64:at) pure never fails requires at < 8u64
+    ensures (((result ^ before) & (255u64 << (at * 8u64))) == 0u64 && ((result ^ word) & ~(255u64 << (at * 8u64))) == 0u64) {
+    uint64:mask = 255u64 << (at * 8u64);
+    pass (word & ~mask) | (before & mask);
+};
+
+// --- watching -----------------------------------------------------------------------------------------------------
+
+pub fixed uint64:WATCH_RUN    = 0u64;
+pub fixed uint64:WATCH_WRITE  = 1u64;
+pub fixed uint64:WATCH_ACCESS = 3u64;        // read or written; the processor can't watch reads alone
+
+// The bits of debug register 7 for one of the four places. The processor's code for 8 bytes is 2.
+pub func:watch_bits = uint64(uint64:slot, uint64:kind, uint64:len) pure never fails
+    requires (slot < 4u64 && kind < 4u64 && (len == 1u64 || len == 2u64 || len == 4u64 || len == 8u64))
+    ensures ((result & ~((3u64 << (slot * 2u64)) | (15u64 << (16u64 + (slot * 4u64))))) == 0u64) {
+    uint64:code = len - 1u64;
+    if (len == 8u64) { code = 2u64; }
+    pass (1u64 << (slot * 2u64)) | ((kind | (code << 2u64)) << (16u64 + (slot * 4u64)));
+};
+
+// A region that the processor can watch with one place starts at a multiple of its length.
+pub func:watchable = bool(uint64:at, uint64:len) pure never fails {
+    if (len != 1u64 && len != 2u64 && len != 4u64 && len != 8u64) { pass false; }
+    pass (at % len) == 0u64;
+};

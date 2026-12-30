@@ -27,6 +27,7 @@ One loop waits with `poll` for `SIGCHLD` (through `signalfd`), the terminal, a f
 - A stop is one of: a trap of ours, a step, a watch, a signal, the start or end of a system call, a new thread, a fork, a new program, an end. It's told apart by the status, the event number, `si_code` and `dr6`, in this order.
 - **All stop**: when one thread stops, the others are stopped with `PTRACE_INTERRUPT` (they were taken with `PTRACE_SEIZE`), and everything that arrives in between is kept, not lost.
 - Of several stops at once one is reported, and the others wait for the next `continue`. A breakpoint that was taken out meanwhile isn't reported any more.
+- **Registers** are read by `PTRACE_GETREGSET`: the general ones, and the area of XSAVE with the wide ones. Where in it `k`, `zmm` and `pkru` are, only the processor says, and Intel's and AMD's differ. Nitpick can't run `cpuid`. So at the first need `npkdebug` starts a child of its own, puts a `cpuid` into it, and lets it run that one instruction. A core file has the layout in `NT_X86_XSAVE_LAYOUT`. The shadow stack's pointer is in a set of its own (`NT_X86_SHSTK`), and asking for it fails where there's none.
 - A thread that's killed at any moment gives `ESRCH`. That's an end that's still to come, never a failure.
 
 ## 4. Traps
@@ -52,6 +53,7 @@ A breakpoint is `int3` in the program's memory, written through `/proc/PID/mem`,
 - `step` and `next` set a trap at each way out of the line, found by the decoder, and let the program run between them. They step single instructions only where a jump's goal isn't known before. So `next` over a line with a loop costs as many stops as the line has ways out, and not one for each instruction.
 - A call to a function without lines is run to its end (`case:step_does_not_go_where_there_are_no_lines`). Stubs of the dynamic linker, and the linker itself, are run through to the real function (`case:step_goes_into_a_library`).
 - `finish` shows structures by the ABI's classes: in registers, or in memory whose address is in `rax` (`case:finish_of_a_large_structure`).
+- `return` takes the return address off the shadow stack too, if the program has one.
 - `skip` names functions and files that `step` doesn't enter (`case:skip_goes_over_functions`).
 - A signal that arrives during a step runs its handler to the end, unless a breakpoint is in it.
 
@@ -104,6 +106,6 @@ What comes over the line is input like a file: lengths are checked, a packet has
 
 ## 12. Calls into the program
 
-`print f(1)` and `call`: the registers are kept, the stack goes below the red zone to a multiple of 16, arguments are placed by the ABI's classes (`../npkcee/src/abi/sysv.npk` has them), and the return address leads to a trap. At its end the value is fetched as for `finish`, and the registers come back (`case:functions_that_return_structures_and_floats`).
+`print f(1)` and `call`: the registers are kept, the stack goes below the red zone to a multiple of 16, arguments are placed by the ABI's classes (`../npkcee/src/abi/sysv.npk` has them), and the return address leads to a trap. At its end the value is fetched as for `finish`, and the registers come back (`case:functions_that_return_structures_and_floats`). If the program has a shadow stack, the return address goes there as well.
 
 If it stops on the way, its frame stays, with `<function called from gdb>` below it (`case:a_call_that_stops_keeps_a_frame_of_its_own`), or it's taken off with `set unwind-on-signal`. Other threads run during a call unless `scheduler-locking` says otherwise.

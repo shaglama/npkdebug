@@ -4,7 +4,7 @@
 
 A debugger for Linux programs on x86-64, written in [Nitpick](https://github.com/alternative-intelligence-cp/nitpick). It has the commands of gdb, and goes further.
 
-> **There's nothing to use yet.** The plan is done, and so are the tests that npkdebug will have to pass. The program comes next. [The plan](roadmap/plan/06-MASTER-PARALLEL-EXECUTION-PLAN.md#2-checkpoints) says how far it is.
+> **There's nothing to use yet.** The plan is done, and so are the tests that npkdebug will have to pass. The program has just begun. [The plan](roadmap/plan/06-MASTER-PARALLEL-EXECUTION-PLAN.md#2-checkpoints) says how far it is.
 
 ## What it's going to be
 
@@ -24,6 +24,7 @@ It's one of a family: the C compiler [npkcee](https://github.com/shaglama/npkcee
 | [The plan](roadmap/plan/README.md) | what npkdebug does, and 58 packages of work with 11 checkpoints |
 | [The cases](docs/TESTING.md#the-cases) | 193 cases: small talks with a debugger, with every answer known and tried with gdb. Four of them show where npkdebug will do better, [each with its reason](roadmap/plan/02-COMMANDS-AND-ANSWERS-SPEC.md#9-where-npkdebug-differs-from-gdb-171) |
 | [A tracer](tests/seed/tracer.npk) | 178 lines of Nitpick that start a program, stop it at a place, and let it go: the smallest debugger, and the proof that it can be done |
+| [The contracts](src/contracts) | the first code of the program: registers, DWARF, ELF and Linux in numbers, and the tables that everything works on |
 | [Measurements](research/2026-12-30-gdb-and-the-machine.md) | how long gdb takes, and what Linux and Nitpick offer |
 | [Testing](docs/TESTING.md) | how to run all of it, and how to write a case |
 | [For agents](AGENTS.md) | the rules for whoever works on this, human or not |

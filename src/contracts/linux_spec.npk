@@ -1,0 +1,168 @@
+// Linux: what a tracer asks and is told (PORT-01, plan doc 03 §2, §3 and §7, WP-01).
+//
+// The numbers are those of <sys/ptrace.h>, <sys/wait.h>, <signal.h>, <sys/personality.h>, <sys/prctl.h> and <errno.h>,
+// and tests/contracts/check_headers.py compares them. PT_ is a program head of ELF, so a request of ptrace is PTRACE_.
+
+mod:linux_spec;
+
+// --- requests of ptrace ------------------------------------------------------------------------------
+pub fixed int64:PTRACE_TRACEME          = 0i64;
+pub fixed int64:PTRACE_PEEKTEXT         = 1i64;
+pub fixed int64:PTRACE_PEEKUSER         = 3i64;
+pub fixed int64:PTRACE_POKETEXT         = 4i64;
+pub fixed int64:PTRACE_POKEUSER         = 6i64;
+pub fixed int64:PTRACE_CONT             = 7i64;
+pub fixed int64:PTRACE_KILL             = 8i64;
+pub fixed int64:PTRACE_SINGLESTEP       = 9i64;
+pub fixed int64:PTRACE_GETREGS          = 12i64;
+pub fixed int64:PTRACE_SETREGS          = 13i64;
+pub fixed int64:PTRACE_GETFPREGS        = 14i64;
+pub fixed int64:PTRACE_SETFPREGS        = 15i64;
+pub fixed int64:PTRACE_ATTACH           = 16i64;
+pub fixed int64:PTRACE_DETACH           = 17i64;
+pub fixed int64:PTRACE_SYSCALL          = 24i64;
+pub fixed int64:PTRACE_SETOPTIONS       = 16896i64;
+pub fixed int64:PTRACE_GETEVENTMSG      = 16897i64;
+pub fixed int64:PTRACE_GETSIGINFO       = 16898i64;
+pub fixed int64:PTRACE_SETSIGINFO       = 16899i64;
+pub fixed int64:PTRACE_GETREGSET        = 16900i64;
+pub fixed int64:PTRACE_SETREGSET        = 16901i64;
+pub fixed int64:PTRACE_SEIZE            = 16902i64;
+pub fixed int64:PTRACE_INTERRUPT        = 16903i64;
+pub fixed int64:PTRACE_LISTEN           = 16904i64;
+pub fixed int64:PTRACE_GETSIGMASK       = 16906i64;
+pub fixed int64:PTRACE_SETSIGMASK       = 16907i64;
+pub fixed int64:PTRACE_GET_SYSCALL_INFO = 16910i64;
+
+// --- its options, and the events that they bring -----------------------------------------------------
+pub fixed int64:PTRACE_O_TRACESYSGOOD   = 1i64;
+pub fixed int64:PTRACE_O_TRACEFORK      = 2i64;
+pub fixed int64:PTRACE_O_TRACEVFORK     = 4i64;
+pub fixed int64:PTRACE_O_TRACECLONE     = 8i64;
+pub fixed int64:PTRACE_O_TRACEEXEC      = 16i64;
+pub fixed int64:PTRACE_O_TRACEVFORKDONE = 32i64;
+pub fixed int64:PTRACE_O_TRACEEXIT      = 64i64;
+pub fixed int64:PTRACE_O_TRACESECCOMP   = 128i64;
+pub fixed int64:PTRACE_O_EXITKILL       = 1048576i64;
+pub fixed int64:PTRACE_EVENT_FORK       = 1i64;
+pub fixed int64:PTRACE_EVENT_VFORK      = 2i64;
+pub fixed int64:PTRACE_EVENT_CLONE      = 3i64;
+pub fixed int64:PTRACE_EVENT_EXEC       = 4i64;
+pub fixed int64:PTRACE_EVENT_VFORK_DONE = 5i64;
+pub fixed int64:PTRACE_EVENT_EXIT       = 6i64;
+pub fixed int64:PTRACE_EVENT_SECCOMP    = 7i64;
+pub fixed int64:PTRACE_EVENT_STOP       = 128i64;
+
+// --- waiting -----------------------------------------------------------------------------------------
+pub fixed int64:WNOHANG    = 1i64;
+pub fixed int64:WUNTRACED  = 2i64;
+pub fixed int64:WCONTINUED = 8i64;
+pub fixed int64:WALL       = 1073741824i64;
+
+// --- signals -----------------------------------------------------------------------------------------
+pub fixed int64:SIGHUP    = 1i64;
+pub fixed int64:SIGINT    = 2i64;
+pub fixed int64:SIGQUIT   = 3i64;
+pub fixed int64:SIGILL    = 4i64;
+pub fixed int64:SIGTRAP   = 5i64;
+pub fixed int64:SIGABRT   = 6i64;
+pub fixed int64:SIGBUS    = 7i64;
+pub fixed int64:SIGFPE    = 8i64;
+pub fixed int64:SIGKILL   = 9i64;
+pub fixed int64:SIGUSR1   = 10i64;
+pub fixed int64:SIGSEGV   = 11i64;
+pub fixed int64:SIGUSR2   = 12i64;
+pub fixed int64:SIGPIPE   = 13i64;
+pub fixed int64:SIGALRM   = 14i64;
+pub fixed int64:SIGTERM   = 15i64;
+pub fixed int64:SIGSTKFLT = 16i64;
+pub fixed int64:SIGCHLD   = 17i64;
+pub fixed int64:SIGCONT   = 18i64;
+pub fixed int64:SIGSTOP   = 19i64;
+pub fixed int64:SIGTSTP   = 20i64;
+pub fixed int64:SIGTTIN   = 21i64;
+pub fixed int64:SIGTTOU   = 22i64;
+pub fixed int64:SIGURG    = 23i64;
+pub fixed int64:SIGXCPU   = 24i64;
+pub fixed int64:SIGXFSZ   = 25i64;
+pub fixed int64:SIGVTALRM = 26i64;
+pub fixed int64:SIGPROF   = 27i64;
+pub fixed int64:SIGWINCH  = 28i64;
+pub fixed int64:SIGIO     = 29i64;
+pub fixed int64:SIGPWR    = 30i64;
+pub fixed int64:SIGSYS    = 31i64;
+
+// --- why a signal came -------------------------------------------------------------------------------
+pub fixed int64:TRAP_BRKPT  = 1i64;
+pub fixed int64:TRAP_TRACE  = 2i64;
+pub fixed int64:TRAP_HWBKPT = 4i64;
+pub fixed int64:SI_USER     = 0i64;
+pub fixed int64:SI_KERNEL   = 128i64;
+pub fixed int64:SI_TKILL    = 0i64 - 6i64;
+pub fixed int64:SI_QUEUE    = 0i64 - 1i64;
+pub fixed int64:SEGV_MAPERR = 1i64;
+pub fixed int64:SEGV_ACCERR = 2i64;
+pub fixed int64:SEGV_PKUERR = 4i64;
+pub fixed int64:BUS_ADRALN  = 1i64;
+pub fixed int64:BUS_ADRERR  = 2i64;
+pub fixed int64:FPE_INTDIV  = 1i64;
+pub fixed int64:FPE_INTOVF  = 2i64;
+pub fixed int64:ILL_ILLOPN  = 2i64;
+
+// --- how a program begins ----------------------------------------------------------------------------
+pub fixed int64:ADDR_NO_RANDOMIZE = 262144i64;
+pub fixed int64:PR_SET_PDEATHSIG  = 1i64;
+pub fixed int64:PR_SET_PTRACER    = 1499557217i64;
+pub fixed int64:PR_SET_TSC        = 26i64;
+pub fixed int64:PR_TSC_SIGSEGV    = 2i64;
+pub fixed int64:PR_TSC_ENABLE     = 1i64;
+
+// --- the kernel's errors that a tracer has to tell apart ---------------------------------------------
+pub fixed int64:EPERM   = 1i64;
+pub fixed int64:ENOENT  = 2i64;
+pub fixed int64:ESRCH   = 3i64;
+pub fixed int64:EINTR   = 4i64;
+pub fixed int64:EIO     = 5i64;
+pub fixed int64:E2BIG   = 7i64;
+pub fixed int64:ENOEXEC = 8i64;
+pub fixed int64:EBADF   = 9i64;
+pub fixed int64:ECHILD  = 10i64;
+pub fixed int64:EAGAIN  = 11i64;
+pub fixed int64:ENOMEM  = 12i64;
+pub fixed int64:EACCES  = 13i64;
+pub fixed int64:EFAULT  = 14i64;
+pub fixed int64:EBUSY   = 16i64;
+pub fixed int64:EEXIST  = 17i64;
+pub fixed int64:ENOTDIR = 20i64;
+pub fixed int64:EISDIR  = 21i64;
+pub fixed int64:EINVAL  = 22i64;
+pub fixed int64:ENOTTY  = 25i64;
+pub fixed int64:ETXTBSY = 26i64;
+pub fixed int64:ENOSYS  = 38i64;
+
+// --- a stop, as `waitpid` tells it -----------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:Told = {
+    Exited;          // `code` is the exit code
+    Killed;          // `code` is the signal
+    Stopped;         // `code` is the signal, and `event` 0
+    Event;           // `event` is one of PTRACE_EVENT_, and `code` SIGTRAP or, for EVENT_STOP, the signal of a group
+    SystemCall;      // the start or the end of one, with PTRACE_O_TRACESYSGOOD
+    Continued;
+};
+
+#[derive(Copy)]
+pub struct:Status = { Told:told; int64:code; int64:event; };
+
+pub func:status_of = Status(int64:word) pure never fails requires (word >= 0i64 && word <= 4294967295i64) {
+    int64:low = word & 127i64;
+    int64:code = (word >> 8i64) & 255i64;
+    int64:event = (word >> 16i64) & 255i64;
+    if (word == 65535i64) { pass Status{ told: Told.Continued, code: 0i64, event: 0i64 }; }
+    if (low == 0i64) { pass Status{ told: Told.Exited, code: code, event: 0i64 }; }
+    if (low != 127i64) { pass Status{ told: Told.Killed, code: low, event: 0i64 }; }
+    if (code == (SIGTRAP | 128i64)) { pass Status{ told: Told.SystemCall, code: SIGTRAP, event: 0i64 }; }
+    if (event != 0i64) { pass Status{ told: Told.Event, code: code, event: event }; }
+    pass Status{ told: Told.Stopped, code: code, event: 0i64 };
+};
