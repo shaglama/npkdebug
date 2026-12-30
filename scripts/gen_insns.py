@@ -82,6 +82,8 @@ def encoded(r, memory, w=None, l=None, b=0, imm=None, mask=0, short=False):
         body = bytes([(0x40 if memory else 0xC0) | field << 3 | RM]) + (b"\x10" if memory else b"")
     values = MINUS if imm == "minus" else VALUES
     tail = b"".join(values[FIELDS[k]] if imm in (None, "minus") or FIELDS[k] > 1 else bytes([imm]) for k in r.imms)
+    if len(r.imms) == 2 and len(tail) == 2:
+        tail = tail[:1] + bytes([tail[1] + 1])                  # so that each is known by its value
     if 20 in r.ops:
         tail += VALUES[8]
     if AT_IS4 in r.places:
@@ -213,6 +215,8 @@ def shape(r, memory, text, att):
         out.append(o)
     # Immediates by the order of their fields
     fields = [int.from_bytes(VALUES[FIELDS[k]], "little") for k in r.imms]
+    if len(fields) == 2 and fields[0] == fields[1]:
+        fields[1] += 1
     seen = 0
     for i, o in enumerate(out):
         if o[0] == "immediate":
@@ -237,6 +241,15 @@ def main():
     table = [r for r in rows() if r.modes & 4 and r.enc != REX2 and not (r.name == "xchg" and r.modrm == 10) and not (r.name.startswith("enter") and r.tail) and 10 not in r.places]
     # npkasm writes these two without the operands that the processor reads
     table = [r._replace(modrm=1, ops=(3, 8), places=(AT_REG, AT_RM)) if r.name in ("ud0", "ud1", "ud2b") else r for r in table]
+    # Two fields that no manual has, and every processor takes for the one beside them
+    table += [r._replace(modrm=r.modrm + 2) for r in table if r.enc == LEGACY and r.map == 0 and r.modrm == 6 and 0xC0 <= r.opcode <= 0xD3]
+    table += [r._replace(modrm=r.modrm + 1) for r in table if r.enc == LEGACY and r.map == 0 and r.modrm == 2 and r.opcode in (0xF6, 0xF7)]
+    # With a 66 a jump has a distance of two bytes, at least for gdb
+    table += [r._replace(opsize=1, imms=(8,)) for r in table if r.enc == LEGACY and r.imms == (9,) and (r.map == 0 and r.opcode in (0xE8, 0xE9) or r.map == 1 and r.opcode >> 4 == 8)]
+    # Prefetching has a field too that only some of these have a name for
+    table += [r._replace(modrm=n) for r in table if r.name == "prefetch" and r.modrm == 2 for n in range(5, 10)]
+    # `sete` doesn't look at the field that says nothing
+    table = [r._replace(modrm=1) if r.enc == LEGACY and r.map == 1 and r.opcode >> 4 == 9 else r for r in table]
     lost = collections.Counter()
 
     def forms_of(samples, short=False):
@@ -275,6 +288,8 @@ def main():
     def form(told, any_w=False, any_l=False, size=None):
         r, memory, w, l, b, imm, front, name, intel, x, y, s, a, i = told
         legacy = r.enc == LEGACY
+        if r.pp > 1 and {"repz", "repnz"} & set(front):
+            name, intel = f"repz {name}", f"repz {intel}"       # the prefix belongs to it, and is told all the same
         # What only AT&T's words have counts as well: `monitor %rax,%ecx,%edx`
         shown, turned = y, True
         places = [(o[0], o[1] if o[0] == "fixed" else 0) for o in x]
@@ -289,7 +304,7 @@ def main():
         if size is None:
             size = 0 if not legacy else 1 if r.opsize == 1 and not r.flags & 64 else 3 if r.w else 2 if r.opsize == 2 else 0
         return Form(GROUPS[(r.enc, r.map)], r.opcode, AT_LOW3 in r.places, r.modrm, r.spare if r.modrm == 10 else -1, r.spare if r.tail else -1, 1 if memory else 2 if in_rm(r) is not None else 0,
-                    0 if "repz" in front or "repnz" in front else r.pp, r.wait, size, ANY if legacy or any_w else w, ANY if legacy or any_l else l, b if r.enc == EVEX and r.map != 4 else 0, r.last if r.enc == EVEX and r.map == 4 else -1, r.asize == 2, name, intel,
+                    r.pp, r.wait, size, ANY if legacy or any_w else w, ANY if legacy or any_l else l, b if r.enc == EVEX and r.map != 4 else 0, r.last if r.enc == EVEX and r.map == 4 else -1, r.asize == 2, name, intel,
                     (operands, both), turned, tuple(FIELDS[k] for k in r.imms) or (1,) * (AT_IS4 in r.places), shift, times, "{evex}" in front, "{vex}" in front, bool(r.marks & 1), "{1to" in i)
     # First as they are, with memory and with a register
     plain = [(r, m, r.w, r.l, 0, None) for r in table for m in (False, True) if encoded(r, m) is not None]
@@ -399,7 +414,7 @@ def written(forms, special, lists, widths):
         number, cut = special.get(f[:15], (0, 0))
         two = lambda v: [16, 0] if v < 0 else [v >> 4, v & 15]
         # The bytes of each immediate, and how many are shown
-        imms = [*(1 + log2(n) + 5 * log2(w) for n, w in zip(f.imms, (8,) if any(PLACES[o[0]] == "target" for o in f.operands[0]) else widths.get(f[:15], f.imms))), 0, 0][:2]
+        imms = [*(1 + log2(n) + 5 * log2(w) for n, w in zip(f.imms, (8 if f.imms != (2,) else 2,) if any(PLACES[o[0]] == "target" for o in f.operands[0]) else widths.get(f[:15], f.imms))), 0, 0][:2]
         cells = [f.memory + 3 * (0 if f.group < 9 or f.group == 12 else 1 + f.b), f.modrm, *two(f.second), *two(f.tail), f.pp | f.wait << 2, f.size, f.w * 5 + f.l, *two(f.last),
                  f.address32 | f.low << 1 | same << 2 | f.evex << 3 | f.vex << 4 | swapped << 5, sum(1 for o in ops if o[0]), *(x for o in ops for x in o), *imms, log2(f.shift), log2(f.times or 1) | (not f.masks) << 3 | f.tells << 4,
                  *divmod(names[f.att], 90), *divmod(names[f.intel], 90), number, cut]

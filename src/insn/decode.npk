@@ -86,6 +86,7 @@ pub fixed int64:LONGEST = 15i64;         // bytes that an instruction can have
 pub struct:Insn = {
     bool:good;
     bool:refused;                // its prefixes don't go together
+    bool:lonely;                 // only prefixes: REX is the last one, and nothing that it could belong to comes
     int64:len;
     int64:line;                  // of FORMS
     int64:at;                    // where its form begins in there
@@ -93,6 +94,7 @@ pub struct:Insn = {
     uint8[15]:fronts;
     int64:front_count;
     int64:rex;                   // the byte, or -1
+    int64:rex2;                  // the byte behind D5, or -1
     bool:has_66;
     bool:waits;                  // a 9B stands in front, which some instructions for floating point have
     uint8:repeats;               // F2 or F3, the last one, or 0
@@ -130,7 +132,7 @@ func:cell_byte = int64(int64:line, int64:at, int64:which) never fails {
 pub func:is_there = bool(Insn->:x, int64:flag) never fails { pass ((raw cell(x, F_FLAGS)) & flag) != 0i64; };
 
 func:nothing = Insn() never fails {
-    pass Insn{ good: false, refused: false, len: 1i64, line: 0i64, at: 0i64, fronts: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], front_count: 0i64, rex: NO_REGISTER, has_66: false, waits: false, repeats: 0u8,
+    pass Insn{ good: false, refused: false, lonely: false, len: 1i64, line: 0i64, at: 0i64, fronts: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], front_count: 0i64, rex: NO_REGISTER, rex2: NO_REGISTER, has_66: false, waits: false, repeats: 0u8,
                address32: false, segment: NO_REGISTER, reg: 0i64, rm: 0i64, low: 0i64, vvvv: 0i64, last: 0i64, wide: false, length: 0i64, mask: 0i64, zero: false, b: false, far_registers: false,
                memory: false, has_sib: false, base: NO_REGISTER, index: NO_REGISTER, scale: 1i64, disp: 0i64, disp_size: 0i64, imms: [0u64, 0u64] };
 };
@@ -152,6 +154,9 @@ pub func:extended = uint64(uint64:v, int64:from_, int64:to) pure never fails {
     pass x & ((1u64 << ((to * 8i64) =>! uint64)) - 1u64);
 };
 
+func:is_prefix = bool(int64:c) pure never fails {
+    pass c == 66hexi64 || c == 67hexi64 || c == 9Bhexi64 || c == 0F0hexi64 || c == 0F2hexi64 || c == 0F3hexi64 || c == 2Ehexi64 || c == 36hexi64 || c == 3Ehexi64 || c == 26hexi64 || c == 64hexi64 || c == 65hexi64;
+};
 // Everything in front of the opcode, and the opcode itself: `line` is where to look for the form. Where ModR/M would be is the answer,
 // or 0 if it's nothing.
 func:read_front = int64(Block:b, int64:from_, int64:ends, Insn->:x) never fails {
@@ -176,7 +181,9 @@ func:read_front = int64(Block:b, int64:from_, int64:ends, Insn->:x) never fails 
         x.wide = (c & 8i64) != 0i64;
         i = i + 1i64;
         c = raw byte_of(b, i, ends);
-        if (i >= ends || (c & 0F0hexi64) == 40hexi64) { pass 0i64; }
+        if (i >= ends) { pass 0i64; }
+        // It counts right in front of the opcode only
+        if ((c & 0F0hexi64) == 40hexi64 || c == 0D5hexi64 || (raw is_prefix(c))) { x.lonely = true; pass i; }
     }
     int64:r = is (x.rex >= 0i64) : (x.rex & 4i64) * 2i64 : 0i64;
     int64:v = is (x.rex >= 0i64) : (x.rex & 2i64) * 4i64 : 0i64;
@@ -237,12 +244,16 @@ func:read_front = int64(Block:b, int64:from_, int64:ends, Insn->:x) never fails 
     if (c == 0D5hexi64) {
         // REX2 of APX: a fourth and a fifth bit for each register
         if (x.rex >= 0i64 || i + 2i64 >= ends) { pass 0i64; }
+        x.rex2 = next;
         x.reg = ((next & 4i64) * 2i64) + ((next & 40hexi64) / 4i64);
         x.index = ((next & 2i64) * 4i64) + ((next & 20hexi64) / 2i64);
         x.base = ((next & 1i64) * 8i64) + (next & 10hexi64);
         x.wide = (next & 8i64) != 0i64;
         x.far_registers = (next & 70hexi64) != 0i64;
         x.line = ((next >> 7i64) * 256i64) + raw byte_of(b, i + 2i64, ends);
+        // Jumps and what else needs no register have no such form
+        int64:row = (x.line >> 4i64) & 15i64;
+        x.refused = is (next >= 80hexi64) : (row == 3i64 || row == 8i64) : (row == 4i64 || row == 7i64 || row == 0Ahexi64 || row == 0Ehexi64);
         pass i + 3i64;
     }
     if (c != 0Fhexi64) { x.line = c; pass i + 1i64; }
@@ -337,7 +348,7 @@ func:read_address = int64(Block:b, int64:from_, int64:ends, int64:modrm, Insn->:
 pub func:decode = Insn(Block:b, int64:at, int64:left_) never fails {
     if (left_ > 1i64) {
         // `finit` is a `fwait` and a `fninit`
-        if ((raw get8(b, at)) == 9Bhexu8 && ((raw get8(b, at + 1i64)) & 0F8hexu8) == 0D8hexu8) {
+        if ((raw get8(b, at)) == 9Bhexu8) {
             Insn:both = raw decode_from(b, at, 1i64, left_, true);
             if (both.good) { pass both; }
         }
@@ -353,8 +364,12 @@ func:decode_from = Insn(Block:b, int64:at, int64:before, int64:left_, bool:waits
     // Nothing takes the bytes up to the opcode, and one more for floating point
     x.len = i - at;
     if (x.line >= 0D8hexi64 && x.line <= 0DFhexi64 && i < ends) { x.len = x.len + 1i64; }
+    if (x.lonely) { pass x; }
+    if (x.line == 10Fhexi64) { x.len = 1i64; }                   // 3DNow! has its opcode behind all else
     if (x.refused) { x.front_count = 0i64; x.rex = NO_REGISTER; pass x; }
     int64:modrm = raw byte_of(b, i, ends);
+    // A control register is moved from or to a register, whatever ModR/M says
+    if (x.line >= 120hexi64 && x.line <= 123hexi64) { modrm = modrm | 0C0hexi64; }
     int64:apx = x.disp;
     x.disp = 0i64;
     // The first form that fits. One with a last byte of its own is looked at when we know where that is
@@ -382,6 +397,7 @@ func:decode_from = Insn(Block:b, int64:at, int64:before, int64:left_, bool:waits
             if (tail >= 0i64) { if ((raw byte_of(b, next, ends)) != tail) { continue; } next = next + 1i64; }
             y.last = (y.imms[0i64] >> 4u64 & 15u64) =>! int64;
             if (next > ends) { x.len = 1i64; pass x; }
+            if (x.line >= MAPS_VEX * 256i64) { if (raw says_too_much(@y)) { break; } }
             y.len = next - at;
             y.good = true;
             pass y;
@@ -389,7 +405,20 @@ func:decode_from = Insn(Block:b, int64:at, int64:before, int64:left_, bool:waits
         // What's left is one that a 66 or W doesn't change
         if (!x.has_66 && !x.wide) { break; }
     }
+    if (x.line >= MAPS_VEX * 256i64) { x.front_count = 0i64; x.rex = NO_REGISTER; }
     pass x;
+};
+// Whether the prefix names a register that the instruction doesn't have, or asks for zeros where there can't be any.
+func:says_too_much = bool(Insn->:x) never fails {
+    bool:has_v = (raw vector_index(x)) != 0i64;
+    bool:to_mask = false;
+    for (int64:k in 0i64...(raw cell(x, F_COUNT))) {
+        int64:place = raw cell(x, F_OPERANDS + (k * 2i64));
+        if (place == IN_VVVV || place == IN_FLAGS) { has_v = true; }
+        if (k == 0i64 && (place == IN_MEMORY || (raw cell(x, F_OPERANDS + 1i64)) == CLASS_MASK)) { to_mask = true; }
+    }
+    if (!has_v && x.vvvv != 0i64) { pass true; }
+    pass x.line >= MAPS_EVEX * 256i64 && x.line / 256i64 != MAP_APX && x.zero && (x.mask == 0i64 || to_mask);
 };
 func:has_address = bool(Insn->:x) never fails {
     for (int64:k in 0i64...(raw cell(x, F_COUNT))) { if ((raw cell(x, F_OPERANDS + (k * 2i64))) == IN_ADDRESS) { pass true; } }
@@ -405,7 +434,11 @@ pub func:vector_index = int64(Insn->:x) never fails {
 };
 
 // Where a jump or a call goes, if it says so.
-pub func:target_of = uint64(Insn->:x, uint64:address) never fails { pass address +% (x.len =>! uint64) +% x.imms[0i64]; };
+pub func:target_of = uint64(Insn->:x, uint64:address) never fails {
+    uint64:to = address +% (x.len =>! uint64) +% x.imms[0i64];
+    // One of two bytes stays in its first 64 KB
+    pass is ((raw cell(x, F_IMMS)) % 5i64 == 2i64) : to & 65535u64 : to;
+};
 pub func:has_target = bool(Insn->:x) never fails {
     for (int64:k in 0i64...(raw cell(x, F_COUNT))) { if ((raw cell(x, F_OPERANDS + (k * 2i64))) == IN_TARGET) { pass true; } }
     pass false;

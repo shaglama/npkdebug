@@ -240,7 +240,8 @@ func:line_told = NIL(Desk->:d, Spot:x) never fails {
     drop say_number(d, line);
     drop say(d, " of \"");
     drop say(d, raw shown_name(d, x.file));
-    if (x.line < h.line.line && !x.by_address) {
+    // Another line may go on at the same address
+    if (x.line != h.line.line && !x.by_address) {
         drop say(d, "\" is at address ");
         drop put_place(d, low);
         drop say(d, " but contains no code.\n");
@@ -253,7 +254,9 @@ func:line_told = NIL(Desk->:d, Spot:x) never fails {
     }
     if (d.shown.file == 0i64) { d.shown.file = x.file; d.shown.line = line; }
     d.shown.told = line + 1i64;
-    // Now `x` shows what's there
+    // Now `x/i` shows what's there
+    d.vals.next_address = low;
+    d.vals.has_next = true;
     drop set_variable(d, "_", raw value_of_address(d, raw pointer_to(d, raw known_type(d, T_VOID)), low));
     pass NIL;
 };
@@ -266,7 +269,7 @@ func:info_line = NIL(Desk->:d, string:words) never fails {
         List<Spot>:l = raw list_init::<Spot>(2i64);
         int64:line = d.shown.told;
         drop places_of_line(d, @files, line, @l);
-        for (int64:i in 0i64...l.count) { Spot:x = l[i]; x.line = line; drop line_told(d, x); }
+        if (l.count > 0i64) { Spot:x = l[0i64]; x.line = line; drop line_told(d, x); }
         pass NIL;
     }
     Where:w = raw read_where(d, words, 0i64, false);
@@ -279,6 +282,8 @@ func:info_line = NIL(Desk->:d, string:words) never fails {
         // The line that was asked for, and not the next one with code
         if (x.by_line && asked.good && (raw byte_at(words, 0i64)) != 43u8 && (raw byte_at(words, 0i64)) != 45u8) { x.line = asked.value =>! int64; }
         drop line_told(d, x);
+        // Of a line that has code in several places, only the first one is told
+        if (x.by_line) { break; }
     }
     pass NIL;
 };

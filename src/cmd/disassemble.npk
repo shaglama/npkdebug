@@ -64,7 +64,7 @@ pub func:chosen_place = uint64(Desk->:d) never fails {
 // --- x/i ------------------------------------------------------------------------------------------------------------------------------------
 
 // Where the instruction begins that's `count` in front of an address, by what the function has from its beginning on.
-func:insns_before = uint64(Desk->:d, uint64:at, int64:count) never fails {
+pub func:insns_before = uint64(Desk->:d, uint64:at, int64:count) never fails {
     uint64:to = at;
     int64:left_ = count;
     while (left_ > 0i64) unbounded {                           // each round goes to a lower address, or ends
@@ -140,7 +140,7 @@ func:one_line = int64(Desk->:d, uint64:at, uint64:start, Ways->:how, uint64:pc) 
     }
     drop say(d, ":\t");
     Insn:x = raw insn_at(d, at);
-    if (d.failed) { pass 0i64; }
+    if (d.failed) { drop say(d, "\n"); pass 0i64; }
     if (how.bytes) { drop put_bytes(d, @d.out, at, x.len); x = raw insn_at(d, at); }
     drop put_insn(d, @d.out, @x, at);
     drop say(d, "\n");
@@ -158,18 +158,20 @@ func:plain_lines = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:h
 };
 
 // A stretch of code that comes from one line.
-struct:Stretch = { uint64:low; uint64:high; int64:file; int64:line; };
+#[derive(Copy)]
+struct:Stretch = { uint64:low; uint64:high; int64:file; int64:line; uint64:whole; };        // `whole`: where the line's code ends, also behind what was asked for
 func:stretches_of = List<Stretch>(Desk->:d, uint64:low, uint64:high) never fails {
     List<Stretch>:out = raw list_init::<Stretch>(16i64);
     uint64:at = low;
     while (at < high) unbounded {                              // each round goes to the end of a row
         Here:h = raw here_at(d, at);
         uint64:ends = high;
+        uint64:whole = high;
         int64:file = 0i64;
         int64:line = 0i64;
         if (h.line.good) {
             uint64:far = h.line.high +% (at -% h.address);
-            if (far > at && far < ends) { ends = far; }
+            if (far > at) { whole = far; if (far < ends) { ends = far; } }
             file = h.line.file;
             line = h.line.line;
         }
@@ -180,8 +182,8 @@ func:stretches_of = List<Stretch>(Desk->:d, uint64:low, uint64:high) never fails
         }
         bool:goes_on = out.count > 0i64;
         if (goes_on) { goes_on = out[out.count - 1i64].file == file && out[out.count - 1i64].line == line; }
-        if (goes_on) { Stretch:s = out[out.count - 1i64]; s.high = ends; out[out.count - 1i64] = s; }
-        else { drop list_push(@out, Stretch{ low: at, high: ends, file: file, line: line }); }
+        if (goes_on) { Stretch:s = out[out.count - 1i64]; s.high = ends; s.whole = whole; out[out.count - 1i64] = s; }
+        else { drop list_push(@out, Stretch{ low: at, high: ends, file: file, line: line, whole: whole }); }
         at = ends;
     }
     pass out;
@@ -227,9 +229,10 @@ func:by_lines = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:how)
         bool:first = true;
         for (int64:i in 0i64...all.count) {
             if (all[i].line != next) { continue; }
-            if (first && next > 0i64) { drop say_source_line(d, all[i].file, next); }
+            // With all lines since the one before
+            if (first && next > 0i64) { for (int64:n in (is (before > 0i64) : before + 1i64 : next)...(next + 1i64)) { drop say_source_line(d, all[i].file, n); } }
             first = false;
-            drop plain_lines(d, all[i].low, all[i].high, start, how);
+            drop plain_lines(d, all[i].low, all[i].whole, start, how);
             if (d.failed) { pass NIL; }
         }
         drop say(d, "\n");
@@ -353,5 +356,33 @@ func:show_stretch = NIL(Desk->:d, uint64:low, string:rest, Ways->:how) never fai
     drop say(d, ":\n");
     drop show_range(d, low, high, low, how);
     if (!d.failed) { drop say(d, "End of assembler dump.\n"); }
+    pass NIL;
+};
+
+// --- at a stop ---------------------------------------------------------------------------------------------------------------------------------------------
+
+// `set disassemble-next-line`: the instructions of the line where a frame stands, or the one that's next if no line is known.
+// With `auto` only when there's no source to show.
+pub func:show_line_code = NIL(Desk->:d, FrameId:f, int64:file, int64:line) never fails {
+    int64:how_ = raw number_of(d, S_DISASSEMBLE_NEXT_LINE);
+    if (how_ == 0i64) { pass NIL; }
+    bool:has_source = line > 0i64;
+    if (has_source) { has_source = raw is_open(d, raw open_source(d, file)); }
+    if (how_ < 0i64 && has_source) { pass NIL; }
+    uint64:pc = d.s.frames[f.i].pc;
+    uint64:low = pc;
+    uint64:high = pc +% 1u64;
+    if (line > 0i64) {
+        uint64:at = raw look_at(d, f);
+        Here:h = raw here_at(d, at);
+        if (h.line.good) { low = h.line.low +% (at -% h.address); high = h.line.high +% (at -% h.address); }
+    }
+    Ways:how = Ways{ bytes: true, by_lines: false, source: false, function: false };
+    uint64:here_ = low;
+    while (here_ < high) unbounded {                           // each round takes an instruction
+        int64:n = raw one_line(d, here_, low, @how, pc);
+        if (n == 0i64) { d.failed = false; break; }
+        here_ = here_ +% (n =>! uint64);
+    }
     pass NIL;
 };
