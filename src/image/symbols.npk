@@ -317,3 +317,40 @@ pub func:add_rows = NIL(Session->:s, ImageId:i, List<Symbol>->:more) never fails
     s.images[i.i] = m;
     pass NIL;
 };
+
+// Names that only the dynamic linker's table has, beside a table of all symbols: `stdout`, where the other one says
+// `stdout@GLIBC_2.2.5`.
+pub func:add_dynamic_names = NIL(Session->:s, Files->:f, ImageId:i) never fails {
+    int64:table = raw section_of_kind(f, i, SHT_DYNSYM);
+    if (table == 0i64 || (raw section_of_kind(f, i, SHT_SYMTAB)) == 0i64) { pass NIL; }
+    Image:m = s.images[i.i];
+    Section:t = f.sections[table];
+    Section:texts = f.sections[t.link];
+    if (t.kind == SHT_NOBITS || texts.kind == SHT_NOBITS) { pass NIL; }
+    Block:b = Block{ at: f.maps[m.file].held.at + t.at, len: t.len };
+    uint8[]:bytes = raw image_bytes(s, f, i);
+    List<Symbol>:more = raw list_init::<Symbol>(8i64);
+    for (int64:k in 0i64...(t.len / SYM_LEN)) {
+        int64:at = k * SYM_LEN;
+        uint64:head = raw get64(b, at);
+        uint64:kind = (head >> 32u64) & 15u64;
+        uint64:name = head & 4294967295u64;
+        if ((head >> 48u64) == SHN_UNDEF || name == 0u64 || name >= (texts.len =>! uint64) || kind == STT_SECTION || kind == STT_FILE) { continue; }
+        Symbol:y = Symbol{ address: raw get64(b, at + 8i64), size: raw get64(b, at + 16i64), name_at: texts.at + (name =>! int64), section: (head >> 48u64) =>! int32, kind: raw kind_of((head >> 32u64) & 15u64),
+                           rank: (raw rank_of((head >> 32u64) & 255u64)) =>! uint8 };
+        // Most are in the other table too
+        int64:low = m.first_symbol;
+        int64:high = m.first_symbol + m.symbol_count;
+        while (low < high) decreases high - low { int64:middle = low + ((high - low) / 2i64); if (s.symbols[middle].address < y.address) { low = middle + 1i64; } else { high = middle; } }
+        string:own = raw view(bytes, raw text_of(bytes, y.name_at, bytes.len));
+        bool:known = false;
+        while (low < m.first_symbol + m.symbol_count && !known) decreases (m.first_symbol + m.symbol_count) - low {
+            if (s.symbols[low].address != y.address) { break; }
+            known = raw same(raw view(bytes, raw text_of(bytes, s.symbols[low].name_at, bytes.len)), own);
+            low = low + 1i64;
+        }
+        if (!known) { drop list_push(@more, y); }
+    }
+    if (more.count > 0i64) { drop add_rows(s, i, @more); }
+    pass NIL;
+};

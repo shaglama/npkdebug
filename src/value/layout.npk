@@ -1,0 +1,100 @@
+// ptype/o: a structure with the place and the size of each member, and where nothing is (plan doc 01 §5, WP-11).
+
+mod:layout;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../cmd/table.npk".*;
+use "./print_type.npk".*;
+use "./value.npk".*;
+
+fixed int64:COLUMN = 27i64;                                    // how wide the notes in front are
+
+func:put_wide_number = NIL(Buf->:o, int64:v, int64:width, bool:hex) never fails {
+    if (hex) { drop put(o, "0x"); drop put_base(o, v =>! uint64, 16u64, 4i64); pass NIL; }
+    Buf:t = raw buf_new();
+    drop put_signed(@t, v);
+    string:s = raw buf_take(@t);
+    drop put_times(o, 32u8, width - s.len);
+    drop put(o, s);
+    pass NIL;
+};
+func:put_hole = NIL(Buf->:o, int64:bits, string:what) never fails {
+    if (bits <= 0i64) { pass NIL; }
+    int64:odd = bits % 8i64;
+    int64:bytes = bits / 8i64;
+    if (odd > 0i64) { drop put(o, "/* XXX "); drop put_wide_number(o, odd, 2i64, false); drop put(o, "-bit "); int64:from_ = o.len; drop put(o, what); drop pad(o, from_, 7i64); drop put(o, "    */\n"); }
+    if (bytes > 0i64) { drop put(o, "/* XXX "); drop put_wide_number(o, bytes, 2i64, false); drop put(o, "-byte "); int64:from_ = o.len; drop put(o, what); drop pad(o, from_, 7i64); drop put(o, "   */\n"); }
+    pass NIL;
+};
+
+func:put_members = NIL(Desk->:d, Buf->:o, TypeId:b, int64:level, int64:base, bool:hex) never fails {
+    int64:n = raw part_count(d, b);
+    bool:union_ = d.s.types[b.i].kind == TypeKind.Union;
+    if (n == 0i64) { drop put_times(o, 32u8, COLUMN + level + 4i64); drop put(o, "<no data fields>\n"); }
+    int64:ends = 0i64;                                         // in bits, from the beginning of this structure
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, b, i);
+        string:name = raw copy_of(raw name_text(@d.s, p.name));
+        if (p.shared) { drop put_times(o, 32u8, COLUMN + level + 5i64); drop put(o, "static "); drop put_opened(d, o, p.type, name, level + 4i64, 0i64); drop put(o, ";\n"); continue; }
+        int64:at = (p.at * 8i64) + (p.bit_at => int64);
+        int64:size = raw type_size(d, p.type);
+        if (union_) { drop put(o, "/*                "); drop put_wide_number(o, size, 6i64, hex); drop put(o, " */"); }
+        else {
+            if (ends > 0i64 && ends < at) { drop put_hole(o, at - ends, "hole"); }
+            drop put(o, "/* ");
+            drop put_wide_number(o, (base + at) / 8i64, 6i64, hex);
+            if (p.bit_len != 0i32) { drop put(o, ": "); if (hex) { drop put(o, "0x"); } int64:from_ = o.len; drop put_signed(o, at % 8i64); drop pad(o, from_, is (hex) : 2i64 : 4i64); drop put(o, "|  "); }
+            else { drop put(o, "      |  "); }
+            drop put_wide_number(o, size, 6i64, hex);
+            drop put(o, " */");
+            ends = at + (is (p.bit_len != 0i32) : p.bit_len => int64 : size * 8i64);
+        }
+        drop put_times(o, 32u8, level + 4i64);
+        TypeKind:k = d.s.types[p.type.i].kind;
+        if (raw is_struct_kind(k)) { drop put_laid_out(d, o, p.type, name, level + 4i64, base + (is (union_) : 0i64 : at), hex); }
+        else { drop put_opened(d, o, p.type, name, level + 4i64, 0i64); }
+        if (p.bit_len != 0i32) { drop put(o, " : "); drop put_signed(o, p.bit_len => int64); }
+        drop put(o, ";\n");
+    }
+    int64:whole = raw type_size(d, b);
+    if (!union_ && ends > 0i64) { drop put_hole(o, (whole * 8i64) - ends, "padding"); }
+    drop put_byte(o, 10u8);
+    drop put_times(o, 32u8, COLUMN + level + 4i64);
+    drop put(o, "/* total size (bytes): ");
+    drop put_wide_number(o, whole, 4i64, false);
+    drop put(o, " */\n");
+    pass NIL;
+};
+
+// `struct NAME { ... } name`, all of whose structures are opened.
+pub func:put_laid_out = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:level, int64:base, bool:hex) never fails {
+    Declared:x = raw declared(d, t, name, level == 0i64);
+    TypeId:b = x.base;
+    if (d.s.types[b.i].declared_only) { b = raw definition_of(d, b); }
+    // Through the names of typedefs
+    for (int64:turn in 0i64...40i64) { if (d.s.types[b.i].kind == TypeKind.Named) { b = raw plain_type(d, b); } }
+    drop put(o, x.front);
+    drop put(o, raw sort_of(d.s.types[b.i].kind));
+    if (d.s.types[b.i].name.i != 0i64) { drop put(o, raw name_text(@d.s, d.s.types[b.i].name)); drop put_byte(o, 32u8); }
+    drop put(o, "{\n");
+    drop put_members(d, o, b, level, base, hex);
+    drop put_times(o, 32u8, is (level == 0i64) : COLUMN + 2i64 : COLUMN + level);
+    drop put_byte(o, 125u8);
+    if (x.around.len > 0i64) { drop put_byte(o, 32u8); drop put(o, x.around); }
+    pass NIL;
+};
+// Whether a type is a structure in the end, so that it has a layout.
+pub func:has_layout = bool(Desk->:d, TypeId:t) never fails {
+    TypeId:b = (raw declared(d, t, "", false)).base;
+    b = raw plain_type(d, b);
+    // A pointer behind a typedef leads on
+    for (int64:turn in 0i64...40i64) { TypeKind:k = d.s.types[b.i].kind; if (k == TypeKind.Pointer || (k == TypeKind.Array && !d.types.more[b.i].vector)) { b = raw plain_type(d, d.s.types[b.i].target); } }
+    pass (raw is_struct_kind(d.s.types[b.i].kind)) && d.s.types[b.i].kind != TypeKind.Variant;
+};

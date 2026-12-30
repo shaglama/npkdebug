@@ -1,0 +1,284 @@
+// Where a variable is, in words: for `info scope` and `info address` (plan doc 02 §6, WP-12).
+//
+// Simple places have a sentence, and all others are written down as DWARF's operations.
+
+mod:describe;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+use "./forms.npk".*;
+use "./units.npk".*;
+use "./entries.npk".*;
+use "./types.npk".*;
+use "./type_store.npk".*;
+
+// The operations from DW_OP_addr on that have a number of their own each. A blank one doesn't exist.
+fixed string[45]:LOW_NAMES = ["addr", "", "", "deref", "", "const1u", "const1s", "const2u", "const2s", "const4u", "const4s", "const8u", "const8s", "constu", "consts", "dup", "drop", "over", "pick", "swap", "rot", "xderef", "abs", "and",
+                              "div", "minus", "mod", "mul", "neg", "not", "or", "plus", "plus_uconst", "shl", "shr", "shra", "xor", "bra", "eq", "ge", "gt", "le", "lt", "ne", "skip"];
+fixed string[26]:HIGH_NAMES = ["regx", "fbreg", "bregx", "piece", "deref_size", "xderef_size", "nop", "push_object_address", "call2", "call4", "call_ref", "form_tls_address", "call_frame_cfa", "bit_piece", "implicit_value", "stack_value",
+                               "implicit_pointer", "addrx", "constx", "entry_value", "const_type", "regval_type", "deref_type", "xderef_type", "convert", "reinterpret"];
+fixed string[30]:OWN_NAMES = ["GNU_push_tls_address", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "GNU_uninit", "", "GNU_implicit_pointer", "GNU_entry_value", "GNU_const_type", "GNU_regval_type", "GNU_deref_type", "GNU_convert", "",
+                              "GNU_reinterpret", "GNU_parameter_ref", "GNU_addr_index", "GNU_const_index", "GNU_variable_value"];
+
+func:put_operation = NIL(Buf->:o, uint64:op) never fails {
+    drop put(o, "DW_OP_");
+    if (op >= 3u64 && op < 48u64) { int64:i = op =>! int64 - 3i64; drop put(o, string_from_bytes(LOW_NAMES[i].ptr, LOW_NAMES[i].len)); }
+    else if (op >= OP_LIT0 && op < OP_REG0) { drop put(o, "lit"); drop put_unsigned(o, op - OP_LIT0); }
+    else if (op >= OP_REG0 && op < OP_BREG0) { drop put(o, "reg"); drop put_unsigned(o, op - OP_REG0); }
+    else if (op >= OP_BREG0 && op < OP_REGX) { drop put(o, "breg"); drop put_unsigned(o, op - OP_BREG0); }
+    else if (op >= OP_REGX && op <= OP_REINTERPRET) { int64:i = (op - OP_REGX) =>! int64; drop put(o, string_from_bytes(HIGH_NAMES[i].ptr, HIGH_NAMES[i].len)); }
+    else if (op >= OP_GNU_PUSH_TLS_ADDRESS && op <= OP_GNU_VARIABLE_VALUE) { int64:i = (op - OP_GNU_PUSH_TLS_ADDRESS) =>! int64; drop put(o, string_from_bytes(OWN_NAMES[i].ptr, OWN_NAMES[i].len)); }
+    pass NIL;
+};
+func:put_register = NIL(Buf->:o, uint64:dwarf) never fails {
+    int64:r = raw reg_from_dwarf(dwarf);
+    drop put_byte(o, 36u8);
+    if (r >= 0i64 && r < REG_COUNT) { drop put(o, string_from_bytes(REG_NAMES[r].ptr, REG_NAMES[r].len)); }
+    pass NIL;
+};
+func:put_type_at = NIL(Desk->:d, Buf->:o, Walk->:w, uint64:offset) never fails {
+    if (offset == 0u64) { drop put(o, "<0>"); pass NIL; }
+    int64:at = w.head.at +% (offset =>! int64);
+    TypeId:t = raw type_of(d, DieRef{ of: w.of, at: at });
+    drop put_byte(o, 60u8);
+    drop put(o, raw type_name(d, t));
+    drop put(o, "> [0x");
+    drop put_base(o, at =>! uint64, 16u64, 0i64);
+    drop put_byte(o, 93u8);
+    pass NIL;
+};
+
+// Each operation in a line, with its place in front. `inside` is how deep it stands in others.
+func:put_operations = NIL(Desk->:d, Buf->:o, Walk->:w, uint64:bias, uint8[]:b, int64:zero, int64:from_, int64:ends, int64:inside) never fails {
+    Cur:r = raw cur_of(b, from_, ends);
+    while (r.at < ends && !r.bad) unbounded {                   // each round reads an operation
+        int64:at = r.at - zero;
+        uint64:op = (raw r8(b, @r)) => uint64;
+        int64:line = o.len;
+        drop put_times(o, 32u8, (inside * 2i64) + (is (at < 10i64) : 5i64 : is (at < 100i64) : 4i64 : is (at < 1000i64) : 3i64 : 2i64));
+        drop put_signed(o, at);
+        drop put(o, ": ");
+        drop put_operation(o, op);
+        bool:nested = false;
+        if (op == OP_ADDR) { drop put(o, " 0x"); drop put_base(o, (raw r64(b, @r)) +% bias, 16u64, 0i64); }
+        else if (op == OP_CONST1U) { drop put_byte(o, 32u8); drop put_unsigned(o, (raw r8(b, @r)) => uint64); }
+        else if (op == OP_CONST2U) { drop put_byte(o, 32u8); drop put_unsigned(o, (raw r16(b, @r)) => uint64); }
+        else if (op == OP_CONST4U) { drop put_byte(o, 32u8); drop put_unsigned(o, (raw r32(b, @r)) => uint64); }
+        else if (op == OP_CONST8U) { drop put_byte(o, 32u8); drop put_unsigned(o, raw r64(b, @r)); }
+        else if (op == OP_CONST1S || op == OP_CONST2S || op == OP_CONST4S || op == OP_CONST8S) {
+            int64:n = is (op == OP_CONST1S) : 1i64 : is (op == OP_CONST2S) : 2i64 : is (op == OP_CONST4S) : 4i64 : 8i64;
+            drop put_byte(o, 32u8);
+            drop put_signed(o, raw r_signed(b, @r, n));
+        }
+        else if (op == OP_CONSTU || op == OP_PLUS_UCONST) { drop put_byte(o, 32u8); drop put_unsigned(o, raw r_uleb(b, @r)); }
+        else if (op == OP_CONSTS || op == OP_FBREG) { drop put_byte(o, 32u8); drop put_signed(o, raw r_sleb(b, @r)); }
+        else if (op == OP_BRA || op == OP_SKIP) { int64:n = raw r_signed(b, @r, 2i64); drop put(o, " to "); drop put_signed(o, (r.at - zero) +% n); }
+        else if (op == OP_PICK || op == OP_DEREF_SIZE || op == OP_XDEREF_SIZE) { drop put_byte(o, 32u8); drop put_unsigned(o, (raw r8(b, @r)) => uint64); }
+        else if (op >= OP_REG0 && op < OP_BREG0) { drop put(o, " ["); drop put_register(o, op - OP_REG0); drop put_byte(o, 93u8); }
+        else if (op == OP_REGX) { uint64:n = raw r_uleb(b, @r); drop put_byte(o, 32u8); drop put_unsigned(o, n); drop put(o, " ["); drop put_register(o, n); drop put_byte(o, 93u8); }
+        else if (op >= OP_BREG0 && op < OP_REGX) { drop put_byte(o, 32u8); drop put_signed(o, raw r_sleb(b, @r)); drop put(o, " ["); drop put_register(o, op - OP_BREG0); drop put_byte(o, 93u8); }
+        else if (op == OP_BREGX) {
+            uint64:n = raw r_uleb(b, @r);
+            drop put(o, " register ");
+            drop put_unsigned(o, n);
+            drop put(o, " [");
+            drop put_register(o, n);
+            drop put(o, "] offset ");
+            drop put_signed(o, raw r_sleb(b, @r));
+        }
+        else if (op == OP_PIECE) { drop put_byte(o, 32u8); drop put_unsigned(o, raw r_uleb(b, @r)); drop put(o, " (bytes)"); }
+        else if (op == OP_BIT_PIECE) { drop put(o, " size "); drop put_unsigned(o, raw r_uleb(b, @r)); drop put(o, " offset "); drop put_unsigned(o, raw r_uleb(b, @r)); drop put(o, " (bits)"); }
+        else if (op == OP_IMPLICIT_POINTER || op == OP_GNU_IMPLICIT_POINTER) {
+            uint64:to = is (w.head.offset_len == 8u8) : raw r64(b, @r) : (raw r32(b, @r)) => uint64;
+            drop put(o, " DIE ");
+            drop put_base(o, to, 16u64, 0i64);
+            drop put(o, " offset ");
+            drop put_signed(o, raw r_sleb(b, @r));
+        }
+        else if (op == OP_DEREF_TYPE || op == OP_GNU_DEREF_TYPE) { uint64:n = (raw r8(b, @r)) => uint64; drop put_byte(o, 32u8); drop put_type_at(d, o, w, raw r_uleb(b, @r)); drop put(o, " ("); drop put_unsigned(o, n); drop put(o, "-byte)"); }
+        else if (op == OP_CONST_TYPE || op == OP_GNU_CONST_TYPE) { drop put_byte(o, 32u8); drop put_type_at(d, o, w, raw r_uleb(b, @r)); int64:n = (raw r8(b, @r)) => int64; drop skip(@r, n); }
+        else if (op == OP_REGVAL_TYPE || op == OP_GNU_REGVAL_TYPE) { uint64:n = raw r_uleb(b, @r); drop put_byte(o, 32u8); drop put_type_at(d, o, w, raw r_uleb(b, @r)); drop put(o, " ["); drop put_register(o, n); drop put_byte(o, 93u8); }
+        else if (op == OP_CONVERT || op == OP_REINTERPRET || op == OP_GNU_CONVERT || op == OP_GNU_REINTERPRET) { drop put_byte(o, 32u8); drop put_type_at(d, o, w, raw r_uleb(b, @r)); }
+        else if (op == OP_IMPLICIT_VALUE) { uint64:n = raw r_uleb(b, @r); drop put_byte(o, 32u8); drop put_unsigned(o, n); drop skip(@r, (n & 1048575u64) =>! int64); }
+        else if (op == OP_ADDRX || op == OP_GNU_ADDR_INDEX || op == OP_CONSTX || op == OP_GNU_CONST_INDEX) {
+            Dwarf:x = w.dwarf;
+            Unit:u = w.head;
+            drop put(o, " 0x");
+            drop put_base(o, (raw indexed_address(@x, @u, raw r_uleb(b, @r))) +% (is (op == OP_ADDRX || op == OP_GNU_ADDR_INDEX) : bias : 0u64), 16u64, 0i64);
+        }
+        else if (op == OP_ENTRY_VALUE || op == OP_GNU_ENTRY_VALUE) {
+            int64:n = ((raw r_uleb(b, @r)) & 1048575u64) =>! int64;
+            drop put_byte(o, 10u8);
+            if (r.at + n <= ends && inside < 8i64) { drop put_operations(d, o, w, bias, b, zero, r.at, r.at + n, inside + 1i64); }
+            drop skip(@r, n);
+            nested = true;
+        }
+        else if (op == OP_CALL2) { drop skip(@r, 2i64); }
+        else if (op == OP_CALL4) { drop skip(@r, 4i64); }
+        else if (op == OP_CALL_REF) { drop skip(@r, w.head.offset_len => int64); }
+        if (r.bad) { o.len = line; break; }
+        if (!nested) { drop put_byte(o, 10u8); }
+    }
+    pass NIL;
+};
+
+// The end of the first piece of an expression: behind it, or where a DW_OP_piece stands.
+func:piece_ends = int64(uint8[]:b, int64:from_, int64:ends, Walk->:w) never fails {
+    Cur:r = raw cur_of(b, from_, ends);
+    while (r.at < ends && !r.bad) unbounded {                   // each round reads an operation
+        int64:at = r.at;
+        uint64:op = (raw r8(b, @r)) => uint64;
+        if (op == OP_PIECE || op == OP_BIT_PIECE) { pass at; }
+        drop skip_operands(b, @r, op, w);
+    }
+    pass ends;
+};
+func:skip_operands = NIL(uint8[]:b, Cur->:r, uint64:op, Walk->:w) never fails {
+    if (op == OP_ADDR || op == OP_CONST8U || op == OP_CONST8S) { drop skip(r, 8i64); }
+    else if (op == OP_CONST1U || op == OP_CONST1S || op == OP_PICK || op == OP_DEREF_SIZE || op == OP_XDEREF_SIZE) { drop skip(r, 1i64); }
+    else if (op == OP_CONST2U || op == OP_CONST2S || op == OP_BRA || op == OP_SKIP || op == OP_CALL2) { drop skip(r, 2i64); }
+    else if (op == OP_CONST4U || op == OP_CONST4S || op == OP_CALL4) { drop skip(r, 4i64); }
+    else if (op == OP_CALL_REF) { drop skip(r, w.head.offset_len => int64); }
+    else if ((op >= OP_BREG0 && op <= OP_FBREG) || op == OP_CONSTU || op == OP_CONSTS || op == OP_PLUS_UCONST || op == OP_ADDRX || op == OP_CONSTX || op == OP_GNU_ADDR_INDEX || op == OP_GNU_CONST_INDEX || op == OP_CONVERT || op == OP_REINTERPRET
+             || op == OP_GNU_CONVERT || op == OP_GNU_REINTERPRET) { discard(raw r_uleb(b, r)); }
+    else if (op == OP_BREGX || op == OP_REGVAL_TYPE || op == OP_GNU_REGVAL_TYPE) { discard(raw r_uleb(b, r)); discard(raw r_uleb(b, r)); }
+    else if (op == OP_DEREF_TYPE || op == OP_GNU_DEREF_TYPE) { drop skip(r, 1i64); discard(raw r_uleb(b, r)); }
+    else if (op == OP_CONST_TYPE || op == OP_GNU_CONST_TYPE) { discard(raw r_uleb(b, r)); int64:n = (raw r8(b, r)) => int64; drop skip(r, n); }
+    else if (op == OP_IMPLICIT_POINTER || op == OP_GNU_IMPLICIT_POINTER) { drop skip(r, w.head.offset_len => int64); discard(raw r_uleb(b, r)); }
+    else if (op == OP_IMPLICIT_VALUE || op == OP_ENTRY_VALUE || op == OP_GNU_ENTRY_VALUE) { uint64:n = raw r_uleb(b, r); drop skip(r, (n & 1048575u64) =>! int64); }
+    pass NIL;
+};
+
+// One piece in a sentence. False if it takes DWARF's own words.
+func:put_simple = bool(Desk->:d, Buf->:o, Walk->:w, uint64:bias, Block:base, uint8[]:b, int64:from_, int64:ends) never fails {
+    Cur:r = raw cur_of(b, from_, ends);
+    uint64:op = (raw r8(b, @r)) => uint64;
+    if (op >= OP_REG0 && op < OP_BREG0 && r.at == ends) { drop put(o, "a variable in "); drop put_register(o, op - OP_REG0); pass true; }
+    if (op == OP_REGX) { uint64:n = raw r_uleb(b, @r); if (r.at == ends) { drop put(o, "a variable in "); drop put_register(o, n); pass true; } pass false; }
+    // An offset, and then the operation that asks for the thread's own memory
+    if (op == OP_ADDR || op == OP_CONST4U || op == OP_CONST8U || op == OP_ADDRX || op == OP_GNU_CONST_INDEX || op == OP_CONSTX) {
+        r = raw cur_of(b, from_ + 1i64, ends);
+        Dwarf:x = w.dwarf;
+        Unit:u = w.head;
+        uint64:n = is (op == OP_CONST4U) : (raw r32(b, @r)) => uint64 : is (op == OP_ADDR || op == OP_CONST8U) : raw r64(b, @r) : raw indexed_address(@x, @u, raw r_uleb(b, @r));
+        uint64:next = is (r.at + 1i64 == ends) : (raw r8(b, @r)) => uint64 : 0u64;
+        if (next == OP_GNU_PUSH_TLS_ADDRESS || next == OP_FORM_TLS_ADDRESS) {
+            drop put(o, "a thread-local variable at offset 0x");
+            drop put_base(o, n, 16u64, 0i64);
+            drop put(o, " in the thread-local storage for `");
+            drop put(o, raw name_text(@d.s, d.s.images[w.dwarf.about.i].path));
+            drop put_byte(o, 39u8);
+            pass true;
+        }
+        pass false;
+    }
+    if (op == OP_FBREG) {
+        // Said by the register that the frame's base is in, if it's in one
+        int64:n = raw r_sleb(b, @r);
+        if (r.at != ends || base.len < 1i64) { pass false; }
+        uint8[]:f = raw bytes_in(base);
+        Cur:q = raw cur_of(f, 0i64, base.len);
+        uint64:first = (raw r8(f, @q)) => uint64;
+        if (first >= OP_REG0 && first < OP_BREG0 && q.at == base.len) { drop put(o, "a variable at frame base reg "); drop put_register(o, first - OP_REG0); drop put(o, " offset 0+"); drop put_signed(o, n); pass true; }
+        if (first >= OP_BREG0 && first < OP_REGX) {
+            int64:more = raw r_sleb(f, @q);
+            if (q.at == base.len) { drop put(o, "a variable at frame base reg "); drop put_register(o, first - OP_BREG0); drop put(o, " offset "); drop put_signed(o, more); drop put_byte(o, 43u8); drop put_signed(o, n); pass true; }
+        }
+        pass false;
+    }
+    if (op >= OP_LIT0 && op < OP_REG0 && r.at + 1i64 == ends && (raw r8(b, @r)) => uint64 == OP_STACK_VALUE) { drop put(o, "the constant "); drop put_unsigned(o, op - OP_LIT0); pass true; }
+    pass false;
+};
+
+pub func:describe_expression = NIL(Desk->:d, Buf->:o, Walk->:w, uint64:bias, Block:base, Block:e) never fails {
+    if (e.len == 0i64) { drop put(o, "optimized out"); pass NIL; }
+    uint8[]:b = raw bytes_in(e);
+    int64:at = 0i64;
+    bool:first = true;
+    while (at < e.len) unbounded {                              // each round takes a piece
+        int64:ends = raw piece_ends(b, at, e.len, w);
+        if (!first) { drop put(o, ", and "); }
+        first = false;
+        string:behind = " [";
+        if (ends == at) { drop put(o, "an empty "); }
+        else if (!(raw put_simple(d, o, w, bias, base, b, at, ends))) {
+            drop put(o, "a complex DWARF expression:\n");
+            drop put_operations(d, o, w, bias, b, at, at, ends, 0i64);
+            behind = "    [";
+        }
+        if (ends >= e.len) { break; }
+        Cur:r = raw cur_of(b, ends, e.len);
+        uint64:op = (raw r8(b, @r)) => uint64;
+        uint64:n = raw r_uleb(b, @r);
+        if (op == OP_PIECE) { drop put(o, raw either(ends == at, "", behind)); drop put_unsigned(o, n); drop put(o, "-byte piece"); }
+        else { uint64:from_ = raw r_uleb(b, @r); drop put(o, raw either(ends == at, "", behind)); drop put_unsigned(o, n); drop put(o, "-bit piece"); if (from_ > 0u64) { drop put(o, ", offset "); drop put_unsigned(o, from_); drop put(o, " bits"); } }
+        if (ends != at) { drop put_byte(o, 93u8); }
+        if (r.bad || r.at <= at) { break; }
+        at = r.at;
+    }
+    pass NIL;
+};
+
+// A list of places, each for some of the code.
+pub func:describe_list = NIL(Desk->:d, Buf->:o, Walk->:w, uint64:bias, Block:frame_base, int64:at) never fails {
+    drop put(o, "multi-location:\n");
+    Dwarf:x = w.dwarf;
+    Unit:u = w.head;
+    uint64:base = u.low;
+    bool:new_way = u.version >= 5u8;
+    Block:section = is (new_way) : x.place_lists : x.places;
+    uint8[]:b = raw bytes_in(section);
+    Cur:r = raw cur_of(b, at, b.len);
+    // ends with the list
+    while (!r.bad) unbounded {
+        uint64:low = 0u64;
+        uint64:high = 0u64;
+        bool:counts = true;
+        if (new_way) {
+            uint64:kind = (raw r8(b, @r)) => uint64;
+            if (r.bad || kind == LLE_END_OF_LIST) { break; }
+            if (kind == LLE_BASE_ADDRESSX || kind == LLE_BASE_ADDRESS) {
+                base = is (kind == LLE_BASE_ADDRESSX) : raw indexed_address(@x, @u, raw r_uleb(b, @r)) : raw r64(b, @r);
+                drop put(o, "  Base address ");
+                drop put_hex(o, base +% bias);
+                continue;
+            }
+            if (kind == 9u64) { discard(raw r_uleb(b, @r)); discard(raw r_uleb(b, @r)); continue; }                // GNU's pair of views
+            if (kind == LLE_STARTX_ENDX) { uint64:i = raw r_uleb(b, @r); uint64:k = raw r_uleb(b, @r); low = raw indexed_address(@x, @u, i); high = raw indexed_address(@x, @u, k); }
+            else if (kind == LLE_STARTX_LENGTH) { uint64:i = raw r_uleb(b, @r); low = raw indexed_address(@x, @u, i); high = low +% (raw r_uleb(b, @r)); }
+            else if (kind == LLE_OFFSET_PAIR) { low = base +% (raw r_uleb(b, @r)); high = base +% (raw r_uleb(b, @r)); }
+            else if (kind == LLE_START_END) { low = raw r64(b, @r); high = raw r64(b, @r); }
+            else if (kind == LLE_START_LENGTH) { low = raw r64(b, @r); high = low +% (raw r_uleb(b, @r)); }
+            else if (kind == LLE_DEFAULT_LOCATION) { counts = false; }
+            else { break; }
+        } else {
+            low = raw r64(b, @r);
+            high = raw r64(b, @r);
+            if (low == 0u64 && high == 0u64) { break; }
+            if (low == ~0u64) { base = high; drop put(o, "  Base address "); drop put_hex(o, base +% bias); continue; }
+            low = low +% base;
+            high = high +% base;
+        }
+        int64:len = is (new_way) : ((raw r_uleb(b, @r)) & 16777215u64) =>! int64 : ((raw r16(b, @r)) => int64);
+        Block:e = Block{ at: section.at + r.at, len: len };
+        drop skip(@r, len);
+        if (r.bad) { break; }
+        if (!counts) { continue; }
+        drop put(o, "  Range ");
+        drop put_hex(o, low +% bias);
+        drop put_byte(o, 45u8);
+        drop put_hex(o, high +% bias);
+        drop put(o, ": ");
+        drop describe_expression(d, o, w, bias, frame_base, e);
+        drop put_byte(o, 10u8);
+    }
+    pass NIL;
+};

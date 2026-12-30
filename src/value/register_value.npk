@@ -1,0 +1,223 @@
+// Registers as values, whole and in parts: $rip, $al, $xmm0.v4_float (plan doc 02 §3, WP-15).
+
+mod:register_value;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../live/registers.npk".*;
+use "../dwarf/placed.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "../stack/frames.npk".*;
+use "./value_store.npk".*;
+use "./value.npk".*;
+
+// What a name behind a $ means: a register, or some bytes of one, or several in a row.
+#[derive(Copy)]
+pub struct:Face = { bool:good; int64:reg; int64:inside; int64:len; FaceType:type; bool:alias; };
+#[derive(Copy)]
+pub enum:FaceType = { Whole64; Whole32; Whole16; Whole8; Code; Data; Flags; Control; Real; Vector; Wide; Widest; Half; Quarter; Mask; Small; Int; Long; };
+pub fixed Face:NO_FACE = Face{ good: false, reg: 0i64, inside: 0i64, len: 0i64, type: FaceType.Whole64, alias: false };
+
+func:face = Face(int64:reg, int64:inside, int64:len, FaceType:t) pure never fails { pass Face{ good: true, reg: reg, inside: inside, len: len, type: t, alias: false }; };
+
+func:number_behind = int64(string:n, int64:at, int64:ends) never fails {
+    if (at >= ends || ends - at > 2i64) { pass 0i64 - 1i64; }
+    int64:v = 0i64;
+    for (int64:i in at...ends) { uint8:c = raw byte_at(n, i); if (!(raw is_digit(c))) { pass 0i64 - 1i64; } v = (v * 10i64) + ((c - 48u8) => int64); }
+    if ((raw byte_at(n, at)) == 48u8 && ends - at > 1i64) { pass 0i64 - 1i64; }
+    pass v;
+};
+
+func:other_face = Face(int64:reg, int64:len, FaceType:t) pure never fails { Face:f = raw face(reg, 0i64, len, t); f.alias = true; pass f; };
+
+pub func:face_of = Face(string:n) never fails {
+    if (raw same(n, "pc")) { pass raw other_face(RIP, 8i64, FaceType.Code); }
+    if (raw same(n, "sp")) { pass raw other_face(RSP, 8i64, FaceType.Data); }
+    if (raw same(n, "fp")) { pass raw other_face(RBP, 8i64, FaceType.Data); }
+    if (raw same(n, "ps")) { pass raw other_face(EFLAGS, 4i64, FaceType.Flags); }
+    for (int64:i in 0i64...REG_COUNT) {
+        if (!(raw same(string_from_bytes(REG_NAMES[i].ptr, REG_NAMES[i].len), n))) { continue; }
+        if (i == RIP) { pass raw face(i, 0i64, 8i64, FaceType.Code); }
+        if (i == RSP || i == RBP) { pass raw face(i, 0i64, 8i64, FaceType.Data); }
+        if (i < RIP) { pass raw face(i, 0i64, 8i64, FaceType.Whole64); }
+        if (i == EFLAGS) { pass raw face(i, 0i64, 4i64, FaceType.Flags); }
+        if (i <= GS) { pass raw face(i, 0i64, 4i64, FaceType.Whole32); }
+        if (i < FCTRL) { pass raw face(i, 0i64, 16i64, FaceType.Real); }
+        if (i < XMM0) { pass raw face(i, 0i64, 4i64, FaceType.Int); }
+        if (i == MXCSR) { pass raw face(i, 0i64, 4i64, FaceType.Control); }
+        if (i < MXCSR || (i >= XMM16 && i < YMM16H)) { pass raw face(i, 0i64, 16i64, FaceType.Vector); }
+        if (i < XMM16 || (i >= YMM16H && i < K0)) { pass raw face(i, 0i64, 16i64, FaceType.Half); }
+        if (i < ZMM0H) { pass raw face(i, 0i64, 8i64, FaceType.Mask); }
+        if (i < PKRU) { pass raw face(i, 0i64, 32i64, FaceType.Quarter); }
+        if (i == PKRU) { pass raw face(i, 0i64, 4i64, FaceType.Small); }
+        if (i == PL3_SSP) { pass raw face(i, 0i64, 8i64, FaceType.Data); }
+        if (i >= FS_BASE) { pass raw face(i, 0i64, 8i64, FaceType.Long); }
+        pass NO_FACE;
+    }
+    string[8]:old_names = ["ax", "bx", "cx", "dx", "si", "di", "bp", "sp"];
+    for (int64:i in 0i64...8i64) {
+        string:o = raw copy_of(string_from_bytes(old_names[i].ptr, old_names[i].len));
+        if (raw same(n, o)) { pass raw face(i, 0i64, 2i64, FaceType.Whole16); }
+        if (n.len == 3i64 && (raw byte_at(n, 0i64)) == 101u8 && (raw ends_in(n, o))) { pass raw face(i, 0i64, 4i64, FaceType.Whole32); }
+        if (i < 4i64 && n.len == 2i64 && (raw byte_at(n, 0i64)) == (raw byte_at(o, 0i64))) {
+            if ((raw byte_at(n, 1i64)) == 108u8) { pass raw face(i, 0i64, 1i64, FaceType.Whole8); }
+            if ((raw byte_at(n, 1i64)) == 104u8) { pass raw face(i, 1i64, 1i64, FaceType.Whole8); }
+        }
+        if (i >= 4i64 && n.len == 3i64 && (raw begins(n, o)) && (raw byte_at(n, 2i64)) == 108u8) { pass raw face(i, 0i64, 1i64, FaceType.Whole8); }
+    }
+    if ((raw byte_at(n, 0i64)) == 114u8 && n.len >= 3i64) {
+        int64:k = raw number_behind(n, 1i64, n.len - 1i64);
+        uint8:c = raw byte_at(n, n.len - 1i64);
+        if (k >= 8i64 && k < 16i64) {
+            if (c == 100u8) { pass raw face(k, 0i64, 4i64, FaceType.Whole32); }
+            if (c == 119u8) { pass raw face(k, 0i64, 2i64, FaceType.Whole16); }
+            if (c == 108u8) { pass raw face(k, 0i64, 1i64, FaceType.Whole8); }
+        }
+    }
+    if ((raw begins(n, "ymm")) || (raw begins(n, "zmm"))) {
+        int64:k = raw number_behind(n, 3i64, n.len);
+        if (k >= 0i64 && k < 32i64) {
+            bool:widest = (raw byte_at(n, 0i64)) == 122u8;
+            pass raw face(is (k < 16i64) : XMM0 + k : XMM16 + (k - 16i64), 0i64, is (widest) : 64i64 : 32i64, is (widest) : FaceType.Widest : FaceType.Wide);
+        }
+    }
+    pass NO_FACE;
+};
+
+// --- types that only registers have ---------------------------------------------------------------------------------------------------------------------------
+
+pub func:made_type = TypeId(Desk->:d, TypeKind:k, string:name, int64:size, bool:sign) never fails {
+    pass raw new_type(d, Type{ kind: k, has_sign: sign, declared_only: false, name: raw name_id(@d.s, @d.names, name), size: size, target: NO_TYPE, first_part: 0i64, part_count: 0i64, entry: NO_DIE });
+};
+pub func:vector_of = TypeId(Desk->:d, TypeId:element, int64:n, string:name) never fails {
+    TypeId:t = raw array_of(d, element, n);
+    d.types.more[t.i].vector = true;
+    if (name.len > 0i64) { NameId:own = raw name_id(@d.s, @d.names, name); d.s.types[t.i].name = own; }
+    pass t;
+};
+pub func:add_part = NIL(Desk->:d, List<TypePart>->:l, string:name, TypeId:t, int64:bit, int64:bits) never fails {
+    drop list_push(l, TypePart{ name: raw name_id(@d.s, @d.names, name), type: t, at: 0i64, len: 0i64, bit_at: bit =>! int32, bit_len: bits =>! int32, access: 0u8, base: false, shared: false, virtual_base: false });
+    pass NIL;
+};
+pub func:finish_type = TypeId(Desk->:d, TypeKind:k, string:name, int64:size, List<TypePart>->:l) never fails {
+    TypeId:t = raw made_type(d, k, name, size, false);
+    d.s.types[t.i].first_part = d.s.type_parts.count;
+    d.s.types[t.i].part_count = (<-l).count;
+    for (int64:i in 0i64...(<-l).count) { drop list_push(@d.s.type_parts, (<-l)[i]); }
+    d.types.more[t.i].parts_ready = true;
+    pass t;
+};
+func:flags_of = TypeId(Desk->:d, string:name, string:bits) never fails {
+    List<TypePart>:l = raw list_init::<TypePart>(24i64);
+    TypeId:yes = raw known_type(d, T_BOOL);
+    int64:at = 0i64;
+    while (at < bits.len) unbounded {                          // next_word goes on
+        string:w = raw copy_of(raw next_word(bits, @at));
+        if (w.len == 0i64) { break; }
+        int64:colon = raw find_byte(w, 58u8, 0i64);
+        Number:n = raw digits(w, colon + 1i64, 10u64);
+        drop add_part(d, @l, raw copy_of(raw part(w, 0i64, colon)), yes, n.value =>! int64, 1i64);
+    }
+    TypeId:t = raw finish_type(d, TypeKind.Flags, name, 4i64, @l);
+    d.types.more[t.i].bit_flags = true;
+    pass t;
+};
+func:big_vector = TypeId(Desk->:d, string:name, int64:size) never fails {
+    List<TypePart>:l = raw list_init::<TypePart>(10i64);
+    string[8]:kinds = ["bfloat16", "half", "float", "double", "int8", "int16", "int32", "int64"];
+    int64[8]:widths = [2i64, 2i64, 4i64, 8i64, 1i64, 2i64, 4i64, 8i64];
+    TypeId:brain = raw made_type(d, TypeKind.Float, "bfloat16", 2i64, true);
+    TypeId:half = raw made_type(d, TypeKind.Float, "half", 2i64, true);
+    TypeId[8]:elements = [brain, half, raw known_type(d, T_FLOAT), raw known_type(d, T_DOUBLE), raw known_type(d, T_INT8), raw known_type(d, T_INT16), raw known_type(d, T_INT32), raw known_type(d, T_INT64)];
+    string[8]:short = ["v8bf16", "v8h", "v4f", "v2d", "v16i8", "v8i16", "v4i32", "v2i64"];
+    for (int64:i in 0i64...8i64) {
+        int64:n = size / widths[i];
+        Buf:o = raw buf_new();
+        drop put_byte(@o, 118u8);
+        drop put_signed(@o, n);
+        drop put_byte(@o, 95u8);
+        drop put(@o, string_from_bytes(kinds[i].ptr, kinds[i].len));
+        string:own = raw either(size == 16i64, string_from_bytes(short[i].ptr, short[i].len), "");
+        drop add_part(d, @l, raw buf_take(@o), raw vector_of(d, elements[i], n, own), 0i64, 0i64);
+    }
+    if (size == 16i64) { drop add_part(d, @l, "uint128", raw made_type(d, TypeKind.Integer, "uint128_t", 16i64, false), 0i64, 0i64); }
+    else { drop add_part(d, @l, is (size == 32i64) : "v2_int128" : "v4_int128", raw vector_of(d, raw made_type(d, TypeKind.Integer, "int128_t", 16i64, true), size / 16i64, ""), 0i64, 0i64); }
+    pass raw finish_type(d, TypeKind.Union, name, size, @l);
+};
+
+func:face_type = TypeId(Desk->:d, FaceType:f) never fails {
+    if (f == FaceType.Whole64) { pass raw known_type(d, T_INT64); }
+    if (f == FaceType.Whole32) { pass raw known_type(d, T_INT32); }
+    if (f == FaceType.Whole16) { pass raw known_type(d, T_INT16); }
+    if (f == FaceType.Whole8) { pass raw known_type(d, T_INT8); }
+    if (f == FaceType.Int) { pass raw known_type(d, T_INT); }
+    if (f == FaceType.Long) { pass raw known_type(d, T_LONG); }
+    if (f == FaceType.Data) { pass raw pointer_to(d, raw known_type(d, T_VOID)); }
+    // The rest is made once
+    int64:slot = is (f == FaceType.Code) : 0i64 : is (f == FaceType.Flags) : 1i64 : is (f == FaceType.Control) : 2i64 : is (f == FaceType.Real) : 3i64 : is (f == FaceType.Vector) : 4i64
+                 : is (f == FaceType.Wide) : 5i64 : is (f == FaceType.Widest) : 6i64 : is (f == FaceType.Half) : 7i64 : is (f == FaceType.Quarter) : 8i64 : is (f == FaceType.Mask) : 9i64 : 10i64;
+    while (d.vals.faces.count < 11i64) decreases 11i64 - d.vals.faces.count { drop list_push(@d.vals.faces, 0i64); }
+    if (d.vals.faces[slot] != 0i64) { pass TypeId{ i: d.vals.faces[slot] }; }
+    TypeId:t = NO_TYPE;
+    if (slot == 0i64) { List<TypeId>:none = raw list_init::<TypeId>(1i64); t = raw pointer_to(d, raw function_type(d, raw known_type(d, T_VOID), @none, false, true)); }
+    else if (slot == 1i64) { t = raw flags_of(d, "i386_eflags", "CF:0 :1 PF:2 AF:4 ZF:6 SF:7 TF:8 IF:9 DF:10 OF:11 NT:14 RF:16 VM:17 AC:18 VIF:19 VIP:20 ID:21"); }
+    else if (slot == 2i64) { t = raw flags_of(d, "i386_mxcsr", "IE:0 DE:1 ZE:2 OE:3 UE:4 PE:5 DAZ:6 IM:7 DM:8 ZM:9 OM:10 UM:11 PM:12 FZ:15"); }
+    else if (slot == 3i64) { t = raw made_type(d, TypeKind.Float, "builtin_type_i387_ext", 16i64, true); }
+    else if (slot == 4i64) { t = raw big_vector(d, "vec128", 16i64); }
+    else if (slot == 5i64) { t = raw big_vector(d, "builtin_type_vec256i", 32i64); }
+    else if (slot == 6i64) { t = raw big_vector(d, "builtin_type_vec512i", 64i64); }
+    else if (slot == 7i64) { t = raw made_type(d, TypeKind.Integer, "uint128_t", 16i64, false); }
+    else if (slot == 8i64) { t = raw vector_of(d, raw made_type(d, TypeKind.Integer, "uint128_t", 16i64, false), 2i64, "v2ui128"); }
+    else if (slot == 9i64) { t = raw made_type(d, TypeKind.Integer, "uint64_t", 8i64, false); }
+    else { t = raw made_type(d, TypeKind.Integer, "uint32_t", 4i64, false); }
+    d.vals.faces[slot] = t.i;
+    pass t;
+};
+
+// The value of a register for a frame. NO_VALUE without an error means that this processor doesn't have it.
+pub func:register_value = ValueId(Desk->:d, Face:f, FrameId:frame, bool:type_only) never fails {
+    TypeId:t = raw face_type(d, f.type);
+    // Whether the processor has these is only known with a program
+    if (!(raw runs(d)) && (f.reg > MXCSR && f.reg < FS_BASE || f.type == FaceType.Wide || f.type == FaceType.Widest)) { pass NO_VALUE; }
+    if (type_only && !(raw runs(d))) { pass raw zero_value(d, t); }
+    if (!(raw runs(d))) { drop wrong(d, Code.RunRegister, "No registers."); pass NO_VALUE; }
+    if (f.reg > RIP && (raw frame_bytes(d, frame, f.reg)).len == 0i64) { pass NO_VALUE; }
+    Value:v = Value{ type: t, whereabouts: Whereabouts.Register, address: f.reg =>! uint64, bit_at: 0i32, bit_len: 0i32, frame: frame, bytes_at: 0i64 - 1i64, len: f.len };
+    ValueMore:m = NOTHING_MORE;
+    m.register = f.reg;
+    if (f.type == FaceType.Wide || f.type == FaceType.Widest) {
+        int64:n = is (f.reg < XMM16) : f.reg - XMM0 : (f.reg - XMM16) + 16i64;
+        v.whereabouts = Whereabouts.Pieces;
+        m.first_piece = d.pieces.count;
+        m.piece_count = is (f.type == FaceType.Wide) : 2i64 : 3i64;
+        Placed:p = NOT_KEPT;
+        p.site = Site.Register;
+        p.number = f.reg =>! uint64;
+        drop list_push(@d.pieces, PieceAt{ site: p, bits: 128i64, from_: 0i64 });
+        p.number = (is (n < 16i64) : YMM0H + n : YMM16H + (n - 16i64)) =>! uint64;
+        if ((raw frame_bytes(d, frame, p.number =>! int64)).len == 0i64) { pass NO_VALUE; }
+        drop list_push(@d.pieces, PieceAt{ site: p, bits: 128i64, from_: 0i64 });
+        if (f.type == FaceType.Widest) {
+            p.number = (ZMM0H + n) =>! uint64;
+            if ((raw frame_bytes(d, frame, p.number =>! int64)).len == 0i64) { pass NO_VALUE; }
+            drop list_push(@d.pieces, PieceAt{ site: p, bits: 256i64, from_: 0i64 });
+        }
+        pass raw add_row(d, v, m);
+    }
+    if (f.inside > 0i64) {
+        v.type = raw known_type(d, T_INT16);
+        v.len = 2i64;
+        ValueId:two = raw add_row(d, v, m);
+        pass raw part_of_value(d, two, t, f.inside, f.len);
+    }
+    pass raw add_row(d, v, m);
+};

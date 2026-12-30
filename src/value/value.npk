@@ -1,0 +1,837 @@
+// Values: where they are, their bytes, and what's made of them (plan doc 02 §3 and §4, WP-15).
+//
+// A value knows its type and where it is, and its bytes are read when somebody needs them. All values of a command are thrown
+// away behind it. Those of the history and of convenience variables have bytes of their own.
+
+mod:value;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../live/registers.npk".*;
+use "../target/target.npk".*;
+use "../stack/frame_store.npk".*;
+use "../dwarf/placed.npk".*;
+use "../dwarf/places.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/regions.npk".*;
+use "../cmd/running.npk".*;
+use "../stack/frames.npk".*;
+use "../expr/call.npk".*;
+use "./value_store.npk".*;
+use "./signal_value.npk".*;
+use "../expr/parser.npk".*;
+use "./floats.npk".*;
+
+// --- rows ----------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:Mark = { int64:values; int64:used; int64:pieces; };
+pub func:values_mark = Mark(Desk->:d) never fails { pass Mark{ values: d.s.values.count, used: d.vals.used, pieces: d.pieces.count }; };
+// Throws away all values that were made since.
+pub func:values_drop = NIL(Desk->:d, Mark:m) never fails {
+    drop list_truncate(@d.s.values, m.values);
+    drop list_truncate(@d.vals.more, m.values);
+    d.vals.used = m.used;
+    drop list_truncate(@d.pieces, is (m.pieces < d.vals.kept_pieces) : d.vals.kept_pieces : m.pieces);
+    pass NIL;
+};
+
+pub func:add_row = ValueId(Desk->:d, Value:v, ValueMore:m) never fails {
+    drop list_push(@d.s.values, v);
+    drop list_push(@d.vals.more, m);
+    pass ValueId{ i: d.s.values.count - 1i64 };
+};
+
+// Room for so many bytes more, all 0.
+func:take_room = int64(Desk->:d, int64:n) never fails {
+    int64:at = d.vals.used;
+    int64:want = at + n + 16i64;
+    if (want > d.vals.room.len) {
+        Block:b = raw block_new(want * 2i64);
+        drop block_copy(b, 0i64, d.vals.room, 0i64, at);
+        drop block_free(@d.vals.room);
+        d.vals.room = b;
+    }
+    drop block_clear(d.vals.room, at, n);
+    d.vals.used = at + ((n + 15i64) & ~15i64);
+    pass at;
+};
+
+func:blank_value = Value(TypeId:t, Whereabouts:w, uint64:at, int64:len) pure never fails {
+    pass Value{ type: t, whereabouts: w, address: at, bit_at: 0i32, bit_len: 0i32, frame: NO_FRAME, bytes_at: 0i64 - 1i64, len: len };
+};
+// A value that was worked out, with all its bytes 0.
+pub func:zero_value = ValueId(Desk->:d, TypeId:t) never fails {
+    int64:n = raw type_size(d, t);
+    if (n < 0i64) { n = 0i64; }
+    Value:v = raw blank_value(t, Whereabouts.Nowhere, 0u64, n);
+    v.bytes_at = raw take_room(d, n);
+    pass raw add_row(d, v, NOTHING_MORE);
+};
+pub func:nothing_value = ValueId(Desk->:d) never fails { pass raw zero_value(d, raw known_type(d, T_VOID)); };
+// What's in memory. Its bytes are read later.
+pub func:value_at = ValueId(Desk->:d, TypeId:t, uint64:address) never fails { pass raw add_row(d, raw blank_value(t, Whereabouts.Memory, address, raw type_size(d, t)), NOTHING_MORE); };
+pub func:gone_value = ValueId(Desk->:d, TypeId:t) never fails { pass raw add_row(d, raw blank_value(t, Whereabouts.Gone, 0u64, raw type_size(d, t)), NOTHING_MORE); };
+pub func:value_of_bytes = ValueId(Desk->:d, TypeId:t, Block:b, int64:at, int64:n) never fails {
+    Value:v = raw blank_value(t, Whereabouts.Nowhere, 0u64, n);
+    v.bytes_at = raw take_room(d, n);
+    drop block_copy(d.vals.room, v.bytes_at, b, at, n);
+    pass raw add_row(d, v, NOTHING_MORE);
+};
+pub func:value_of_text = ValueId(Desk->:d, string:s) never fails {
+    TypeId:t = raw array_of(d, raw known_type(d, T_CHAR), s.len + 1i64);
+    ValueId:v = raw zero_value(d, t);
+    int64:at = d.s.values[v.i].bytes_at;
+    for (int64:i in 0i64...s.len) { drop put8(d.vals.room, at + i, raw byte_at(s, i)); }
+    pass v;
+};
+
+func:put_wide = NIL(Block:b, int64:at, uint128:v, int64:n) never fails {
+    if (n == 8i64) { drop put64(b, at, v =>! uint64); pass NIL; }
+    for (int64:i in 0i64...n) { drop put8(b, at + i, is (i > 15i64) : 0u8 : ((v >> ((i * 8i64) =>! uint128)) & 255u128) =>! uint8); }
+    pass NIL;
+};
+func:get_wide = uint128(Block:b, int64:at, int64:n) never fails {
+    if (n == 8i64) { pass (raw get64(b, at)) => uint128; }
+    uint128:v = 0u128;
+    for (int64:i in 0i64...(is (n > 16i64) : 16i64 : n)) { v = v | (((raw get8(b, at + i)) => uint128) << ((i * 8i64) =>! uint128)); }
+    pass v;
+};
+pub func:value_of_bits = ValueId(Desk->:d, TypeId:t, uint128:bits) never fails {
+    ValueId:v = raw zero_value(d, t);
+    Value:x = d.s.values[v.i];
+    drop put_wide(d.vals.room, x.bytes_at, bits, x.len);
+    pass v;
+};
+pub func:value_of = ValueId(Desk->:d, TypeId:t, int128:n) never fails { pass raw value_of_bits(d, t, n =>! uint128); };
+pub func:value_of_int = ValueId(Desk->:d, int64:known, int64:n) never fails { pass raw value_of(d, raw known_type(d, known), n => int128); };
+pub func:value_of_address = ValueId(Desk->:d, TypeId:t, uint64:a) never fails { pass raw value_of_bits(d, t, a => uint128); };
+pub func:value_of_real = ValueId(Desk->:d, TypeId:t, Real:r) never fails { pass raw value_of_bits(d, t, raw real_to(r, raw format_of(d, t))); };
+
+pub func:value_type = TypeId(Desk->:d, ValueId:v) never fails { pass d.s.values[v.i].type; };
+pub func:value_kind = TypeKind(Desk->:d, ValueId:v) never fails { pass d.s.types[(raw plain_type(d, d.s.values[v.i].type)).i].kind; };
+// The same value under another type of the same size.
+pub func:retyped = ValueId(Desk->:d, ValueId:v, TypeId:t) never fails {
+    Value:x = d.s.values[v.i];
+    x.type = t;
+    pass raw add_row(d, x, d.vals.more[v.i]);
+};
+
+// --- floating point ----------------------------------------------------------------------------------------------------------------------------
+
+pub func:is_quad = bool(string:name) never fails { pass (raw find(name, "Float128", 0i64)) >= 0i64 || (raw find(name, "float128", 0i64)) >= 0i64; };
+pub func:format_of = Format(Desk->:d, TypeId:t) never fails {
+    TypeId:p = raw plain_type(d, t);
+    int64:n = d.s.types[p.i].size;
+    if (d.s.types[p.i].kind == TypeKind.Complex) { n = n / 2i64; }
+    if (n == 2i64) { string:name = raw type_name(d, p); if ((raw find(name, "bf", 0i64)) >= 0i64 || (raw find(name, "bfloat", 0i64)) >= 0i64) { pass BRAIN; } pass HALF; }
+    if (n == 4i64) { pass SINGLE; }
+    if (n == 8i64) { pass DOUBLE; }
+    if (n == 16i64) { if (raw is_quad(raw type_name(d, p))) { pass QUAD; } }
+    pass EXTENDED;
+};
+
+// --- bytes ------------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:no_access = NIL(Desk->:d, uint64:address) never fails {
+    drop wrong(d, Code.RunMemory, "Cannot access memory at address ");
+    drop put_hex(@d.said, address);
+    pass NIL;
+};
+
+// A register of a frame, all of it.
+pub func:frame_bytes = RegBytes(Desk->:d, FrameId:f, int64:reg) never fails {
+    if (reg > RIP) { pass raw t_register(@d.s, @d.g, d.s.here_thread, reg); }
+    RegSaid:v = raw frame_register(d, f, reg);
+    if (!v.good) { pass NO_BYTES; }
+    pass RegBytes{ len: 8i64, first: v.value, second: 0u64, third: 0u64, fourth: 0u64 };
+};
+func:byte_of_reg = uint8(RegBytes:r, int64:i) pure never fails {
+    uint64:w = r.first;
+    if (i >= 24i64) { w = r.fourth; } else if (i >= 16i64) { w = r.third; } else if (i >= 8i64) { w = r.second; }
+    pass ((w >> (((i & 7i64) * 8i64) =>! uint64)) & 255u64) =>! uint8;
+};
+
+// Puts a piece's bytes to `at`. False if it isn't there, or an error.
+func:fetch_placed = bool(Desk->:d, Placed:p, FrameId:f, int64:at, int64:n) never fails {
+    if (p.site == Site.Memory) {
+        int64:got = raw memory(d, p.number, d.vals.room, at, n);
+        if (got < n) { drop no_access(d, p.number +% ((is (got < 0i64) : 0i64 : got) =>! uint64)); pass false; }
+        pass true;
+    }
+    if (p.site == Site.Register) {
+        RegBytes:r = raw frame_bytes(d, f, p.number =>! int64);
+        if (r.len == 0i64) { pass false; }
+        for (int64:i in 0i64...n) { drop put8(d.vals.room, at + i, is (i < r.len) : raw byte_of_reg(r, i) : 0u8); }
+        pass true;
+    }
+    if (p.site == Site.Value) { drop put_wide(d.vals.room, at, p.number => uint128, n); pass true; }
+    if (p.site == Site.Bytes) { drop block_copy(d.vals.room, at, p.bytes, 0i64, is (n < p.bytes.len) : n : p.bytes.len); pass true; }
+    pass false;
+};
+
+pub func:optimized_out = NIL(Desk->:d) never fails { drop wrong(d, Code.ExprNoPlace, "value has been optimized out"); pass NIL; };
+
+func:most_bytes = bool(Desk->:d, Value->:x) never fails {
+    int64:most = raw number_of(d, S_MAX_VALUE_SIZE);
+    if (most < 0i64 || x.len <= most) { pass true; }
+    drop wrong(d, Code.ExprTypes, "");
+    string:name = raw type_name(d, x.type);
+    if (name.len > 0i64) { drop put(@d.said, name); drop put(@d.said, " requires "); } else { drop put(@d.said, "value requires "); }
+    drop put_signed(@d.said, x.len);
+    drop put(@d.said, " bytes, which is more than max-value-size");
+    pass false;
+};
+
+// Makes sure that a value's bytes are there. False, with an error, if they can't be read.
+pub func:fetched = bool(Desk->:d, ValueId:v) never fails {
+    Value:x = d.s.values[v.i];
+    if (x.bytes_at >= 0i64) { pass true; }
+    if (x.whereabouts == Whereabouts.Gone) { drop optimized_out(d); pass false; }
+    if (!(raw most_bytes(d, @x))) { pass false; }
+    ValueMore:m = d.vals.more[v.i];
+    if (x.bit_len > 0i32) {
+        int64:first = (x.bit_at => int64) / 8i64;
+        int64:low = (x.bit_at => int64) % 8i64;
+        int64:count = (low + (x.bit_len => int64) + 7i64) / 8i64;
+        int64:tmp = raw take_room(d, 16i64);
+        uint64:from_ = x.address +% (first =>! uint64);
+        int64:got = raw memory(d, from_, d.vals.room, tmp, count);
+        if (got < count) { drop no_access(d, from_); pass false; }
+        x.bytes_at = raw take_room(d, x.len);
+        drop put_wide(d.vals.room, x.bytes_at, raw cut_bits(d, x.type, raw get_wide(d.vals.room, tmp, count), low, x.bit_len => int64), x.len);
+        d.s.values[v.i] = x;
+        pass true;
+    }
+    int64:at = raw take_room(d, x.len);
+    if (x.whereabouts == Whereabouts.Memory) {
+        int64:got = is (x.len == 0i64) : 0i64 : raw memory(d, x.address, d.vals.room, at, x.len);
+        if (got < x.len) { drop no_access(d, x.address +% ((is (got < 0i64) : 0i64 : got) =>! uint64)); pass false; }
+    }
+    else if (x.whereabouts == Whereabouts.Register) {
+        Placed:p = NOT_KEPT;
+        p.site = Site.Register;
+        p.number = x.address;
+        if (!(raw fetch_placed(d, p, x.frame, at, x.len))) { if (!d.failed) { drop wrong(d, Code.ExprNoPlace, "value is not available"); } pass false; }
+    }
+    else {
+        int64:done = 0i64;                                     // bits
+        for (int64:i in 0i64...m.piece_count) {
+            PieceAt:p = d.pieces[m.first_piece + i];
+            int64:tmp = raw take_room(d, (p.bits / 8i64) + 16i64);
+            if (done / 8i64 >= x.len) { break; }
+            if (!(raw fetch_placed(d, p.site, x.frame, tmp, (p.from_ + p.bits + 7i64) / 8i64))) {
+                // A structure may have members that are there, and others that aren't
+                TypeKind:k = raw value_kind(d, v);
+                if (d.failed || !((raw is_struct_kind(k)) || k == TypeKind.Array)) { if (!d.failed) { drop optimized_out(d); } pass false; }
+                done = done + p.bits;
+                continue;
+            }
+            if ((done % 8i64) == 0i64 && (p.bits % 8i64) == 0i64 && p.from_ == 0i64) {
+                int64:n = p.bits / 8i64;
+                if (done / 8i64 + n > x.len) { n = x.len - (done / 8i64); }
+                drop block_copy(d.vals.room, at + (done / 8i64), d.vals.room, tmp, n);
+            } else {
+                for (int64:k in 0i64...p.bits) {
+                    int64:from_ = p.from_ + k;
+                    int64:to = done + k;
+                    if (to / 8i64 >= x.len) { break; }
+                    uint8:bit = ((raw get8(d.vals.room, tmp + (from_ / 8i64))) >> ((from_ % 8i64) =>! uint8)) & 1u8;
+                    int64:cell = at + (to / 8i64);
+                    drop put8(d.vals.room, cell, (raw get8(d.vals.room, cell)) | (bit << ((to % 8i64) =>! uint8)));
+                }
+            }
+            done = done + p.bits;
+        }
+    }
+    x.bytes_at = at;
+    d.s.values[v.i] = x;
+    pass true;
+};
+
+// Whether some bytes of a value that lies in pieces were kept, and which weren't: for structures of which only a part is there.
+pub func:piece_gone = bool(Desk->:d, ValueId:v, int64:at, int64:n) never fails {
+    ValueMore:m = d.vals.more[v.i];
+    int64:done = 0i64;
+    for (int64:i in 0i64...m.piece_count) {
+        PieceAt:p = d.pieces[m.first_piece + i];
+        if (p.site.site == Site.Gone && done < (at + n) * 8i64 && done + p.bits > at * 8i64) { pass true; }
+        done = done + p.bits;
+    }
+    // What isn't described wasn't kept either
+    pass m.piece_count > 0i64 && done < (at + n) * 8i64;
+};
+
+func:cut_bits = uint128(Desk->:d, TypeId:t, uint128:all, int64:low, int64:n) never fails {
+    uint128:mask = is (n >= 128i64) : ~0u128 : (1u128 << (n =>! uint128)) - 1u128;
+    uint128:v = (all >> (low =>! uint128)) & mask;
+    TypeId:p = raw plain_type(d, t);
+    if (d.s.types[p.i].has_sign && n > 0i64) { if (((v >> ((n - 1i64) =>! uint128)) & 1u128) == 1u128) { v = v | ~mask; } }
+    pass v;
+};
+
+// A value's bytes, as a place in the desk's room that later values may move.
+pub func:value_block = Block(Desk->:d, ValueId:v) never fails {
+    if (!(raw fetched(d, v))) { pass NO_BLOCK; }
+    Value:x = d.s.values[v.i];
+    pass Block{ at: d.vals.room.at + x.bytes_at, len: x.len };
+};
+// The lowest 16 bytes of it.
+pub func:bits_of = uint128(Desk->:d, ValueId:v) never fails {
+    if (!(raw fetched(d, v))) { pass 0u128; }
+    Value:x = d.s.values[v.i];
+    pass raw get_wide(d.vals.room, x.bytes_at, x.len);
+};
+pub func:is_number_kind = bool(TypeKind:k) pure never fails {
+    pass k == TypeKind.Integer || k == TypeKind.Character || k == TypeKind.Boolean || k == TypeKind.Enumeration || k == TypeKind.Flags;
+};
+pub func:is_struct_kind = bool(TypeKind:k) pure never fails { pass k == TypeKind.Structure || k == TypeKind.Class || k == TypeKind.Union || k == TypeKind.Variant; };
+pub func:is_reference_kind = bool(TypeKind:k) pure never fails { pass k == TypeKind.Reference || k == TypeKind.RvalueReference; };
+
+pub func:signed_from = int128(uint128:bits, int64:size, bool:has_sign) pure never fails {
+    if (size >= 16i64) { pass bits =>! int128; }
+    if (size <= 0i64) { pass 0i128; }
+    uint128:mask = (1u128 << ((size * 8i64) =>! uint128)) - 1u128;
+    uint128:v = bits & mask;
+    if (has_sign && ((v >> (((size * 8i64) - 1i64) =>! uint128)) & 1u128) == 1u128) { v = v | ~mask; }
+    pass v =>! int128;
+};
+// What's too large for 64 bits becomes the largest number that has room there.
+func:clamped = int128(int128:n) pure never fails {
+    int128:most = 9223372036854775807i128;
+    pass is (n > most) : most : is (n < 0i128 - most - 1i128) : 0i128 - most - 1i128 : n;
+};
+// A value as a whole number: of floating point without what's behind the point, of an array or function its address.
+pub func:number_in = int128(Desk->:d, ValueId:v) never fails {
+    TypeId:p = raw plain_type(d, d.s.values[v.i].type);
+    // Whether an enum has a sign, its values say
+    if (d.s.types[p.i].kind == TypeKind.Enumeration) { drop read_parts(d, p); }
+    Type:t = d.s.types[p.i];
+    if (t.kind == TypeKind.Array || t.kind == TypeKind.Function) { pass d.s.values[v.i].address => int128; }
+    uint128:b = raw bits_of(d, v);
+    if (d.failed) { pass 0i128; }
+    if (t.kind == TypeKind.Float) { pass raw clamped(raw whole_of(raw real_from(b, raw format_of(d, p)))); }
+    if (t.kind == TypeKind.Decimal) { pass raw whole_of(raw real_of_decimal(b, d.s.values[v.i].len)); }
+    if (t.kind == TypeKind.Pointer || (raw is_reference_kind(t.kind)) || t.kind == TypeKind.MemberPointer) { pass (b & ((~0u64) => uint128)) =>! int128; }
+    pass raw signed_from(b, d.s.values[v.i].len, t.has_sign);
+};
+pub func:address_in = uint64(Desk->:d, ValueId:v) never fails { pass ((raw number_in(d, v)) =>! uint128) =>! uint64; };
+pub func:real_in = Real(Desk->:d, ValueId:v) never fails {
+    TypeKind:k = raw value_kind(d, v);
+    if (k == TypeKind.Float) { pass raw real_from(raw bits_of(d, v), raw format_of(d, d.s.values[v.i].type)); }
+    if (k == TypeKind.Decimal) { pass raw real_of_decimal(raw bits_of(d, v), d.s.values[v.i].len); }
+    int128:n = raw number_in(d, v);
+    if (!d.s.types[(raw plain_type(d, d.s.values[v.i].type)).i].has_sign) { pass raw real_of_unsigned(n =>! uint128, false); }
+    pass raw real_of_signed(n);
+};
+pub func:is_true = bool(Desk->:d, ValueId:v) never fails {
+    TypeKind:k = raw value_kind(d, v);
+    if (k == TypeKind.Float || k == TypeKind.Decimal) { Real:r = raw real_in(d, v); pass r.kind != RealKind.Zero; }
+    pass (raw number_in(d, v)) != 0i128;
+};
+
+// --- decimal floating point ------------------------------------------------------------------------------------------------------------------------------------
+
+// The parts of a number of base ten, as x86-64 stores it.
+#[derive(Copy)]
+pub struct:Tens = { bool:minus; bool:infinite; bool:no_number; uint128:digits; int64:exponent; };
+pub func:tens_of = Tens(uint128:bits, int64:size) pure never fails {
+    int64:all = size * 8i64;
+    int64:more = is (size == 4i64) : 6i64 : (is (size == 8i64) : 8i64 : 12i64);       // the exponent's bits behind the first two
+    int64:base = is (size == 4i64) : 101i64 : (is (size == 8i64) : 398i64 : 6176i64);
+    Tens:t = Tens{ minus: ((bits >> ((all - 1i64) =>! uint128)) & 1u128) == 1u128, infinite: false, no_number: false, digits: 0u128, exponent: 0i64 };
+    uint128:five = (bits >> ((all - 6i64) =>! uint128)) & 31u128;
+    if (five == 30u128) { t.infinite = true; pass t; }
+    if (five == 31u128) { t.no_number = true; pass t; }
+    int64:exponent_bits = more + 2i64;
+    uint128:exponent_mask = (1u128 << (exponent_bits =>! uint128)) - 1u128;
+    if ((five >> 3u128) == 3u128) {
+        int64:low = all - 3i64 - exponent_bits;
+        t.exponent = ((bits >> (low =>! uint128)) & exponent_mask) =>! int64;
+        t.digits = (bits & ((1u128 << (low =>! uint128)) - 1u128)) | (1u128 << ((low + 2i64) =>! uint128));
+    } else {
+        int64:low = all - 1i64 - exponent_bits;
+        t.exponent = ((bits >> (low =>! uint128)) & exponent_mask) =>! int64;
+        t.digits = bits & ((1u128 << (low =>! uint128)) - 1u128);
+    }
+    t.exponent = t.exponent - base;
+    uint128:most = is (size == 4i64) : 9999999u128 : (is (size == 8i64) : 9999999999999999u128 : ~0u128);
+    if (t.digits > most) { t.digits = 0u128; }
+    pass t;
+};
+pub func:real_of_decimal = Real(uint128:bits, int64:size) never fails {
+    Tens:t = raw tens_of(bits, size);
+    Buf:o = raw buf_new();
+    if (t.minus) { drop put_byte(@o, 45u8); }
+    drop put_big(@o, t.digits);
+    drop put_byte(@o, 101u8);
+    drop put_signed(@o, t.exponent);
+    RealSaid:r = raw real_of_text(raw buf_view(@o), 0i64);
+    drop buf_free(@o);
+    pass r.value;
+};
+pub func:put_big = NIL(Buf->:o, uint128:n) never fails {
+    if (n <= ((~0u64) => uint128)) { drop put_unsigned(o, n =>! uint64); pass NIL; }
+    uint128:high = n / 1000000000000000000u128;
+    drop put_big(o, high);
+    drop put_base(o, (n % 1000000000000000000u128) =>! uint64, 10u64, 18i64);
+    pass NIL;
+};
+
+// --- parts ------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// The value of `n` bytes from `at` on in another one.
+pub func:part_of_value = ValueId(Desk->:d, ValueId:v, TypeId:t, int64:at, int64:n) never fails {
+    Value:x = d.s.values[v.i];
+    ValueMore:m = d.vals.more[v.i];
+    Value:y = x;
+    y.type = t;
+    y.len = n;
+    if (x.whereabouts == Whereabouts.Memory) { y.address = x.address +% (at =>! uint64); }
+    if (x.bytes_at < 0i64 && (x.whereabouts == Whereabouts.Memory || x.whereabouts == Whereabouts.Gone)) { pass raw add_row(d, y, m); }
+    TypeKind:kind = d.s.types[(raw plain_type(d, t)).i].kind;
+    if (x.whereabouts == Whereabouts.Pieces && !(raw is_struct_kind(kind)) && kind != TypeKind.Array) { if (raw piece_gone(d, v, m.inside + at, n)) { y.whereabouts = Whereabouts.Gone; pass raw add_row(d, y, NOTHING_MORE); } }
+    if (!(raw fetched(d, v))) { pass NO_VALUE; }
+    x = d.s.values[v.i];
+    y.bytes_at = raw take_room(d, n);
+    int64:have = x.len - at;
+    if (have > n) { have = n; }
+    if (at >= 0i64 && have > 0i64) { drop block_copy(d.vals.room, y.bytes_at, d.vals.room, x.bytes_at + at, have); }
+    m.inside = m.inside + at;
+    pass raw add_row(d, y, m);
+};
+pub func:field_value = ValueId(Desk->:d, ValueId:v, TypePart:p) never fails {
+    int64:n = raw type_size(d, p.type);
+    if (p.bit_len == 0i32) { pass raw part_of_value(d, v, p.type, p.at, n); }
+    Value:x = d.s.values[v.i];
+    if (x.bytes_at < 0i64 && x.whereabouts == Whereabouts.Memory) {
+        Value:y = x;
+        y.type = p.type;
+        y.len = n;
+        y.address = x.address +% (p.at =>! uint64);
+        y.bit_at = p.bit_at;
+        y.bit_len = p.bit_len;
+        pass raw add_row(d, y, d.vals.more[v.i]);
+    }
+    if (!(raw fetched(d, v))) { pass NO_VALUE; }
+    x = d.s.values[v.i];
+    int64:first = p.at + ((p.bit_at => int64) / 8i64);
+    int64:low = (p.bit_at => int64) % 8i64;
+    int64:count = (low + (p.bit_len => int64) + 7i64) / 8i64;
+    uint128:bits = 0u128;
+    if (first + count <= x.len) { bits = raw get_wide(d.vals.room, x.bytes_at + first, count); }
+    Value:y = x;
+    y.type = p.type;
+    y.len = n;
+    if (x.whereabouts == Whereabouts.Memory) { y.address = x.address +% (p.at =>! uint64); }
+    y.bit_at = p.bit_at;
+    y.bit_len = p.bit_len;
+    y.bytes_at = raw take_room(d, n);
+    drop put_wide(d.vals.room, y.bytes_at, raw cut_bits(d, p.type, bits, low, p.bit_len => int64), n);
+    ValueMore:m = d.vals.more[v.i];
+    m.inside = m.inside + p.at;
+    pass raw add_row(d, y, m);
+};
+
+// An array of characters or a function stands for its address, as in C.
+pub func:decayed = ValueId(Desk->:d, ValueId:v) never fails {
+    Value:x = d.s.values[v.i];
+    TypeId:p = raw plain_type(d, x.type);
+    TypeKind:k = d.s.types[p.i].kind;
+    if (k == TypeKind.Array && !d.types.more[p.i].vector) {
+        if (x.whereabouts != Whereabouts.Memory) { ValueId:there = raw put_into_program(d, v); if (d.failed) { pass NO_VALUE; } x = d.s.values[there.i]; }
+        pass raw value_of_address(d, raw pointer_to(d, d.s.types[p.i].target), x.address);
+    }
+    if (k == TypeKind.Function) { pass raw value_of_address(d, raw pointer_to(d, x.type), x.address); }
+    pass v;
+};
+// Something that isn't in the program's memory gets a place there, for whoever wants its address. The program's own `malloc` gives it.
+func:put_into_program = ValueId(Desk->:d, ValueId:v) never fails {
+    if (!(raw fetched(d, v))) { pass NO_VALUE; }
+    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "evaluation of this expression requires the target program to be active"); pass NO_VALUE; }
+    int64:n = d.s.values[v.i].len;
+    uint64:at = raw room_in_program(d, n);
+    if (d.failed) { pass NO_VALUE; }
+    if (!(raw change_memory(d, at, d.vals.room, d.s.values[v.i].bytes_at, n))) { pass NO_VALUE; }
+    pass raw value_at(d, d.s.values[v.i].type, at);
+};
+
+pub func:address_of = ValueId(Desk->:d, ValueId:v) never fails {
+    Value:x = d.s.values[v.i];
+    TypeKind:k = raw value_kind(d, v);
+    if (raw is_reference_kind(k)) {
+        TypeId:p = raw plain_type(d, x.type);
+        pass raw value_of_address(d, raw pointer_to(d, d.s.types[p.i].target), raw address_in(d, v));
+    }
+    if (x.whereabouts != Whereabouts.Memory) {
+        if (k == TypeKind.Array && x.whereabouts == Whereabouts.Nowhere && d.vals.more[v.i].variable < 0i64) { ValueId:there = raw put_into_program(d, v); if (d.failed) { pass NO_VALUE; } pass raw address_of(d, there); }
+        drop wrong(d, Code.ExprNoPlace, "Attempt to take address of value not located in memory.");
+        pass NO_VALUE;
+    }
+    pass raw value_of_address(d, raw pointer_to(d, x.type), x.address);
+};
+
+// What a pointer points to.
+pub func:pointed_to = ValueId(Desk->:d, ValueId:v) never fails {
+    TypeId:p = raw plain_type(d, d.s.values[v.i].type);
+    Type:t = d.s.types[p.i];
+    if (t.kind == TypeKind.Array && !d.types.more[p.i].vector) { ValueId:q = raw decayed(d, v); if (d.failed) { pass NO_VALUE; } pass raw pointed_to(d, q); }
+    if (t.kind == TypeKind.Function) { pass v; }
+    if (t.kind == TypeKind.Structure || t.kind == TypeKind.Class) { drop wrong(d, Code.ExprTypes, "Structure has no component named operator*."); pass NO_VALUE; }
+    if (t.kind == TypeKind.Integer || t.kind == TypeKind.Character) { uint64:a = raw address_in(d, v); if (d.failed) { pass NO_VALUE; } pass raw value_at(d, raw known_type(d, T_LONG), a); }
+    if (t.kind == TypeKind.Pointer) {
+        if (d.s.types[(raw plain_type(d, t.target)).i].kind == TypeKind.Void) { drop wrong(d, Code.ExprTypes, "Attempt to dereference a generic pointer."); pass NO_VALUE; }
+        uint64:a = raw address_in(d, v);
+        if (d.failed) { pass NO_VALUE; }
+        pass raw value_at(d, t.target, a);
+    }
+    if (raw is_reference_kind(t.kind)) { uint64:a = raw address_in(d, v); if (d.failed) { pass NO_VALUE; } pass raw value_at(d, t.target, a); }
+    drop wrong(d, Code.ExprTypes, "Attempt to take contents of a non-pointer value.");
+    pass NO_VALUE;
+};
+// A reference stands for what it refers to.
+pub func:followed_reference = ValueId(Desk->:d, ValueId:v) never fails {
+    if (raw is_reference_kind(raw value_kind(d, v))) { pass raw pointed_to(d, v); }
+    pass v;
+};
+
+pub func:element_value = ValueId(Desk->:d, ValueId:v, int128:index) never fails {
+    TypeId:p = raw plain_type(d, d.s.values[v.i].type);
+    Type:t = d.s.types[p.i];
+    int64:each = raw type_size(d, t.target);
+    int64:count = raw array_len(d, p);
+    if (index >= 0i128 && index < (count => int128)) { pass raw part_of_value(d, v, t.target, (index =>! int64) * each, each); }
+    if (d.s.values[v.i].whereabouts != Whereabouts.Memory || d.types.more[p.i].vector) { drop wrong(d, Code.ExprTypes, "no such vector element"); pass NO_VALUE; }
+    pass raw value_at(d, t.target, d.s.values[v.i].address +% ((index =>! uint64) *% (each =>! uint64)));
+};
+
+// --- other types ------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:tag_of = string(Desk->:d, TypeId:t) never fails { pass raw type_name(d, raw plain_type(d, t)); };
+
+pub func:cast_to = ValueId(Desk->:d, TypeId:to, ValueId:given) never fails {
+    ValueId:v = given;
+    TypeId:pt = raw plain_type(d, to);
+    Type:t = d.s.types[pt.i];
+    if (d.s.values[v.i].type.i == to.i) { pass v; }
+    TypeId:pv = raw plain_type(d, d.s.values[v.i].type);
+    if ((raw is_reference_kind(d.s.types[pv.i].kind)) && !(raw is_reference_kind(t.kind))) { v = raw pointed_to(d, v); if (d.failed) { pass NO_VALUE; } pv = raw plain_type(d, d.s.values[v.i].type); }
+    if (raw is_reference_kind(t.kind)) {
+        if (d.s.values[v.i].whereabouts != Whereabouts.Memory) { drop wrong(d, Code.ExprNoPlace, "Attempt to take address of value not located in memory."); pass NO_VALUE; }
+        pass raw value_of_address(d, to, d.s.values[v.i].address);
+    }
+    Type:s = d.s.types[pv.i];
+    if (t.kind == TypeKind.Void) { ValueId:n = raw zero_value(d, to); pass n; }
+    bool:vector_from = s.kind == TypeKind.Array && d.types.more[pv.i].vector;
+    bool:vector_to = t.kind == TypeKind.Array && d.types.more[pt.i].vector;
+    if (t.kind == TypeKind.Array && s.kind == TypeKind.Array && !vector_from && !vector_to) {
+        int64:n = raw type_size(d, to);
+        if (n == 0i64 || n == d.s.values[v.i].len || d.s.values[v.i].whereabouts == Whereabouts.Memory) {
+            if (d.s.values[v.i].whereabouts == Whereabouts.Memory) { pass raw value_at(d, to, d.s.values[v.i].address); }
+            pass raw retyped(d, v, to);
+        }
+    }
+    if ((s.kind == TypeKind.Array && !vector_from) || s.kind == TypeKind.Function) {
+        if (t.kind == TypeKind.Float) { drop wrong(d, Code.ExprTypes, "Invalid cast."); pass NO_VALUE; }
+        if (!(raw is_struct_kind(t.kind)) && t.kind != TypeKind.Array) {
+            v = raw decayed(d, v);
+            if (d.failed) { pass NO_VALUE; }
+            pv = raw plain_type(d, d.s.values[v.i].type);
+            s = d.s.types[pv.i];
+        }
+    }
+    bool:number_from = (raw is_number_kind(s.kind)) || s.kind == TypeKind.Pointer || s.kind == TypeKind.MemberPointer;
+    bool:number_to = (raw is_number_kind(t.kind)) || t.kind == TypeKind.Pointer || t.kind == TypeKind.MemberPointer;
+    bool:real_from_ = s.kind == TypeKind.Float || s.kind == TypeKind.Decimal;
+    if (vector_to && (number_from || real_from_)) {
+        // One number goes into every place
+        ValueId:one = raw cast_to(d, t.target, v);
+        if (d.failed) { pass NO_VALUE; }
+        ValueId:all = raw zero_value(d, to);
+        int64:each = raw type_size(d, t.target);
+        int64:n = raw array_len(d, pt);
+        for (int64:i in 0i64...n) { drop block_copy(d.vals.room, d.s.values[all.i].bytes_at + i * each, d.vals.room, d.s.values[one.i].bytes_at, each); }
+        pass all;
+    }
+    if (vector_to) {
+        if ((raw type_size(d, to)) != d.s.values[v.i].len) { drop wrong(d, Code.ExprTypes, is (vector_to && vector_from) : "Cannot convert between vector values of different sizes" : "Invalid cast."); pass NO_VALUE; }
+        if (!(raw fetched(d, v))) { pass NO_VALUE; }
+        pass raw retyped(d, v, to);
+    }
+    if (t.kind == TypeKind.Boolean && (number_from || real_from_)) { pass raw value_of(d, to, is (raw is_true(d, v)) : 1i128 : 0i128); }
+    if ((t.kind == TypeKind.Float) && ((number_from && s.kind != TypeKind.Pointer && s.kind != TypeKind.MemberPointer) || real_from_)) {
+        Real:r = raw real_in(d, v);
+        if (d.failed) { pass NO_VALUE; }
+        pass raw value_of_real(d, to, r);
+    }
+    if (number_to && (number_from || real_from_)) {
+        int128:n = raw number_in(d, v);
+        if (d.failed) { pass NO_VALUE; }
+        if (t.kind == TypeKind.Pointer) { pass raw value_of_address(d, to, (n =>! uint128) =>! uint64); }
+        pass raw value_of(d, to, n);
+    }
+    if (t.kind == TypeKind.Complex && (number_from || real_from_)) {
+        ValueId:c = raw zero_value(d, to);
+        TypeId:half = t.target;
+        ValueId:one = raw cast_to(d, half, v);
+        if (d.failed) { pass NO_VALUE; }
+        drop block_copy(d.vals.room, d.s.values[c.i].bytes_at, d.vals.room, d.s.values[one.i].bytes_at, raw type_size(d, half));
+        pass c;
+    }
+    if ((raw is_struct_kind(t.kind)) && (raw is_struct_kind(s.kind)) && pt.i == pv.i) { pass raw retyped(d, v, to); }
+    if (d.s.values[v.i].whereabouts == Whereabouts.Memory && d.s.values[v.i].bit_len == 0i32) { pass raw value_at(d, to, d.s.values[v.i].address); }
+    if ((raw is_struct_kind(t.kind)) && (raw is_struct_kind(s.kind)) && (raw same(raw tag_of(d, pt), raw tag_of(d, pv))) && (raw type_size(d, to)) == d.s.values[v.i].len) { pass raw retyped(d, v, to); }
+    drop wrong(d, Code.ExprTypes, "Invalid cast.");
+    pass NO_VALUE;
+};
+
+// --- values that stay ----------------------------------------------------------------------------------------------------------------------------------------------
+
+func:keep = KeptValue(Desk->:d, ValueId:v) never fails {
+    Value:x = d.s.values[v.i];
+    ValueMore:m = d.vals.more[v.i];
+    if (x.whereabouts == Whereabouts.Gone) { pass KeptValue{ row: x, more: m, bytes: NO_BLOCK }; }
+    if (m.piece_count > 0i64) { d.vals.kept_pieces = d.pieces.count; }
+    Block:b = NO_BLOCK;
+    if (x.len > 0i64) {
+        b = raw block_new(x.len);
+        drop block_copy(b, 0i64, d.vals.room, x.bytes_at, x.len);
+        b.len = x.len;
+    }
+    // Frames don't stay, so a register is only known by its number
+    pass KeptValue{ row: x, more: m, bytes: b };
+};
+func:again = ValueId(Desk->:d, KeptValue:k) never fails {
+    Value:x = k.row;
+    if (x.whereabouts != Whereabouts.Gone) {
+        x.bytes_at = raw take_room(d, x.len);
+        if (x.len > 0i64) { drop block_copy(d.vals.room, x.bytes_at, k.bytes, 0i64, x.len); }
+    }
+    pass raw add_row(d, x, k.more);
+};
+
+// Puts a value into the history, and says its number.
+pub func:put_in_history = int64(Desk->:d, ValueId:v) never fails {
+    KeptValue:k = raw keep(d, v);
+    k.more.variable = 0i64 - 1i64;
+    drop list_push(@d.vals.history, k);
+    pass d.vals.history.count;
+};
+// $n for `n` above 0; `back` counts from the last one.
+pub func:history_value = ValueId(Desk->:d, int64:n, bool:back) never fails {
+    int64:count = d.vals.history.count;
+    int64:number = is (back) : count - n : n;
+    if (number > count) {
+        drop wrong(d, Code.ExprNoPlace, "History has not yet reached $");
+        drop put_signed(@d.said, number);
+        drop put(@d.said, ".");
+        pass NO_VALUE;
+    }
+    if (number <= 0i64) {
+        if (back) {
+            if (n == 0i64) { drop wrong(d, Code.ExprNoPlace, "The history is empty."); pass NO_VALUE; }
+            drop wrong(d, Code.ExprNoPlace, "History does not go back to $$");
+            drop put_signed(@d.said, n);
+            drop put_byte(@d.said, 46u8);
+            pass NO_VALUE;
+        }
+        else { drop wrong(d, Code.ExprNoPlace, "History number "); drop put_signed(@d.said, number); drop put(@d.said, " does not exist"); pass NO_VALUE; }
+    }
+    pass raw again(d, d.vals.history[number - 1i64]);
+};
+
+func:variable_row = int64(Desk->:d, string:name) never fails {
+    for (int64:i in 0i64...d.vals.variables.count) { if (raw same(string_from_bytes(d.vals.variable_names[i].ptr, d.vals.variable_names[i].len), name)) { pass i; } }
+    pass 0i64 - 1i64;
+};
+// A convenience variable, without the $. One that nobody has set yet is void.
+pub func:variable_value = ValueId(Desk->:d, string:name) never fails {
+    int64:i = raw variable_row(d, name);
+    ValueId:v = NO_VALUE;
+    if (i < 0i64) {
+        v = raw nothing_value(d);
+        i = d.vals.variables.count;
+        KeptValue:k = raw keep(d, v);
+        string:own = raw copy_of(name);
+        drop list_push(@d.vals.variable_names, move(own));
+        drop list_push(@d.vals.variables, k);
+    } else { v = raw again(d, d.vals.variables[i]); }
+    ValueMore:m = d.vals.more[v.i];
+    if (d.s.values[v.i].whereabouts == Whereabouts.Nowhere || d.s.values[v.i].whereabouts == Whereabouts.Gone) { m.variable = i; m.inside = 0i64; m.piece_count = 0i64; }
+    m.variable = i;
+    d.vals.more[v.i] = m;
+    Value:x = d.s.values[v.i];
+    // It's the variable that would be changed, and not what it was made from
+    x.whereabouts = Whereabouts.Nowhere;
+    d.s.values[v.i] = x;
+    pass v;
+};
+pub func:has_variable = bool(Desk->:d, string:name) never fails {
+    int64:i = raw variable_row(d, name);
+    if (i < 0i64) { pass false; }
+    pass d.s.types[d.vals.variables[i].row.type.i].kind != TypeKind.Void;
+};
+pub func:set_variable = NIL(Desk->:d, string:name, ValueId:v) never fails {
+    if (!(raw fetched(d, v))) { pass NIL; }
+    int64:i = raw variable_row(d, name);
+    KeptValue:k = raw keep(d, v);
+    if (i < 0i64) { string:own = raw copy_of(name); drop list_push(@d.vals.variable_names, move(own)); drop list_push(@d.vals.variables, k); pass NIL; }
+    Block:old_ = d.vals.variables[i].bytes;
+    if (old_.at != 0i64) { drop block_free(@old_); }
+    d.vals.variables[i] = k;
+    pass NIL;
+};
+pub func:set_variable_int = NIL(Desk->:d, string:name, int64:n) never fails { drop set_variable(d, name, raw value_of_int(d, T_INT, n)); pass NIL; };
+
+// --- changing the program -------------------------------------------------------------------------------------------------------------------------------------------------
+
+// Registers or memory have changed, so the frames may be others. The chosen one stays, by its number.
+pub func:changed_program = NIL(Desk->:d) never fails {
+    int64:level = is (d.s.here_frame.i == 0i64) : 0i64 : d.s.frames[d.s.here_frame.i].level;
+    drop forget_frames(d);
+    if (level > 0i64 && (raw has_frame(d, level))) { d.s.here_frame = FrameId{ i: level + 1i64 }; }
+    pass NIL;
+};
+
+pub func:change_memory = bool(Desk->:d, uint64:to, Block:b, int64:at, int64:n) never fails {
+    if (!(raw runs(d)) || (raw allowed(d, to, n, true)) < n) { drop no_access(d, to); pass false; }
+    if (n > 0i64 && (raw t_write(@d.s, @d.g, d.s.here_process, to, b, at, n)) != n) { drop no_access(d, to); pass false; }
+    pass true;
+};
+
+func:set_byte_of = RegBytes(RegBytes:r, int64:i, uint8:v) pure never fails {
+    RegBytes:x = r;
+    uint64:by = ((i & 7i64) * 8i64) =>! uint64;
+    uint64:keep_ = ~(255u64 << by);
+    uint64:bits = (v => uint64) << by;
+    if (i < 8i64) { x.first = (x.first & keep_) | bits; }
+    else if (i < 16i64) { x.second = (x.second & keep_) | bits; }
+    else if (i < 24i64) { x.third = (x.third & keep_) | bits; }
+    else { x.fourth = (x.fourth & keep_) | bits; }
+    pass x;
+};
+// Puts bytes into a register of a frame. In a frame further out it was saved somewhere, and that place is changed.
+pub func:write_register_of = bool(Desk->:d, FrameId:f, int64:reg, int64:inside, Block:b, int64:at, int64:n) never fails {
+    if (!(raw runs(d))) { drop wrong(d, Code.RunRegister, "No registers."); pass false; }
+    if (reg <= RIP && f.i != 0i64) {
+        KeptReg:k = d.frames[d.frames[f.i].physical].regs[reg];
+        if (k.how == Kept.InMemory) { pass raw change_memory(d, k.value +% (inside =>! uint64), b, at, n); }
+        if (k.how == Kept.Unknown) { drop wrong(d, Code.RunRegister, "Attempt to assign to an unmodifiable value."); pass false; }
+        // Known: in the innermost frame it's the thread's, and in one further out it was worked out from the stack pointer
+        if (d.frames[f.i].physical != d.frames[1i64].physical && reg == RSP) { drop wrong(d, Code.RunRegister, "Attempt to assign to an unmodifiable value."); pass false; }
+    }
+    RegBytes:r = raw t_register(@d.s, @d.g, d.s.here_thread, reg);
+    if (r.len == 0i64) { drop wrong(d, Code.RunRegister, "value is not available"); pass false; }
+    uint64:was = r.first;
+    for (int64:i in 0i64...n) { if (inside + i < r.len) { r = raw set_byte_of(r, inside + i, raw get8(b, at + i)); } }
+    // The kernel lets nobody change the others
+    if (reg == EFLAGS) { r.first = (was & ~331221u64) | (r.first & 331221u64); }
+    if (!(raw t_set_register(@d.s, @d.g, d.s.here_thread, reg, r))) { drop wrong(d, Code.RunRegister, "Couldn't write registers: Invalid argument."); pass false; }
+    pass true;
+};
+
+// Whether something is shown behind a command's output, such as a value that was cut.
+func:cut_warning = NIL(Desk->:d, int64:bits) never fails {
+    Buf:o = raw buf_new();
+    drop put(@o, "Value does not fit in ");
+    drop put_signed(@o, bits);
+    drop put(@o, " bits.");
+    drop warn(d, raw buf_take(@o));
+    pass NIL;
+};
+
+// Changes what `to` stands for, and gives its new value.
+pub func:assigned = ValueId(Desk->:d, ValueId:to, ValueId:from_) never fails {
+    Value:x = d.s.values[to.i];
+    ValueMore:m = d.vals.more[to.i];
+    bool:whole = m.variable >= 0i64 && m.inside == 0i64 && x.bit_len == 0i32 && x.len == d.vals.variables[m.variable].row.len && x.type.i == d.vals.variables[m.variable].row.type.i;
+    if (whole) {
+        ValueId:v = from_;
+        if (!(raw fetched(d, v))) { pass NO_VALUE; }
+        string:name = raw copy_of(string_from_bytes(d.vals.variable_names[m.variable].ptr, d.vals.variable_names[m.variable].len));
+        drop set_variable(d, name, v);
+        pass raw variable_value(d, name);
+    }
+    if (x.type.i != 0i64 && x.type.i == d.vals.helper_type.i) { drop wrong_name(d, Code.ExprNoPlace, "Cannot overwrite convenience function ", raw helper_name(m.inside), ""); pass NO_VALUE; }
+    if (m.variable < 0i64 && !m.signal && (x.whereabouts == Whereabouts.Nowhere || x.whereabouts == Whereabouts.Gone)) { drop wrong(d, Code.ExprNoPlace, "Left operand of assignment is not an lvalue."); pass NO_VALUE; }
+    TypeKind:k = raw value_kind(d, to);
+    ValueId:v = from_;
+    if (k != TypeKind.Array || (raw value_kind(d, from_)) != TypeKind.Array) { v = raw cast_to(d, x.type, from_); }
+    if (d.failed) { pass NO_VALUE; }
+    if (!(raw fetched(d, v))) { pass NO_VALUE; }
+    Value:y = d.s.values[v.i];
+    if (k == TypeKind.Array) {
+        // A shorter array is filled up with zeros
+        ValueId:z = raw zero_value(d, x.type);
+        if (y.len > x.len) { drop wrong(d, Code.ExprTypes, "Attempt to assign a longer array."); pass NO_VALUE; }
+        drop block_copy(d.vals.room, d.s.values[z.i].bytes_at, d.vals.room, y.bytes_at, y.len);
+        v = z;
+        y = d.s.values[v.i];
+    }
+    if (x.bit_len > 0i32) {
+        int64:n = x.bit_len => int64;
+        int128:given = raw number_in(d, v);
+        uint128:mask = is (n >= 128i64) : ~0u128 : (1u128 << (n =>! uint128)) - 1u128;
+        uint128:high = (given =>! uint128) & ~(mask >> 1u128);
+        bool:sign = d.s.types[(raw plain_type(d, x.type)).i].has_sign;
+        bool:fits = ((given =>! uint128) & ~mask) == 0u128 || (sign && high == ~(mask >> 1u128)) || high == ~(mask >> 1u128);
+        if (!fits) { drop cut_warning(d, n); }
+        int64:first = (x.bit_at => int64) / 8i64;
+        int64:low = (x.bit_at => int64) % 8i64;
+        int64:count = (low + n + 7i64) / 8i64;
+        int64:tmp = raw take_room(d, 16i64);
+        uint128:bits = 0u128;
+        if (x.whereabouts == Whereabouts.Memory) {
+            uint64:from_at = x.address +% (first =>! uint64);
+            if ((raw memory(d, from_at, d.vals.room, tmp, count)) < count) { drop no_access(d, from_at); pass NO_VALUE; }
+            bits = ((raw get_wide(d.vals.room, tmp, count)) & ~(mask << (low =>! uint128))) | (((given =>! uint128) & mask) << (low =>! uint128));
+            drop put_wide(d.vals.room, tmp, bits, count);
+            if (!(raw change_memory(d, from_at, d.vals.room, tmp, count))) { pass NO_VALUE; }
+        }
+        else if (m.variable >= 0i64) {
+            Block:own = d.vals.variables[m.variable].bytes;
+            bits = ((raw get_wide(own, m.inside + first, count)) & ~(mask << (low =>! uint128))) | (((given =>! uint128) & mask) << (low =>! uint128));
+            drop put_wide(own, m.inside + first, bits, count);
+        }
+        else { drop wrong(d, Code.ExprNoPlace, "Left operand of assignment is not an lvalue."); pass NO_VALUE; }
+        x.bytes_at = raw take_room(d, x.len);
+        drop put_wide(d.vals.room, x.bytes_at, raw cut_bits(d, x.type, (given =>! uint128) & mask, 0i64, n), x.len);
+        drop changed_program(d);
+        pass raw add_row(d, x, m);
+    }
+    if (m.variable >= 0i64) { drop block_copy(d.vals.variables[m.variable].bytes, m.inside, d.vals.room, y.bytes_at, x.len); }
+    else if (m.signal) { if (!(raw change_signal(d, m.inside, d.vals.room, y.bytes_at, x.len))) { drop wrong(d, Code.RunRegister, "Unable to write siginfo"); pass NO_VALUE; } }
+    else if (x.whereabouts == Whereabouts.Memory) { if (!(raw change_memory(d, x.address, d.vals.room, y.bytes_at, x.len))) { pass NO_VALUE; } }
+    else if (x.whereabouts == Whereabouts.Register) { if (!(raw write_register_of(d, x.frame, x.address =>! int64, m.inside, d.vals.room, y.bytes_at, x.len))) { pass NO_VALUE; } }
+    else {
+        int64:done = 0i64;
+        for (int64:i in 0i64...m.piece_count) {
+            PieceAt:p = d.pieces[m.first_piece + i];
+            int64:first = done / 8i64;
+            int64:n = p.bits / 8i64;
+            done = done + p.bits;
+            if (first + n <= m.inside || first >= m.inside + x.len) { continue; }
+            int64:from_at = is (first < m.inside) : m.inside : first;
+            int64:to_at = is (first + n > m.inside + x.len) : m.inside + x.len : first + n;
+            int64:source = y.bytes_at + (from_at - m.inside);
+            if ((p.bits % 8i64) != 0i64 || p.from_ != 0i64) { drop wrong(d, Code.ExprNoPlace, "Can't do read-modify-write to update bitfield; containing word has been optimized out"); pass NO_VALUE; }
+            if (p.site.site == Site.Memory) { if (!(raw change_memory(d, p.site.number +% ((from_at - first) =>! uint64), d.vals.room, source, to_at - from_at))) { pass NO_VALUE; } }
+            else if (p.site.site == Site.Register) { if (!(raw write_register_of(d, x.frame, p.site.number =>! int64, from_at - first, d.vals.room, source, to_at - from_at))) { pass NO_VALUE; } }
+            else { drop wrong(d, Code.ExprNoPlace, "Left operand of assignment is not an lvalue."); pass NO_VALUE; }
+        }
+    }
+    x.bytes_at = y.bytes_at;
+    if (m.variable < 0i64) { drop changed_program(d); }
+    pass raw add_row(d, x, m);
+};

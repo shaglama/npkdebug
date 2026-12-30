@@ -1,0 +1,515 @@
+// Where a value is: the machine for DWARF's expressions, and lists of places that count for a part of a function only
+// (PORT-07, plan doc 01 §7, WP-12).
+
+mod:places;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/text.npk".*;
+use "../live/registers.npk".*;
+use "../target/target.npk".*;
+use "../image/image.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "../stack/frames.npk".*;
+use "../stack/jumped.npk".*;
+use "../source/spots.npk".*;
+use "./scopes.npk".*;
+use "../stack/frame_store.npk".*;
+use "./placed.npk".*;
+use "./forms.npk".*;
+use "./units.npk".*;
+use "./entries.npk".*;
+use "./types.npk".*;
+
+// --- registers of a frame ----------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:RegSaid = { bool:good; uint64:value; };
+
+pub func:frame_register = RegSaid(Desk->:d, FrameId:f, int64:reg) never fails {
+    RegSaid:none = RegSaid{ good: false, value: 0u64 };
+    if (reg < 0i64) { pass none; }
+    if (reg > RIP) {
+        RegBytes:r = raw t_register(@d.s, @d.g, d.s.here_thread, reg);
+        pass RegSaid{ good: r.len > 0i64, value: r.first };
+    }
+    int64:row = is (f.i == 0i64) : 0i64 : d.frames[f.i].physical;
+    if (row == 0i64) { pass none; }
+    KeptReg:k = d.frames[row].regs[reg];
+    if (k.how == Kept.Known) { pass RegSaid{ good: true, value: k.value }; }
+    if (k.how == Kept.Unknown) { pass none; }
+    Block:b = raw block_of_desk(d);
+    if ((raw memory(d, k.value, b, 0i64, 8i64)) != 8i64) { pass none; }
+    pass RegSaid{ good: true, value: raw get64(b, 0i64) };
+};
+// A corner of the desk's room that only these functions use.
+func:block_of_desk = Block(Desk->:d) never fails { pass Block{ at: d.b.at + 65000i64, len: 64i64 }; };
+
+// --- where something is -------------------------------------------------------------------------------------------------------------------------------
+
+// What an expression can ask about.
+pub struct:Asking = {
+    Walk:walk;                   // the unit that it stands in
+    uint64:bias;                 // of the image
+    FrameId:frame;               // whose registers count, or NO_FRAME
+    bool:has_object;
+    uint64:object;               // the address of what the value belongs to
+    int64:depth;                 // expressions that asked for others on the way here
+};
+
+pub func:placed_wrong = Placed(Desk->:d, string:why) never fails {
+    if (!d.failed) { drop wrong(d, Code.DwarfPlace, why); }
+    Placed:p = NOT_KEPT;
+    p.site = Site.Wrong;
+    pass p;
+};
+
+fixed int64:MOST_STEPS = 100000i64;
+fixed int64:MOST_DEPTH = 8i64;
+
+func:sized = uint64(uint64:v, int64:size, bool:signed_) pure never fails {
+    if (size >= 8i64 || size <= 0i64) { pass v; }
+    uint64:mask = (1u64 << ((size * 8i64) =>! uint64)) - 1u64;
+    uint64:low = v & mask;
+    if (signed_ && (low >> (((size * 8i64) - 1i64) =>! uint64)) == 1u64) { pass low | ~mask; }
+    pass low;
+};
+
+// The base type that an operation with a type means: how many bytes, and whether it has a sign.
+func:typed = Type(Desk->:d, Asking->:a, uint64:offset) never fails {
+    if (offset == 0u64) { Type:g = d.s.types[(raw known_type(d, T_ULONG)).i]; pass g; }
+    TypeId:t = raw type_of(d, DieRef{ of: a.walk.of, at: a.walk.head.at +% (offset =>! int64) });
+    pass d.s.types[t.i];
+};
+
+pub func:follow = Placed(Desk->:d, Asking->:a, Block:expression) never fails {
+    if (a.depth > MOST_DEPTH) { pass raw placed_wrong(d, "DWARF expression is too deep"); }
+    if (expression.len == 0i64) { pass NOT_KEPT; }
+    uint8[]:b = raw bytes_in(expression);
+    Cur:r = raw cur_of(b, 0i64, b.len);
+    List<uint64>:s = raw list_init::<uint64>(8i64);
+    Placed:here_ = NOT_KEPT;                                    // what the last operation said, if it names a place by itself
+    bool:named = false;
+    int64:pieces = 0i64;
+    int64:first_piece = d.pieces.count;
+    int64:steps = 0i64;
+    while (r.at < b.len && !r.bad) unbounded {                  // each step counts, and there may be so many
+        steps = steps + 1i64;
+        if (steps > MOST_STEPS) { pass raw placed_wrong(d, "DWARF expression error: ran for too long"); }
+        uint64:op = (raw r8(b, @r)) => uint64;
+        if (named && op != OP_PIECE && op != OP_BIT_PIECE && op != OP_NOP && op != OP_STACK_VALUE) { pass raw placed_wrong(d, "DWARF-2 expression error: DW_OP_reg operations must be used either alone or in conjunction with DW_OP_piece or DW_OP_bit_piece."); }
+        if (op >= OP_LIT0 && op < OP_LIT0 + 32u64) { drop list_push(@s, op - OP_LIT0); continue; }
+        if (op >= OP_REG0 && op < OP_REG0 + 32u64) { here_ = NOT_KEPT; here_.site = Site.Register; here_.number = (raw reg_from_dwarf(op - OP_REG0)) =>! uint64; named = true; continue; }
+        if (op == OP_REGX) { uint64:n = raw r_uleb(b, @r); here_ = NOT_KEPT; here_.site = Site.Register; here_.number = (raw reg_from_dwarf(n)) =>! uint64; named = true; continue; }
+        if ((op >= OP_BREG0 && op < OP_BREG0 + 32u64) || op == OP_BREGX) {
+            uint64:n = is (op == OP_BREGX) : (raw r_uleb(b, @r)) : op - OP_BREG0;
+            int64:more = raw r_sleb(b, @r);
+            RegSaid:v = raw frame_register(d, a.frame, raw reg_from_dwarf(n));
+            if (!v.good) { pass is (a.frame.i == 0i64) : raw placed_wrong(d, "No frame selected.") : NOT_KEPT; }
+            drop list_push(@s, v.value +% (more =>! uint64));
+            continue;
+        }
+        if (op == OP_PIECE || op == OP_BIT_PIECE) {
+            int64:bits = 0i64;
+            int64:from_ = 0i64;
+            if (op == OP_PIECE) { bits = ((raw r_uleb(b, @r)) & 1048575u64) =>! int64 * 8i64; }
+            else { bits = ((raw r_uleb(b, @r)) & 8388607u64) =>! int64; from_ = ((raw r_uleb(b, @r)) & 8388607u64) =>! int64; }
+            if (!named) {
+                here_ = NOT_KEPT;
+                if (s.count > 0i64) { here_.site = Site.Memory; here_.number = raw list_pop(@s); }
+            }
+            drop list_push(@d.pieces, PieceAt{ site: here_, bits: bits, from_: from_ });
+            pieces = pieces + 1i64;
+            here_ = NOT_KEPT;
+            named = false;
+            continue;
+        }
+        if (op == OP_NOP) { continue; }
+        if (op == OP_ADDR) { drop list_push(@s, (raw r64(b, @r)) +% a.bias); continue; }
+        if (op == OP_ADDRX || op == OP_CONSTX || op == OP_GNU_ADDR_INDEX || op == OP_GNU_CONST_INDEX) {
+            uint64:i = raw r_uleb(b, @r);
+            Dwarf:w = a.walk.dwarf;
+            Unit:u = a.walk.head;
+            uint64:v = raw indexed_address(@w, @u, i);
+            drop list_push(@s, is (op == OP_ADDRX || op == OP_GNU_ADDR_INDEX) : v +% a.bias : v);
+            continue;
+        }
+        if (op == OP_CONST1U) { drop list_push(@s, (raw r8(b, @r)) => uint64); continue; }
+        if (op == OP_CONST1S) { drop list_push(@s, (raw r_signed(b, @r, 1i64)) =>! uint64); continue; }
+        if (op == OP_CONST2U) { drop list_push(@s, (raw r16(b, @r)) => uint64); continue; }
+        if (op == OP_CONST2S) { drop list_push(@s, (raw r_signed(b, @r, 2i64)) =>! uint64); continue; }
+        if (op == OP_CONST4U) { drop list_push(@s, (raw r32(b, @r)) => uint64); continue; }
+        if (op == OP_CONST4S) { drop list_push(@s, (raw r_signed(b, @r, 4i64)) =>! uint64); continue; }
+        if (op == OP_CONST8U || op == OP_CONST8S) { drop list_push(@s, raw r64(b, @r)); continue; }
+        if (op == OP_CONSTU) { drop list_push(@s, raw r_uleb(b, @r)); continue; }
+        if (op == OP_CONSTS) { drop list_push(@s, (raw r_sleb(b, @r)) =>! uint64); continue; }
+        if (op == OP_FBREG) {
+            int64:more = raw r_sleb(b, @r);
+            Placed:base = raw frame_base(d, a);
+            if (base.site == Site.Wrong) { pass base; }
+            if (base.site == Site.Register) { RegSaid:v = raw frame_register(d, a.frame, base.number =>! int64); if (!v.good) { pass NOT_KEPT; } base.number = v.value; }
+            else if (base.site != Site.Memory && base.site != Site.Value) { pass NOT_KEPT; }
+            drop list_push(@s, base.number +% (more =>! uint64));
+            continue;
+        }
+        if (op == OP_CALL_FRAME_CFA) {
+            if (a.frame.i == 0i64) { pass raw placed_wrong(d, "No frame selected."); }
+            int64:whole = d.frames[a.frame.i].physical;
+            // Nobody may have gone out of this frame yet
+            if (!d.frames[whole].has_cfa) { drop learn_cfa(d, whole); }
+            FrameMore:f = d.frames[whole];
+            if (!f.has_cfa) { pass NOT_KEPT; }
+            drop list_push(@s, f.cfa);
+            continue;
+        }
+        if (op == OP_IMPLICIT_VALUE) {
+            uint64:n = raw r_uleb(b, @r);
+            if (r.bad || n > ((b.len - r.at) =>! uint64)) { break; }
+            here_ = NOT_KEPT;
+            here_.site = Site.Bytes;
+            here_.bytes = Block{ at: expression.at + r.at, len: n =>! int64 };
+            drop skip(@r, n =>! int64);
+            named = true;
+            continue;
+        }
+        if (op == OP_STACK_VALUE) {
+            if (s.count == 0i64) { break; }
+            here_ = NOT_KEPT;
+            here_.site = Site.Value;
+            here_.number = s[s.count - 1i64];
+            named = true;
+            continue;
+        }
+        if (op == OP_IMPLICIT_POINTER || op == OP_GNU_IMPLICIT_POINTER) {
+            uint64:to = raw r_sized(b, @r, a.walk.head.offset_len => int64);
+            int64:more = raw r_sleb(b, @r);
+            here_ = NOT_KEPT;
+            here_.site = Site.Pointer;
+            here_.number = more =>! uint64;
+            Dwarf:w = a.walk.dwarf;
+            UnitId:u = raw unit_with(@d.s, @w, (to & 9223372036854775807u64) =>! int64);
+            here_.to = DieRef{ of: u, at: (to & 9223372036854775807u64) =>! int64 };
+            named = true;
+            continue;
+        }
+        if (op == OP_ENTRY_VALUE || op == OP_GNU_ENTRY_VALUE) {
+            uint64:n = raw r_uleb(b, @r);
+            if (r.bad || n > ((b.len - r.at) =>! uint64)) { break; }
+            Block:asked = Block{ at: expression.at + r.at, len: n =>! int64 };
+            drop skip(@r, n =>! int64);
+            RegSaid:v = raw entry_value(d, a, asked);
+            if (!v.good) { pass NOT_KEPT; }
+            drop list_push(@s, v.value);
+            continue;
+        }
+        if (op == OP_PUSH_OBJECT_ADDRESS) { if (!a.has_object) { pass raw placed_wrong(d, "Location address is not set."); } drop list_push(@s, a.object); continue; }
+        if (op == OP_CALL2 || op == OP_CALL4) {
+            uint64:to = is (op == OP_CALL2) : ((raw r16(b, @r)) => uint64) : ((raw r32(b, @r)) => uint64);
+            Walk:w = a.walk;
+            Entry:e = raw entry_at(@d.dw.abbrevs, @w, w.head.at + (to =>! int64));
+            Saying:v = raw said_by(@d.dw.abbrevs, @w, e, AT_LOCATION);
+            if (v.what != Said.Bytes) { pass raw placed_wrong(d, "DWARF expression calls an entry without a place"); }
+            Asking:deeper = Asking{ walk: w, bias: a.bias, frame: a.frame, has_object: a.has_object, object: a.object, depth: a.depth + 1i64 };
+            Placed:p = raw follow(d, @deeper, raw said_bytes(v));
+            if (p.site != Site.Memory && p.site != Site.Value) { pass p; }
+            drop list_push(@s, p.number);
+            continue;
+        }
+        if (op == OP_SKIP) { int64:by = raw r_signed(b, @r, 2i64); int64:to = r.at + by; if (to < 0i64 || to > b.len) { break; } r.at = to; continue; }
+        if (op == OP_BRA) {
+            int64:by = raw r_signed(b, @r, 2i64);
+            if (s.count == 0i64) { break; }
+            uint64:v = raw list_pop(@s);
+            int64:to = r.at + by;
+            if (v != 0u64) { if (to < 0i64 || to > b.len) { break; } r.at = to; }
+            continue;
+        }
+        if (op == OP_CONST_TYPE || op == OP_GNU_CONST_TYPE) {
+            uint64:which = raw r_uleb(b, @r);
+            int64:n = (raw r8(b, @r)) => int64;
+            if (n > 8i64) { here_ = NOT_KEPT; here_.site = Site.Bytes; here_.bytes = Block{ at: expression.at + r.at, len: n }; drop skip(@r, n); named = true; continue; }
+            uint64:v = raw r_sized(b, @r, n);
+            Type:t = raw typed(d, a, which);
+            drop list_push(@s, raw sized(v, t.size, t.has_sign));
+            continue;
+        }
+        if (op == OP_REGVAL_TYPE || op == OP_GNU_REGVAL_TYPE) {
+            uint64:n = raw r_uleb(b, @r);
+            uint64:which = raw r_uleb(b, @r);
+            RegSaid:v = raw frame_register(d, a.frame, raw reg_from_dwarf(n));
+            if (!v.good) { pass NOT_KEPT; }
+            Type:t = raw typed(d, a, which);
+            drop list_push(@s, raw sized(v.value, t.size, t.has_sign));
+            continue;
+        }
+        if (op == OP_CONVERT || op == OP_REINTERPRET || op == OP_GNU_CONVERT || op == OP_GNU_REINTERPRET) {
+            uint64:which = raw r_uleb(b, @r);
+            if (s.count == 0i64) { break; }
+            Type:t = raw typed(d, a, which);
+            uint64:v = raw list_pop(@s);
+            drop list_push(@s, raw sized(v, t.size, t.has_sign));
+            continue;
+        }
+        if (op == OP_DEREF || op == OP_DEREF_SIZE || op == OP_DEREF_TYPE || op == OP_GNU_DEREF_TYPE) {
+            int64:n = is (op == OP_DEREF) : 8i64 : ((raw r8(b, @r)) => int64);
+            bool:signed_ = false;
+            if (op == OP_DEREF_TYPE || op == OP_GNU_DEREF_TYPE) { Type:t = raw typed(d, a, raw r_uleb(b, @r)); signed_ = t.has_sign; }
+            if (s.count == 0i64 || n < 1i64 || n > 8i64) { break; }
+            uint64:from_ = raw list_pop(@s);
+            Block:m = raw block_of_desk(d);
+            drop put64(m, 0i64, 0u64);
+            if ((raw memory(d, from_, m, 0i64, n)) != n) {
+                if (!d.failed) { drop wrong(d, Code.RunMemory, "Cannot access memory at address "); drop put_hex(@d.said, from_); }
+                Placed:p = NOT_KEPT;
+                p.site = Site.Wrong;
+                pass p;
+            }
+            drop list_push(@s, raw sized(raw get64(m, 0i64), n, signed_));
+            continue;
+        }
+        if (op == OP_FORM_TLS_ADDRESS || op == OP_GNU_PUSH_TLS_ADDRESS) {
+            if (s.count == 0i64) { break; }
+            uint64:v = raw list_pop(@s);
+            RegSaid:t = raw thread_local(d, a, v);
+            if (!t.good) { Placed:p = NOT_KEPT; p.site = Site.Wrong; pass p; }
+            drop list_push(@s, t.value);
+            continue;
+        }
+        if (op == OP_GNU_UNINIT) { pass raw placed_wrong(d, "Value was never initialized"); }
+        // The rest takes one or two from the top
+        if (s.count == 0i64) { break; }
+        if (op == OP_DUP) { drop list_push(@s, s[s.count - 1i64]); continue; }
+        if (op == OP_DROP) { discard(raw list_pop(@s)); continue; }
+        if (op == OP_PICK) { int64:n = (raw r8(b, @r)) => int64; if (n >= s.count) { break; } drop list_push(@s, s[(s.count - 1i64) - n]); continue; }
+        if (op == OP_ABS) { uint64:v = raw list_pop(@s); drop list_push(@s, is ((v >> 63u64) == 1u64) : 0u64 -% v : v); continue; }
+        if (op == OP_NEG) { uint64:v = raw list_pop(@s); drop list_push(@s, 0u64 -% v); continue; }
+        if (op == OP_NOT) { uint64:v = raw list_pop(@s); drop list_push(@s, ~v); continue; }
+        if (op == OP_PLUS_UCONST) { uint64:v = raw list_pop(@s); drop list_push(@s, v +% (raw r_uleb(b, @r))); continue; }
+        if (s.count < 2i64) { break; }
+        if (op == OP_OVER) { drop list_push(@s, s[s.count - 2i64]); continue; }
+        uint64:y = raw list_pop(@s);
+        uint64:x = raw list_pop(@s);
+        int64:sx = x =>! int64;
+        int64:sy = y =>! int64;
+        if (op == OP_SWAP) { drop list_push(@s, y); drop list_push(@s, x); continue; }
+        if (op == OP_ROT) { if (s.count == 0i64) { break; } uint64:z = raw list_pop(@s); drop list_push(@s, y); drop list_push(@s, z); drop list_push(@s, x); continue; }
+        uint64:v = 0u64;
+        if (op == OP_AND) { v = x & y; }
+        else if (op == OP_OR) { v = x | y; }
+        else if (op == OP_XOR) { v = x ^ y; }
+        else if (op == OP_PLUS) { v = x +% y; }
+        else if (op == OP_MINUS) { v = x -% y; }
+        else if (op == OP_MUL) { v = x *% y; }
+        else if (op == OP_DIV) { if (y == 0u64) { pass raw placed_wrong(d, "Division by zero"); } v = is (y == ~0u64) : 0u64 -% x : (sx / sy) =>! uint64; }
+        else if (op == OP_MOD) { if (y == 0u64) { pass raw placed_wrong(d, "Division by zero"); } v = x % y; }
+        else if (op == OP_SHL) { v = is (y >= 64u64) : 0u64 : x << y; }
+        else if (op == OP_SHR) { v = is (y >= 64u64) : 0u64 : x >> y; }
+        else if (op == OP_SHRA) { v = (sx >> (is (y >= 64u64) : 63i64 : sy)) =>! uint64; }
+        else if (op == OP_EQ) { v = is (x == y) : 1u64 : 0u64; }
+        else if (op == OP_NE) { v = is (x != y) : 1u64 : 0u64; }
+        else if (op == OP_LT) { v = is (sx < sy) : 1u64 : 0u64; }
+        else if (op == OP_LE) { v = is (sx <= sy) : 1u64 : 0u64; }
+        else if (op == OP_GT) { v = is (sx > sy) : 1u64 : 0u64; }
+        else if (op == OP_GE) { v = is (sx >= sy) : 1u64 : 0u64; }
+        else {
+            Buf:o = raw buf_new();
+            drop put(@o, "Unhandled dwarf expression opcode ");
+            drop put_hex(@o, op);
+            Placed:p = raw placed_wrong(d, raw buf_view(@o));
+            drop buf_free(@o);
+            pass p;
+        }
+        drop list_push(@s, v);
+    }
+    if (r.bad || r.at < b.len) { pass raw placed_wrong(d, "Asked for position 0 of stack, stack only has 0 elements on it."); }
+    if (pieces > 0i64) { Placed:p = NOT_KEPT; p.site = Site.Pieces; p.first = first_piece; p.count = pieces; pass p; }
+    if (named) { pass here_; }
+    if (s.count == 0i64) { pass NOT_KEPT; }
+    Placed:p = NOT_KEPT;
+    p.site = Site.Memory;
+    p.number = s[s.count - 1i64];
+    pass p;
+};
+
+// --- the frame's base, and what a parameter was at the entry -------------------------------------------------------------------------------------------------
+
+func:frame_base = Placed(Desk->:d, Asking->:a) never fails {
+    if (a.frame.i == 0i64) { pass raw placed_wrong(d, "No frame selected."); }
+    DieRef:function = d.s.frames[d.frames[a.frame.i].physical].entry;
+    if (function.of.i == 0i64) { pass NOT_KEPT; }
+    Place:p = raw place_of(@d.s, @d.dw, function);
+    Asking:deeper = Asking{ walk: p.walk, bias: a.bias, frame: a.frame, has_object: false, object: 0u64, depth: a.depth + 1i64 };
+    Saying:v = raw said_by(@d.dw.abbrevs, @deeper.walk, p.entry, AT_FRAME_BASE);
+    pass raw place_said(d, @deeper, v);
+};
+
+// The place that an attribute describes: with an expression, or with a list of them for parts of the code.
+pub func:place_said = Placed(Desk->:d, Asking->:a, Saying:v) never fails {
+    if (v.what == Said.Bytes) { pass raw follow(d, a, raw said_bytes(v)); }
+    if (v.what == Said.Nothing) { pass NOT_KEPT; }
+    if (a.frame.i == 0i64) { pass raw placed_wrong(d, "No frame selected."); }
+    Block:e = raw listed(d, a, (v.number & 9223372036854775807u64) =>! int64);
+    if (e.len == 0i64) { pass NOT_KEPT; }
+    pass raw follow(d, a, e);
+};
+
+// The expression of a list that counts where the frame stands, or an empty one.
+func:listed = Block(Desk->:d, Asking->:a, int64:at) never fails {
+    FrameMore:f = d.frames[a.frame.i];
+    // Behind a call, the call is what counts
+    pass raw listed_at(d, a, at, (d.s.frames[a.frame.i].pc -% (is (f.interrupted) : 0u64 : 1u64)) -% a.bias);
+};
+pub func:listed_at = Block(Desk->:d, Asking->:a, int64:at, uint64:pc) never fails {
+    Dwarf:x = a.walk.dwarf;
+    Unit:u = a.walk.head;
+    uint64:base = u.low;
+    bool:new_way = u.version >= 5u8;
+    Block:section = is (new_way) : x.place_lists : x.places;
+    uint8[]:b = raw bytes_in(section);
+    Cur:r = raw cur_of(b, at, b.len);
+    Block:always = NO_BLOCK;                                    // what counts where nothing else does
+    // ends with the list
+    while (!r.bad) unbounded {
+        uint64:low = 0u64;
+        uint64:high = 0u64;
+        bool:counts = true;
+        if (new_way) {
+            uint64:kind = (raw r8(b, @r)) => uint64;
+            if (r.bad || kind == LLE_END_OF_LIST) { break; }
+            if (kind == LLE_BASE_ADDRESSX) { uint64:i = raw r_uleb(b, @r); base = raw indexed_address(@x, @u, i); continue; }
+            if (kind == LLE_BASE_ADDRESS) { base = raw r64(b, @r); continue; }
+            if (kind == 9u64) { discard(raw r_uleb(b, @r)); discard(raw r_uleb(b, @r)); continue; }                // GNU's pair of views
+            if (kind == LLE_STARTX_ENDX) { uint64:i = raw r_uleb(b, @r); uint64:k = raw r_uleb(b, @r); low = raw indexed_address(@x, @u, i); high = raw indexed_address(@x, @u, k); }
+            else if (kind == LLE_STARTX_LENGTH) { uint64:i = raw r_uleb(b, @r); low = raw indexed_address(@x, @u, i); high = low +% (raw r_uleb(b, @r)); }
+            else if (kind == LLE_OFFSET_PAIR) { low = base +% (raw r_uleb(b, @r)); high = base +% (raw r_uleb(b, @r)); }
+            else if (kind == LLE_START_END) { low = raw r64(b, @r); high = raw r64(b, @r); }
+            else if (kind == LLE_START_LENGTH) { low = raw r64(b, @r); high = low +% (raw r_uleb(b, @r)); }
+            else if (kind == LLE_DEFAULT_LOCATION) { counts = false; }
+            else { break; }
+        } else {
+            low = raw r64(b, @r);
+            high = raw r64(b, @r);
+            if (low == 0u64 && high == 0u64) { break; }
+            if (low == ~0u64) { base = high; continue; }
+            low = low +% base;
+            high = high +% base;
+        }
+        int64:len = is (new_way) : ((raw r_uleb(b, @r)) & 16777215u64) =>! int64 : ((raw r16(b, @r)) => int64);
+        Block:e = Block{ at: section.at + r.at, len: len };
+        drop skip(@r, len);
+        if (r.bad) { break; }
+        if (!counts) { always = e; continue; }
+        if (pc >= low && pc < high) { pass e; }
+    }
+    pass always;
+};
+
+// What a register held when the function was called. The caller's code says it at the call, if it can.
+pub func:entry_value = RegSaid(Desk->:d, Asking->:a, Block:asked) never fails {
+    RegSaid:none = RegSaid{ good: false, value: 0u64 };
+    if (a.frame.i == 0i64 || asked.len == 0i64 || a.depth > MOST_DEPTH) { pass none; }
+    int64:up = d.frames[a.frame.i].physical + 1i64;
+    while (up < d.frames.count) decreases d.frames.count - up { if (d.frames[up].physical == up) { break; } up = up + 1i64; }
+    if (up >= d.frames.count) { pass none; }
+    CallSite:c = raw call_at(d, FrameId{ i: up });
+    if (c.entry.tag == 0u64) { pass none; }
+    // It has to be a call of this very function, and not of one that went on to it
+    int64:own = d.frames[a.frame.i].physical;
+    FunctionRow:callee = raw function_here(d, raw here_at(d, raw look_at(d, FrameId{ i: own })));
+    if (callee.entry.of.i == 0i64) { pass none; }
+    Saying:named = raw said_by(@d.dw.abbrevs, @c.walk, c.entry, AT_CALL_TARGET);
+    if (named.what == Said.Nothing) { named = raw said_by(@d.dw.abbrevs, @c.walk, c.entry, AT_GNU_CALL_SITE_TARGET); }
+    uint64:goal = 0u64;
+    if (named.what == Said.Bytes) {
+        Asking:there = Asking{ walk: c.walk, bias: c.bias, frame: FrameId{ i: up }, has_object: false, object: 0u64, depth: a.depth + 1i64 };
+        bool:before = d.failed;
+        Placed:x = raw follow(d, @there, raw said_bytes(named));
+        if (!before && d.failed) { d.failed = false; pass none; }
+        if (x.site == Site.Register) { RegSaid:r = raw frame_register(d, FrameId{ i: up }, x.number =>! int64); if (r.good) { goal = r.value; } }
+        else if (x.site == Site.Memory || x.site == Site.Value) { goal = x.number; }
+    }
+    else { goal = raw goal_of(d, @c.walk, c.entry); }
+    if (goal != callee.start +% c.bias) { pass none; }
+    Entry:p = raw first_child(@d.dw.abbrevs, @c.walk, c.entry);
+    while (p.tag != 0u64) unbounded {                          // entries only go on to higher places
+        Saying:where_ = raw said_by(@d.dw.abbrevs, @c.walk, p, AT_LOCATION);
+        if (where_.what == Said.Bytes && where_.len == asked.len) {
+            Block:w = raw said_bytes(where_);
+            bool:same_ = true;
+            for (int64:i in 0i64...asked.len) { if ((raw get8(w, i)) != (raw get8(asked, i))) { same_ = false; } }
+            if (same_) {
+                Saying:v = raw said_by(@d.dw.abbrevs, @c.walk, p, AT_CALL_VALUE);
+                if (v.what == Said.Nothing) { v = raw said_by(@d.dw.abbrevs, @c.walk, p, AT_GNU_CALL_SITE_VALUE); }
+                if (v.what != Said.Bytes) { pass none; }
+                Asking:deeper = Asking{ walk: c.walk, bias: c.bias, frame: FrameId{ i: up }, has_object: false, object: 0u64, depth: a.depth + 1i64 };
+                bool:was = d.failed;
+                Placed:x = raw follow(d, @deeper, raw said_bytes(v));
+                if (!was && d.failed) { d.failed = false; pass none; }
+                if (x.site == Site.Register) { pass raw frame_register(d, FrameId{ i: up }, x.number =>! int64); }
+                pass RegSaid{ good: x.site == Site.Memory || x.site == Site.Value, value: x.number };
+            }
+        }
+        p = raw next_sibling(@d.dw.abbrevs, @c.walk, p);
+    }
+    pass none;
+};
+
+pub struct:CallSite = { Walk:walk; Entry:entry; uint64:bias; };
+// What the debug information says of the call that a frame waits for.
+pub func:call_at = CallSite(Desk->:d, FrameId:f) never fails { pass raw call_from(d, d.s.frames[f.i].entry, d.s.frames[f.i].pc); };
+// The same for a function and the address that the call goes back to.
+pub func:call_from = CallSite(Desk->:d, DieRef:function, uint64:back) never fails {
+    CallSite:none = CallSite{ walk: raw walk_of(@d.s, @d.dw, NO_UNIT), entry: NO_ENTRY, bias: 0u64 };
+    if (function.of.i == 0i64) { pass none; }
+    Place:p = raw place_of(@d.s, @d.dw, function);
+    Walk:w = p.walk;
+    uint64:bias = d.s.images[w.dwarf.about.i].bias;
+    uint64:pc = back -% bias;
+    // Anywhere below the function: calls lie in blocks too
+    int64:at = raw behind(@d.dw.abbrevs, @w, p.entry);
+    int64:ends = raw sibling(@d.dw.abbrevs, @w, p.entry);
+    while (at < ends) decreases ends - at {
+        Entry:e = raw entry_at(@d.dw.abbrevs, @w, at);
+        if (e.tag == TAG_CALL_SITE || e.tag == TAG_GNU_CALL_SITE) {
+            Saying:v = raw said_by(@d.dw.abbrevs, @w, e, AT_CALL_RETURN_PC);
+            if (v.what == Said.Nothing) { v = raw said_by(@d.dw.abbrevs, @w, e, AT_LOW_PC); }
+            if (v.what == Said.Address && v.number == pc) { pass CallSite{ walk: w, entry: e, bias: bias }; }
+        }
+        int64:next = raw behind(@d.dw.abbrevs, @w, e);
+        if (next <= at) { break; }
+        at = next;
+    }
+    pass none;
+};
+
+// --- thread-local data ------------------------------------------------------------------------------------------------------------------------------------------------
+
+// The address of a thread-local variable of the program itself: its block ends where the thread's own data begins. Those of
+// libraries come with WP-29.
+func:thread_local = RegSaid(Desk->:d, Asking->:a, uint64:offset) never fails {
+    RegSaid:none = RegSaid{ good: false, value: 0u64 };
+    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "Cannot access memory at address "); drop put_hex(@d.said, offset); pass none; }
+    ImageId:i = a.walk.dwarf.about;
+    uint8[]:b = raw image_bytes(@d.s, @d.f, i);
+    int64:heads = (raw u64_at(b, 32i64)) =>! int64;
+    for (int64:k in 0i64...((raw u16_at(b, 56i64)) => int64)) {
+        int64:h = heads + (k * PHDR_LEN);
+        if (((raw u32_at(b, h)) => uint64) != PT_TLS) { continue; }
+        uint64:size = raw u64_at(b, h + 40i64);
+        uint64:align = raw u64_at(b, h + 48i64);
+        if (align == 0u64) { align = 1u64; }
+        uint64:own = (raw t_register(@d.s, @d.g, d.s.here_thread, FS_BASE)).first;
+        if (d.s.images[i.i].kind != ImageKind.Program) { break; }
+        pass RegSaid{ good: true, value: (own -% (((size + align) - 1u64) / align * align)) +% offset };
+    }
+    drop wrong(d, Code.DwarfPlace, "Cannot find thread-local storage for this library yet");
+    pass none;
+};

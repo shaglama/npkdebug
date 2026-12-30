@@ -1,0 +1,976 @@
+// Reads an expression (PORT-09, plan doc 02 §3, WP-16).
+//
+// Names are looked up while reading, for only a name's meaning tells a cast from a call.
+
+mod:parser;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/placed.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../stack/frames.npk".*;
+use "../source/spots.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/running.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/floats.npk".*;
+use "../value/print_type.npk".*;
+use "../value/print_value.npk".*;
+use "../value/register_value.npk".*;
+use "../value/arith.npk".*;
+use "./scene.npk".*;
+use "./tree.npk".*;
+
+#[derive(Copy)]
+enum:Token = { Done; Number; Char; Text; Name; Quoted; Dollar; Sign; };
+
+struct:Reading = {
+    string:t;
+    int64:ends;
+    Scene:scene;
+    bool:cpp;
+    bool:commas;                 // a comma at the top belongs to the expression
+    int64:depth;
+    Token:token;
+    int64:from_;                 // the token
+    int64:to;
+    Tree:tree;
+};
+
+func:letter = uint8(Reading->:r, int64:at) never fails { if (at >= r.ends) { pass 0u8; } pass raw byte_at(r.t, at); };
+func:starts_name = bool(uint8:c) pure never fails { pass (raw is_letter(c)) || c == 95u8 || c >= 128u8; };
+
+// Goes to the next token.
+func:step = NIL(Reading->:r) never fails {
+    int64:at = r.to;
+    while (at < r.ends) decreases r.ends - at { if (!(raw is_blank(raw letter(r, at)))) { break; } at = at + 1i64; }
+    r.from_ = at;
+    if (at >= r.ends) { r.token = Token.Done; r.to = at; pass NIL; }
+    uint8:c = raw letter(r, at);
+    uint8:n = raw letter(r, at + 1i64);
+    if ((raw is_digit(c)) || (c == 46u8 && (raw is_digit(n)))) {
+        r.token = Token.Number;
+        bool:hex = c == 48u8 && (n == 120u8 || n == 88u8);
+        int64:i = at;
+        bool:point = false;
+        while (i < r.ends) decreases r.ends - i {
+            uint8:x = raw letter(r, i);
+            uint8:p = raw letter(r, i - 1i64);
+            bool:sign = (x == 43u8 || x == 45u8) && ((!hex && (p == 101u8 || p == 69u8)) || (hex && (p == 112u8 || p == 80u8))) && i > at;
+            if (x == 46u8) { if (point) { break; } point = true; }
+            if (!((raw is_word(x)) || x == 46u8 || sign || (x == 39u8 && (raw is_word(raw letter(r, i + 1i64))) && (raw is_digit(raw letter(r, i + 1i64)))))) { break; }
+            i = i + 1i64;
+        }
+        r.to = i;
+        pass NIL;
+    }
+    if (c == 36u8) {
+        r.token = Token.Dollar;
+        int64:i = at + 1i64;
+        while (i < r.ends) decreases r.ends - i { uint8:x = raw letter(r, i); if (!((raw is_word(x)) || (x == 36u8 && i == at + 1i64))) { break; } i = i + 1i64; }
+        r.to = i;
+        pass NIL;
+    }
+    int64:quote_at = at;
+    if (c == 76u8 || c == 117u8 || c == 85u8) { if (n == 39u8 || n == 34u8) { quote_at = at + 1i64; } }
+    uint8:q = raw letter(r, quote_at);
+    if (q == 39u8 || q == 34u8) {
+        int64:i = quote_at + 1i64;
+        while (i < r.ends) decreases r.ends - i { uint8:x = raw letter(r, i); if (x == q) { break; } i = i + (is (x == 92u8) : 2i64 : 1i64); }
+        r.token = is (q == 39u8) : Token.Char : Token.Text;
+        r.to = is (i >= r.ends) : 0i64 - 1i64 : i + 1i64;       // -1: it has no end
+        pass NIL;
+    }
+    if (raw starts_name(c)) {
+        int64:i = at + 1i64;
+        while (i < r.ends) decreases r.ends - i { uint8:x = raw letter(r, i); if (!((raw is_word(x)) || x == 36u8)) { break; } i = i + 1i64; }
+        r.token = Token.Name;
+        r.to = i;
+        pass NIL;
+    }
+    r.token = Token.Sign;
+    r.to = at + 1i64;
+    uint8:m = raw letter(r, at + 2i64);
+    if ((c == 60u8 && n == 60u8 && m == 61u8) || (c == 62u8 && n == 62u8 && m == 61u8) || (c == 46u8 && n == 46u8 && m == 46u8) || (c == 45u8 && n == 62u8 && m == 42u8)) { r.to = at + 3i64; pass NIL; }
+    bool:two = (n == 61u8 && (c == 61u8 || c == 33u8 || c == 60u8 || c == 62u8 || c == 43u8 || c == 45u8 || c == 42u8 || c == 47u8 || c == 37u8 || c == 38u8 || c == 124u8 || c == 94u8))
+               || (n == c && (c == 43u8 || c == 45u8 || c == 38u8 || c == 124u8 || c == 60u8 || c == 62u8 || c == 58u8)) || (c == 45u8 && n == 62u8) || (c == 46u8 && n == 42u8);
+    if (two) { r.to = at + 2i64; }
+    pass NIL;
+};
+
+func:word_here = string(Reading->:r) never fails { pass raw copy_of(raw part(r.t, r.from_, is (r.to < 0i64) : r.ends : r.to)); };
+func:is_sign = bool(Reading->:r, string:s) never fails { pass r.token == Token.Sign && (raw same(raw part(r.t, r.from_, r.to), s)); };
+func:is_word_here = bool(Reading->:r, string:s) never fails { pass r.token == Token.Name && (raw same(raw part(r.t, r.from_, r.to), s)); };
+
+func:add_node = int64(Reading->:r, NodeKind:k, int64:a, int64:b) never fails {
+    drop list_push(@r.tree.nodes, Node{ kind: k, op: Op.Add, a: a, b: b, c: 0i64, next: 0i64, type: NO_TYPE, value: NO_VALUE, meaning: NO_MEANING, frame: r.scene.frame, name: NO_NAME, face: NO_FACE, number: 0i64, flag: false });
+    pass r.tree.nodes.count - 1i64;
+};
+func:add_op = int64(Reading->:r, NodeKind:k, Op:op, int64:a, int64:b) never fails { int64:n = raw add_node(r, k, a, b); r.tree.nodes[n].op = op; pass n; };
+func:add_value = int64(Reading->:r, ValueId:v) never fails { int64:n = raw add_node(r, NodeKind.Constant, 0i64, 0i64); r.tree.nodes[n].value = v; pass n; };
+func:add_type = int64(Reading->:r, NodeKind:k, TypeId:t, int64:a) never fails { int64:n = raw add_node(r, k, a, 0i64); r.tree.nodes[n].type = t; pass n; };
+
+// Where the text can't go on.
+func:syntax = int64(Desk->:d, Reading->:r) never fails {
+    if (d.failed) { pass 0i64; }
+    if (r.from_ >= r.ends) { drop wrong(d, Code.ExprSyntax, "A syntax error in expression, near the end of `"); drop put(@d.said, raw part(r.t, 0i64, r.ends)); }
+    else { drop wrong(d, Code.ExprSyntax, "A syntax error in expression, near `"); drop put(@d.said, raw part(r.t, r.from_, r.ends)); }
+    drop put(@d.said, "'.");
+    pass 0i64;
+};
+func:expect = bool(Desk->:d, Reading->:r, string:s) never fails {
+    if (d.failed) { pass false; }
+    if (!(raw is_sign(r, s))) { discard(raw syntax(d, r)); pass false; }
+    drop step(r);
+    pass true;
+};
+
+// --- constants ------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:bad_number = int64(Desk->:d, string:w) never fails { drop wrong_name(d, Code.ExprSyntax, "Invalid number \"", w, "\"."); pass 0i64; };
+
+func:number = int64(Desk->:d, Reading->:r) never fails {
+    string:given = raw word_here(r);
+    Buf:clean = raw buf_new();
+    for (int64:i in 0i64...given.len) { uint8:c = raw byte_at(given, i); if (c != 39u8) { drop put_byte(@clean, c); } }
+    string:w = raw buf_take(@clean);
+    int64:radix = raw number_of(d, S_INPUT_RADIX);
+    uint8:second = raw byte_at(w, 1i64);
+    bool:zero = (raw byte_at(w, 0i64)) == 48u8;
+    bool:hex = zero && (second == 120u8 || second == 88u8);
+    bool:real = (raw find_byte(w, 46u8, 0i64)) >= 0i64;
+    if (!hex && !real && radix <= 10i64) { real = (raw find_byte(w, 101u8, 0i64)) >= 0i64 || (raw find_byte(w, 69u8, 0i64)) >= 0i64; }
+    if (hex && !real) { real = (raw find_byte(w, 112u8, 0i64)) >= 0i64 || (raw find_byte(w, 80u8, 0i64)) >= 0i64; }
+    if (real) {
+        TypeId:t = raw known_type(d, T_DOUBLE);
+        int64:n = w.len;
+        uint8:last = raw byte_at(w, n - 1i64);
+        uint8:before = raw byte_at(w, n - 2i64);
+        if ((before == 100u8 || before == 68u8) && !hex && (last == 102u8 || last == 100u8 || last == 108u8)) { drop wrong(d, Code.ExprSyntax, "npkdebug doesn't have constants of decimal floating point yet"); pass 0i64; }
+        if ((last == 102u8 || last == 70u8) && (!hex || (raw find_byte(w, 112u8, 0i64)) >= 0i64)) { t = raw known_type(d, T_FLOAT); n = n - 1i64; }
+        else if (last == 108u8 || last == 76u8) { t = raw known_type(d, T_LDOUBLE); n = n - 1i64; }
+        string:own = raw copy_of(raw part(w, 0i64, n));
+        RealSaid:x = raw real_of_text(own, 0i64);
+        if (!x.good || x.len != own.len) { pass raw bad_number(d, given); }
+        drop step(r);
+        pass raw add_value(r, raw value_of_real(d, t, x.value));
+    }
+    uint64:base = radix =>! uint64;
+    int64:at = 0i64;
+    if (hex) { base = 16u64; at = 2i64; }
+    else if (zero && (second == 98u8 || second == 66u8) && radix != 16i64) { base = 2u64; at = 2i64; }
+    else if (zero && (second == 116u8 || second == 84u8 || ((second == 100u8 || second == 68u8) && radix != 16i64))) { base = 10u64; at = 2i64; }
+    else if (zero && w.len > 1i64 && (raw is_digit(second))) { base = 8u64; at = 1i64; }
+    else if (zero && w.len > 1i64 && radix == 10i64) { at = 0i64; }
+    uint128:v = 0u128;
+    int64:longs = 0i64;
+    bool:unsigned_ = false;
+    bool:some = false;
+    bool:suffix = false;
+    for (int64:i in at...w.len) {
+        uint8:c = raw byte_at(w, i);
+        uint64:x = is (raw is_digit(c)) : (c - 48u8) => uint64 : is (c >= 97u8 && c <= 102u8) : (c - 87u8) => uint64 : is (c >= 65u8 && c <= 70u8) : (c - 55u8) => uint64 : 99u64;
+        if (!suffix && x < base) {
+            if (v > (((~0u64) => uint128) - (x => uint128)) / (base => uint128)) { drop wrong(d, Code.ExprSyntax, "Numeric constant too large."); pass 0i64; }
+            v = (v *% (base => uint128)) +% (x => uint128);
+            some = true;
+            continue;
+        }
+        if (!some) { pass raw bad_number(d, given); }
+        suffix = true;
+        if (c == 108u8 || c == 76u8) { longs = is (longs < 2i64) : longs + 1i64 : 2i64; }
+        else if (c == 117u8 || c == 85u8) { unsigned_ = true; }
+        else { pass raw bad_number(d, given); }
+    }
+    if (!some) { pass raw bad_number(d, given); }
+    uint128:top = (~0u64) => uint128;
+    int64:known = T_INT;
+    bool:decimal = base == 10u64;
+    // The first type that has room for it, as C has it
+    if (longs == 0i64 && v <= 2147483647u128 && !unsigned_) { known = T_INT; }
+    else if (longs == 0i64 && v <= 4294967295u128 && (unsigned_ || !decimal)) { known = T_UINT; }
+    else if (longs <= 1i64 && v <= 9223372036854775807u128 && !unsigned_) { known = T_LONG; }
+    else if (longs <= 1i64 && v <= top) { known = T_ULONG; }
+    else if (longs == 2i64 && v <= 9223372036854775807u128 && !unsigned_) { known = T_LLONG; }
+    else if (longs == 2i64 && v <= top) { known = T_ULLONG; }
+    else if (v <= (~0u128 >> 1u128) && !unsigned_) { known = T_BIG; }
+    else { known = T_UBIG; }
+    drop step(r);
+    pass raw add_value(r, raw value_of_bits(d, raw known_type(d, known), v));
+};
+
+// One character of a constant or a text, from `at` on. `at` moves behind it.
+#[derive(Copy)]
+struct:Written = { bool:good; uint32:code; bool:as_byte; };
+func:written = Written(Desk->:d, string:t, int64->:at, int64:ends) never fails {
+    int64:i = <-at;
+    uint8:c = raw byte_at(t, i);
+    if (c != 92u8) {
+        (<-at) = i + 1i64;
+        if (c < 128u8) { pass Written{ good: true, code: c => uint32, as_byte: false }; }
+        // Of several bytes
+        int64:n = is (c >= 240u8) : 4i64 : is (c >= 224u8) : 3i64 : is (c >= 192u8) : 2i64 : 1i64;
+        uint32:v = (c => uint32) & (is (n == 4i64) : 7u32 : is (n == 3i64) : 15u32 : is (n == 2i64) : 31u32 : 255u32);
+        if (n == 1i64 || i + n > ends) { pass Written{ good: true, code: c => uint32, as_byte: true }; }
+        for (int64:k in 1i64...n) { v = (v << 6u32) | (((raw byte_at(t, i + k)) & 63u8) => uint32); }
+        (<-at) = i + n;
+        pass Written{ good: true, code: v, as_byte: false };
+    }
+    uint8:e = raw byte_at(t, i + 1i64);
+    if (e >= 48u8 && e <= 55u8) {
+        uint32:v = 0u32;
+        int64:k = i + 1i64;
+        for (int64:turn in 0i64...3i64) { uint8:x = raw byte_at(t, k); if (k >= ends || x < 48u8 || x > 55u8) { break; } v = (v * 8u32) + ((x - 48u8) => uint32); k = k + 1i64; }
+        (<-at) = k;
+        pass Written{ good: true, code: v, as_byte: true };
+    }
+    if (e == 120u8 || e == 117u8 || e == 85u8) {
+        uint32:v = 0u32;
+        int64:k = i + 2i64;
+        int64:most = is (e == 120u8) : 8i64 : is (e == 117u8) : 4i64 : 8i64;
+        int64:from_ = k;
+        while (k < ends && k - from_ < most) decreases ends - k {
+            uint8:x = raw byte_at(t, k);
+            uint32:h = is (raw is_digit(x)) : (x - 48u8) => uint32 : is (x >= 97u8 && x <= 102u8) : (x - 87u8) => uint32 : is (x >= 65u8 && x <= 70u8) : (x - 55u8) => uint32 : 99u32;
+            if (h > 15u32) { break; }
+            v = (v << 4u32) | h;
+            k = k + 1i64;
+        }
+        if (k == from_) { drop wrong(d, Code.ExprSyntax, is (e == 120u8) : "\\x escape without a following hex digit" : is (e == 117u8) : "\\u used with no following hex digits" : "\\U used with no following hex digits"); pass Written{ good: false, code: 0u32, as_byte: false }; }
+        (<-at) = k;
+        pass Written{ good: true, code: v, as_byte: e == 120u8 };
+    }
+    (<-at) = i + 2i64;
+    uint32:v = is (e == 97u8) : 7u32 : is (e == 98u8) : 8u32 : is (e == 101u8) : 27u32 : is (e == 102u8) : 12u32 : is (e == 110u8) : 10u32 : is (e == 114u8) : 13u32 : is (e == 116u8) : 9u32 : is (e == 118u8) : 11u32 : e => uint32;
+    pass Written{ good: true, code: v, as_byte: false };
+};
+func:quoted_type = int64(uint8:c) pure never fails { pass is (c == 76u8) : T_WIDE : is (c == 117u8) : T_CHAR16 : is (c == 85u8) : T_CHAR32 : T_CHAR; };
+
+// The type that wide characters have in this program. In C it's a name of the program's own.
+func:wide_type = TypeId(Desk->:d, Reading->:r, int64:known) never fails {
+    if (known == T_CHAR) { pass raw known_type(d, known); }
+    string:name = is (known == T_WIDE) : "wchar_t" : is (known == T_CHAR16) : "char16_t" : "char32_t";
+    Meaning:m = raw look_up_global(d, @r.scene, name);
+    if (m.kind == MeaningKind.TypeName) { pass raw type_of(d, m.entry); }
+    if (r.cpp) { pass raw known_type(d, known); }
+    drop wrong_name(d, Code.ExprTypes, "No type named ", name, ".");
+    pass NO_TYPE;
+};
+
+func:character = int64(Desk->:d, Reading->:r) never fails {
+    if (r.to < 0i64) { drop wrong(d, Code.ExprSyntax, "Unmatched single quote."); pass 0i64; }
+    uint8:front = raw letter(r, r.from_);
+    int64:known = raw quoted_type(front);
+    int64:at = r.from_ + (is (known == T_CHAR) : 1i64 : 2i64);
+    int64:ends = r.to - 1i64;
+    if (at >= ends) { drop wrong(d, Code.ExprSyntax, "A character constant must contain at least one character."); pass 0i64; }
+    Written:c = raw written(d, r.t, @at, ends);
+    if (!c.good) { pass 0i64; }
+    if (at < ends || (known == T_CHAR && c.code > 255u32 && !c.as_byte)) {
+        // It may be a name in quotes, such as that of a file
+        if (known == T_CHAR) { pass raw quoted_name(d, r); }
+        drop wrong(d, Code.ExprSyntax, "Invalid character constant.");
+        pass 0i64;
+    }
+    TypeId:t = raw wide_type(d, r, known);
+    if (d.failed) { pass 0i64; }
+    drop step(r);
+    pass raw add_value(r, raw value_of_bits(d, t, c.code => uint128));
+};
+
+func:text_constant = int64(Desk->:d, Reading->:r) never fails {
+    Buf:o = raw buf_new();
+    defer { drop buf_free(@o); }
+    int64:known = T_CHAR;
+    int64:count = 0i64;
+    while (r.token == Token.Text && !d.failed) unbounded {     // one text after the other, and each has an end
+        if (r.to < 0i64) { drop wrong(d, Code.ExprSyntax, "Unterminated string in expression."); pass 0i64; }
+        int64:own = raw quoted_type(raw letter(r, r.from_));
+        if (own != T_CHAR) { if (known != T_CHAR && known != own) { drop wrong(d, Code.ExprSyntax, "Undefined string concatenation."); pass 0i64; } known = own; }
+        int64:at = r.from_ + (is (own == T_CHAR) : 1i64 : 2i64);
+        int64:width = is (known == T_CHAR) : 1i64 : is (known == T_CHAR16) : 2i64 : 4i64;
+        while (at < r.to - 1i64) unbounded {                   // `written` goes on
+            Written:c = raw written(d, r.t, @at, r.to - 1i64);
+            if (!c.good) { pass 0i64; }
+            if (width == 1i64) { if (c.as_byte || c.code < 128u32) { drop put_byte(@o, (c.code & 255u32) =>! uint8); } else { drop put_code(@o, c.code); } }
+            else if (width == 2i64 && c.code > 65535u32) {
+                uint32:x = c.code - 65536u32;
+                uint32:h = 55296u32 + (x >> 10u32);
+                uint32:l = 56320u32 + (x & 1023u32);
+                drop put_byte(@o, (h & 255u32) =>! uint8); drop put_byte(@o, (h >> 8u32) =>! uint8); drop put_byte(@o, (l & 255u32) =>! uint8); drop put_byte(@o, (l >> 8u32) =>! uint8);
+            }
+            else { for (int64:i in 0i64...width) { drop put_byte(@o, ((c.code >> ((i * 8i64) =>! uint32)) & 255u32) =>! uint8); } }
+        }
+        drop step(r);
+    }
+    int64:width = is (known == T_CHAR) : 1i64 : is (known == T_CHAR16) : 2i64 : 4i64;
+    drop put_times(@o, 0u8, width);
+    int64:size = o.len;
+    count = size / width;
+    TypeId:t = raw wide_type(d, r, known);
+    if (d.failed) { pass 0i64; }
+    ValueId:v = raw zero_value(d, raw array_of(d, t, count));
+    int64:to = d.s.values[v.i].bytes_at;
+    string:all = raw buf_copy(@o);
+    for (int64:i in 0i64...size) { drop put8(d.vals.room, to + i, raw byte_at(all, i)); }
+    pass raw add_value(r, v);
+};
+
+// --- types -------------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:is_type_word = bool(string:w) never fails {
+    string[20]:words = ["char", "short", "int", "long", "signed", "unsigned", "float", "double", "void", "struct", "union", "enum", "const", "volatile", "_Bool", "__int128", "_Complex", "_Atomic", "class", "restrict"];
+    for (int64:i in 0i64...20i64) { if (raw same(w, string_from_bytes(words[i].ptr, words[i].len))) { pass true; } }
+    pass false;
+};
+func:type_here = bool(Desk->:d, Reading->:r) never fails {
+    if (r.token != Token.Name) { pass false; }
+    string:w = raw word_here(r);
+    if (raw is_type_word(w)) { pass (r.cpp || !(raw same(w, "class"))); }
+    if (r.cpp && ((raw same(w, "bool")) || (raw same(w, "wchar_t")) || (raw same(w, "char16_t")) || (raw same(w, "char32_t")))) { pass true; }
+    if (r.cpp && (raw letter(r, r.to)) == 58u8) { pass false; }                   // a::b is seen to elsewhere
+    Meaning:m = raw look_up(d, @r.scene, w);
+    pass m.kind == MeaningKind.TypeName;
+};
+
+func:kind_words = string(TypeKind:k) pure never fails { pass is (k == TypeKind.Union) : "union" : is (k == TypeKind.Enumeration) : "enum" : "struct"; };
+
+// The words of a base type: `unsigned long int`, `struct NAME`, a name.
+func:base_type = TypeId(Desk->:d, Reading->:r) never fails {
+    int64:longs = 0i64;
+    bool:shorts = false;
+    int64:sign = 0i64;                                         // 1 for signed, 2 for unsigned
+    bool:is_const = false;
+    bool:is_volatile = false;
+    bool:is_atomic = false;
+    bool:is_restrict = false;
+    bool:is_complex = false;
+    int64:base = 0i64 - 1i64;                                  // a T_ number
+    TypeId:t = NO_TYPE;
+    bool:some = false;
+    while (r.token == Token.Name) unbounded {                  // each round takes a word
+        string:w = raw word_here(r);
+        if (raw same(w, "const")) { is_const = true; }
+        else if (raw same(w, "volatile")) { is_volatile = true; }
+        else if (raw same(w, "_Atomic")) { is_atomic = true; }
+        else if (raw same(w, "restrict")) { is_restrict = true; }
+        else if (raw same(w, "_Complex")) { is_complex = true; some = true; }
+        else if (t.i != 0i64) { break; }
+        else if (raw same(w, "long")) { longs = longs + 1i64; some = true; }
+        else if (raw same(w, "short")) { shorts = true; some = true; }
+        else if (raw same(w, "signed")) { sign = 1i64; some = true; }
+        else if (raw same(w, "unsigned")) { sign = 2i64; some = true; }
+        else if (raw same(w, "int")) { if (base < 0i64) { base = T_INT; } some = true; }
+        else if (raw same(w, "char")) { base = T_CHAR; some = true; }
+        else if (raw same(w, "float")) { base = T_FLOAT; some = true; }
+        else if (raw same(w, "double")) { base = T_DOUBLE; some = true; }
+        else if (raw same(w, "void")) { base = T_VOID; some = true; }
+        else if (raw same(w, "__int128")) { base = T_BIG; some = true; }
+        else if ((raw same(w, "struct")) || (raw same(w, "union")) || (raw same(w, "enum")) || (raw same(w, "class"))) {
+            if (some) { break; }
+            TypeKind:k = is (raw same(w, "union")) : TypeKind.Union : is (raw same(w, "enum")) : TypeKind.Enumeration : TypeKind.Structure;
+            drop step(r);
+            if (r.token != Token.Name) { discard(raw syntax(d, r)); pass NO_TYPE; }
+            string:name = raw word_here(r);
+            t = raw look_up_tag(d, @r.scene, name, k);
+            if (t.i == 0i64) {
+                drop wrong(d, Code.ExprTypes, "No ");
+                drop put(@d.said, raw kind_words(k));
+                drop put(@d.said, " type named ");
+                drop put(@d.said, name);
+                drop put_byte(@d.said, 46u8);
+                pass NO_TYPE;
+            }
+        }
+        else {
+            if (some) { break; }
+            if (r.cpp && (raw same(w, "bool"))) { base = T_BOOL; some = true; drop step(r); continue; }
+            Meaning:m = raw look_up(d, @r.scene, w);
+            if (m.kind == MeaningKind.TypeName) { t = raw type_of(d, m.entry); }
+            else if (raw same(w, "_Bool")) { base = T_BOOL; some = true; }
+            else if (r.cpp && (raw same(w, "wchar_t"))) { base = T_WIDE; some = true; }
+            else if (r.cpp && (raw same(w, "char16_t"))) { base = T_CHAR16; some = true; }
+            else if (r.cpp && (raw same(w, "char32_t"))) { base = T_CHAR32; some = true; }
+            else { break; }
+        }
+        drop step(r);
+    }
+    if (t.i == 0i64) {
+        if (!some) { discard(raw syntax(d, r)); pass NO_TYPE; }
+        int64:n = base;
+        if (base == T_CHAR) { n = is (sign == 1i64) : T_SCHAR : is (sign == 2i64) : T_UCHAR : T_CHAR; }
+        else if (base == T_BIG) {
+            n = is (sign == 2i64) : T_UBIG : T_BIG;
+            if (sign == 2i64) { Meaning:m = raw look_up_global(d, @r.scene, "__int128 unsigned"); if (m.kind != MeaningKind.TypeName) { m = raw look_up_global(d, @r.scene, "unsigned __int128"); } if (m.kind != MeaningKind.TypeName) { drop wrong(d, Code.ExprTypes, "No type named unsigned __int128."); pass NO_TYPE; } }
+        }
+        else if (base == T_DOUBLE) { n = is (longs > 0i64) : T_LDOUBLE : T_DOUBLE; }
+        else if (base == T_INT || base < 0i64) {
+            if (shorts) { n = is (sign == 2i64) : T_USHORT : T_SHORT; }
+            else if (longs == 1i64) { n = is (sign == 2i64) : T_ULONG : T_LONG; }
+            else if (longs > 1i64) { n = is (sign == 2i64) : T_ULLONG : T_LLONG; }
+            else { n = is (sign == 2i64) : T_UINT : T_INT; }
+        }
+        t = raw known_type(d, n);
+        if (is_complex) {
+            TypeId:half = is (base < 0i64) : raw known_type(d, T_DOUBLE) : t;
+            string:name = string_concat("complex ", raw type_name(d, half));
+            NameId:own = raw name_id(@d.s, @d.names, name);
+            t = raw new_type(d, Type{ kind: TypeKind.Complex, has_sign: true, declared_only: false, name: own, size: 2i64 * (raw type_size(d, half)), target: half, first_part: 0i64, part_count: 0i64, entry: NO_DIE });
+        }
+    }
+    if (is_atomic) { t = raw with_quality(d, TypeKind.Atomic, t); }
+    if (is_restrict) { t = raw with_quality(d, TypeKind.Restrict, t); }
+    if (is_volatile) { t = raw with_quality(d, TypeKind.Volatile, t); }
+    if (is_const) { t = raw with_quality(d, TypeKind.Const, t); }
+    pass t;
+};
+
+// What stands around a type's name: stars, brackets and parameters. The name itself is left out here.
+func:around_type = TypeId(Desk->:d, Reading->:r, TypeId:given) never fails {
+    TypeId:t = given;
+    while (true) unbounded {                                   // each round takes a sign or a word
+        if (raw is_sign(r, "*")) { t = raw pointer_to(d, t); drop step(r); continue; }
+        if (raw is_sign(r, "&")) { TypeId:n = raw new_type(d, Type{ kind: TypeKind.Reference, has_sign: false, declared_only: false, name: NO_NAME, size: 8i64, target: t, first_part: 0i64, part_count: 0i64, entry: NO_DIE }); t = n; drop step(r); continue; }
+        if (raw is_sign(r, "&&")) { TypeId:n = raw new_type(d, Type{ kind: TypeKind.RvalueReference, has_sign: false, declared_only: false, name: NO_NAME, size: 8i64, target: t, first_part: 0i64, part_count: 0i64, entry: NO_DIE }); t = n; drop step(r); continue; }
+        if (raw is_word_here(r, "const")) { t = raw with_quality(d, TypeKind.Const, t); drop step(r); continue; }
+        if (raw is_word_here(r, "volatile")) { t = raw with_quality(d, TypeKind.Volatile, t); drop step(r); continue; }
+        if (raw is_word_here(r, "restrict")) { t = raw with_quality(d, TypeKind.Restrict, t); drop step(r); continue; }
+        if (raw is_word_here(r, "_Atomic")) { t = raw with_quality(d, TypeKind.Atomic, t); drop step(r); continue; }
+        break;
+    }
+    // Brackets around more signs: what's behind them comes first
+    if (raw is_sign(r, "(")) {
+        int64:open = r.to;
+        int64:was_from = r.from_;
+        drop step(r);
+        if ((raw is_sign(r, "*")) || (raw is_sign(r, "&")) || (raw is_sign(r, "&&")) || (raw is_sign(r, "("))) {
+            // Over to the end of the brackets, and back again
+            int64:depth = 1i64;
+            while (depth > 0i64 && r.token != Token.Done && r.to >= 0i64) unbounded {                      // each round takes a token
+                if (raw is_sign(r, "(")) { depth = depth + 1i64; }
+                if (raw is_sign(r, ")")) { depth = depth - 1i64; }
+                drop step(r);
+            }
+            if (depth > 0i64) { discard(raw syntax(d, r)); pass NO_TYPE; }
+            t = raw behind_type(d, r, t);
+            if (d.failed) { pass NO_TYPE; }
+            Token:token = r.token;
+            int64:from_ = r.from_;
+            int64:to = r.to;
+            r.to = open;
+            drop step(r);
+            t = raw around_type(d, r, t);
+            if (d.failed) { pass NO_TYPE; }
+            if (!(raw is_sign(r, ")"))) { discard(raw syntax(d, r)); pass NO_TYPE; }
+            r.token = token;
+            r.from_ = from_;
+            r.to = to;
+            pass t;
+        }
+        r.to = was_from;
+        drop step(r);
+    }
+    pass raw behind_type(d, r, t);
+};
+func:behind_type = TypeId(Desk->:d, Reading->:r, TypeId:given) never fails {
+    if (raw is_sign(r, "[")) {
+        drop step(r);
+        int64:n = 0i64 - 1i64;
+        if (r.token == Token.Number) {
+            Number:x = raw digits(r.t, r.from_, 10u64);
+            n = (x.value & 281474976710655u64) =>! int64;
+            drop step(r);
+        }
+        if (!(raw expect(d, r, "]"))) { pass NO_TYPE; }
+        TypeId:inner = raw behind_type(d, r, given);
+        if (d.failed) { pass NO_TYPE; }
+        pass raw array_of(d, inner, n);
+    }
+    if (raw is_sign(r, "(")) {
+        drop step(r);
+        List<TypeId>:takes = raw list_init::<TypeId>(4i64);
+        bool:more = false;
+        bool:none = raw is_sign(r, ")");
+        while (!(raw is_sign(r, ")"))) unbounded {             // each round takes a type
+            if (raw is_sign(r, "...")) { more = true; drop step(r); break; }
+            TypeId:t = raw whole_type(d, r);
+            if (d.failed) { pass NO_TYPE; }
+            if (d.s.types[t.i].kind == TypeKind.Void && takes.count == 0i64 && (raw is_sign(r, ")"))) { break; }
+            drop list_push(@takes, t);
+            if (raw is_sign(r, ",")) { drop step(r); continue; }
+            break;
+        }
+        if (!(raw expect(d, r, ")"))) { pass NO_TYPE; }
+        TypeId:to = raw behind_type(d, r, given);
+        if (d.failed) { pass NO_TYPE; }
+        pass raw function_type(d, to, @takes, more, none);
+    }
+    pass given;
+};
+func:whole_type = TypeId(Desk->:d, Reading->:r) never fails {
+    TypeId:t = raw base_type(d, r);
+    if (d.failed) { pass NO_TYPE; }
+    pass raw around_type(d, r, t);
+};
+
+// --- names ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:not_known = int64(Desk->:d, string:name) never fails {
+    if (!(raw has_debug(@d.s, @d.f)) && !(raw runs(d))) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass 0i64; }
+    drop wrong_name(d, Code.NameUnknown, "No symbol \"", name, "\" in current context.");
+    pass 0i64;
+};
+
+func:meaning_node = int64(Desk->:d, Reading->:r, string:name, Meaning:m, FrameId:f) never fails {
+    if (m.kind == MeaningKind.TypeName) { pass raw add_type(r, NodeKind.TypeName, raw type_of(d, m.entry), 0i64); }
+    int64:n = raw add_node(r, NodeKind.Name, 0i64, 0i64);
+    NameId:own = raw name_id(@d.s, @d.names, name);
+    r.tree.nodes[n].meaning = m;
+    r.tree.nodes[n].name = own;
+    r.tree.nodes[n].frame = f;
+    pass n;
+};
+
+// The innermost frame of a function, folded in or not.
+func:frame_with = FrameId(Desk->:d, string:function) never fails {
+    if (!(raw runs(d))) { pass NO_FRAME; }
+    int64:level = 0i64;
+    while (raw has_frame(d, level)) unbounded { if (raw same(raw frame_function(d, FrameId{ i: level + 1i64 }), function)) { pass FrameId{ i: level + 1i64 }; } level = level + 1i64; }        // until the stack ends
+    pass NO_FRAME;
+};
+
+// NAME, where NAME is behind `block::`: a function or a file.
+func:name_within = int64(Desk->:d, Reading->:r, string:outer) never fails {
+    if (r.token != Token.Name && r.token != Token.Char) { pass raw syntax(d, r); }
+    string:name = raw word_here(r);
+    if (r.token == Token.Char) { string:q = raw copy_of(raw part(name, 1i64, name.len - 1i64)); name = move(q); }
+    drop step(r);
+    Meaning:m = raw look_up_global(d, @r.scene, outer);
+    if (m.kind == MeaningKind.Function) {
+        FrameId:f = raw frame_with(d, outer);
+        Scene:s = NO_SCENE;
+        s.in_unit = m.entry.of;
+        s.function = m.entry;
+        if (f.i != 0i64) { s = raw scene_of(d, f); }
+        else {
+            Place:p = raw place_of(@d.s, @d.dw, m.entry);
+            Walk:w = p.walk;
+            s.address = raw function_start(@d.dw, @w, p.entry);
+        }
+        // Its own names, and not those of the blocks in it
+        Meaning:x = raw look_up_in(d, m.entry, name);
+        if (x.kind == MeaningKind.Nothing) {
+            drop wrong_name(d, Code.NameUnknown, "No symbol \"", name, "\" in specified context.");
+            pass 0i64;
+        }
+        int64:n = raw meaning_node(d, r, name, x, f);
+        if (r.tree.nodes[n].kind == NodeKind.Name) { r.tree.nodes[n].number = 1i64; }          // it says so if no frame has it
+        NameId:own = raw name_id(@d.s, @d.names, outer);
+        r.tree.nodes[n].type = NO_TYPE;
+        r.tree.nodes[n].c = own.i;
+        pass n;
+    }
+    List<int64>:files = raw files_named(d, outer);
+    if (files.count > 0i64) {
+        List<Found>:found = raw list_init::<Found>(4i64);
+        for (int64:f in 1i64...d.dw.files.count) { if (d.dw.files[f].unit_count > 0i64) { drop find_names(@d.s, @d.dw, f, name, @found); } }
+        List<int64>:units = raw units_with(d, @files);
+        for (int64:i in 0i64...found.count) {
+            if (!(raw is_among(@units, found[i].entry.of.i))) { continue; }
+            pass raw meaning_node(d, r, name, raw meaning_of_found(found[i]), r.scene.frame);
+        }
+        drop wrong_name(d, Code.NameUnknown, "No symbol \"", name, "\" in specified context.");
+        pass 0i64;
+    }
+    if (r.cpp || m.kind == MeaningKind.TypeName || m.kind == MeaningKind.Space) {
+        string:full = string_concat(string_concat(outer, "::"), name);
+        Meaning:x = raw look_up_global(d, @r.scene, full);
+        if (x.kind != MeaningKind.Nothing) { if (raw is_sign(r, "::")) { drop step(r); pass raw name_within(d, r, full); } pass raw meaning_node(d, r, full, x, r.scene.frame); }
+        drop wrong_name(d, Code.NameUnknown, "No symbol \"", name, "\" in namespace \"");
+        drop put(@d.said, outer);
+        drop put(@d.said, "\".");
+        pass 0i64;
+    }
+    drop wrong_name(d, Code.NameUnknown, "No symbol \"", outer, "\" in current context.");
+    pass 0i64;
+};
+func:quoted_name = int64(Desk->:d, Reading->:r) never fails {
+    string:name = raw copy_of(raw part(r.t, r.from_ + 1i64, r.to - 1i64));
+    drop step(r);
+    if (raw is_sign(r, "::")) { drop step(r); pass raw name_within(d, r, name); }
+    Meaning:m = raw look_up(d, @r.scene, name);
+    if (m.kind == MeaningKind.Nothing) { drop wrong(d, Code.ExprSyntax, "Invalid character constant."); pass 0i64; }
+    pass raw meaning_node(d, r, name, m, r.scene.frame);
+};
+
+func:name = int64(Desk->:d, Reading->:r) never fails {
+    string:w = raw word_here(r);
+    if ((raw same(w, "sizeof")) || (raw same(w, "_Alignof")) || (r.cpp && (raw same(w, "alignof")))) {
+        NodeKind:k = is (raw same(w, "sizeof")) : NodeKind.SizeOf : NodeKind.AlignOf;
+        drop step(r);
+        if (raw is_sign(r, "(")) {
+            int64:open = r.from_;
+            drop step(r);
+            if (raw type_here(d, r)) {
+                TypeId:t = raw whole_type(d, r);
+                if (!(raw expect(d, r, ")"))) { pass 0i64; }
+                pass raw add_node(r, k, raw add_type(r, NodeKind.TypeName, t, 0i64), 0i64);
+            }
+            r.to = open;
+            drop step(r);
+        }
+        // A type stands in brackets there
+        if (raw type_here(d, r)) {
+            string:own = raw word_here(r);
+            if (!(raw is_type_word(own)) || (raw same(own, "char")) || (raw same(own, "void")) || (raw same(own, "_Bool"))) { drop step(r); }
+            pass raw syntax(d, r);
+        }
+        int64:x = raw prefix(d, r);
+        if (d.failed) { pass 0i64; }
+        pass raw add_node(r, k, x, 0i64);
+    }
+    if ((raw same(w, "typeof")) || (raw same(w, "__typeof__")) || (raw same(w, "decltype")) || (raw same(w, "__decltype"))) {
+        drop step(r);
+        if (!(raw expect(d, r, "("))) { pass 0i64; }
+        if (raw type_here(d, r)) { TypeId:t = raw whole_type(d, r); if (!(raw expect(d, r, ")"))) { pass 0i64; } pass raw add_type(r, NodeKind.TypeName, t, 0i64); }
+        int64:x = raw comma(d, r);
+        if (!(raw expect(d, r, ")"))) { pass 0i64; }
+        pass raw add_node(r, NodeKind.TypeOf, x, 0i64);
+    }
+    if (r.cpp) {
+        bool:cast_word = (raw same(w, "static_cast")) || (raw same(w, "reinterpret_cast")) || (raw same(w, "const_cast")) || (raw same(w, "dynamic_cast"));
+        if (cast_word) {
+            drop step(r);
+            if (!(raw expect(d, r, "<"))) { pass 0i64; }
+            TypeId:t = raw whole_type(d, r);
+            if (d.failed) { pass 0i64; }
+            if (!(raw expect(d, r, ">")) || !(raw expect(d, r, "("))) { pass 0i64; }
+            int64:x = raw comma(d, r);
+            if (d.failed) { pass 0i64; }
+            if (!(raw expect(d, r, ")"))) { pass 0i64; }
+            pass raw add_type(r, is (raw same(w, "reinterpret_cast")) : NodeKind.Recast : NodeKind.Cast, t, x);
+        }
+        if ((raw same(w, "true")) || (raw same(w, "false"))) { drop step(r); pass raw add_value(r, raw value_of_int(d, T_BOOL, is (raw same(w, "true")) : 1i64 : 0i64)); }
+        if (raw same(w, "this")) { drop step(r); pass raw add_node(r, NodeKind.This, 0i64, 0i64); }
+    }
+    if (raw type_here(d, r)) {
+        TypeId:t = raw whole_type(d, r);
+        if (d.failed) { pass 0i64; }
+        pass raw add_type(r, NodeKind.TypeName, t, 0i64);
+    }
+    drop step(r);
+    if (raw is_sign(r, "::")) { drop step(r); pass raw name_within(d, r, w); }
+    Meaning:m = raw look_up(d, @r.scene, w);
+    if (m.kind == MeaningKind.Nothing || m.kind == MeaningKind.Space) { pass raw not_known(d, w); }
+    pass raw meaning_node(d, r, w, m, r.scene.frame);
+};
+
+func:dollar = int64(Desk->:d, Reading->:r) never fails {
+    string:w = raw word_here(r);
+    drop step(r);
+    bool:two = (raw byte_at(w, 1i64)) == 36u8;
+    string:rest = raw copy_of(raw from(w, is (two) : 2i64 : 1i64));
+    bool:number_only = true;
+    for (int64:i in 0i64...rest.len) { if (!(raw is_digit(raw byte_at(rest, i)))) { number_only = false; } }
+    if (number_only) {
+        int64:n = is (rest.len == 0i64) : (is (two) : 1i64 : 0i64) : ((raw digits(rest, 0i64, 10u64)).value & 9223372036854775807u64) =>! int64;
+        int64:x = raw add_node(r, NodeKind.History, 0i64, 0i64);
+        r.tree.nodes[x].number = n;
+        r.tree.nodes[x].flag = two || rest.len == 0i64;
+        pass x;
+    }
+    string:name = raw copy_of(raw from(w, 1i64));
+    if ((raw is_sign(r, "(")) && (raw is_helper(name))) {
+        int64:x = raw add_node(r, NodeKind.Helper, 0i64, 0i64);
+        NameId:own = raw name_id(@d.s, @d.names, name);
+        r.tree.nodes[x].name = own;
+        drop arguments(d, r, x);
+        pass is (d.failed) : 0i64 : x;
+    }
+    Face:f = raw face_of(name);
+    if (f.good && !(raw has_variable(d, name))) { int64:x = raw add_node(r, NodeKind.Register, 0i64, 0i64); NameId:own = raw name_id(@d.s, @d.names, name); r.tree.nodes[x].face = f; r.tree.nodes[x].name = own; pass x; }
+    int64:x = raw add_node(r, NodeKind.Convenience, 0i64, 0i64);
+    NameId:own = raw name_id(@d.s, @d.names, name);
+    r.tree.nodes[x].name = own;
+    pass x;
+};
+
+pub fixed string[26]:HELPERS = ["_strlen", "_streq", "_regex", "_memeq", "_isvoid", "_any_caller_is", "_caller_is", "_any_caller_matches", "_caller_matches", "_as_string", "_cimag", "_creal", "_gdb_setting",
+                                "_gdb_setting_str", "_gdb_maint_setting", "_gdb_maint_setting_str", "_shell", "_isalnum_", "_lang_", "_tlb_", "_gdb_major_", "_gdb_minor_", "_siginfo_", "_probe_", "_sdata_", "_thread_"];
+pub fixed int64:HELPER_COUNT = 17i64;                          // the others are left out
+pub func:helper_number = int64(string:name) never fails {
+    for (int64:i in 0i64...HELPER_COUNT) { if (raw same(string_from_bytes(HELPERS[i].ptr, HELPERS[i].len), name)) { pass i; } }
+    pass 0i64 - 1i64;
+};
+pub func:helper_name = string(int64:n) never fails { pass raw copy_of(string_from_bytes(HELPERS[n].ptr, HELPERS[n].len)); };
+func:is_helper = bool(string:name) never fails { pass (raw helper_number(name)) >= 0i64; };
+
+// ( a, b, … ) behind a call: they hang on `b` of the node.
+func:arguments = NIL(Desk->:d, Reading->:r, int64:to) never fails { drop listed_until(d, r, to, ")"); pass NIL; };
+func:listed_until = NIL(Desk->:d, Reading->:r, int64:to, string:closes) never fails {
+    drop step(r);
+    int64:last = 0i64;
+    int64:n = 0i64;
+    while (!(raw is_sign(r, closes))) unbounded {                 // each round takes an expression
+        int64:x = raw assignment(d, r);
+        if (d.failed) { pass NIL; }
+        // Each has a node of its own to hang on
+        int64:link = raw add_node(r, NodeKind.Comma, x, 0i64);
+        if (last == 0i64) { r.tree.nodes[to].b = link; } else { r.tree.nodes[last].next = link; }
+        last = link;
+        n = n + 1i64;
+        if (raw is_sign(r, ",")) { drop step(r); if (raw is_sign(r, closes)) { discard(raw syntax(d, r)); pass NIL; } continue; }
+        break;
+    }
+    r.tree.nodes[to].number = n;
+    discard(raw expect(d, r, closes));
+    pass NIL;
+};
+
+// --- expressions -----------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:primary = int64(Desk->:d, Reading->:r) never fails {
+    if (r.token == Token.Number) { pass raw number(d, r); }
+    if (r.token == Token.Char) { pass raw character(d, r); }
+    if (r.token == Token.Text) { pass raw text_constant(d, r); }
+    if (r.token == Token.Dollar) { pass raw dollar(d, r); }
+    if (r.token == Token.Name) { pass raw name(d, r); }
+    if (raw is_sign(r, "(")) {
+        drop step(r);
+        int64:x = raw comma(d, r);
+        if (d.failed) { pass 0i64; }
+        if (!(raw expect(d, r, ")"))) { pass 0i64; }
+        pass x;
+    }
+    if (raw is_sign(r, "{")) {
+        int64:x = raw add_node(r, NodeKind.Listed, 0i64, 0i64);
+        drop listed_until(d, r, x, "}");
+        pass is (d.failed) : 0i64 : x;
+    }
+    if (raw is_sign(r, "::")) {
+        drop step(r);
+        if (r.token != Token.Name) { pass raw syntax(d, r); }
+        string:w = raw word_here(r);
+        drop step(r);
+        if (raw is_sign(r, "::")) { drop step(r); pass raw name_within(d, r, w); }
+        Meaning:m = raw look_up_global(d, @r.scene, w);
+        if (m.kind == MeaningKind.Nothing) { m = raw look_up_symbol(d, w); }
+        if (m.kind == MeaningKind.Nothing) { pass raw not_known(d, w); }
+        pass raw meaning_node(d, r, w, m, r.scene.frame);
+    }
+    pass raw syntax(d, r);
+};
+
+func:postfix = int64(Desk->:d, Reading->:r) never fails {
+    int64:x = raw primary(d, r);
+    while (!d.failed) unbounded {                              // each round takes a sign
+        if (raw is_sign(r, "[")) {
+            drop step(r);
+            int64:i = raw comma(d, r);
+            if (d.failed) { pass 0i64; }
+            if (!(raw expect(d, r, "]"))) { pass 0i64; }
+            x = raw add_node(r, NodeKind.Index, x, i);
+            continue;
+        }
+        if ((raw is_sign(r, ".")) || (raw is_sign(r, "->"))) {
+            NodeKind:k = is (raw is_sign(r, ".")) : NodeKind.Field : NodeKind.Arrow;
+            drop step(r);
+            if (r.token != Token.Name) { pass raw syntax(d, r); }
+            string:w = raw word_here(r);
+            NameId:own = raw name_id(@d.s, @d.names, w);
+            drop step(r);
+            x = raw add_node(r, k, x, 0i64);
+            r.tree.nodes[x].name = own;
+            continue;
+        }
+        if (raw is_sign(r, "(")) { int64:c = raw add_node(r, NodeKind.Call, x, 0i64); drop arguments(d, r, c); x = c; continue; }
+        if (raw is_sign(r, "++")) { drop step(r); x = raw add_op(r, NodeKind.After, Op.Add, x, 0i64); continue; }
+        if (raw is_sign(r, "--")) { drop step(r); x = raw add_op(r, NodeKind.After, Op.Subtract, x, 0i64); continue; }
+        break;
+    }
+    pass is (d.failed) : 0i64 : x;
+};
+
+func:begins_operand = bool(Reading->:r) never fails {
+    if (r.token == Token.Done) { pass false; }
+    if (r.token != Token.Sign) { pass true; }
+    pass (raw is_sign(r, "(")) || (raw is_sign(r, "*")) || (raw is_sign(r, "&")) || (raw is_sign(r, "-")) || (raw is_sign(r, "+")) || (raw is_sign(r, "!")) || (raw is_sign(r, "~")) || (raw is_sign(r, "{"))
+         || (raw is_sign(r, "++")) || (raw is_sign(r, "--")) || (raw is_sign(r, "::"));
+};
+
+func:prefix = int64(Desk->:d, Reading->:r) never fails {
+    r.depth = r.depth + 1i64;
+    defer { r.depth = r.depth - 1i64; }
+    if (r.depth > 400i64) { drop wrong(d, Code.ExprSyntax, "This expression is too deep"); pass 0i64; }
+    if (r.token == Token.Sign) {
+        if (raw is_sign(r, "(")) {
+            int64:open = r.from_;
+            drop step(r);
+            if (raw type_here(d, r)) {
+                TypeId:t = raw whole_type(d, r);
+                if (d.failed) { pass 0i64; }
+                if (raw is_sign(r, ")")) {
+                    drop step(r);
+                    if (raw begins_operand(r)) { int64:x = raw prefix(d, r); if (d.failed) { pass 0i64; } pass raw add_type(r, NodeKind.Cast, t, x); }
+                    pass raw syntax(d, r);
+                }
+            }
+            if (d.failed) { pass 0i64; }
+            r.to = open;
+            drop step(r);
+            pass raw postfix(d, r);
+        }
+        if (raw is_sign(r, "{")) {
+            int64:open = r.from_;
+            drop step(r);
+            if (raw type_here(d, r)) {
+                TypeId:t = raw whole_type(d, r);
+                if (d.failed) { pass 0i64; }
+                if (!(raw expect(d, r, "}"))) { pass 0i64; }
+                int64:x = raw prefix(d, r);
+                if (d.failed) { pass 0i64; }
+                pass raw add_type(r, NodeKind.TakenAs, t, x);
+            }
+            r.to = open;
+            drop step(r);
+            pass raw postfix(d, r);
+        }
+        bool:up = raw is_sign(r, "++");
+        bool:down = raw is_sign(r, "--");
+        bool:star = raw is_sign(r, "*");
+        bool:at = raw is_sign(r, "&");
+        bool:minus = raw is_sign(r, "-");
+        bool:plus = raw is_sign(r, "+");
+        bool:flip = raw is_sign(r, "~");
+        bool:no = raw is_sign(r, "!");
+        if (up || down || star || at || minus || plus || flip || no) {
+            drop step(r);
+            int64:x = raw prefix(d, r);
+            if (d.failed) { pass 0i64; }
+            if (star) { pass raw add_node(r, NodeKind.Contents, x, 0i64); }
+            if (at) { pass raw add_node(r, NodeKind.AddressOf, x, 0i64); }
+            if (up || down) { pass raw add_op(r, NodeKind.Before, is (up) : Op.Add : Op.Subtract, x, 0i64); }
+            pass raw add_op(r, NodeKind.Unary, is (minus) : Op.Minus : is (plus) : Op.Plus : is (flip) : Op.Flip : Op.Not, x, 0i64);
+        }
+    }
+    pass raw postfix(d, r);
+};
+
+#[derive(Copy)]
+struct:Rank = { int64:n; Op:op; };                            // how closely an operator ties; 0 if it's none
+func:rank_here = Rank(Reading->:r) never fails {
+    if (r.token != Token.Sign) { pass Rank{ n: 0i64, op: Op.Add }; }
+    string:w = raw part(r.t, r.from_, r.to);
+    uint8:c = raw byte_at(w, 0i64);
+    if (w.len == 1i64) {
+        if (c == 42u8) { pass Rank{ n: 12i64, op: Op.Multiply }; }
+        if (c == 47u8) { pass Rank{ n: 12i64, op: Op.Divide }; }
+        if (c == 37u8) { pass Rank{ n: 12i64, op: Op.Remainder }; }
+        if (c == 43u8) { pass Rank{ n: 11i64, op: Op.Add }; }
+        if (c == 45u8) { pass Rank{ n: 11i64, op: Op.Subtract }; }
+        if (c == 64u8) { pass Rank{ n: 10i64, op: Op.Add }; }                      // @
+        if (c == 60u8) { pass Rank{ n: 8i64, op: Op.Less }; }
+        if (c == 62u8) { pass Rank{ n: 8i64, op: Op.More }; }
+        if (c == 38u8) { pass Rank{ n: 6i64, op: Op.And }; }
+        if (c == 94u8) { pass Rank{ n: 5i64, op: Op.Exclusive }; }
+        if (c == 124u8) { pass Rank{ n: 4i64, op: Op.Or }; }
+        pass Rank{ n: 0i64, op: Op.Add };
+    }
+    if (raw same(w, "<<")) { pass Rank{ n: 9i64, op: Op.Left }; }
+    if (raw same(w, ">>")) { pass Rank{ n: 9i64, op: Op.Right }; }
+    if (raw same(w, "<=")) { pass Rank{ n: 8i64, op: Op.LessOrSame }; }
+    if (raw same(w, ">=")) { pass Rank{ n: 8i64, op: Op.MoreOrSame }; }
+    if (raw same(w, "==")) { pass Rank{ n: 7i64, op: Op.Same }; }
+    if (raw same(w, "!=")) { pass Rank{ n: 7i64, op: Op.Other }; }
+    if (raw same(w, "&&")) { pass Rank{ n: 3i64, op: Op.Both }; }
+    if (raw same(w, "||")) { pass Rank{ n: 2i64, op: Op.Either }; }
+    pass Rank{ n: 0i64, op: Op.Add };
+};
+func:infix = int64(Desk->:d, Reading->:r, int64:least) never fails {
+    int64:x = raw prefix(d, r);
+    while (!d.failed) unbounded {                              // each round takes an operator
+        Rank:k = raw rank_here(r);
+        if (k.n == 0i64 || k.n < least) { break; }
+        drop step(r);
+        int64:y = raw infix(d, r, k.n + 1i64);
+        if (d.failed) { pass 0i64; }
+        x = is (k.n == 10i64) : raw add_node(r, NodeKind.Many, x, y) : raw add_op(r, NodeKind.Binary, k.op, x, y);
+    }
+    pass is (d.failed) : 0i64 : x;
+};
+
+func:assignment = int64(Desk->:d, Reading->:r) never fails {
+    int64:x = raw infix(d, r, 1i64);
+    if (d.failed) { pass 0i64; }
+    if (raw is_sign(r, "?")) {
+        drop step(r);
+        int64:y = raw comma(d, r);
+        if (d.failed) { pass 0i64; }
+        if (!(raw expect(d, r, ":"))) { pass 0i64; }
+        int64:z = raw assignment(d, r);
+        if (d.failed) { pass 0i64; }
+        int64:n = raw add_node(r, NodeKind.Choice, x, y);
+        r.tree.nodes[n].c = z;
+        pass n;
+    }
+    if (raw is_sign(r, "=")) { drop step(r); int64:y = raw assignment(d, r); if (d.failed) { pass 0i64; } pass raw add_node(r, NodeKind.Assign, x, y); }
+    if (r.token == Token.Sign && r.to - r.from_ >= 2i64 && (raw letter(r, r.to - 1i64)) == 61u8) {
+        string:w = raw copy_of(raw part(r.t, r.from_, r.to - 1i64));
+        uint8:c = raw byte_at(w, 0i64);
+        Op:op = Op.Same;
+        if (raw same(w, "<<")) { op = Op.Left; } else if (raw same(w, ">>")) { op = Op.Right; }
+        else if (w.len == 1i64) {
+            op = is (c == 43u8) : Op.Add : is (c == 45u8) : Op.Subtract : is (c == 42u8) : Op.Multiply : is (c == 47u8) : Op.Divide : is (c == 37u8) : Op.Remainder
+                 : is (c == 38u8) : Op.And : is (c == 124u8) : Op.Or : is (c == 94u8) : Op.Exclusive : Op.Same;
+        }
+        if (op != Op.Same) { drop step(r); int64:y = raw assignment(d, r); if (d.failed) { pass 0i64; } pass raw add_op(r, NodeKind.AssignWith, op, x, y); }
+    }
+    pass x;
+};
+func:comma = int64(Desk->:d, Reading->:r) never fails {
+    r.depth = r.depth + 1i64;
+    defer { r.depth = r.depth - 1i64; }
+    int64:x = raw assignment(d, r);
+    while (!d.failed && (raw is_sign(r, ",")) && (r.commas || r.depth > 1i64)) unbounded {         // each round takes a comma
+        drop step(r);
+        int64:y = raw assignment(d, r);
+        if (d.failed) { pass 0i64; }
+        x = raw add_node(r, NodeKind.Comma, x, y);
+    }
+    pass is (d.failed) : 0i64 : x;
+};
+
+// Reads an expression from `at` on, with names as they're meant at `scene`. Without `commas` it ends at one, and `taken` says
+// where. An error is said by itself.
+pub func:read_expression = Tree(Desk->:d, string:t, int64:at, Scene:scene, bool:commas) never fails {
+    bool:cpp = scene.in_unit.i != 0i64 && !(raw is_c_unit(d, scene.in_unit));
+    string:own = raw text_value(d, S_LANGUAGE);
+    if (raw same(own, "c++")) { cpp = true; } else if (raw same(own, "c")) { cpp = false; }
+    Reading:r = Reading{ t: raw copy_of(raw from(t, at)), ends: t.len - at, scene: scene, cpp: cpp, commas: commas, depth: 0i64, token: Token.Done, from_: 0i64, to: 0i64, tree: raw tree_new() };
+    drop list_push(@r.tree.nodes, Node{ kind: NodeKind.Constant, op: Op.Add, a: 0i64, b: 0i64, c: 0i64, next: 0i64, type: NO_TYPE, value: NO_VALUE, meaning: NO_MEANING, frame: NO_FRAME, name: NO_NAME, face: NO_FACE, number: 0i64, flag: false });
+    drop step(@r);
+    int64:x = raw comma(d, @r);
+    if (!d.failed && r.token != Token.Done && (commas || !(raw is_sign(@r, ",")))) {
+        if ((raw is_sign(@r, ")")) || (raw is_sign(@r, "]"))) { drop wrong(d, Code.ExprSyntax, "Junk after end of expression."); } else { discard(raw syntax(d, @r)); }
+    }
+    r.tree.root = x;
+    r.tree.good = !d.failed;
+    r.tree.taken = at + r.from_;
+    pass move(r.tree);
+};

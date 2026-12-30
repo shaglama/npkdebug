@@ -26,6 +26,7 @@ pub struct:LineRow = {
     bool:statement;              // a good place to stop
     bool:behind_prologue;
     bool:ends;                   // nothing is known from here on
+    bool:joined;                 // it goes on with the row before it, for the compiler only told two ways through one line apart
 };
 
 #[derive(Copy)]
@@ -51,7 +52,7 @@ pub func:sources_new = Sources() never fails {
     Sources:r = Sources{ files: raw list_init::<SourceFile>(64i64), of_name: raw list_init::<int64>(256i64), units: raw list_init::<UnitLines>(64i64),
                          rows: raw list_init::<LineRow>(1024i64), numbers: raw list_init::<int32>(256i64) };
     drop list_push(@r.files, SourceFile{ shown: NO_NAME, full: NO_NAME, folder: NO_NAME, unit_: NO_UNIT, has_code: false });
-    drop list_push(@r.rows, LineRow{ address: 0u64, file: 0i32, line: 0i32, column: 0i32, statement: false, behind_prologue: false, ends: true });
+    drop list_push(@r.rows, LineRow{ address: 0u64, file: 0i32, line: 0i32, column: 0i32, statement: false, behind_prologue: false, ends: true, joined: false });
     pass r;
 };
 
@@ -174,8 +175,9 @@ func:read_table = Table(Session->:s, NameTable->:t, DebugInfo->:g, Sources->:src
         string:name = raw copy_of(string_from_bytes(files[i].text.ptr, files[i].text.len));
         int64:f = files[i].folder;
         if (f > 0i64 && f < folders.count && !(raw is_absolute(name))) { name = raw joined(string_from_bytes(folders[f].text.ptr, folders[f].text.len), name); }
-        // Since DWARF 5 folder 0 is written down, and then a header there is shown with it. The unit's own file isn't
-        else if (f == 0i64 && h.version >= 5i64 && !(raw is_absolute(name)) && !(raw same(name, own_name))) { name = raw joined(where_, name); }
+        // Since DWARF 5 folder 0 is written down, and then a header there is shown with it. The unit's own file isn't, unless that folder
+        // depends on another one
+        else if (f == 0i64 && h.version >= 5i64 && !(raw is_absolute(name)) && (!(raw same(name, own_name)) || (where_.len > 0i64 && !(raw is_absolute(where_))))) { name = raw joined(where_, name); }
         int64:id_ = is (name.len == 0i64) : own_file : raw source_file(s, t, src, name, where_, id);
         drop list_push(@src.numbers, id_ =>! int32);
         l.file_count = l.file_count + 1i64;
@@ -242,6 +244,10 @@ pub func:lines_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources
     bool:statement = h.statement;
     bool:prologue = false;
     int64:op = 0i64;
+    uint64:ways = 0u64;                                         // DWARF's discriminator
+    bool:has_ways = false;                                      // whether this line had one that isn't 0
+    int64:last_line = 0i64;
+    int64:last_file = 0i64;
     // ends with the table; each round takes a byte or more
     while (r.at < h.ends && !r.bad) unbounded {
         int64:opcode = (raw r8(b, @r)) => int64;
@@ -253,6 +259,7 @@ pub func:lines_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources
             address = address +% (((sum / h.most) * h.least) =>! uint64);
             op = sum % h.most;
             line = line +% x.line;
+            if (x.line != 0i64) { has_ways = ways != 0u64; }
             adds = true;
         }
         else if (opcode == 0i64) {
@@ -262,13 +269,14 @@ pub func:lines_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources
             uint64:what = (raw r8(b, @r)) => uint64;
             if (what == LNE_END_SEQUENCE) { adds = true; ends = true; }
             else if (what == LNE_SET_ADDRESS) { address = raw r_sized(b, @r, is (len - 1u64 == 4u64) : 4i64 : 8i64); op = 0i64; }
+            else if (what == LNE_SET_DISCRIMINATOR) { ways = raw r_uleb(b, @r); if (ways != 0u64) { has_ways = true; } }
             r.at = next;
         }
         else {
             uint64:o = opcode =>! uint64;
             if (o == LNS_COPY) { adds = true; }
             else if (o == LNS_ADVANCE_PC) { int64:sum = op +% ((raw r_uleb(b, @r)) =>! int64); address = address +% (((sum / h.most) *% h.least) =>! uint64); op = sum % h.most; }
-            else if (o == LNS_ADVANCE_LINE) { line = line +% (raw r_sleb(b, @r)); }
+            else if (o == LNS_ADVANCE_LINE) { int64:by = raw r_sleb(b, @r); line = line +% by; if (by != 0i64) { has_ways = ways != 0u64; } }
             else if (o == LNS_SET_FILE) { file = ((raw r_uleb(b, @r)) & 1048575u64) =>! int64; }
             else if (o == LNS_SET_COLUMN) { column = raw r_uleb(b, @r); }
             else if (o == LNS_NEGATE_STMT) { statement = !statement; }
@@ -287,9 +295,14 @@ pub func:lines_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources
         if (!adds) { continue; }
         int64:shown = raw file_number(src, l, file);
         if (shown != 0i64 && !ends) { SourceFile:f = src.files[shown]; f.has_code = true; src.files[shown] = f; }
+        // Code of no line, amid others, belongs to the line before it
+        bool:joined = !ends && ((has_ways && line == last_line && shown == last_file) || (line == 0i64 && !statement && rows.count > from_));
+        ways = 0u64;
+        if (!joined) { last_line = line; last_file = shown; }
+        if (ends) { last_line = 0i64; last_file = 0i64; }
         int64:good_line = is (line < 0i64 || line > 2147483647i64) : 0i64 : line;
         drop list_push(@rows, LineRow{ address: address, file: shown =>! int32, line: (is (ends) : 0i64 : good_line) =>! int32, column: (column & 1048575u64) =>! int32,
-                                       statement: statement, behind_prologue: prologue, ends: ends });
+                                       statement: statement, behind_prologue: prologue, ends: ends, joined: joined });
         prologue = false;
         if (ends) {
             // What the linker dropped begins at 0, or at an address that nobody has
@@ -302,6 +315,8 @@ pub func:lines_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources
             column = 0u64;
             statement = h.statement;
             op = 0i64;
+            ways = 0u64;
+            has_ways = false;
         }
     }
     drop sort_runs(@runs);
@@ -314,8 +329,8 @@ pub func:lines_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources
 // --- asking ------------------------------------------------------------------------------------------------------------------------------
 
 #[derive(Copy)]
-pub struct:LineAt = { bool:good; int64:file; int64:line; uint64:low; uint64:high; int64:row; };      // `low` up to in front of `high` come from it
-pub fixed LineAt:NO_LINE = LineAt{ good: false, file: 0i64, line: 0i64, low: 0u64, high: 0u64, row: 0i64 };
+pub struct:LineAt = { bool:good; int64:file; int64:line; uint64:low; uint64:high; int64:row; bool:statement; };      // `low` up to in front of `high` come from it
+pub fixed LineAt:NO_LINE = LineAt{ good: false, file: 0i64, line: 0i64, low: 0u64, high: 0u64, row: 0i64, statement: false };
 
 // The first row of a unit behind an address.
 func:row_behind = int64(Sources->:r, UnitLines:l, uint64:address) never fails {
@@ -334,13 +349,19 @@ pub func:line_at = LineAt(Sources->:r, UnitLines:l, uint64:address) never fails 
     int64:next = raw row_behind(r, l, address);
     if (next <= l.first) { pass NO_LINE; }
     int64:i = next - 1i64;
+    while (i > l.first && r.rows[i].joined) decreases i { i = i - 1i64; }
     if (r.rows[i].ends || r.rows[i].line == 0i32) { pass NO_LINE; }
+    LineRow:last = r.rows[i];
+    // Of several rows at one address the last statement counts. What's joined to an earlier row is none of its own
     int64:k = i;
-    while (!r.rows[k].statement && k > l.first) decreases k {
+    while ((!r.rows[k].statement || r.rows[k].joined) && k > l.first) decreases k {
         if (r.rows[k - 1i64].address != r.rows[i].address || r.rows[k - 1i64].line == 0i32) { break; }
         k = k - 1i64;
     }
-    if (r.rows[k].statement) { i = k; }
+    if (r.rows[k].statement && !r.rows[k].joined) { i = k; }
+    // It begins with the first of those that belong together, and goes on over what's no statement of its own
+    while (i > l.first && r.rows[i].joined) decreases i { i = i - 1i64; }
+    while (next < l.first + l.count) decreases (l.first + l.count) - next { LineRow:o = r.rows[next]; if (o.ends || (!o.joined && (o.statement || o.line != last.line || o.file != last.file))) { break; } next = next + 1i64; }
     uint64:high = is (next < l.first + l.count) : r.rows[next].address : r.rows[i].address +% 1u64;
-    pass LineAt{ good: true, file: r.rows[i].file => int64, line: r.rows[i].line => int64, low: r.rows[i].address, high: high, row: i };
+    pass LineAt{ good: true, file: r.rows[i].file => int64, line: r.rows[i].line => int64, low: r.rows[i].address, high: high, row: i, statement: r.rows[i].statement };
 };

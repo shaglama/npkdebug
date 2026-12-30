@@ -1,0 +1,111 @@
+// $_siginfo: what the kernel knows of the signal that a thread has stopped for (plan doc 03 §7, WP-17).
+//
+// Which part of it counts depends on the signal, and the program's own headers may not be in its debug information. So the types
+// are made here.
+
+mod:signal_value;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../live/trace.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "./value_store.npk".*;
+use "./value.npk".*;
+use "./register_value.npk".*;
+
+fixed int64:SIGNAL_LEN = 128i64;
+
+func:part_at = NIL(Desk->:d, List<TypePart>->:l, string:name, TypeId:t, int64:at) never fails {
+    drop add_part(d, l, name, t, 0i64, 0i64);
+    TypePart:p = (<-l)[(<-l).count - 1i64];
+    p.at = at;
+    (<-l)[(<-l).count - 1i64] = p;
+    pass NIL;
+};
+func:other_name = TypeId(Desk->:d, string:name, TypeId:of_) never fails {
+    TypeId:t = raw made_type(d, TypeKind.Named, name, raw type_size(d, of_), false);
+    d.s.types[t.i].target = of_;
+    pass t;
+};
+
+func:signal_type = TypeId(Desk->:d) never fails {
+    if (d.vals.signal_type.i != 0i64) { pass d.vals.signal_type; }
+    TypeId:int_ = raw known_type(d, T_INT);
+    TypeId:pointer = raw pointer_to(d, raw known_type(d, T_VOID));
+    TypeId:process = raw other_name(d, "__pid_t", int_);
+    TypeId:user = raw other_name(d, "__uid_t", raw known_type(d, T_UINT));
+    TypeId:clock = raw other_name(d, "__clock_t", raw known_type(d, T_LONG));
+    List<TypePart>:p = raw list_init::<TypePart>(8i64);
+    drop part_at(d, @p, "sival_int", int_, 0i64);
+    drop part_at(d, @p, "sival_ptr", pointer, 0i64);
+    TypeId:sent = raw finish_type(d, TypeKind.Union, "sigval_t", 8i64, @p);
+
+    List<TypePart>:kinds = raw list_init::<TypePart>(8i64);
+    drop part_at(d, @kinds, "_pad", raw vector_of(d, int_, 28i64, ""), 0i64);
+    drop list_clear(@p);
+    drop part_at(d, @p, "si_pid", process, 0i64);
+    drop part_at(d, @p, "si_uid", user, 4i64);
+    drop part_at(d, @kinds, "_kill", raw finish_type(d, TypeKind.Structure, "", 8i64, @p), 0i64);
+    drop list_clear(@p);
+    drop part_at(d, @p, "si_tid", int_, 0i64);
+    drop part_at(d, @p, "si_overrun", int_, 4i64);
+    drop part_at(d, @p, "si_sigval", sent, 8i64);
+    drop part_at(d, @kinds, "_timer", raw finish_type(d, TypeKind.Structure, "", 16i64, @p), 0i64);
+    drop list_clear(@p);
+    drop part_at(d, @p, "si_pid", process, 0i64);
+    drop part_at(d, @p, "si_uid", user, 4i64);
+    drop part_at(d, @p, "si_sigval", sent, 8i64);
+    drop part_at(d, @kinds, "_rt", raw finish_type(d, TypeKind.Structure, "", 16i64, @p), 0i64);
+    drop list_clear(@p);
+    drop part_at(d, @p, "si_pid", process, 0i64);
+    drop part_at(d, @p, "si_uid", user, 4i64);
+    drop part_at(d, @p, "si_status", int_, 8i64);
+    drop part_at(d, @p, "si_utime", clock, 12i64);
+    drop part_at(d, @p, "si_stime", clock, 20i64);
+    drop part_at(d, @kinds, "_sigchld", raw finish_type(d, TypeKind.Structure, "", 28i64, @p), 0i64);
+    drop list_clear(@p);
+    drop part_at(d, @p, "si_addr", pointer, 0i64);
+    drop part_at(d, @kinds, "_sigfault", raw finish_type(d, TypeKind.Structure, "", 8i64, @p), 0i64);
+    drop list_clear(@p);
+    drop part_at(d, @p, "si_band", raw known_type(d, T_LONG), 0i64);
+    drop part_at(d, @p, "si_fd", int_, 8i64);
+    drop part_at(d, @kinds, "_sigpoll", raw finish_type(d, TypeKind.Structure, "", 12i64, @p), 0i64);
+    drop list_clear(@p);
+    drop part_at(d, @p, "_call_addr", pointer, 0i64);
+    drop part_at(d, @p, "_syscall", int_, 8i64);
+    drop part_at(d, @p, "_arch", raw known_type(d, T_UINT), 12i64);
+    drop part_at(d, @kinds, "_sigsys", raw finish_type(d, TypeKind.Structure, "", 16i64, @p), 0i64);
+    TypeId:any_kind = raw finish_type(d, TypeKind.Union, "", 112i64, @kinds);
+
+    drop list_clear(@p);
+    drop part_at(d, @p, "si_signo", int_, 0i64);
+    drop part_at(d, @p, "si_errno", int_, 4i64);
+    drop part_at(d, @p, "si_code", int_, 8i64);
+    drop part_at(d, @p, "_sifields", any_kind, 16i64);
+    d.vals.signal_type = raw finish_type(d, TypeKind.Structure, "siginfo", SIGNAL_LEN, @p);
+    pass d.vals.signal_type;
+};
+
+// Nothing (void) without a program.
+pub func:signal_value = ValueId(Desk->:d) never fails {
+    if (!(raw runs(d))) { pass raw nothing_value(d); }
+    if (!(raw read_signal(@d.g.live, d.s.threads[d.s.here_thread.i].task))) { pass raw nothing_value(d); }
+    ValueId:v = raw value_of_bytes(d, raw signal_type(d), d.g.live.words, W_SIGNAL, SIGNAL_LEN);
+    ValueMore:m = d.vals.more[v.i];
+    m.signal = true;
+    d.vals.more[v.i] = m;
+    pass v;
+};
+// Changes some bytes of it, for the time when the program goes on.
+pub func:change_signal = bool(Desk->:d, int64:to, Block:b, int64:at, int64:n) never fails {
+    int64:task = d.s.threads[d.s.here_thread.i].task;
+    if (!(raw runs(d)) || to < 0i64 || to + n > SIGNAL_LEN || !(raw read_signal(@d.g.live, task))) { pass false; }
+    drop block_copy(d.g.live.words, W_SIGNAL + to, b, at, n);
+    pass (raw write_signal(@d.g.live, task)) >= 0i64;
+};

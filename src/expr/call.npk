@@ -1,0 +1,314 @@
+// Calls functions of the program (plan doc 03 §12, WP-19).
+//
+// The registers are kept, the arguments go where the ABI wants them, and the return address is the program's entry, where a trap
+// of ours waits. Then the program runs, with all that may happen on the way, and afterwards everything is as it was.
+
+mod:call;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../live/registers.npk".*;
+use "../target/target.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../stack/frames.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/going_commands.npk".*;
+use "../live/signals.npk".*;
+use "../run/run_store.npk".*;
+use "../run/going.npk".*;
+use "../live/signals.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/abi.npk".*;
+
+// What an argument becomes for a parameter: of its type, or by C's rules if nobody knows the parameter.
+func:ready_argument = ValueId(Desk->:d, ValueId:given, TypeId:wanted) never fails {
+    ValueId:v = given;
+    if (wanted.i != 0i64) {
+        TypeId:p = raw plain_type(d, wanted);
+        TypeKind:k = d.s.types[p.i].kind;
+        bool:vector = k == TypeKind.Array && d.types.more[p.i].vector;
+        if ((k == TypeKind.Array && !vector) || k == TypeKind.Function) { pass raw decayed(d, v); }
+        if ((raw is_struct_kind(k)) || vector) { if (!(raw fetched(d, v))) { pass NO_VALUE; } pass v; }
+        TypeKind:have = raw value_kind(d, v);
+        if (have == TypeKind.Array || have == TypeKind.Function) { v = raw decayed(d, v); if (d.failed) { pass NO_VALUE; } }
+        v = raw cast_to(d, wanted, v);
+        if (!d.failed) { discard(raw fetched(d, v)); }
+        pass v;
+    }
+    TypeKind:k = raw value_kind(d, v);
+    if (k == TypeKind.Array || k == TypeKind.Function) { v = raw decayed(d, v); if (d.failed) { pass NO_VALUE; } }
+    if (!(raw fetched(d, v))) { pass NO_VALUE; }
+    if (k == TypeKind.Float && d.s.values[v.i].len < 8i64) { pass raw cast_to(d, raw known_type(d, T_DOUBLE), v); }
+    if ((raw is_number_kind(k)) && d.s.values[v.i].len < 4i64) { pass raw cast_to(d, raw known_type(d, T_INT), v); }
+    pass v;
+};
+
+fixed int64[6]:WHOLE_REGS = [RDI, RSI, RDX, RCX, 8i64, 9i64];
+
+// Keeps all registers, and says where: the number of the call.
+func:keep_registers = int64(Desk->:d) never fails {
+    for (int64:i in 0i64...REG_COUNT) { drop list_push(@d.run.call_regs, raw t_register(@d.s, @d.g, d.s.here_thread, i)); }
+    drop list_push(@d.run.calls, OpenCall{ home: 0u64, sp: 0u64, by: d.s.here_thread, type: NO_TYPE, memory_at: 0u64, signal: d.s.threads[d.s.here_thread.i].signal });
+    pass d.run.calls.count - 1i64;
+};
+// Puts everything back to what it was in front of a call, and forgets it with those inside of it.
+pub func:end_call = NIL(Desk->:d, int64:k) never fails {
+    for (int64:i in 0i64...REG_COUNT) {
+        RegBytes:was = d.run.call_regs[(k * REG_COUNT) + i];
+        if (was.len == 0i64) { continue; }
+        // Only what's different now: some can't be written at all
+        RegBytes:now = raw t_register(@d.s, @d.g, d.s.here_thread, i);
+        if (now.first == was.first && now.second == was.second && now.third == was.third && now.fourth == was.fourth) { continue; }
+        discard(raw t_set_register(@d.s, @d.g, d.s.here_thread, i, was));
+    }
+    d.s.threads[d.s.here_thread.i].signal = d.run.calls[k].signal;
+    drop list_truncate(@d.run.calls, k);
+    drop list_truncate(@d.run.call_regs, k * REG_COUNT);
+    drop forget_frames(d);
+    pass NIL;
+};
+func:set_reg = NIL(Desk->:d, int64:reg, uint64:v) never fails {
+    RegBytes:r = raw t_register(@d.s, @d.g, d.s.here_thread, reg);
+    r.first = v;
+    if (reg >= XMM0) { r.second = 0u64; }
+    discard(raw t_set_register(@d.s, @d.g, d.s.here_thread, reg, r));
+    pass NIL;
+};
+
+// The result of a function that has just returned, or that's about to. `memory_at` is where a large one was put.
+pub func:returned_value = ValueId(Desk->:d, TypeId:t, uint64:memory_at) never fails {
+    TypeId:p = raw plain_type(d, t);
+    if (d.s.types[p.i].kind == TypeKind.Void) { pass raw nothing_value(d); }
+    int64:size = raw type_size(d, t);
+    Classes:c = raw classes_of(d, t);
+    if (c.first == Class.Memory) { ValueId:v = raw value_at(d, t, memory_at); if (!(raw fetched(d, v))) { pass NO_VALUE; } pass v; }
+    ValueId:v = raw zero_value(d, t);
+    int64:to = d.s.values[v.i].bytes_at;
+    if (size == 0i64) { pass v; }
+    Block:tmp = Block{ at: d.b.at + 64576i64, len: 64i64 };
+    drop block_clear(tmp, 0i64, 64i64);
+    if (c.first == Class.Old || c.first == Class.OldPair) {
+        RegBytes:a = raw t_register(@d.s, @d.g, d.s.here_thread, ST0);
+        drop put64(tmp, 0i64, a.first);
+        drop put64(tmp, 8i64, a.second & 65535u64);
+        if (c.first == Class.OldPair) { RegBytes:b = raw t_register(@d.s, @d.g, d.s.here_thread, ST0 + 1i64); drop put64(tmp, 16i64, b.first); drop put64(tmp, 24i64, b.second & 65535u64); }
+    }
+    else if (c.wide) {
+        RegBytes:a = raw t_register(@d.s, @d.g, d.s.here_thread, XMM0);
+        RegBytes:b = raw t_register(@d.s, @d.g, d.s.here_thread, YMM0H);
+        RegBytes:z = raw t_register(@d.s, @d.g, d.s.here_thread, ZMM0H);
+        drop put64(tmp, 0i64, a.first); drop put64(tmp, 8i64, a.second); drop put64(tmp, 16i64, b.first); drop put64(tmp, 24i64, b.second);
+        drop put64(tmp, 32i64, z.first); drop put64(tmp, 40i64, z.second); drop put64(tmp, 48i64, z.third); drop put64(tmp, 56i64, z.fourth);
+    }
+    else {
+        int64:whole = 0i64;
+        int64:real = 0i64;
+        for (int64:i in 0i64...2i64) {
+            Class:x = is (i == 0i64) : c.first : c.second;
+            if (x == Class.Whole) { drop put64(tmp, i * 8i64, (raw t_register(@d.s, @d.g, d.s.here_thread, is (whole == 0i64) : RAX : RDX)).first); whole = whole + 1i64; }
+            else if (x == Class.Real) { drop put64(tmp, i * 8i64, (raw t_register(@d.s, @d.g, d.s.here_thread, XMM0 + real)).first); real = real + 1i64; }
+            else if (x == Class.RealUp) { drop put64(tmp, i * 8i64, (raw t_register(@d.s, @d.g, d.s.here_thread, XMM0 + real - 1i64)).second); }
+        }
+    }
+    drop block_copy(d.vals.room, to, tmp, 0i64, is (size > 64i64) : 64i64 : size);
+    pass v;
+};
+
+// Some functions of the C library only choose the one that fits the processor. What was meant is that one.
+func:chosen_function = uint64(Desk->:d, uint64:target) never fails {
+    Named:y = raw symbol_at(@d.s, @d.f, target, true);
+    if (y.symbol.i == 0i64 || y.offset != 0u64) { pass target; }
+    if (d.s.symbols[y.symbol.i].kind != SymbolKind.Resolver) { pass target; }
+    List<TypeId>:takes = raw list_init::<TypeId>(1i64);
+    drop list_push(@takes, raw known_type(d, T_ULONG));
+    TypeId:back_ = raw pointer_to(d, raw known_type(d, T_VOID));
+    ValueId:f = raw value_at(d, raw function_type(d, back_, @takes, false, false), target);
+    List<ValueId>:given = raw list_init::<ValueId>(1i64);
+    drop list_push(@given, raw value_of_bits(d, raw known_type(d, T_ULONG), (raw auxiliary(d, AUX_HWCAP)) => uint128));
+    ValueId:v = raw called_at(d, f, target, back_, @given);
+    if (d.failed) { pass 0u64; }
+    pass raw address_in(d, v);
+};
+pub func:called = ValueId(Desk->:d, ValueId:f, TypeId:back_, List<ValueId>->:given) never fails {
+    uint64:target = d.s.values[f.i].address;
+    if (raw runs(d)) { target = raw chosen_function(d, target); if (d.failed) { pass NO_VALUE; } }
+    pass raw called_at(d, f, target, back_, given);
+};
+func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<ValueId>->:given) never fails {
+    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass NO_VALUE; }
+    if (!(raw is_on(d, S_MAY_CALL_FUNCTIONS))) { drop wrong(d, Code.RunCall, "Cannot call functions in the program: may-call-functions is off."); pass NO_VALUE; }
+    TypeId:ft = raw plain_type(d, raw value_type(d, f));
+    bool:unknown = ft.i == (raw known_type(d, T_TEXT)).i || d.types.more[ft.i].no_words;
+    int64:count = is (unknown) : 0i64 : raw part_count(d, ft);
+    if ((<-given).count < count) { drop wrong(d, Code.ExprTypes, "Too few arguments in function call."); pass NO_VALUE; }
+    // Values of this command stay: whatever the program does on the way has others
+    List<ValueId>:ready_ = raw list_init::<ValueId>(4i64);
+    for (int64:i in 0i64...(<-given).count) {
+        TypeId:wanted = is (i < count) : (raw type_part(d, ft, i)).type : NO_TYPE;
+        ValueId:v = raw ready_argument(d, (<-given)[i], wanted);
+        if (d.failed) { pass NO_VALUE; }
+        drop list_push(@ready_, v);
+    }
+    int64:level = d.s.frames[(raw chosen_frame(d)).i].level;
+    int64:own = raw keep_registers(d);
+    uint64:sp = (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first;
+    // Behind the red zone of the function that stands still
+    sp = (sp -% 128u64) & ~15u64;
+    // Where the function comes back to: a place on the stack that's nobody's. Coming there stops the program, whether it may run
+    // code on its stack or not
+    uint64:home = sp -% 1u64;
+    sp = sp -% 16u64;
+    Classes:result_ = raw classes_of(d, back_);
+    uint64:memory_at = 0u64;
+    int64:whole = 0i64;
+    int64:real = 0i64;
+    if (result_.first == Class.Memory && d.s.types[(raw plain_type(d, back_)).i].kind != TypeKind.Void) {
+        memory_at = (sp -% ((raw type_size(d, back_)) =>! uint64)) & ~63u64;
+        sp = memory_at;
+        drop set_reg(d, RDI, memory_at);
+        whole = 1i64;
+    }
+    // Those that go into memory, and what each register gets
+    List<int64>:on_stack = raw list_init::<int64>(4i64);
+    int64:stack_len = 0i64;
+    for (int64:i in 0i64...ready_.count) {
+        Value:x = d.s.values[ready_[i].i];
+        Classes:c = raw classes_of(d, x.type);
+        int64:need_whole = (is (c.first == Class.Whole) : 1i64 : 0i64) + (is (c.second == Class.Whole) : 1i64 : 0i64);
+        int64:need_real = (is (c.first == Class.Real) : 1i64 : 0i64) + (is (c.second == Class.Real) : 1i64 : 0i64);
+        bool:in_memory = c.first == Class.Memory || c.first == Class.Old || c.first == Class.OldPair || whole + need_whole > 6i64 || real + need_real > 8i64;
+        if (x.len == 0i64) { continue; }
+        if (in_memory) {
+            int64:step = raw step_of(d, x.type, 0i64);
+            if (step < 8i64) { step = 8i64; }
+            stack_len = (stack_len + step - 1i64) & ~(step - 1i64);
+            stack_len = stack_len + ((x.len + 7i64) & ~7i64);
+            drop list_push(@on_stack, i);
+            continue;
+        }
+        if (c.wide) {
+            RegBytes:low = NO_BYTES;
+            low = raw t_register(@d.s, @d.g, d.s.here_thread, XMM0 + real);
+            low.first = raw get64(d.vals.room, x.bytes_at);
+            low.second = raw get64(d.vals.room, x.bytes_at + 8i64);
+            discard(raw t_set_register(@d.s, @d.g, d.s.here_thread, XMM0 + real, low));
+            RegBytes:high = raw t_register(@d.s, @d.g, d.s.here_thread, YMM0H + real);
+            high.first = raw get64(d.vals.room, x.bytes_at + 16i64);
+            high.second = raw get64(d.vals.room, x.bytes_at + 24i64);
+            discard(raw t_set_register(@d.s, @d.g, d.s.here_thread, YMM0H + real, high));
+            real = real + 1i64;
+            continue;
+        }
+        Block:tmp = Block{ at: d.b.at + 64512i64, len: 32i64 };
+        for (int64:k in 0i64...2i64) {
+            Class:cl = is (k == 0i64) : c.first : c.second;
+            if (k * 8i64 >= x.len || cl == Class.Nothing) { continue; }
+            drop block_clear(tmp, 0i64, 16i64);
+            int64:n = x.len - (k * 8i64);
+            drop block_copy(tmp, 0i64, d.vals.room, x.bytes_at + (k * 8i64), is (n > 8i64) : 8i64 : n);
+            uint64:bits = raw get64(tmp, 0i64);
+            if (cl == Class.Whole) {
+                // Small numbers fill all of the register, by their sign
+                if (x.len < 8i64 && (raw is_number_kind(raw value_kind(d, ready_[i])))) { bits = ((raw number_in(d, ready_[i])) =>! uint128) =>! uint64; }
+                drop set_reg(d, WHOLE_REGS[whole], bits);
+                whole = whole + 1i64;
+            }
+            else if (cl == Class.Real) { drop set_reg(d, XMM0 + real, bits); real = real + 1i64; }
+            else { RegBytes:r = raw t_register(@d.s, @d.g, d.s.here_thread, XMM0 + real - 1i64); r.second = bits; discard(raw t_set_register(@d.s, @d.g, d.s.here_thread, XMM0 + real - 1i64, r)); }
+        }
+    }
+    sp = (sp -% (stack_len =>! uint64)) & ~15u64;
+    int64:at = 0i64;
+    for (int64:k in 0i64...on_stack.count) {
+        Value:x = d.s.values[ready_[on_stack[k]].i];
+        int64:step = raw step_of(d, x.type, 0i64);
+        if (step < 8i64) { step = 8i64; }
+        at = (at + step - 1i64) & ~(step - 1i64);
+        if (!(raw change_memory(d, sp +% (at =>! uint64), d.vals.room, x.bytes_at, x.len))) { drop end_call(d, own); pass NO_VALUE; }
+        at = at + ((x.len + 7i64) & ~7i64);
+    }
+    sp = sp -% 8u64;
+    Block:word = Block{ at: d.b.at + 64512i64, len: 16i64 };
+    drop put64(word, 0i64, home);
+    if (!(raw change_memory(d, sp, word, 0i64, 8i64))) { drop end_call(d, own); pass NO_VALUE; }
+    drop put8(word, 0i64, 204u8);
+    if (!(raw change_memory(d, home, word, 0i64, 1i64))) { drop end_call(d, own); pass NO_VALUE; }
+    drop set_reg(d, RSP, sp);
+    drop set_reg(d, RBP, sp);                                  // whoever goes by frame pointers finds an end there
+    drop set_reg(d, RAX, real =>! uint64);
+    drop set_reg(d, ORIG_RAX, ~0u64);
+    drop set_pc(d, d.s.here_thread, target);
+    drop forget_frames(d);
+    ThreadId:who = d.s.here_thread;
+    d.run.calls[own] = OpenCall{ home: home, sp: sp, by: who, type: back_, memory_at: memory_at, signal: d.s.threads[who.i].signal };
+    d.s.threads[who.i].signal = 0i64;
+    // A condition may call a function while the program runs for something else, and that goes on afterwards
+    Going_:outer = raw keep_going(d);
+    drop list_push(@d.run.goals, raw goal_anywhere(home, NO_DIE));
+    string:name = "";
+    Named:n = raw symbol_at(@d.s, @d.f, target, true);
+    if (n.symbol.i != 0i64) { name = raw symbol_name(@d.s, @d.f, n.image, n.symbol); }
+    drop let_run(d, false, false);
+    Why:how = d.run.why;
+    drop restore_going(d, @outer);
+    d.run.why = how;
+    if (d.run.why == Why.Ended || !(raw runs(d))) { drop wrong(d, Code.RunCall, "The program being debugged exited while in a function called from GDB.\nEvaluation of the expression containing the function\n("); drop put(@d.said, name); drop put(@d.said, ") will be abandoned."); pass NO_VALUE; }
+    if (d.run.why != Why.Trap || (raw t_register(@d.s, @d.g, d.s.here_thread, RIP)).first != home) {
+        if (d.failed) { pass NO_VALUE; }
+        bool:by_signal = d.run.why == Why.Signal;
+        if (by_signal && (raw is_on(d, S_UNWIND_ON_SIGNAL))) {
+            int64:row = raw signal_row(d.run.signal);
+            drop end_call(d, own);
+            if (raw has_frame(d, level)) { d.s.here_frame = FrameId{ i: level + 1i64 }; }
+            drop wrong(d, Code.RunCall, "The program being debugged received signal ");
+            drop put(@d.said, is (row < 0i64) : "?" : raw signal_name(row));
+            drop put(@d.said, ", ");
+            drop put(@d.said, is (row < 0i64) : "Unknown signal" : raw signal_words(row));
+            drop put(@d.said, "\nwhile in a function called from GDB.  GDB has restored the context\nto what it was before the call.  To change this behavior use\n\"set unwind-on-signal off\".  Evaluation of the expression containing\nthe function (");
+            drop put(@d.said, name);
+            drop put(@d.said, ") will be abandoned.");
+            pass NO_VALUE;
+        }
+        drop report_stop(d, who, false);
+        if (by_signal) { drop wrong(d, Code.RunCall, "The program being debugged was signaled while in a function called from GDB.\nGDB remains in the frame where the signal was received.\nTo change this behavior use \"set unwind-on-signal on\".\nEvaluation of the expression containing the function\n("); }
+        else { drop wrong(d, Code.RunCall, "The program being debugged stopped while in a function called from GDB.\nEvaluation of the expression containing the function\n("); }
+        drop put(@d.said, name);
+        drop put(@d.said, ") will be abandoned.\nWhen the function is done executing, GDB will silently stop.");
+        pass NO_VALUE;
+    }
+    uint64:result_at = (raw t_register(@d.s, @d.g, d.s.here_thread, RAX)).first;
+    ValueId:v = raw returned_value(d, back_, is (memory_at != 0u64) : memory_at : result_at);
+    drop end_call(d, own);
+    if (raw has_frame(d, level)) { d.s.here_frame = FrameId{ i: level + 1i64 }; }
+    if (outer.why != Why.Nothing || outer.goals.count > 0i64) { d.run.why = outer.why; }
+    pass is (d.failed) : NO_VALUE : v;
+};
+
+// Has the program make room for `n` bytes. With an error the answer is 0.
+pub func:room_in_program = uint64(Desk->:d, int64:n) never fails {
+    Named:y = raw symbol_named(@d.s, @d.f, "malloc");
+    if (y.symbol.i == 0i64) { drop wrong(d, Code.RunCall, "evaluation of this expression requires the program to have a function \"malloc\"."); pass 0u64; }
+    List<TypeId>:takes = raw list_init::<TypeId>(1i64);
+    drop list_push(@takes, raw known_type(d, T_ULONG));
+    TypeId:back_ = raw pointer_to(d, raw known_type(d, T_VOID));
+    ValueId:f = raw value_at(d, raw function_type(d, back_, @takes, false, false), y.address);
+    List<ValueId>:given = raw list_init::<ValueId>(1i64);
+    drop list_push(@given, raw value_of_int(d, T_ULONG, n));
+    ValueId:v = raw called(d, f, back_, @given);
+    if (d.failed) { pass 0u64; }
+    uint64:at = raw address_in(d, v);
+    if (at == 0u64) { drop wrong(d, Code.RunCall, "No memory available to program: call to malloc failed"); }
+    pass at;
+};

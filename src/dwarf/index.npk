@@ -109,6 +109,8 @@ fixed int64:ROW_LEN = 24i64;
 fixed uint64:PLACE_BITS = 48u64;
 pub fixed uint64:NAME_GLOBAL = 1u64;             // flags: seen from other files
 pub fixed uint64:NAME_IN_TYPES = 2u64;           // its unit is in .debug_types
+pub fixed uint64:NAME_DECLARED = 8u64;           // a variable that's defined somewhere else, and only its type is known here
+pub fixed uint64:NAME_FOLDED = 4u64;             // a function without code of its own: it's folded into others, or nowhere at all
 
 #[derive(Copy)]
 pub struct:NameRow = { uint64:hash; NameKind:kind; uint64:flags; DieRef:entry; int64:inside; };
@@ -309,9 +311,11 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
             else if (what == What.Enum) { kind = NameKind.Tag; counts = !declared; goes_in = true; }
             else if (what == What.Constant) { kind = NameKind.Constant; counts = true; }
             else { kind = NameKind.Space; counts = true; goes_in = true; }
+            bool:elsewhere = what == What.Variable && declared && !has_place && is_global;
+            if (elsewhere) { counts = true; }
             int64:row = 0i64 - 1i64;
             int64:in_row = here_.row;
-            uint64:flags = base_flags | (is (is_global) : NAME_GLOBAL : 0u64);
+            uint64:flags = base_flags | (is (is_global) : NAME_GLOBAL : 0u64) | (is (what == What.Function && !has_code) : NAME_FOLDED : 0u64) | (is (elsewhere) : NAME_DECLARED : 0u64);
             if (counts && name.what == Said.Text && name.len > 0i64) {
                 row = c.count;
                 drop add_row(c, raw hash_of_name(raw said_bytes(name)), kind, flags, at, in_row, i);
