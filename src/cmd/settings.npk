@@ -120,7 +120,14 @@ func:set_colour = NIL(Desk->:d, int64:id, string:v, string:names) never fails {
         drop keep(d, id, v, 16777216i64 + (h.value =>! int64));
         pass NIL;
     }
-    if (raw same(v, "-1")) { drop keep(d, id, "none", 0i64 - 1i64); pass NIL; }
+    if ((raw begins(v, "-")) && (raw is_digit(raw byte_at(v, 1i64)))) {
+        // gdb takes it for a number without a sign
+        Number:m = raw digits(v, 1i64, 10u64);
+        drop wrong(d, Code.CliWords, "integer ");
+        drop put_unsigned(@d.said, 0u64 -% m.value);
+        drop put(@d.said, " out of range");
+        pass NIL;
+    }
     if (raw is_digit(raw byte_at(v, 0i64))) {
         Number:n = raw digits(v, 0i64, 10u64);
         if (n.len != v.len) { drop wrong_name(d, Code.CliWords, "Expected integer at: ", v, ""); pass NIL; }
@@ -325,13 +332,19 @@ pub func:change_setting = bool(Desk->:d, string:words) never fails {
 pub func:cmd_with = NIL(Desk->:d, string:words) never fails {
     int64:cut = raw find(words, "--", 0i64);
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Missing arguments."); pass NIL; }
-    if (cut < 0i64) { drop wrong(d, Code.CliWords, "Missing nested command after '--'"); pass NIL; }
-    string:setting = raw trim(raw part(words, 0i64, cut));
-    string:command = raw trim(raw from(words, cut + 2i64));
+    string:setting = raw trim(raw part(words, 0i64, is (cut < 0i64) : words.len : cut));
+    string:command = raw copy_of(raw trim(raw from(words, is (cut < 0i64) : words.len : cut + 2i64)));
+    // Without a command, it's the one before that's done again
+    if (command.len == 0i64) { command = raw copy_of(string_from_bytes(d.before.ptr, d.before.len)); }
+    if (command.len == 0i64) { drop wrong(d, Code.CliWords, "No previous command to relaunch"); pass NIL; }
     Buf:name = raw buf_new();
     defer { drop buf_free(@name); }
     SettingAt:s = raw find_setting(setting, @name);
-    if (s.id < 0i64) { drop wrong_name(d, Code.CliCommand, "Undefined set command: \"", setting, "\".  Try \"help set\"."); pass NIL; }
+    if (s.id < 0i64) {
+        int64:first = 0i64;
+        drop wrong_name(d, Code.CliCommand, "Undefined set command: \"", raw next_word(setting, @first), "\".  Try \"help set\".");
+        pass NIL;
+    }
     string:before = raw copy_of(raw text_value(d, s.id));
     drop set_value(d, s.id, raw from(setting, s.taken));
     if (d.failed) { pass NIL; }

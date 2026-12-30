@@ -8,6 +8,7 @@ mod:running;
 use "../../.nitpick/lib/nio.npk".*;
 use "../contracts/handles.npk".*;
 use "../contracts/linux_spec.npk".*;
+use "../contracts/elf_spec.npk".*;
 use "../contracts/x64_spec.npk".*;
 use "../contracts/rows.npk".*;
 use "../contracts/diag_catalog.npk".*;
@@ -57,7 +58,10 @@ pub func:shell_path = string(Desk->:d) never fails {
 pub func:put_place = NIL(Desk->:d, uint64:at) never fails {
     drop put_hex(@d.out, at);
     Named:n = raw symbol_at(@d.s, @d.f, at, false);
+    // Data without a size may be anything: a name there says nothing
     if (n.symbol.i != 0i64) {
+        int64:c = raw section_at(@d.s, @d.f, at);
+        if (d.s.symbols[n.symbol.i].size == 0u64 && (d.f.sections[c].flags & SHF_EXECINSTR) == 0u64) { pass NIL; }
         drop put(@d.out, " <");
         drop put(@d.out, raw symbol_name(@d.s, @d.f, n.image, n.symbol));
         if (n.offset != 0u64) { drop put_byte(@d.out, 43u8); drop put_unsigned(@d.out, n.offset); }

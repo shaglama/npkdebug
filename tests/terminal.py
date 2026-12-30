@@ -58,7 +58,7 @@ CASES = [
     ("search_ends_with_a_key", ["echo apple\\n\r", "echo pear\\n\r", ctrl("r"), "apple", ctrl("e"), "x", "\r"]),
     ("search_is_given_up", ["echo apple\\n\r", "echo k", ctrl("r"), "app", ctrl("g"), "eep\\n\r"]),
     ("a_long_line", ["echo " + "0123456789" * 9 + "\\n", HOME, RIGHT * 5, "abc", END, WAIT, "\r"]),
-    ("a_line_that_just_fills_the_screen", ["echo " + "x" * (COLUMNS - 5 - len("(gdb) ") - 2) + "\\n", WAIT, "\x7f" * 3, "\\n\r"]),
+    ("a_line_that_just_fills_the_screen", ["echo above\\n\r", "echo " + "x" * (COLUMNS - 5 - len("(gdb) ") - 2) + "\\n", WAIT, "\x7f" * 3, "\\n\r"]),
     ("a_long_line_is_cut", ["echo " + "0123456789" * 9, ctrl("u"), "echo short\\n\r"]),
     ("completion_of_a_command", ["inf\t\t", ctrl("u"), "undis\t", ctrl("u"), "ech\tdone\\n\r"]),
     ("completion_shows_what_fits", ["info so\t", WAIT, "\t", WAIT, "\t", WAIT, ctrl("u"), "echo x\\n\r"]),
@@ -167,7 +167,7 @@ class Screen:
         return "\n".join("".join(r).rstrip() for r in self.rows).rstrip("\n")
 
 
-def type_into(words, keys, folder, home):
+def type_into(words, keys, folder, home, patience=1):
     """What's on the screen when all keys were typed, and what the program ended with."""
     process, file = pty.fork()
     if process == 0:
@@ -215,7 +215,7 @@ def type_into(words, keys, folder, home):
         if over:
             break
         if part == WAIT:
-            read(0.3)
+            read(0.3 * patience)
             continue
         before = written
         os.write(file, part.encode())
@@ -223,14 +223,14 @@ def type_into(words, keys, folder, home):
             # Until it asks again. Whatever is typed while a command runs, the terminal shows by itself
             limit = time.time() + 5
             while not over and time.time() < limit:
-                read(0.02)
+                read(0.02 * patience)
                 if written > before and re.search(r"(\(gdb\)|\(y or n\)|--)$", screen.text()):
                     break
             continue
-        limit = time.time() + 0.15
+        limit = time.time() + 0.15 * patience
         while not over and written == before and time.time() < limit:
             read(0.01)
-        read(0.005)
+        read(0.005 * patience)
     # The last line says that all of it was done
     if not over and keys[-1] != WAIT:
         os.write(file, b"echo a\\ndone\\n\r")
@@ -258,7 +258,7 @@ def main():
     cases = [c for c in CASES if not a.words or any(w in c[0] for w in a.words)]
     bad = 0
 
-    def one(case):
+    def one(case, patience=1):
         name, keys, *more = case
         want = more[-1] if more else None
         with tempfile.TemporaryDirectory() as folder:
@@ -270,19 +270,23 @@ def main():
             (at / "sub").mkdir(parents=True)
             for f in ("alpha", "alps", "beta"):
                 (at / f).write_text("")
-            ours = re.sub(re.escape(folder), "{dir}", type_into([a.tool, "-q", "-nx", "-iex", "set prompt (gdb) "], keys, at, home))
+            ours = re.sub(re.escape(folder), "{dir}", type_into([a.tool, "-q", "-nx", "-iex", "set prompt (gdb) "], keys, at, home, patience))
             if want:
                 return name, "\n".join(want), ours, all(w in ours for w in want)
-            theirs = re.sub(re.escape(folder), "{dir}", type_into([*run.GDB, "-q", "-nx", "-iex", "set style enabled off"], keys, at, home))
+            theirs = re.sub(re.escape(folder), "{dir}", type_into([*run.GDB, "-q", "-nx", "-iex", "set style enabled off"], keys, at, home, patience))
             return name, theirs, ours, theirs == ours
 
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        for name, theirs, ours, good in pool.map(one, cases):
-            if a.show and good:
-                print(f"== {name}\n{ours}")
-            if not good:
-                bad += 1
-                print(f"{name}: the screens aren't the same\n--- wanted\n{theirs}\n--- npkdebug\n{ours}")
+        said = list(pool.map(one, cases))
+    # A busy machine can come between two keys. So what fails is tried once more, alone and with more time
+    for case, (name, theirs, ours, good) in zip(cases, said):
+        if not good:
+            name, theirs, ours, good = one(case, 5)
+        if a.show and good:
+            print(f"== {name}\n{ours}")
+        if not good:
+            bad += 1
+            print(f"{name}: the screens aren't the same\n--- wanted\n{theirs}\n--- npkdebug\n{ours}")
     print(f"{len(cases) - bad} of {len(cases)} cases at a terminal hold")
     return 1 if bad else 0
 

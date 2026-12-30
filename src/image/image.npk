@@ -93,7 +93,7 @@ pub func:has_debug = bool(Session->:s, Files->:f) never fails {
 };
 
 // Unpacks a section that's compressed in its file. False if it's damaged.
-func:unpack = bool(uint8[]:b, Section->:c, string:name) never fails {
+func:unpack = bool(uint8[]:b, Section->:c) never fails {
     int64:head = 24i64;
     uint64:way = (raw u32_at(b, c.at)) => uint64;
     uint64:size = raw u64_at(b, c.at + 8i64);
@@ -123,22 +123,23 @@ func:unpack = bool(uint8[]:b, Section->:c, string:name) never fails {
 };
 
 // What a section holds, unpacked if need be. Empty if it's damaged or takes no room in the file.
-pub func:section_bytes = uint8[](Session->:s, Files->:f, int64:n) never fails {
+pub func:section_block = Block(Session->:s, Files->:f, int64:n) never fails {
     Section:c = f.sections[n];
+    if (n == 0i64 || c.kind == SHT_NOBITS) { pass NO_BLOCK; }
     uint8[]:b = raw image_bytes(s, f, c.image);
-    if (n == 0i64 || c.kind == SHT_NOBITS) { pass #wild_slice<uint8>(#wild_ptr<uint8>(0i64), 0i64); }
-    if (c.unpacked.len == 0i64 && (c.flags & SHF_COMPRESSED) == 0u64) {
-        string:name = raw view(b, c.name);
-        if (!(raw begins(name, ".zdebug"))) {
-            FileBytes:m = f.maps[s.images[c.image.i].file];
-            pass #wild_slice<uint8>(#wild_ptr<uint8>(m.held.at + c.at), c.len);
-        }
-    }
     if (c.unpacked.len == 0i64) {
-        if (!(raw unpack(b, @c, ""))) { c.kind = SHT_NOBITS; }
+        if ((c.flags & SHF_COMPRESSED) == 0u64 && !(raw begins(raw view(b, c.name), ".zdebug"))) {
+            FileBytes:m = f.maps[s.images[c.image.i].file];
+            pass Block{ at: m.held.at + c.at, len: c.len };
+        }
+        if (!(raw unpack(b, @c))) { c.kind = SHT_NOBITS; }
         f.sections[n] = c;
     }
-    pass #wild_slice<uint8>(#wild_ptr<uint8>(c.unpacked.at), c.unpacked.len);
+    pass c.unpacked;
+};
+pub func:section_bytes = uint8[](Session->:s, Files->:f, int64:n) never fails {
+    Block:b = raw section_block(s, f, n);
+    pass #wild_slice<uint8>(#wild_ptr<uint8>(b.at), b.len);
 };
 
 // The image that has an address in the program's memory.

@@ -21,7 +21,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "cases"))
 import harness  # noqa: E402
 import run  # noqa: E402
 
-BUILT = ["calls", "calls-pie", "calls-stripped", "calls-symbols", "calls-static", "values", "values-zstd", "values-packed", "classes", "plugin.so", "traps"]
+BUILT = ["calls", "calls-pie", "calls-stripped", "calls-symbols", "calls-static", "values", "values-zstd", "values-packed", "classes", "plugin.so", "traps", "nested"]
 SYSTEM = ["/bin/sh", "/usr/bin/python3", "/usr/bin/gdb", "/lib/x86_64-linux-gnu/libc.so.6", "/lib64/ld-linux-x86-64.so.2", "/usr/lib/x86_64-linux-gnu/libstdc++.so.6"]
 
 
@@ -81,7 +81,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("programs", nargs="*")
     a = parser.parse_args()
-    harness.build_all() if hasattr(harness, "build_all") else None
+    harness.build_all(BUILT)
     with tempfile.TemporaryDirectory() as folder:
         programs = a.programs or [harness.BUILT / p for p in BUILT] + [harness.ROOT / "build/npkdebug"] + [p for p in SYSTEM if pathlib.Path(p).exists()] + copies(pathlib.Path(folder))
 

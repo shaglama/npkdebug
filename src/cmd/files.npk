@@ -97,12 +97,21 @@ func:say_reading = NIL(Desk->:d, string:given) never fails {
     pass NIL;
 };
 
+// Why a file can't be loaded. It's named as it was given; and a folder that's named from here counts as not there.
+func:say_fault = NIL(Desk->:d, string:given, string:path, string:fault) never fails {
+    if (!(raw begins(fault, path))) { drop wrong(d, Code.FileKind, fault); pass NIL; }
+    string:why = raw copy_of(raw from(fault, path.len));
+    if (!(raw is_absolute(given)) && (raw same(why, ": Is a directory."))) { why = ": No such file or directory."; }
+    drop wrong_name(d, Code.FileAccess, given, why, "");
+    pass NIL;
+};
+
 pub func:load_program = NIL(Desk->:d, string:given) never fails {
     if (d.s.here_process.i != 0i64 && !(raw yes_if_typed(d, "A program is being debugged already.\nAre you sure you want to change the file? "))) { pass NIL; }
     string:path = raw absolute(given);
     // What's shown is where a link leads to, and what's run is the link: a program may go by its name
     Loaded:l = raw load_image(@d.s, @d.names, @d.f, raw real_path(path), ImageKind.Program, 0u64);
-    if (l.image.i == 0i64) { drop wrong(d, Code.FileAccess, l.fault); pass NIL; }
+    if (l.image.i == 0i64) { drop say_fault(d, given, path, l.fault); pass NIL; }
     drop say_reading(d, given);
     drop forget_program(d, l.image.i);
     d.program = l.image;
@@ -145,7 +154,7 @@ func:symbol_file = NIL(Desk->:d, string:words) never fails {
     if (l.image.i == 0i64) {
         if ((raw find(l.fault, "not in executable format", 0i64)) >= 0i64) {
             drop wrong_name(d, Code.FileKind, "`", path, "': can't read symbols: file format not recognized.");
-        } else { drop wrong(d, Code.FileAccess, l.fault); }
+        } else { drop say_fault(d, words, path, l.fault); }
         pass NIL;
     }
     // What was there before goes, but not what has just come
@@ -200,7 +209,7 @@ func:add_symbol_file = NIL(Desk->:d, string:words) never fails {
     }
     if (path.len == 0i64) { drop wrong(d, Code.CliWords, "You must provide a filename to be loaded."); pass NIL; }
     Loaded:l = raw load_image(@d.s, @d.names, @d.f, path, ImageKind.Library, moved);
-    if (l.image.i == 0i64) { drop wrong(d, Code.FileAccess, l.fault); pass NIL; }
+    if (l.image.i == 0i64) { drop say_fault(d, given, path, l.fault); pass NIL; }
     if (has_start) {
         int64:c = raw section_named(@d.s, @d.f, l.image, ".text");
         Image:m = d.s.images[l.image.i];

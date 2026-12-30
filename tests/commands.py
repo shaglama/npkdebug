@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Asks gdb and npkdebug the same small things and compares every word, errors too (AT-08).
+
+    tests/commands.py [--tool PROGRAM] [names|settings|lines]
+
+names      what each beginning of each command's name means, about three thousand of them, by `help`
+settings   what each setting says at the start, takes and refuses, and says then
+lines      the rows of LINES below, each in one run
+
+The cases are for people to read, and an error there is in words of one's own. Here the words count. Where npkdebug says
+something else on purpose, it's named below with the reason.
+"""
+import argparse
+import concurrent.futures
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "cases"))
+import harness  # noqa: E402
+import run  # noqa: E402
+
+NAMES = (harness.ROOT / "src/cmd/gdb_names.npk").read_text()
+ENV = dict(os.environ, TERM="xterm-256color", LC_ALL="C.UTF-8")
+
+
+def table(name):
+    part = NAMES[NAMES.index(f"]:{name} = ["):]
+    return re.findall(r'^    "((?:[^"\\]|\\.)*)",?$', part[:part.index("\n];")], re.M)
+
+
+def ask(tool, commands, program=(), folder="/", size=250):
+    """What's said to each of the commands."""
+    def some(part):
+        words = [*tool, "-q", "-nx", "-batch"]
+        for i, c in enumerate(part):
+            words += ["-ex", f"echo @@{i}@@\\n", "-ex", c]
+        said = subprocess.run([*words, *program], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                              env=ENV, cwd=folder, timeout=120).stdout
+        parts = re.split(r"@@(\d+)@@\n", said)
+        out = dict(zip(parts[1::2], parts[2::2]))
+        return [out.get(str(i), "(nothing)") for i in range(len(part))]
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        return [x for part in pool.map(some, [commands[i:i + size] for i in range(0, len(commands), size)]) for x in part]
+
+
+def compared(ours, commands, names, allowed=lambda command, theirs, ours: False, **more):
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        theirs, mine = pool.map(lambda t: ask(t, commands, **more), (run.GDB, ours))
+    return len(commands), [(n, x, y) for n, c, x, y in zip(names, commands, theirs, mine) if x != y and not allowed(c, x, y)]
+
+
+# --- names --------------------------------------------------------------------------------------------------------------
+
+# `help` counts gdb's classes of commands too, and what's typed as a command doesn't
+CLASSES = {"al", "ali", "alia", "fil", "ru", "te"}
+
+
+def names(ours):
+    beginnings = set()
+    for row in table("COMMANDS"):
+        if row.startswith("pipe,"):
+            continue
+        for name in row.split("|", 1)[0].replace("~", "").split(","):
+            head, _, last = name.rpartition(" ")
+            if head.split(" ")[0] == "maintenance" or name in ("!",):
+                continue
+            beginnings |= {(head + " " if head else "") + last[:k] for k in range(1, len(last) + 1)}
+
+    def first(text):
+        """What it is: unclear or unknown, in gdb's words, or a command."""
+        line = text.split("\n")[0]
+        return line if re.match("Ambiguous|Undefined", line) else "a command"
+
+    def allowed(command, theirs, ours):
+        # What's left out says so, and names only what isn't
+        return first(theirs) == first(ours) or command[5:] in CLASSES or ours.startswith("npkdebug doesn't have")
+
+    beginnings = sorted(beginnings)
+    return compared(ours, ["help " + b for b in beginnings], beginnings, allowed)
+
+
+# --- settings ------------------------------------------------------------------------------------------------------------
+
+# Set in this test, or gdb's words depend on where it runs or on what belongs to a later package
+NOT_ASKED = re.compile(r"(args|language|environment|prompt|extended-prompt|logging .*|style enabled|width|height|debug-file-directory|history .*|cwd|sysroot|data-directory|interactive-mode"
+                       r"|remote .*|.*radix|.*charset|architecture|osabi|agent|directories|disassembler-options|exec-direction|extension-language|range-stepping|substitute-path"
+                       r"|trace-.*|record .*|pagination|print characters|breakpoint condition-evaluation|case-sensitive|check .*|max-value-size|scheduler-locking|tui .*)$")
+VALUES = {
+    "Switch": ["on", "off", "1", "0", "yes", "no", "enable", "disable", "", "x", "o"], "Tri": ["on", "off", "auto", "1", "0", "-1", "a", "au", "yes", "nosuch", ""],
+    "Count": ["5", "1", "0", "unlimited", "-1", "-7", "x", "u", "3000000000", ""], "Number": ["5", "0", "-1", "-3", "x", ""], "Text": ["abc"],
+    "Colour": ["red", "none", "7", "300", "x", "bl", "r", "#12", "-1", ""],
+}
+
+
+def settings(ours):
+    commands = []
+    for row in table("SETTINGS"):
+        name, kind, _, takes, *_ = row.split("|")
+        if NOT_ASKED.match(name):
+            continue
+        commands.append(f"show {name}")
+        for value in VALUES.get(kind) or takes.split(" ") + ["nosuch", ""]:
+            commands += [f"set {name} {value}".rstrip(), f"show {name}"]
+    return compared(ours, commands, commands)
+
+
+# --- lines ---------------------------------------------------------------------------------------------------------------
+
+LINES = """
+source nested ;; echo still\\n
+source joined
+source
+source nothing
+info nosuch x ;; nosuch x ;; show nosuch x ;; show nosuch ;; in ;; a ;; info t ;; %x ;; p5 ;; 123 ;; +5 ;; >x ;; kill x ;; delete b ;; frame a ;; skip f ;; tui x ;; layout x
+info symbol ;; info symbol 0x401176 ;; x/4xb ;; info symbol nosuch
+cd sub ;; pwd ;; pwd x ;; cd x y ;; cd /tmp ;; pwd
+shell exit 3 ;; !echo hi ;; shell
+echo ;; echo   two  blanks   ;; echo a\\ ;; echo b\\061\\\\x\\"\\n ;; echo \\351\\303\\251\\n ;; echo c \\ ;; echo d\\ e\\n ;; echo \\t\\a\\e[0m\\n ;; echo \\8\\400\\n
+show environment NOSUCH ;; set environment A = b c ;; show environment A ;; set environment A=b=c ;; show environment A ;; set environment A b=c ;; show environment A ;; unset environment A ;; show environment A ;; set environment
+set args a b ;; show args ;; set args ;; show args
+set ;; set confirm ;; show confirm ;; with confirm off -- show confirm ;; show confirm ;; with confirm x -- show confirm ;; with ;; with confirm ;; with nosuch 1 -- pwd
+info b ;; info b 3 ;; info registers ;; backtrace ;; run ;; continue ;; kill ;; delete 5
+file nothing ;; file sub ;; symbol-file nothing ;; exec-file nothing ;; add-symbol-file ;; file text ;; symbol-file text
+fil nothing ;; breakp nosuch ;; stat ;; inte ;; fi ;; star ;; ste ;; de ;; co ;; info fr ;; maint info s ;; sh ;; pr ;; us ;; sta ;; con
+alias ;; alias zz ;; alias zz = nosuch ;; alias p = print ;; alias set zz = set print elements ;; alias a b = print ;; alias zz yy = info files ;; alias 9x! = print ;; alias print = echo
+alias spe = set print elements ;; spe 5 ;; show print elements ;; alias zz = info symbol ;; zz 0 ;; complete z ;; alias yy = zz ;; yy 0 ;; alias info zz = info symbol ;; info zz 0 ;; complete info z
+alias -a zz = echo ;; complete z ;; zz a b\\n ;; alias zz = pwd ;; z ;; alias hi = echo hi ;; hi you\\n ;; alias -- s4=x/4xb ;; s4 0x10
+complete info sh ;; complete set pri ;; complete show print ele ;; complete set confirm o ;; complete set confirm  ;; complete set follow-fork-mode  ;; complete set print elements  ;; complete undis ;; complete unset en ;; complete show ver ;; complete nosuch
+complete file al ;; complete file  ;; complete cd s ;; complete run al ;; complete shell al ;; complete echo a ;; complete delete  ;; complete info frame  ;; complete set print ma
+show language ;; set language c ;; show language ;; set language nosuch ;; set language ;; set language c++ ;; show language
+@ calls
+info symbol main ;; info symbol 0x40117a ;; info symbol 0 ;; info symbol nosuch ;; info files ;; symbol-file ;; info files
+file ;; info files ;; info symbol main
+exec-file ;; info files ;; info symbol main ;; run
+x/8xb main ;; x/4xb 0 ;; x/4xb 0x404028 ;; x/16xb 0x404018
+complete info registers ri ;; complete x/4xb tot ;; complete print total+le ;; complete info symbol to ;; complete break le ;; complete b le ;; complete tb le ;; complete set var to ;; complete frame function le ;; complete info scope le ;; complete until le ;; complete print tot
+alias s8 = x/8xb ;; s8 main
+@ calls-stripped
+info symbol main ;; info files
+""".strip().split("\n")
+FILES = {"nested": "echo out\\n\nsource inner\necho never\\n\n", "inner": "echo in\\n\n\nnosuch\n", "joined": "echo one \\\ntwo\\n\n  # a comment\n   echo three\\n\n", "text": "no program\n",
+         "alpha": "", "alps": "", "beta": "", "sub/inside": ""}
+
+
+def lines(ours):
+    program, rows = (), []
+    for line in LINES:
+        if line.startswith("@ "):
+            program = (str(harness.build(line[2:])),)
+        else:
+            rows.append((program, line))
+    wrong, asked = [], 0
+    with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(6) as pool:
+        for name, text in FILES.items():
+            path = pathlib.Path(folder, name)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text)
+        for n, bad in pool.map(lambda r: compared(ours, r[1].split(" ;; "), r[1].split(" ;; "), program=r[0], folder=folder), rows):
+            asked += n
+            wrong += bad
+    return asked, wrong
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tool", default=str(harness.ROOT / "build/npkdebug"))
+    parser.add_argument("parts", nargs="*")
+    a = parser.parse_args()
+    parts = {"names": names, "settings": settings, "lines": lines}
+    bad = 0
+    chosen = a.parts or list(parts)
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        for part, (asked, wrong) in zip(chosen, pool.map(lambda p: parts[p]([a.tool, *run.GDB[-2:]]), chosen)):
+            bad += len(wrong)
+            for command, theirs, ours in wrong[:12]:
+                print(f"{part}: {command}\n  gdb:      {theirs[:400]!r}\n  npkdebug: {ours[:400]!r}")
+            print(f"{part}: {asked - len(wrong)} of {asked} have gdb's answer")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

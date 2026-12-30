@@ -1,0 +1,175 @@
+// What an attribute says, however it's stored: all forms of DWARF 2 to 5, and those of GNU (plan doc 01 §2, WP-08).
+
+mod:forms;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+
+// The sections of one file that debug information is in. One that isn't there has no length.
+#[derive(Copy)]
+pub struct:Dwarf = {
+    ImageId:image;               // the file that they're in
+    ImageId:about;               // the image that they're about, whose bias counts
+    Block:info; Block:types; Block:abbrevs; Block:texts; Block:lines; Block:line_texts; Block:text_offsets; Block:addresses;
+    Block:ranges; Block:range_lists; Block:places; Block:place_lists; Block:macros; Block:old_macros; Block:names; Block:unit_index;
+    int64:shared;                // the row of the file with shared information (dwz), or 0
+    int64:first_unit;
+    int64:unit_count;
+    int64:first_cover;           // rows of DebugInfo.covers, once somebody has asked for an address
+    int64:cover_count;           // or -1
+};
+
+#[derive(Copy)]
+pub enum:Said = {
+    Nothing;
+    Address;                     // `number`, in the file
+    Number;                      // `number`
+    Signed;                      // `number` as a signed one
+    Bytes;                       // `len` of them at `at`: an expression, or a constant
+    Text;                        // `len` bytes at `at`
+    Entry;                       // `number` is where in .debug_info it begins
+    SharedEntry;                 // the same in the file with shared information
+    Signature;                   // `number` is that of a type unit
+    Offset;                      // `number` is a place in another section
+};
+
+// `at` is an address in our own memory, good as long as the file is loaded.
+#[derive(Copy)]
+pub struct:Saying = { Said:what; uint64:number; int64:at; int64:len; };
+
+pub fixed Saying:NOT_SAID = Saying{ what: Said.Nothing, number: 0u64, at: 0i64, len: 0i64 };
+
+pub func:said_text = string(Saying:s) never fails {
+    if (s.what != Said.Text || s.len <= 0i64) { pass ""; }
+    pass string_from_bytes(#wild_ptr<uint8>(s.at), s.len);
+};
+pub func:said_bytes = Block(Saying:s) never fails { pass Block{ at: s.at, len: s.len }; };
+
+// A block of a mapped file, as the readers of bytes.npk want it.
+pub func:bytes_in = uint8[](Block:b) never fails { pass #wild_slice<uint8>(#wild_ptr<uint8>(b.at), b.len); };
+
+pub fixed int64:ANY_LEN = 0i64 - 1i64;
+pub fixed int64:NO_FORM = 0i64 - 2i64;
+
+// How long a form is, ANY_LEN if that stands in it, or NO_FORM if nobody knows it.
+pub func:form_len = int64(uint64:form, int64:offset_len, int64:version) pure never fails {
+    if (form == FORM_STRP || form == FORM_SEC_OFFSET || form == FORM_LINE_STRP || form == FORM_STRP_SUP || form == FORM_GNU_REF_ALT || form == FORM_GNU_STRP_ALT) { pass offset_len; }
+    if (form == FORM_REF4 || form == FORM_DATA4 || form == FORM_STRX4 || form == FORM_ADDRX4 || form == FORM_REF_SUP4) { pass 4i64; }
+    if (form == FORM_DATA1 || form == FORM_FLAG || form == FORM_REF1 || form == FORM_STRX1 || form == FORM_ADDRX1) { pass 1i64; }
+    if (form == FORM_DATA2 || form == FORM_REF2 || form == FORM_STRX2 || form == FORM_ADDRX2) { pass 2i64; }
+    if (form == FORM_ADDR || form == FORM_DATA8 || form == FORM_REF8 || form == FORM_REF_SIG8 || form == FORM_REF_SUP8) { pass 8i64; }
+    if (form == FORM_FLAG_PRESENT || form == FORM_IMPLICIT_CONST) { pass 0i64; }
+    if (form == FORM_REF_ADDR) { pass is (version <= 2i64) : 8i64 : offset_len; }
+    if (form == FORM_STRX3 || form == FORM_ADDRX3) { pass 3i64; }
+    if (form == FORM_DATA16) { pass 16i64; }
+    if (form == FORM_BLOCK1 || form == FORM_BLOCK2 || form == FORM_BLOCK4 || form == FORM_BLOCK || form == FORM_EXPRLOC || form == FORM_STRING || form == FORM_SDATA
+        || form == FORM_UDATA || form == FORM_REF_UDATA || form == FORM_INDIRECT || form == FORM_STRX || form == FORM_ADDRX || form == FORM_LOCLISTX
+        || form == FORM_RNGLISTX || form == FORM_GNU_ADDR_INDEX || form == FORM_GNU_STR_INDEX) { pass ANY_LEN; }
+    pass NO_FORM;
+};
+
+// Goes over one, without a look at what it says. An unknown one makes the cursor bad.
+pub func:skip_form = NIL(uint8[]:b, Cur->:r, uint64:form, int64:offset_len, int64:version) never fails {
+    uint64:f = form;
+    if (f == FORM_INDIRECT) { f = raw r_uleb(b, r); if (f == FORM_INDIRECT || f == FORM_IMPLICIT_CONST) { r.bad = true; pass NIL; } }
+    int64:n = raw form_len(f, offset_len, version);
+    if (n >= 0i64) { drop skip(r, n); pass NIL; }
+    if (n == NO_FORM) { r.bad = true; pass NIL; }
+    if (f == FORM_STRING) { discard(raw r_text(b, r)); pass NIL; }
+    if (f == FORM_BLOCK1) { drop skip(r, (raw r8(b, r)) => int64); pass NIL; }
+    if (f == FORM_BLOCK2) { drop skip(r, (raw r16(b, r)) => int64); pass NIL; }
+    if (f == FORM_BLOCK4) { drop skip(r, (raw r32(b, r)) => int64); pass NIL; }
+    uint64:v = raw r_uleb(b, r);
+    if (f == FORM_BLOCK || f == FORM_EXPRLOC) { if (v > 9223372036854775807u64) { r.bad = true; pass NIL; } drop skip(r, v =>! int64); }
+    pass NIL;
+};
+
+func:number_said = Saying(uint64:n) pure never fails { pass Saying{ what: Said.Number, number: n, at: 0i64, len: 0i64 }; };
+func:entry_said = Saying(uint64:n) pure never fails { pass Saying{ what: Said.Entry, number: n, at: 0i64, len: 0i64 }; };
+
+func:text_said = Saying(Block:b, uint64:at) never fails {
+    if (at >= (b.len =>! uint64)) { pass Saying{ what: Said.Text, number: 0u64, at: 0i64, len: 0i64 }; }
+    TextAt:t = raw text_of(raw bytes_in(b), at =>! int64, b.len);
+    pass Saying{ what: Said.Text, number: at, at: b.at + t.at, len: t.len };
+};
+func:bytes_said = Saying(uint8[]:b, Block:from_, Cur->:r, uint64:len) never fails {
+    if (r.bad || len > ((r.ends - r.at) =>! uint64)) { r.bad = true; pass NOT_SAID; }
+    int64:n = len =>! int64;
+    int64:at = r.at;
+    drop skip(r, n);
+    pass Saying{ what: Said.Bytes, number: 0u64, at: from_.at + at, len: n };
+};
+
+// Entry number `i` of a table of offsets or addresses in `b` that begins at `base`.
+func:table_entry = uint64(Block:b, int64:base, uint64:i, int64:each) never fails {
+    if (base < 0i64 || base > b.len || i > 1099511627776u64) { pass 0u64; }
+    int64:at = base + ((i =>! int64) * each);
+    if (at > b.len - each) { pass 0u64; }
+    pass is (each == 4i64) : ((raw get32(b, at)) => uint64) : raw get64(b, at);
+};
+
+func:indexed_text = Saying(Dwarf->:d, Unit->:u, uint64:i) never fails {
+    pass raw text_said(d.texts, raw table_entry(d.text_offsets, u.str_offsets_at, i, u.offset_len => int64));
+};
+pub func:indexed_address = uint64(Dwarf->:d, Unit->:u, uint64:i) never fails { pass raw table_entry(d.addresses, u.addresses_at, i, 8i64); };
+
+// Reads one. `b` is the section that `r` goes over, and `from_` the same as a block; `constant` is what the abbreviation
+// says for a form that has its value there.
+pub func:say = Saying(Dwarf->:d, Unit->:u, uint8[]:b, Block:from_, Cur->:r, uint64:form, int64:constant) never fails {
+    int64:o = u.offset_len => int64;
+    uint64:base = u.at =>! uint64;
+    uint64:f = form;
+    if (f == FORM_INDIRECT) { f = raw r_uleb(b, r); if (f == FORM_INDIRECT || f == FORM_IMPLICIT_CONST) { r.bad = true; pass NOT_SAID; } }
+    if (f == FORM_STRP) { uint64:at = raw r_sized(b, r, o); pass raw text_said(d.texts, at); }
+    if (f == FORM_DATA1 || f == FORM_FLAG) { pass raw number_said((raw r8(b, r)) => uint64); }
+    if (f == FORM_DATA2) { pass raw number_said((raw r16(b, r)) => uint64); }
+    if (f == FORM_DATA4) { pass raw number_said((raw r32(b, r)) => uint64); }
+    if (f == FORM_DATA8) { pass raw number_said(raw r64(b, r)); }
+    if (f == FORM_REF4) { pass raw entry_said(base +% ((raw r32(b, r)) => uint64)); }
+    if (f == FORM_FLAG_PRESENT) { pass raw number_said(1u64); }
+    if (f == FORM_IMPLICIT_CONST) { pass Saying{ what: Said.Signed, number: constant =>! uint64, at: 0i64, len: 0i64 }; }
+    if (f == FORM_EXPRLOC || f == FORM_BLOCK) { uint64:n = raw r_uleb(b, r); pass raw bytes_said(b, from_, r, n); }
+    if (f == FORM_ADDR) { pass Saying{ what: Said.Address, number: raw r64(b, r), at: 0i64, len: 0i64 }; }
+    if (f == FORM_SEC_OFFSET) { pass Saying{ what: Said.Offset, number: raw r_sized(b, r, o), at: 0i64, len: 0i64 }; }
+    if (f == FORM_STRING) { TextAt:t = raw r_text(b, r); pass Saying{ what: Said.Text, number: 0u64, at: from_.at + t.at, len: t.len }; }
+    if (f == FORM_LINE_STRP) { uint64:at = raw r_sized(b, r, o); pass raw text_said(d.line_texts, at); }
+    if (f == FORM_SDATA) { pass Saying{ what: Said.Signed, number: (raw r_sleb(b, r)) =>! uint64, at: 0i64, len: 0i64 }; }
+    if (f == FORM_UDATA) { pass raw number_said(raw r_uleb(b, r)); }
+    if (f == FORM_BLOCK1) { uint64:n = (raw r8(b, r)) => uint64; pass raw bytes_said(b, from_, r, n); }
+    if (f == FORM_BLOCK2) { uint64:n = (raw r16(b, r)) => uint64; pass raw bytes_said(b, from_, r, n); }
+    if (f == FORM_BLOCK4) { uint64:n = (raw r32(b, r)) => uint64; pass raw bytes_said(b, from_, r, n); }
+    if (f == FORM_DATA16) { pass raw bytes_said(b, from_, r, 16u64); }
+    if (f == FORM_REF1) { pass raw entry_said(base +% ((raw r8(b, r)) => uint64)); }
+    if (f == FORM_REF2) { pass raw entry_said(base +% ((raw r16(b, r)) => uint64)); }
+    if (f == FORM_REF8) { pass raw entry_said(base +% (raw r64(b, r))); }
+    if (f == FORM_REF_UDATA) { pass raw entry_said(base +% (raw r_uleb(b, r))); }
+    if (f == FORM_REF_ADDR) { pass raw entry_said(raw r_sized(b, r, is (u.version <= 2u8) : 8i64 : o)); }
+    if (f == FORM_REF_SIG8) { pass Saying{ what: Said.Signature, number: raw r64(b, r), at: 0i64, len: 0i64 }; }
+    if (f == FORM_STRX || f == FORM_GNU_STR_INDEX) { uint64:i = raw r_uleb(b, r); pass raw indexed_text(d, u, i); }
+    if (f == FORM_STRX1) { uint64:i = (raw r8(b, r)) => uint64; pass raw indexed_text(d, u, i); }
+    if (f == FORM_STRX2) { uint64:i = (raw r16(b, r)) => uint64; pass raw indexed_text(d, u, i); }
+    if (f == FORM_STRX3) { uint64:i = (raw r24(b, r)) => uint64; pass raw indexed_text(d, u, i); }
+    if (f == FORM_STRX4) { uint64:i = (raw r32(b, r)) => uint64; pass raw indexed_text(d, u, i); }
+    if (f == FORM_ADDRX || f == FORM_GNU_ADDR_INDEX) { uint64:i = raw r_uleb(b, r); pass Saying{ what: Said.Address, number: raw indexed_address(d, u, i), at: 0i64, len: 0i64 }; }
+    if (f == FORM_ADDRX1) { uint64:i = (raw r8(b, r)) => uint64; pass Saying{ what: Said.Address, number: raw indexed_address(d, u, i), at: 0i64, len: 0i64 }; }
+    if (f == FORM_ADDRX2) { uint64:i = (raw r16(b, r)) => uint64; pass Saying{ what: Said.Address, number: raw indexed_address(d, u, i), at: 0i64, len: 0i64 }; }
+    if (f == FORM_ADDRX3) { uint64:i = (raw r24(b, r)) => uint64; pass Saying{ what: Said.Address, number: raw indexed_address(d, u, i), at: 0i64, len: 0i64 }; }
+    if (f == FORM_ADDRX4) { uint64:i = (raw r32(b, r)) => uint64; pass Saying{ what: Said.Address, number: raw indexed_address(d, u, i), at: 0i64, len: 0i64 }; }
+    if (f == FORM_RNGLISTX) {
+        uint64:i = raw r_uleb(b, r);
+        pass Saying{ what: Said.Offset, number: (u.ranges_at =>! uint64) +% (raw table_entry(d.range_lists, u.ranges_at, i, o)), at: 0i64, len: 0i64 };
+    }
+    if (f == FORM_LOCLISTX) {
+        uint64:i = raw r_uleb(b, r);
+        pass Saying{ what: Said.Offset, number: (u.places_at =>! uint64) +% (raw table_entry(d.place_lists, u.places_at, i, o)), at: 0i64, len: 0i64 };
+    }
+    if (f == FORM_GNU_REF_ALT) { pass Saying{ what: Said.SharedEntry, number: raw r_sized(b, r, o), at: 0i64, len: 0i64 }; }
+    if (f == FORM_REF_SUP4) { pass Saying{ what: Said.SharedEntry, number: (raw r32(b, r)) => uint64, at: 0i64, len: 0i64 }; }
+    if (f == FORM_REF_SUP8) { pass Saying{ what: Said.SharedEntry, number: raw r64(b, r), at: 0i64, len: 0i64 }; }
+    if (f == FORM_GNU_STRP_ALT || f == FORM_STRP_SUP) { uint64:at = raw r_sized(b, r, o); pass Saying{ what: Said.Offset, number: at, at: 0i64 - 1i64, len: 0i64 }; }      // the caller has that file
+    r.bad = true;
+    pass NOT_SAID;
+};

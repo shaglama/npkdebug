@@ -1,0 +1,96 @@
+// Which addresses a unit, a function or a block has: DW_AT_ranges in the ways of DWARF 2 to 5, or its first and last address
+// (plan doc 01 §2, WP-08).
+
+mod:ranges;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "./forms.npk".*;
+use "./units.npk".*;
+use "./entries.npk".*;
+
+#[derive(Copy)]
+pub struct:Range = { uint64:low; uint64:high; };               // in the file, up to in front of `high`
+
+// What the linker dropped stays behind with an address near 0, or with one that nobody has.
+func:is_dropped = bool(uint64:low, uint64:high) pure never fails { pass high <= low || low == 0u64 || low >= (~0u64) - 1u64; };
+
+func:add = NIL(List<Range>->:out, uint64:low, uint64:high) never fails {
+    if (!(raw is_dropped(low, high))) { drop list_push(out, Range{ low: low, high: high }); }
+    pass NIL;
+};
+
+// .debug_ranges: pairs of addresses, counted from a base that a pair can change.
+func:old_ranges = NIL(Walk->:w, int64:at, List<Range>->:out) never fails {
+    uint8[]:b = raw bytes_in(w.dwarf.ranges);
+    Cur:r = raw cur_of(b, at, b.len);
+    uint64:base = w.head.low;
+    // ends with a pair of zeros, or with the section
+    while (true) unbounded {
+        uint64:low = raw r64(b, @r);
+        uint64:high = raw r64(b, @r);
+        if (r.bad || (low == 0u64 && high == 0u64)) { break; }
+        if (low == ~0u64) { base = high; continue; }
+        drop add(out, low +% base, high +% base);
+    }
+    pass NIL;
+};
+
+func:new_ranges = NIL(Walk->:w, int64:at, List<Range>->:out) never fails {
+    uint8[]:b = raw bytes_in(w.dwarf.range_lists);
+    Cur:r = raw cur_of(b, at, b.len);
+    Dwarf:d = w.dwarf;
+    Unit:u = w.head;
+    uint64:base = u.low;
+    // ends with the kind 0, or with the section
+    while (true) unbounded {
+        uint64:kind = (raw r8(b, @r)) => uint64;
+        if (r.bad || kind == RLE_END_OF_LIST) { break; }
+        if (kind == RLE_BASE_ADDRESSX) { uint64:i = raw r_uleb(b, @r); base = raw indexed_address(@d, @u, i); }
+        else if (kind == RLE_BASE_ADDRESS) { base = raw r64(b, @r); }
+        else if (kind == RLE_STARTX_ENDX) {
+            uint64:i = raw r_uleb(b, @r);
+            uint64:k = raw r_uleb(b, @r);
+            drop add(out, raw indexed_address(@d, @u, i), raw indexed_address(@d, @u, k));
+        }
+        else if (kind == RLE_STARTX_LENGTH) {
+            uint64:i = raw r_uleb(b, @r);
+            uint64:n = raw r_uleb(b, @r);
+            uint64:low = raw indexed_address(@d, @u, i);
+            drop add(out, low, low +% n);
+        }
+        else if (kind == RLE_OFFSET_PAIR) {
+            uint64:low = raw r_uleb(b, @r);
+            uint64:high = raw r_uleb(b, @r);
+            drop add(out, base +% low, base +% high);
+        }
+        else if (kind == RLE_START_END) { uint64:low = raw r64(b, @r); uint64:high = raw r64(b, @r); drop add(out, low, high); }
+        else if (kind == RLE_START_LENGTH) { uint64:low = raw r64(b, @r); uint64:n = raw r_uleb(b, @r); drop add(out, low, low +% n); }
+        else { break; }
+    }
+    pass NIL;
+};
+
+// Puts all ranges of an entry behind those in `out`.
+pub func:ranges_of = NIL(Abbrevs->:m, Walk->:w, Entry:e, List<Range>->:out) never fails {
+    Saying:list = raw said_by(m, w, e, AT_RANGES);
+    if (list.what != Said.Nothing) {
+        int64:at = (list.number & 9223372036854775807u64) =>! int64;
+        if (w.head.version >= 5u8) { drop new_ranges(w, at, out); }
+        else {
+            // A split unit's lists stand in the program, behind a base of their own
+            bool:split = w.head.other.i != 0i64 && w.head.ranges_at > 0i64;
+            drop old_ranges(w, is (split) : at + w.head.ranges_at : at, out);
+        }
+        pass NIL;
+    }
+    Saying:low = raw said_by(m, w, e, AT_LOW_PC);
+    Saying:high = raw said_by(m, w, e, AT_HIGH_PC);
+    if (low.what != Said.Address || high.what == Said.Nothing) { pass NIL; }
+    // Since DWARF 4 the end may be told as a length
+    drop add(out, low.number, is (high.what == Said.Address) : high.number : low.number +% high.number);
+    pass NIL;
+};

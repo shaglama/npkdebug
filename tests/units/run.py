@@ -12,11 +12,13 @@ import lzma
 import os
 import pathlib
 import random
+import re
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/cases"))
@@ -84,19 +86,33 @@ def unpack(program, folder):
     at = pathlib.Path(folder)
     chance = random.Random(7)
     calls = harness.BUILT / "calls"
-    # What repeats itself near and far, what never does, and the bytes of a program
-    data = calls.read_bytes() + b"a" * 70000 + chance.randbytes(30000) + bytes(range(256)) * 300 + calls.read_bytes()[:9000]
+    # What repeats itself near and far, what never does, the bytes of a program, words of all kinds, rows that are nearly alike,
+    # and letters as common as in a language, but in no order
+    words = [chance.randbytes(chance.randrange(1, 9)) for _ in range(300)]
+    letters = b"eeeeeeeettttttaaaaaoooooiiinnnsshhrrdlcumwfgypbvkjxqz    "
+    data = (bytes(chance.choice(letters) for _ in range(90000)) + calls.read_bytes() + b"a" * 70000 + b"b" * (2 + 273 * 40) + chance.randbytes(30000) + bytes(range(256)) * 300 + calls.read_bytes()[:9000]
+            + b"".join(chance.choice(words) for _ in range(40000)) + b"".join(i.to_bytes(4, "little") + b"row" + bytes([i % 7]) for i in range(20000)))
     (at / "data").write_bytes(data)
     good = []
-    for way in ("none", "zlib", "zlib-gnu", "zstd"):
-        subprocess.run(["objcopy", "--add-section", ".debug_try=data", f"--compress-debug-sections={way}", calls, f"with-{way}"], cwd=folder, check=True, capture_output=True)
+    # In two steps: a section that's added isn't packed in the same go
+    subprocess.run(["objcopy", "--add-section", ".debug_try=data", calls, "with-none"], cwd=folder, check=True, capture_output=True)
+    good.append("with-none")
+    for way in ("zlib", "zstd"):
+        subprocess.run(["objcopy", f"--compress-debug-sections={way}", "with-none", f"with-{way}"], cwd=folder, check=True, capture_output=True)
+        row = next(line for line in subprocess.run(["readelf", "-SW", f"with-{way}"], cwd=folder, check=True, capture_output=True, text=True).stdout.splitlines() if ".debug_try" in line)
+        if " C " not in row:
+            return [f"objcopy doesn't pack with {way}: {row}"]
         good.append(f"with-{way}")
+    # How it was done before there was a flag for it: a name with a z, "ZLIB", and the size with its highest byte first
+    (at / "old").write_bytes(b"ZLIB" + len(data).to_bytes(8, "big") + zlib.compress(data))
+    subprocess.run(["objcopy", "--add-section", ".zdebug_try=old", calls, "with-old"], cwd=folder, check=True, capture_output=True)
+    good.append("with-old")
     for name, more in (("plain", {}), ("other", dict(lc=0, lp=2, pb=0, dict_size=4096))):
         (at / f"{name}.xz").write_bytes(lzma.compress(data, check=lzma.CHECK_CRC32, filters=[dict(id=lzma.FILTER_LZMA2, preset=6, **more)]))
         good.append(f"{name}.xz")
     bad = []
     for i in range(90):
-        source = good[1 + i % 5]
+        source = good[1 + i % (len(good) - 1)]
         text = bytearray((at / source).read_bytes())
         for _ in range(chance.choice((1, 4, 30))):
             text[chance.randrange(64 if chance.random() < 0.1 else len(text) // 3, len(text))] = chance.randrange(256)
@@ -105,7 +121,48 @@ def unpack(program, folder):
     return [run(program, "data", *good, "--", *bad, folder=folder)]
 
 
-RUNS = {"io": io, "live": live, "unpack": unpack}
+def entries(program, folder):
+    """Every entry of some programs, with what llvm-dwarfdump says of it."""
+    dump = pathlib.Path(os.environ.get("LLVM_BIN", "/usr/lib/llvm-20/bin"), "llvm-dwarfdump")
+    wrong = []
+    for name in ENTRIES_OF:
+        path = harness.BUILT / name
+        said = subprocess.run([program, path], cwd=folder, capture_output=True, text=True, errors="replace", timeout=60)
+        if said.returncode:
+            wrong.append(f"{name}: exit code {said.returncode}")
+            continue
+        want = []
+        for part in re.split(r"\n(?=0x[0-9a-f]{8}: +DW_TAG_)", subprocess.run([dump, "--debug-info", "--debug-types", path], capture_output=True, text=True, check=True).stdout)[1:]:
+            head = re.match(r"0x([0-9a-f]+):( +)(DW_TAG_\w+)", part)
+
+            def says(attribute, pattern):
+                m = re.search(rf"^ +DW_AT_{attribute}\t\({pattern}", part, re.M)
+                return m[1] if m else "-"
+
+            low, high, line = says("low_pc", "0x([0-9a-f]+)"), says("high_pc", "0x([0-9a-f]+)"), says("decl_line", r"(\d+)")
+            kind = says("type", r"0x([0-9a-f]+)")
+            want.append([format(int(head[1], 16), "x"), str((len(head[2]) - 1) // 2), head[3], says("name", r'"(.*)"\)$').replace('\\"', '"').replace("\\\\", "\\"),
+                         *(x if x == "-" else format(int(x, 16), "x") for x in (low, high)), line if line == "-" else format(int(line), "x"),
+                         kind if kind == "-" else "a signature" if len(kind) == 16 else format(int(kind, 16), "x"),
+                         "-" if "DW_AT_ranges" not in part else "".join(f"{int(a, 16):x} {int(b, 16):x}," for a, b in re.findall(r"^ +\[0x([0-9a-f]+), 0x([0-9a-f]+)\)", part, re.M)
+                                                                        if int(a, 16) and int(a, 16) != int(b, 16))])
+        got = [line.split("\t") for line in said.stdout.splitlines()]
+        numbers = {}
+        for g, w in zip(got, want):
+            # A tag's number and its name have to go together
+            if numbers.setdefault(g[2], w[2]) != w[2]:
+                wrong.append(f"{name}: tag {g[2]} is {w[2]} and {numbers[g[2]]}")
+            if g[:2] + g[3:7] != w[:2] + w[3:7] or (g[7] != w[7] and w[7] != "a signature") or g[8] != w[8]:
+                wrong.append(f"{name}: {g}\n   and it should be {w}")
+        if len(got) != len(want):
+            wrong.append(f"{name}: {len(got)} entries, and there are {len(want)}")
+        wrong += [] if len(numbers) == len(set(numbers.values())) else [f"{name}: two numbers for one tag"]
+    pathlib.Path(folder, "said").write_text(f"entries: {len(ENTRIES_OF)} of {len(ENTRIES_OF)} checks hold\n")
+    return wrong[:20]
+
+
+ENTRIES_OF = ("values", "values-dwarf3", "values-dwarf4", "values-types", "values-clang", "values-zstd", "values-packed", "classes", "calls", "threads", "macros", "fast", "pieces", "pieces-clang", "pieces-clang4", "plugin.so", "bare")
+RUNS = {"io": io, "live": live, "unpack": unpack, "entries": entries}
 
 
 def one(job):
@@ -129,7 +186,7 @@ def main():
         print(f"programs without a run, or runs without a program: {sorted(there ^ set(RUNS))}")
         return 1
     # Before anybody has a turn: who has one mustn't wait for another
-    harness.build_all(("calls", "bare", "threads"))
+    harness.build_all(("calls", "bare", "threads", *ENTRIES_OF))
     with concurrent.futures.ThreadPoolExecutor() as pool:
         said = list(pool.map(one, [(n, level) for n in names for level in LEVELS]))
     print("\n".join(said))
