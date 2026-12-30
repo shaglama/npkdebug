@@ -17,7 +17,7 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** all gates of Stage 0 are green on GitHub, and each was red for a planted fault.
 
-**As built.** Every answer in the cases was recorded from gdb and then read. That changed the plan in many places: `print/x` of a `double` shows its bits, gdb without a program thinks in 32 bits, its recorder doesn't survive a `printf`. Three answers held only on a machine with glibc's debug information; so gdb runs without looking for any. A checkpoint of gdb sets back the position in a file that it shares with its program, so the harness opens its files for appending. On GitHub two cases failed at first: Ubuntu's GCC for newer processors (`amd64v3`) has the same version and makes other code. So the programs are compiled with `-march=x86-64`.
+**As built.** Every answer in the cases was recorded from gdb and then read. That changed the plan in many places: `print/x` of a `double` shows its bits, gdb without a program thinks in 32 bits, its recorder doesn't survive a `printf`. Three answers held only on a machine with glibc's debug information; so gdb runs without looking for any. A checkpoint of gdb sets back the position in a file that it shares with its program, so the harness opens its files for appending. On GitHub two cases failed at first: Ubuntu's GCC for newer processors (`amd64v3`) has the same version and makes other code. So the programs are compiled with `-march=x86-64`. Later five cases turned out to show variables without a value, which were 0 here and mostly there; `cases-dirty` puts junk on the stack to find such ones.
 
 ---
 

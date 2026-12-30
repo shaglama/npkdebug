@@ -6,6 +6,9 @@
 Only cases with one of the WORDs in their name or file are tried, or all. Where a case says that gdb differs, gdb
 has to fail it. With --pending, the cases that FILE names have to fail and all others to pass.
 
+With --dirty, the stack of each program is full of junk when it starts. An answer that's another one then shows a
+variable that has no value yet, and would be another one on another machine too.
+
     tests/cases/run.py --record FILE.talk
 
 has them with gdb and prints the file with gdb's answers put in, for somebody who writes new cases and then reads
@@ -70,6 +73,7 @@ def main():
     ask.add_argument("--pending")
     ask.add_argument("--record")
     ask.add_argument("--list", action="store_true")
+    ask.add_argument("--dirty", action="store_true")
     ask.add_argument("words", nargs="*")
     want = ask.parse_args()
     if want.record:
@@ -89,6 +93,8 @@ def main():
     pending = set(pathlib.Path(want.pending).read_text().split()) if want.pending else set()
     unknown = pending - harness.load().keys()
     harness.build_all({case.program for case in cases.values() if case.program} | {"plugin.so", "plain.so"})
+    if want.dirty:
+        harness.SETTINGS.append(f"set environment LD_PRELOAD {harness.build('dirt.so')}")
     bad = [f"{want.pending} names {name}, and there's no such case" for name in sorted(unknown)]
     slow = []
 

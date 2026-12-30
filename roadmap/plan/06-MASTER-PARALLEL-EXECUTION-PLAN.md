@@ -109,7 +109,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | :--- | :--- | :---: | :--- | :--- |
 | `AT-01` | `seed` | `WP-00` | the seed, built at `-O0` and `-O2` with the pinned tools, prints its line and exits 0 | the text in the fixture |
 | `AT-02` | `nikos` | `WP-00` | NIKOS finds nothing in the arithmetic of the seed. Not in CI | its own reasoning |
-| `AT-03` | `cases-gdb`, `self-test` | `WP-00` | each case holds for gdb, but where it says otherwise; the cases notice 15 faulty debuggers | gdb, thinking |
+| `AT-03` | `cases-gdb`, `cases-dirty`, `self-test` | `WP-00` | each case holds for gdb, but where it says otherwise, also with junk on the stack; the cases notice 15 faulty debuggers | gdb, thinking |
 | `AT-04` | `plan` | `WP-00` | documents, ledger, cases and scripts agree. From `WP-54` also `docs`: commands, settings, codes, examples | each other, gdb |
 | `AT-05` | `tracer` | `WP-00` | a small tracer in Nitpick counts how often a program comes by a place, and lets one go | by hand |
 | `AT-06` | `contracts` | `WP-01` | the numbers of the contracts are those of the C headers, of gdb, of `llvm-dwarfdump`, `readelf` and `objdump`, and of the processor; the session begins empty | these |

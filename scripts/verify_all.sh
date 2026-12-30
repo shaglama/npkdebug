@@ -24,6 +24,7 @@ LOGS=build/verify
 # Name, command, and what it stands for. The slowest come first, so that none is waited for at the end.
 gates=(
     "cases-gdb|tests/cases/run.py --tool gdb|AT-03: what the cases say of gdb is so"
+    "cases-dirty|tests/cases/run.py --tool gdb --dirty|AT-03: no case shows a variable without a value"
     "self-test|tests/cases/self_test.py|AT-03: the cases notice a faulty debugger"
     "plan|python3 tests/check_plan.py --self-test|AT-04: plan, ledger, cases, scripts and documents agree"
     "tracer|tests/at05_tracer.sh|AT-05: a program in Nitpick traces others"

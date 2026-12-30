@@ -21,6 +21,7 @@ numbers of the processes in it.
 """
 import concurrent.futures
 import dataclasses
+import fcntl
 import hashlib
 import os
 import pathlib
@@ -59,6 +60,7 @@ PROGRAMS = {
     "bare": ("bare.S", CC + " -g -nostdlib -static {src} -o {out}"),
     "plugin.so": ("plugin.c", CC + " -g -shared -fPIC {src} -o {out}"),
     "plain.so": ("plugin.c", CC + " -shared -fPIC {src} -o {out}"),
+    "dirt.so": ("dirt.c", CC + " -shared -fPIC {src} -o {out}"),
     "traps": ("traps.npk", "scripts/build.sh -O0 {src} {out}"),
 }
 
@@ -71,16 +73,19 @@ def build(name):
     nitpick = path.suffix == ".npk"
     text = path.read_bytes() + command.encode() + ((ROOT / "tests/tools.toml").read_bytes() if nitpick else b"")
     stamp, mark = BUILT / f".{name}.made", hashlib.sha256(text).hexdigest()
-    if out.exists() and stamp.exists() and stamp.read_text() == mark:
-        return out
     BUILT.mkdir(parents=True, exist_ok=True)
-    stamp.unlink(missing_ok=True)
-    # The compiler runs beside the source, so that the debug information has the short name.
-    words = [w.format(src=path if nitpick else source, out=out) for w in command.split()]
-    r = subprocess.run(words, cwd=ROOT if nitpick else SOURCES, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ}, capture_output=True, text=True)
-    if r.returncode:
-        raise SystemExit(f"tests/programs/{source} can't be compiled for {name}:\n{r.stdout}{r.stderr}")
-    stamp.write_text(mark)
+    # Several gates run side by side and want the same programs. The first one makes it, and the others wait.
+    with open(BUILT / f".{name}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if out.exists() and stamp.exists() and stamp.read_text() == mark:
+            return out
+        stamp.unlink(missing_ok=True)
+        # The compiler runs beside the source, so that the debug information has the short name.
+        words = [w.format(src=path if nitpick else source, out=out) for w in command.split()]
+        r = subprocess.run(words, cwd=ROOT if nitpick else SOURCES, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ}, capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit(f"tests/programs/{source} can't be compiled for {name}:\n{r.stdout}{r.stderr}")
+        stamp.write_text(mark)
     return out
 
 
