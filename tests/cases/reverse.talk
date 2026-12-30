@@ -1,0 +1,149 @@
+# Going back in time (plan doc 04 §3).
+
+== back_to_where_a_value_was_written
+program: calls
+>> break nothing
+>> tbreak main
+>> run
+> record
+> watch total
+Hardware watchpoint 3: total
+> continue
+Hardware watchpoint 3: total
+
+Old value = 0
+New value = 2
+leaf (n=1) at calls.c:10
+10	    return doubled;
+> continue
+Hardware watchpoint 3: total
+
+Old value = 2
+New value = 6
+leaf (n=2) at calls.c:10
+10	    return doubled;
+> continue
+Hardware watchpoint 3: total
+
+Old value = 6
+New value = 12
+leaf (n=3) at calls.c:10
+10	    return doubled;
+> reverse-continue
+Hardware watchpoint 3: total
+
+Old value = 12
+New value = 6
+{addr} in leaf (n=3) at calls.c:9
+9	    total += doubled;
+> reverse-continue
+Hardware watchpoint 3: total
+
+Old value = 6
+New value = 2
+{addr} in leaf (n=2) at calls.c:9
+9	    total += doubled;
+> print total
+$1 = 2
+> record stop
+Process record is stopped and all execution logs are deleted.
+
+== back_by_lines_and_functions
+program: calls
+>> break leaf
+>> run
+> record
+> next
+9	    total += doubled;
+> next
+10	    return doubled;
+> reverse-next
+9	    total += doubled;
+> print doubled
+$1 = 0
+> next
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+leaf (n=0) at calls.c:10
+10	    return doubled;
+> print doubled
+$2 = 0
+> next 2
+main (argc=1, argv={addr}) at calls.c:33
+33	    for (i = 0; i < 5; i++)
+> reverse-step
+leaf (n=0) at calls.c:11
+11	}
+> reverse-finish
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> reverse-stepi
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> next
+9	    total += doubled;
+
+== the_beginning_and_the_end
+program: calls
+>> break leaf
+>> run
+> record
+> continue
+Breakpoint 1, leaf (n=1) at calls.c:8
+8	    int doubled = n * 2;
+> reverse-continue
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+leaf (n=1) at calls.c:8
+8	    int doubled = n * 2;
+> record goto begin
+Go backward to insn number 0
+#0  leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> record goto end
+Go forward to insn number 21
+#0  leaf (n=1) at calls.c:8
+8	    int doubled = n * 2;
+> record delete
+Already at end of record list.
+
+== nothing_is_recorded
+program: calls
+> reverse-continue
+! Target exec does not support this command.
+> record
+! Process record: the program is not being run.
+>> break leaf
+>> run
+> reverse-step
+! Target multi-thread does not support this command.
+
+== recording_knows_every_instruction
+program: bare
+differs: D its recorder doesn't know AES, SHA and many of the vector instructions that a C library uses today
+>> break spot
+>> run
+> record
+> stepi 3
+23	    ret
+> reverse-stepi
+22	    aesenc %xmm1, %xmm0
+> reverse-continue
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+spot () at bare.S:20
+20	    pcmpeqd %xmm1, %xmm1
+
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+spot () at bare.S:20
+20	    pcmpeqd %xmm1, %xmm1

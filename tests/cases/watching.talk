@@ -1,0 +1,252 @@
+# Watching memory change (plan doc 03 §6).
+
+== a_watchpoint_tells_old_and_new
+program: watched
+>> break main
+>> run
+> watch plain
+Hardware watchpoint 2: plain
+> continue
+Hardware watchpoint 2: plain
+
+Old value = 0
+New value = 1
+main () at watched.c:17
+17	    plain = 1;
+> continue
+Hardware watchpoint 2: plain
+
+Old value = 1
+New value = 2
+main () at watched.c:19
+19	    twice[2] = 5;
+> info watchpoints
+Num     Type           Disp Enb Address            What
+2       hw watchpoint  keep y                      plain
+	breakpoint already hit 2 times
+> delete
+> continue
+[Inferior 1 (process {n}) exited normally]
+
+== the_same_value_again_is_no_change
+program: watched
+>> break main
+>> run
+>> watch plain
+> continue
+Hardware watchpoint 2: plain
+
+Old value = 0
+New value = 1
+main () at watched.c:17
+17	    plain = 1;
+> continue
+Hardware watchpoint 2: plain
+
+Old value = 1
+New value = 2
+main () at watched.c:19
+19	    twice[2] = 5;
+> print plain
+$1 = 2
+
+== a_watched_local_ends_with_its_function
+program: watched
+>> break local
+>> run
+> watch kept
+Hardware watchpoint 2: kept
+> continue
+Hardware watchpoint 2: kept
+
+Old value = 0
+New value = 3
+local (n=3) at watched.c:9
+9	    kept += 1;
+> continue
+Hardware watchpoint 2: kept
+
+Old value = 3
+New value = 4
+local (n=3) at watched.c:10
+10	    kept += 2;
+> continue
+Hardware watchpoint 2: kept
+
+Old value = 4
+New value = 6
+local (n=3) at watched.c:11
+11	    return kept;
+> continue
+Watchpoint 2 deleted because the program has left the block in
+which its expression is valid.
+{addr} in main () at watched.c:21
+21	    sum += local(3);
+
+== a_condition_on_a_watchpoint
+program: watched
+>> break local
+>> run
+> watch kept if kept > 4
+Hardware watchpoint 2: kept
+> continue
+Hardware watchpoint 2: kept
+
+Old value = 4
+New value = 6
+local (n=3) at watched.c:11
+11	    return kept;
+> print kept
+$1 = 6
+
+== reads_and_all_accesses
+program: watched
+>> break 21
+>> run
+> rwatch plain
+Hardware read watchpoint 2: plain
+> awatch twice[2]
+Hardware access (read/write) watchpoint 3: twice[2]
+> info watchpoints
+Num     Type            Disp Enb Address            What
+2       read watchpoint keep y                      plain
+3       acc watchpoint  keep y                      twice[2]
+> continue
+Hardware read watchpoint 2: plain
+
+Value = 2
+{addr} in main () at watched.c:22
+22	    sum += plain;
+> continue
+[Inferior 1 (process {n}) exited normally]
+
+== an_expression_of_several_places
+program: watched
+>> break main
+>> run
+> watch plain + two.second
+Hardware watchpoint 2: plain + two.second
+> continue
+Hardware watchpoint 2: plain + two.second
+
+Old value = 0
+New value = 1
+main () at watched.c:17
+17	    plain = 1;
+> continue
+Hardware watchpoint 2: plain + two.second
+
+Old value = 1
+New value = 2
+main () at watched.c:19
+19	    twice[2] = 5;
+> continue
+Hardware watchpoint 2: plain + two.second
+
+Old value = 2
+New value = 8
+main () at watched.c:21
+21	    sum += local(3);
+
+== watch_an_address
+program: watched
+>> break main
+>> run
+> watch *(int *) &twice[2]
+Hardware watchpoint 2: *(int *) &twice[2]
+> watch -location two.second
+Hardware watchpoint 3: -location two.second
+> continue
+Hardware watchpoint 2: *(int *) &twice[2]
+
+Old value = 0
+New value = 5
+main () at watched.c:20
+20	    two.second = 6;
+> continue
+Hardware watchpoint 3: -location two.second
+
+Old value = 0
+New value = 6
+main () at watched.c:21
+21	    sum += local(3);
+
+== watching_a_structure
+program: watched
+>> break main
+>> run
+> watch two
+Hardware watchpoint 2: two
+> continue
+Hardware watchpoint 2: two
+
+Old value = {first = 0, second = 0}
+New value = {first = 0, second = 6}
+main () at watched.c:21
+21	    sum += local(3);
+
+== a_software_watchpoint_finds_the_same
+program: watched
+>> break main
+>> run
+> set can-use-hw-watchpoints 0
+> watch plain
+Watchpoint 2: plain
+> continue
+Watchpoint 2: plain
+
+Old value = 0
+New value = 1
+main () at watched.c:17
+17	    plain = 1;
+> continue
+Watchpoint 2: plain
+
+Old value = 1
+New value = 2
+main () at watched.c:19
+19	    twice[2] = 5;
+
+== watching_before_the_program_runs
+program: watched
+> watch plain
+Hardware watchpoint 1: plain
+> run
+Hardware watchpoint 1: plain
+
+Old value = 0
+New value = 1
+main () at watched.c:17
+17	    plain = 1;
+> continue
+Hardware watchpoint 1: plain
+
+Old value = 1
+New value = 2
+main () at watched.c:19
+19	    twice[2] = 5;
+
+== watching_what_is_not_there
+program: watched
+> watch nosuch
+! No symbol "nosuch" in current context.
+> watch 5
+! Cannot watch constant value `5'.
+> watch
+! Argument required (expression to compute).
+> rwatch 3
+! Cannot watch constant value `3'.
+
+== the_kernel_writes_into_watched_memory
+program: watched
+differs: C a change that a system call makes isn't noticed
+>> break main
+>> run
+> watch buffer[0]
+Hardware watchpoint 2: buffer[0]
+> continue
+Hardware watchpoint 2: buffer[0]
+
+Old value = 98 'b'
+New value = 97 'a'
+{...}

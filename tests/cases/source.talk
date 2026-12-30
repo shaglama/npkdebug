@@ -1,0 +1,157 @@
+# Source text (plan doc 02 §8).
+
+== list_shows_ten_lines_at_a_time
+program: calls
+> list leaf
+2	#include <stdio.h>
+3	struct pair { long a, b; };
+4	struct large { int n[10]; };
+5	int total;
+6	static int leaf(int n)
+7	{
+8	    int doubled = n * 2;
+9	    total += doubled;
+10	    return doubled;
+11	}
+> list
+12	int down(int depth, const char *why)
+13	{
+14	    int below;
+15	    if (depth == 0)
+16	        return leaf(7);
+17	    below = down(depth - 1, why);
+18	    return below + 1;
+19	}
+20	struct pair two(long x) { struct pair p = {x, x + 1}; return p; }
+21	struct large many(int x) { struct large l = {{x, x + 1}}; return l; }
+> list -
+2	#include <stdio.h>
+3	struct pair { long a, b; };
+4	struct large { int n[10]; };
+5	int total;
+6	static int leaf(int n)
+7	{
+8	    int doubled = n * 2;
+9	    total += doubled;
+10	    return doubled;
+11	}
+> list 20,22
+20	struct pair two(long x) { struct pair p = {x, x + 1}; return p; }
+21	struct large many(int x) { struct large l = {{x, x + 1}}; return l; }
+22	double half(double x) { return x / 2; }
+> list 40,
+40	    sum += inlined(argc);
+41	    printf("sum %d, %ld, %d, %g, %s\n", sum, p.b, l.n[1], h, argc > 1 ? argv[1] : "no argument");
+42	    fflush(stdout);
+43	    return 3;
+44	}
+> list calls.c:5,6
+5	int total;
+6	static int leaf(int n)
+> list down
+8	    int doubled = n * 2;
+9	    total += doubled;
+10	    return doubled;
+11	}
+12	int down(int depth, const char *why)
+13	{
+14	    int below;
+15	    if (depth == 0)
+16	        return leaf(7);
+17	    below = down(depth - 1, why);
+> list 100
+! Line number 95 out of range; calls.c has 44 lines.
+> list nosuch
+! Function "nosuch" not defined.
+> list leaf,down
+7	{
+8	    int doubled = n * 2;
+9	    total += doubled;
+10	    return doubled;
+11	}
+12	int down(int depth, const char *why)
+13	{
+
+== list_follows_the_program
+program: calls
+>> break calls.c:35
+>> run
+> list
+30	int main(int argc, char **argv)
+31	{
+32	    int i, sum = 0;
+33	    for (i = 0; i < 5; i++)
+34	        sum += leaf(i);
+35	    sum += down(3, "because");
+36	    struct pair p = two(5);
+37	    struct large l = many(6);
+38	    double h = half(5);
+39	    nothing();
+> set listsize 3
+> list 20
+19	}
+20	struct pair two(long x) { struct pair p = {x, x + 1}; return p; }
+21	struct large many(int x) { struct large l = {{x, x + 1}}; return l; }
+> show listsize
+Number of source lines gdb will list by default is 3.
+
+== lines_have_addresses
+program: calls
+> info line 21
+Line 21 of "calls.c" starts at address {addr} <many> and ends at {addr} <many+20>.
+> info line leaf
+Line 7 of "calls.c" starts at address {addr} <leaf> and ends at {addr} <leaf+11>.
+> info line 3
+Line 3 of "calls.c" is at address {addr} <leaf> but contains no code.
+> info scope leaf
+Scope for leaf:
+Symbol n is a complex DWARF expression:
+     0: DW_OP_fbreg -36
+, length 4.
+Symbol doubled is a complex DWARF expression:
+     0: DW_OP_fbreg -20
+, length 4.
+> info scope nosuch
+! Function "nosuch" not defined.
+> info source
+Current source file is calls.c
+Compilation directory is {dir}
+Located in {dir}/calls.c
+Contains 44 lines.
+Source language is c.
+Producer is GNU C{*}
+Compiled with DWARF 5 debugging format.
+Does not include preprocessor macro info.
+> info address leaf
+Symbol "leaf" is a function at address {addr}.
+> info address total
+Symbol "total" is static storage at address {addr}.
+> info symbol leaf
+leaf in section .text
+> info symbol 0
+No symbol matches 0.
+
+== text_is_searched
+program: calls
+> list 1,2
+1	// Functions that call each other: a stack to look at, places to stop, steps to take.
+2	#include <stdio.h>
+> search struct large
+4	struct large { int n[10]; };
+> search nosuch text
+Expression not found
+> forward-search leaf
+6	static int leaf(int n)
+> reverse-search include
+2	#include <stdio.h>
+
+== sources_can_be_elsewhere
+program: calls
+> set substitute-path /nowhere /somewhere
+> show substitute-path
+List of all source path substitution rules:
+  `/nowhere' -> `/somewhere'.
+> unset substitute-path
+> directory /tmp
+> show directories
+Source directories searched: /tmp:$cdir:$cwd

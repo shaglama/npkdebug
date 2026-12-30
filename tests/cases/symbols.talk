@@ -1,0 +1,87 @@
+# Names (plan doc 01 §4).
+
+== functions_variables_and_types_by_pattern
+program: calls
+> info functions -n ^leaf\|^two
+All functions matching regular expression "^leaf\|^two":
+
+File calls.c:
+20:	struct pair two(long);
+6:	static int leaf(int);
+> info variables -n ^total
+All variables matching regular expression "^total":
+
+File calls.c:
+5:	int total;
+> info types large
+All types matching regular expression "large":
+
+File calls.c:
+4:	struct large;
+> info functions -q nosuch
+> info functions -n -t int
+All defined functions with type matching regular expression "int" :
+
+File calls.c:
+12:	int down(int, const char *);
+30:	int main(int, char **);
+21:	struct large many(int);
+6:	static int leaf(int);
+> info line many
+Line 21 of "calls.c" starts at address {addr} <many> and ends at {addr} <many+20>.
+
+== symbols_without_debug_information
+program: calls-symbols
+> info functions ^leaf
+All functions matching regular expression "^leaf":
+
+Non-debugging symbols:
+{addr}  leaf
+> print leaf
+$1 = {<text variable, no debug info>} {addr} <leaf>
+> print total
+! 'total' has unknown type; cast it to its declared type
+> print (int) total
+$2 = 0
+> print &total
+$3 = (<data variable, no debug info> *) {addr} <total>
+> whatis total
+type = <data variable, no debug info>
+> info symbol down
+down in section .text
+> break down
+Breakpoint 1 at {addr}
+> list down
+! No symbol table is loaded.  Use the "file" command.
+
+== a_program_says_what_it_is
+program: bare
+> info files
+Symbols from "{built}/bare".
+Local exec file:
+	`{built}/bare', file type elf64-x86-64.
+	Entry point: {addr}
+	{addr} - {addr} is .note.gnu.build-id
+	{addr} - {addr} is .text
+	{addr} - {addr} is .rodata
+> maint info sections .text
+Exec file: `{built}/bare', file type elf64-x86-64.
+ [1]      0x00401000->0x0040103f at 0x00001000: .text ALLOC LOAD READONLY CODE HAS_CONTENTS
+> info sharedlibrary
+No shared libraries loaded at this time.
+> info signals 77
+Signal        Stop	Print	Pass to program	Description
+! Only signals 1-15 are valid as numeric signals.
+
+== names_of_cpp_are_made_readable
+program: classes
+> demangle _ZN3zoo6Animal4walkEi
+zoo::Animal::walk(int)
+> demangle _ZNSt6vectorIiSaIiEE9push_backERKi
+std::vector<int, std::allocator<int> >::push_back(int const&)
+> demangle nothing_special
+! Can't demangle "nothing_special"
+> demangle _Z7largestIiET_S0_S0_
+int largest<int>(int, int)
+> demangle -l c++ -- _ZN3zoo3BoxIiLi3EE5firstEv
+zoo::Box<int, 3>::first()

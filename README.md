@@ -1,1 +1,43 @@
-NPKDebug -- Debug Utility in Nitpick
+# npkdebug
+
+[![CI](https://github.com/shaglama/npkdebug/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shaglama/npkdebug/actions/workflows/ci.yml)
+
+A debugger for Linux programs on x86-64, written in [Nitpick](https://github.com/alternative-intelligence-cp/nitpick). It has the commands of gdb, and goes further.
+
+> **There's nothing to use yet.** The plan is done, and so are the tests that npkdebug will have to pass. The program comes next. [The plan](roadmap/plan/06-MASTER-PARALLEL-EXECUTION-PLAN.md#2-checkpoints) says how far it is.
+
+## What it's going to be
+
+- **At once familiar**: the commands, short names, expressions and formats of gdb 17.1, with the same answers. 1,096 of gdb's 1,622 commands and settings [have their place in the plan](roadmap/plan/commands.tsv), and the others a reason why not.
+- **Quick**: gdb needs 430 µs each time it finds that a breakpoint's condition is false. Worked out inside the program, as npkdebug will do it, that took 20 ns in a first trial.
+- **Able to go back**: record a program once, then step backwards through it, or ask which instruction wrote a wrong value. gdb's recorder stops at the first `printf` here.
+- **Helpful after a crash**: `explain` says what happened and why, in a sentence for people or as JSON for CI and agents.
+- **At home with Nitpick**: traps and errors by name, and the way that an error came. No debugger knows that today.
+- **One static file** without any library, for C, C++, Rust, assembly and Nitpick, for the terminal, for editors (MI and DAP) and over the network. It's written from public descriptions and from what gdb does, without a look at its source.
+
+It's one of a family: the C compiler [npkcee](https://github.com/shaglama/npkcee), the assembler [npkasm](https://github.com/shaglama/npkasm), the linker [npkld](https://github.com/shaglama/npkld), the archiver [npkar](https://github.com/shaglama/npkar) and the build tool [npkmake](https://github.com/shaglama/npkmake). Together they build C programs without any other tool, and they put the Nitpick compiler to the test.
+
+## What's here now
+
+| | |
+| :--- | :--- |
+| [The plan](roadmap/plan/README.md) | what npkdebug does, and 58 packages of work with 11 checkpoints |
+| [The cases](docs/TESTING.md#the-cases) | 193 cases: small talks with a debugger, with every answer known and tried with gdb. Four of them show where npkdebug will do better, [each with its reason](roadmap/plan/02-COMMANDS-AND-ANSWERS-SPEC.md#9-where-npkdebug-differs-from-gdb-171) |
+| [A tracer](tests/seed/tracer.npk) | 178 lines of Nitpick that start a program, stop it at a place, and let it go: the smallest debugger, and the proof that it can be done |
+| [Measurements](research/2026-12-30-gdb-and-the-machine.md) | how long gdb takes, and what Linux and Nitpick offer |
+| [Testing](docs/TESTING.md) | how to run all of it, and how to write a case |
+| [For agents](AGENTS.md) | the rules for whoever works on this, human or not |
+
+## Try the tests
+
+You need Linux on x86-64 with the tools of Ubuntu 26.04: LLVM 20.1.8, gdb 17.1, GCC 15.2 with C++, Python 3 and git.
+
+```bash
+scripts/verify_all.sh --skip nikos
+```
+
+The first run also builds the pinned Nitpick compiler, which takes a minute and a half. [What the tests need](docs/TESTING.md#what-the-tests-need) has the details.
+
+## License
+
+[Apache License 2.0](LICENSE)

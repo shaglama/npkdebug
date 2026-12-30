@@ -1,0 +1,28 @@
+// A Nitpick program that traps: an index behind the end of a slice, three calls deep.
+mod:traps;
+
+func:third = int64(int64[]:a, int64:i) never fails { pass a[i]; };
+
+func:second = int64(int64[]:a, int64:n) never fails { pass (raw third(a, n)) + 1i64; };
+
+func:main = int32(cstring[]:argv) {
+    int64[3]:a = [10i64, 20i64, 30i64];
+    int64:x = raw second(a[0i64...3i64], argv.len);
+    if (x != 21i64) { exit 1i32; }
+    exit (raw second(a[0i64...3i64], argv.len + 8i64)) =>! int32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)    { exit 84i32; },
+        (IntOverflow)    { exit 83i32; },
+        (Unreachable)    { exit 85i32; },
+        (HeapOom)        { exit 86i32; },
+        (HeapBadRequest) { exit 87i32; },
+        (WildLeak)       { exit 88i32; },
+        (StackExhausted) { exit 89i32; },
+        (MachineFault)   { exit 90i32; },
+        (*)              { exit 79i32; }
+    }
+    exit 79i32;
+};

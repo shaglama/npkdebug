@@ -1,0 +1,188 @@
+# Memory: looking at it, searching it, writing and saving it (plan doc 02 §5).
+
+== x_takes_count_format_and_size
+program: values
+>> break show
+>> run
+>> up
+> x/3dw matrix
+{addr} <matrix>:	1	2	3
+> x/2xg matrix
+{addr} <matrix>:	0x0000000200000001	0x0000000400000003
+> x/4xb &counter
+{addr} <counter>:	0x29	0x00	0x00	0x00
+> x/2xh &counter
+{addr} <counter>:	0x0029	0x0000
+> x/s text
+{addr}:	"tab\t quote\" one\001 highé"
+> x/2s words[0]
+{addr}:	"one"
+{addr}:	"two"
+> x/6c padded
+{addr}:	97 'a'	98 'b'	0 '\000'	0 '\000'	0 '\000'	0 '\000'
+> x/dw pi
+{addr}:	-70000
+> x/a &words[0]
+{addr} <words>:	{addr}
+> x/2wx matrix[1]
+{addr} <matrix+12>:	0x00000004	0x00000005
+> x/tb &counter
+{addr} <counter>:	00101001
+> x/ob &counter
+{addr} <counter>:	051
+> x/fg &d
+{addr}:	0.10000000000000001
+> x/fw &f
+{addr}:	2.5
+> x/zb &counter
+{addr} <counter>:	0x29
+> x/ub &uc
+{addr}:	200
+
+== x_goes_on_where_it_ended
+program: values
+>> break show
+>> run
+>> up
+> x/2dw matrix
+{addr} <matrix>:	1	2
+> x
+{addr} <matrix+8>:	3	4
+> x/2
+{addr} <matrix+16>:	5	6
+> print $_
+$1 = (int32_t *) {addr} <matrix+20>
+> print $__
+$2 = 6
+> x/dw &counter
+{addr} <counter>:	41
+> print $_
+$3 = (int32_t *) {addr} <counter>
+> print $__
+$4 = 41
+
+== x_of_code_and_of_strings_of_wide_characters
+program: bare
+>> break spot
+>> run
+> x/3i $pc
+=> {addr} <spot>:	pcmpeqd %xmm1,%xmm1
+   {addr} <spot+4>:	pxor   %xmm0,%xmm0
+   {addr} <spot+8>:	aesenc %xmm1,%xmm0
+> x/i spot
+=> {addr} <spot>:	pcmpeqd %xmm1,%xmm1
+> x/2i
+   {addr} <spot+4>:	pxor   %xmm0,%xmm0
+   {addr} <spot+8>:	aesenc %xmm1,%xmm0
+> x/6xb spot
+{addr} <spot>:	0x66	0x0f	0x76	0xc9	0x66	0x0f
+> x/s &message
+{addr}:	"hello\n"
+
+== memory_that_is_not_there
+program: values
+>> break show
+>> run
+> x/4xb 0
+0x0:
+! Cannot access memory at address 0x0
+> print *(int *) 0
+! Cannot access memory at address 0x0
+> print *(int *) 8
+! Cannot access memory at address 0x8
+> x/s 0
+0x0:	<error: Cannot access memory at address 0x0>
+> set var *(int *) 0 = 1
+! Cannot access memory at address 0x0
+> output *(int *) 0
+! Cannot access memory at address 0x0
+
+== find_searches_memory
+program: values
+>> break show
+>> run
+>> up
+> find &matrix, +sizeof(matrix), 5
+{addr} <matrix+16>
+1 pattern found.
+> print $_
+$1 = (void *) {addr} <matrix+16>
+> print $numfound
+$2 = 1
+> find /w &matrix, +sizeof(matrix), 2, 3
+{addr} <matrix+4>
+1 pattern found.
+> find /1 same, +sizeof(same), 1
+{addr}
+1 pattern found.
+> find words[0], +8, "two"
+{addr}
+1 pattern found.
+> find &matrix, +sizeof(matrix), 99
+Pattern not found.
+> print $numfound
+$3 = 0
+> find /b text, +20, 'q'
+{addr}
+1 pattern found.
+
+== memory_goes_to_files_and_back
+program: values
+>> break show
+>> run
+>> up
+> dump binary value one.bin matrix
+> dump binary memory two.bin &matrix &matrix[1]
+> append binary value two.bin counter
+> shell od -An -tx4 one.bin
+ 00000001 00000002 00000003 00000004
+ 00000005 00000006
+> shell od -An -tx4 two.bin
+ 00000001 00000002 00000003 00000029
+> set var matrix[0][0] = 9
+> restore one.bin binary &matrix
+Restoring binary file one.bin into memory ({addr} to {addr})
+> print matrix
+$1 = {{1, 2, 3}, {4, 5, 6}}
+> dump ihex value three.hex counter
+> shell cat three.hex | tr -d '\r' | sed 1d
+:044020002900000073
+:00000001FF
+
+== memory_is_compared_with_the_file
+program: calls-static
+>> break nothing
+>> run
+> compare-sections .text
+Section .text, range {addr} -- {addr}: matched.
+> compare-sections .rodata
+Section .rodata, range {addr} -- {addr}: matched.
+
+== display_shows_at_every_stop
+program: calls
+>> break calls.c:15
+>> run
+> display depth
+> display/x total
+> info display
+Auto-display expressions now in effect:
+Num Enb Expression
+1:   y  depth
+2:   y  /x total
+> continue
+Breakpoint 1, down (depth=2, why={addr} "because") at calls.c:15
+15	    if (depth == 0)
+1: depth = 2
+2: /x total = 0x14
+> undisplay 1
+> continue
+Breakpoint 1, down (depth=1, why={addr} "because") at calls.c:15
+15	    if (depth == 0)
+2: /x total = 0x14
+> disable display 2
+> continue
+Breakpoint 1, down (depth=0, why={addr} "because") at calls.c:15
+15	    if (depth == 0)
+> display/i $pc
+> display nosuch
+! No symbol "nosuch" in current context.

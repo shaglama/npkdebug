@@ -1,0 +1,463 @@
+# The language of expressions (plan doc 02 §3).
+
+== constants_and_operators_of_c
+program: values
+> print 1 + 2 * 3
+$1 = 7
+> print (1 + 2) * 3
+$2 = 9
+> print 7 / 2
+$3 = 3
+> print 7 % 3
+$4 = 1
+> print -7 / 2
+$5 = -3
+> print 7 / 2.0
+$6 = 3.5
+> print 1 << 4
+$7 = 16
+> print 256 >> 4
+$8 = 16
+> print 6 & 3
+$9 = 2
+> print 6 | 3
+$10 = 7
+> print 6 ^ 3
+$11 = 5
+> print ~0
+$12 = -1
+> print !5
+$13 = 0
+> print 3 < 4
+$14 = 1
+> print 3 >= 4
+$15 = 0
+> print 1 == 1 && 2 != 2
+$16 = 0
+> print 1 || 0
+$17 = 1
+> print 1 ? 2 : 3
+$18 = 2
+> print (1, 2)
+$19 = 2
+> print 0x10 + 010 + 0b11
+$20 = 27
+> print 'a'
+$21 = 97 'a'
+> print '\n'
+$22 = 10 '\n'
+> print '\0'
+$23 = 0 '\000'
+> print "abc"
+$24 = "abc"
+> print sizeof(int)
+$25 = 4
+> print sizeof("abc")
+$26 = 4
+> print 10 / 0
+! Division by zero
+> print 1.5e3
+$27 = 1500
+> print 5 == 5.0
+$28 = 1
+
+== constants_have_types
+program: values
+> whatis 1
+type = int
+> whatis 1u
+type = unsigned int
+> whatis 1l
+type = long
+> whatis 1ull
+type = unsigned long long
+> whatis 4294967296
+type = long
+> whatis 2147483648
+type = long
+> whatis 1.0
+type = double
+> whatis 1.0f
+type = float
+> whatis 1.0l
+type = long double
+> whatis 'a'
+type = char
+> whatis "abc"
+type = char [4]
+> whatis 1 == 2
+type = int
+> whatis 1 + 1l
+type = long
+> whatis (char) 1 + (char) 1
+type = int
+> whatis 1.0f + 1
+type = float
+> whatis sizeof(int)
+type = int
+
+== arithmetic_wraps_as_in_c
+program: values
+> print 2147483647 + 1
+$1 = -2147483648
+> print 4294967295u + 1
+$2 = 0
+> print (unsigned char) 300
+$3 = 44 ','
+> print (signed char) 200
+$4 = -56 '\310'
+> print (short) 70000
+$5 = 4464
+> print 1u - 2
+$6 = 4294967295
+> print -1 > 0u
+$7 = 1
+
+== casts_and_the_at_sign
+program: values
+>> break show
+>> run
+>> up
+> print (long) c
+$1 = 65
+> print (char) 66
+$2 = 66 'B'
+> print *(int *) &f
+$3 = 1075838976
+> print/x (long) i
+$4 = 0xfffffffffffeee90
+> print *&matrix[1]
+$5 = {4, 5, 6}
+> print matrix[1][2]@1
+$6 = {6}
+> print *pi@1
+$7 = {-70000}
+> print (struct node *) 0
+$8 = (struct node *) 0x0
+> print {int} &i
+$9 = -70000
+> print {struct point} &here
+$10 = {x = 7, y = 8}
+> print (float) 1 / 3
+$11 = 0.333333343
+> print/x (unsigned char) sc
+$12 = 0xfb
+
+== pointers_count_in_elements
+program: values
+>> break show
+>> run
+>> up
+> print *(same + 9)
+$1 = 2
+> print &same[3] - &same[0]
+$2 = 3
+> print &same[1] == same + 1
+$3 = 1
+> print *(*(matrix + 1) + 1)
+$4 = 5
+> print text[1]
+$5 = 97 'a'
+> print &text[1]
+$6 = {addr} "ab\t quote\" one\001 highé"
+> print pi + 1 > pi
+$7 = 1
+> print !none
+$8 = 1
+> print same[20 - 11]
+$9 = 2
+
+== structures_are_compared_and_reached
+program: values
+>> break show
+>> run
+>> up
+> print all.p[1].y
+$1 = 4
+> print all.head->next->v
+$2 = 2
+> print (*all.head).v
+$3 = 1
+> print all.head.v
+$4 = 1
+> print here == all.p[0]
+! Structure has no component named operator==.
+> print all.nothing
+! There is no member named nothing.
+> print i.x
+! Attempt to extract a component of a value that is not a structure.
+> print *i
+! Cannot access memory at address 0xfffffffffffeee90
+
+== assignments_change_the_program
+program: values
+>> break show
+>> run
+>> up
+> print i = 5
+$1 = 5
+> print *pi
+$2 = 5
+> print all.p[0].x = 77
+$3 = 77
+> print all.p[0]
+$4 = {x = 77, y = 2}
+> print all.b.c = -1
+$5 = -1
+> print all.b
+$6 = {a = 5, b = 17, c = -1}
+> print f = 3
+$7 = 3
+> set var i = 6
+> print i
+$8 = 6
+> set variable c = 'z'
+> print c
+$9 = 122 'z'
+> print i++
+$10 = 6
+> print ++i
+$11 = 8
+> print i--
+$12 = 8
+> print i += 10
+$13 = 17
+> print i *= 2
+$14 = 34
+> print all.name = "bye"
+$15 = "bye\000\000\000\000\000\000\000\000"
+
+== a_wide_value_does_not_fit_a_bit_field
+program: values
+>> break show
+>> run
+>> up
+> print all.b.a = 9
+$1 = 1
+! warning: Value does not fit in 3 bits.
+> print all.b
+$2 = {a = 1, b = 17, c = -3}
+
+== convenience_variables_keep_any_value
+program: values
+>> break show
+>> run
+>> up
+> print $nothing
+$1 = void
+> set $n = 5
+> print $n * 2
+$2 = 10
+> print $n++
+$3 = 5
+> print $n
+$4 = 6
+> set $p = all.p
+> print $p[1].x
+$5 = 3
+> set $h = all.head
+> print $h->v
+$6 = 1
+> print $h = $h->next
+$7 = (struct node *) {addr}
+> print $h->v
+$8 = 2
+> init-if-undefined $n = 9
+> print $n
+$9 = 6
+> print $_
+$10 = void
+> print sizeof($p)
+$11 = 8
+
+== functions_of_the_debugger
+program: calls
+>> break leaf if n == 7
+>> run
+> print $_strlen("hello")
+$1 = 5
+> print $_streq("a", "a")
+$2 = 1
+> print $_regex("hello", "h.*o")
+$3 = 1
+> print $_memeq("ab", "ab", 2)
+$4 = 1
+> print $_isvoid($unset)
+$5 = 1
+> print $_isvoid(1)
+$6 = 0
+> print $_any_caller_is("main")
+$7 = 0
+> print $_as_string(1)
+$8 = "1"
+
+== registers_are_values
+program: bare
+>> break spot
+>> run
+> print $rbx
+$1 = 3
+> print/x $rdi
+$2 = 0x1
+> print $eax
+$3 = 6
+> print $al
+$4 = 6
+> print $pc
+$5 = (void (*)()) {addr} <spot>
+> print (long) $rip == (long) $pc
+$6 = 1
+> print $rsp
+$7 = (void *) {addr}
+> print $sp == $rsp
+$8 = 1
+> print $eflags
+$9 = [ PF ZF IF ]
+> print $cs
+$10 = 51
+> whatis $rsp
+type = void *
+> whatis $rip
+type = void (*)()
+> whatis $rax
+type = int64_t
+> whatis $eflags
+type = i386_eflags
+> set $rbx = 9
+> print $rbx
+$11 = 9
+> print $ebx
+$12 = 9
+> print $nosuch
+$13 = void
+
+== vector_registers_have_many_faces
+program: bare
+>> break spot
+>> run
+>> stepi
+>> stepi
+> print $xmm1
+$1 = {v8_bfloat16 = {-nan(0x7f), -nan(0x7f), -nan(0x7f), -nan(0x7f), -nan(0x7f), -nan(0x7f), -nan(0x7f), -nan(0x7f)}, v8_half = {-nan(0x3ff), -nan(0x3ff), -nan(0x3ff), -nan(0x3ff), -nan(0x3ff), -nan(0x3ff), -nan(0x3ff), -nan(0x3ff)}, v4_float = {-nan(0x7fffff), -nan(0x7fffff), -nan(0x7fffff), -nan(0x7fffff)}, v2_double = {-nan(0xfffffffffffff), -nan(0xfffffffffffff)}, v16_int8 = {-1 <repeats 16 times>}, v8_int16 = {-1, -1, -1, -1, -1, -1, -1, -1}, v4_int32 = {-1, -1, -1, -1}, v2_int64 = {-1, -1}, uint128 = 340282366920938463463374607431768211455}
+> print $xmm1.uint128
+$2 = 340282366920938463463374607431768211455
+> print $xmm0.v4_int32
+$3 = {0, 0, 0, 0}
+> print/x $xmm1.v16_int8[3]
+$4 = 0xff
+> set $xmm0.v4_int32[1] = 7
+> print $xmm0.v2_int64
+$5 = {30064771072, 0}
+> ptype $xmm0
+type = union vec128 {
+    v8bf16 v8_bfloat16;
+    v8h v8_half;
+    v4f v4_float;
+    v2d v2_double;
+    v16i8 v16_int8;
+    v8i16 v8_int16;
+    v4i32 v4_int32;
+    v2i64 v2_int64;
+    uint128_t uint128;
+}
+
+== functions_of_the_program_are_called
+program: values
+>> break show
+>> run
+>> up
+> print add(2, 3)
+$1 = 5
+> print all.f(4, 5)
+$2 = 9
+> print show
+$3 = {int (void)} {addr} <show>
+> call add(1, 1)
+$4 = 2
+> call (void) add(1, 1)
+> print add(add(1, 2), 3) * 2
+$5 = 12
+> print add(1)
+! Too few arguments in function call.
+> print add(1, 2, 3)
+$6 = 3
+
+== functions_that_return_structures_and_floats
+program: calls
+>> break nothing
+>> run
+> print two(9)
+$1 = {a = 9, b = 10}
+> print two(9).b
+$2 = 10
+> print many(3)
+$3 = {n = {3, 4, 0, 0, 0, 0, 0, 0, 0, 0}}
+> print half(3)
+$4 = 1.5
+> print half(3) + 1
+$5 = 2.5
+> print total
+$6 = 34
+> call nothing()
+Breakpoint 1, nothing () at calls.c:23
+23	void nothing(void) { total++; }
+! The program being debugged stopped while in a function called from GDB.
+> print total
+$7 = 34
+
+== a_function_without_debug_information
+program: values
+>> break show
+>> run
+> print abs(-3)
+! 'abs' has unknown return type; cast the call to its declared return type
+> print (int) abs(-3)
+$1 = 3
+> print ((int (*)(int)) abs)(-4)
+$2 = 4
+
+== a_name_from_another_place
+program: calls
+>> break leaf
+>> run
+> print main::sum
+$1 = 0
+> print main::i
+$2 = 0
+> print 'calls.c'::total
+$3 = 0
+> print &'calls.c'::total == &total
+$4 = 1
+> print leaf::doubled
+$5 = 0
+> print down::below
+! No frame is currently executing in block down.
+> print depth
+! No symbol "depth" in current context.
+
+== the_input_of_an_expression_can_be_wrong
+program: values
+> print 1 +
+! A syntax error in expression, near the end of `1 +'.
+> print )
+! A syntax error in expression, near `)'.
+> print 1 2
+! A syntax error in expression, near `2'.
+> print "abc
+! Unterminated string in expression.
+> print nosuch
+! No symbol "nosuch" in current context.
+> print nosuch(1)
+! No symbol "nosuch" in current context.
+> print 08
+! Invalid number "08".
+> print 'ab'
+! Invalid character constant.
+> print 1 = 2
+! Left operand of assignment is not an lvalue.
+> print &1
+! Attempt to take address of value not located in memory.
+> print struct
+! A syntax error in expression, near the end of `struct'.
+> whatis struct nosuch
+! No struct type named nosuch.

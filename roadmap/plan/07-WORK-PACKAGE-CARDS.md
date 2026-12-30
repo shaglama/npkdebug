@@ -1,0 +1,572 @@
+# 07 — Work Package Cards
+
+One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md). The routine that all of them follow is doc 06 §5, and isn't repeated here.
+
+- **Read**: what to know before you begin. `../npkld` and the like are the sister repositories; take code from them as doc README §3 says.
+- **Do**: the steps, in order. Each is a commit or a few.
+- **Done when**: what has to hold beyond doc 06 §5.4.
+- **As built**: written at the end. What's other than planned, and what the next one should know.
+
+---
+
+## Stage 0
+
+### WP-00 — The plan, the tools, the cases
+
+**Do.** The documents; pins and scripts; the seed and the tracer; the cases with gdb's answers; the ledger; CI and its red proof; the description on GitHub.
+
+**Done when** all gates of Stage 0 are green on GitHub, and each was red for a planted fault.
+
+**As built.** Every answer in the cases was recorded from gdb and then read. That changed the plan in many places: `print/x` of a `double` shows its bits, gdb without a program thinks in 32 bits, its recorder doesn't survive a `printf`. Three answers held only on a machine with glibc's debug information; so gdb runs without looking for any. A checkpoint of gdb sets back the position in a file that it shares with its program, so the harness opens its files for appending. On GitHub two cases failed at first: Ubuntu's GCC for newer processors (`amd64v3`) has the same version and makes other code. So the programs are compiled with `-march=x86-64`.
+
+---
+
+## Stage 1 — Contracts and the thin path
+
+### WP-01 — Contracts
+
+**Read.** Doc 00 §3, §4; doc 01 §5, §10; doc 02 §10. `../npkld/src/contracts/` for the style, above all `elf64_spec.npk`, `diag_catalog.npk` and `session.npk`. `tests/seed/seed.npk`.
+
+**Do.**
+1. `handles.npk`: the typed numbers of doc 00 §3, each `{ int64:i; }`, with a constant for none (0).
+2. `x64_spec.npk` (`PORT-01`): registers with their places in `user_regs_struct`, in the XSAVE area, in DWARF's counting, in gdb's, and in an instruction. Move the seed's functions for traps and watches here and let the seed `use` them.
+3. `dwarf_spec.npk`, `elf_spec.npk`: constants, and the seed's numbers of variable length and steps of a line table. Each function has `requires` for its domain and `ensures` for what doc 05 §8 lists.
+4. `rows.npk`: `Image`, `Symbol`, `Unit`, `Type`, `Value`, `Frame`, `Thread`, `Process`, `Stop`, `Location`.
+5. `diag_catalog.npk`: one row for each code of doc 02 §10. `session.npk` (`PORT-02`): `Options` for doc 02 §1, and `Session` with the tables.
+6. `tests/contracts/`: a program that checks the packing and the empty handles, and `check_headers.py`, which compares constants with `<sys/user.h>`, `<sys/ptrace.h>`, `<elf.h>` and `<dwarf.h>` as far as they're there. Gate `contracts`.
+7. `tests/check_plan.py`: compare the catalog with doc 02 §10.
+
+**Done when** the seed prints the same line as before and NIKOS still finds nothing.
+
+### WP-02 — System calls, files, text
+
+**Read.** Doc 00 §5, §7. `../npkmake/src/sys/sys_ext.npk`, `../npkld/src/io/region.npk`, `cursor.npk`, `paths.npk`. In `.nitpick/lib`: `nsys.npk`, `nproc.npk`, `nio.npk`. `tests/seed/tracer.npk`.
+
+**Do.**
+1. `errors.npk`: the number of a kernel's error, in this one place, and its words.
+2. `calls.npk` (`PORT-03`): a typed wrapper for `ptrace` in each of its uses, `wait4`, `process_vm_readv` and `writev`, `pread`, `pwrite`, `poll`, `signalfd`, `kill`, `tgkill`, `prctl`, `personality`, `setpgid`, `tcsetpgrp`, `ioctl` for terminals, `execve`, `mmap`, `socket` and its kin, `memfd_create`. An interrupted call is made again.
+3. `region.npk`: a file as a mapped range that checks each access. `bytes.npk`: numbers of 8 to 64 bits and of variable length, texts that end in 0.
+4. `names.npk`: names of any bytes in one growing buffer, each a number. `text.npk`: output in large pieces, for text, MI and JSON. `paths.npk`: joining, the last part, following links.
+5. `tests/units/`: small programs that call these with tables of inputs and answers, and a runner that builds them at both levels. Gate `units`.
+
+**Done when** `ESRCH`, `EPERM` and `EIO` are told apart, and a file cut short while it's mapped ends the unit test with a message.
+
+### WP-03 — A live program
+
+**Read.** Doc 03 §1 to §4. `ptrace(2)` in full. `tests/seed/tracer.npk`.
+
+**Do.**
+1. `target.npk` (`PORT-04`): the questions of doc 03 §1, and `pick` over the five kinds, of which four answer "not yet".
+2. `start.npk`: both sides of doc 03 §2, with the pipe that carries a failure back.
+3. `trace.npk`: options, going on, one step, events. `wait.npk`: the loop of doc 03 §3 for one thread, with the terminal.
+4. `registers.npk`: general and extended ones by `GETREGSET`, kept until the program goes on. `memory.npk`: reading in pages, writing, what's hidden.
+5. `traps.npk`: put in, take out, step over, `rip` back by one, a foreign `int3`.
+
+**Done when** the unit tests start a program with arguments, stop it at a place, read and change a register and memory, let it go on, and see it end; one that can't be started says why; and nothing is left of any of them.
+
+### WP-04 — The thin path
+
+**Read.** Doc 02 §1, §6. `../npkld/src/npkld.npk` for `main` and `failsafe`.
+
+**Do.**
+1. `src/npkdebug.npk`: `main`, the start's other side, `failsafe` with every arm, exit codes of doc 00 §3.
+2. `cli.npk`: `-batch`, `-ex`, `-q`, `-nx`, `--args`. The commands `break FUNCTION`, `run`, `continue`, `backtrace` by frame pointers, `info registers`, `x/xb`, `echo`, `shell`, `kill`, `quit`, by a short list that WP-06 replaces. All else is refused by name with `NPKDEBUG-CLI-005`.
+3. Names from `.symtab`, read in the simplest way.
+4. `scripts/verify_all.sh`: build `build/npkdebug` and `build/npkdebug-O0` first, side by side.
+5. Write `tests/cases/pending.txt` with all cases that fail now, one name a line, sorted. Let `self_test.py` check that a passing case on the list is a failure. Gates `cases` and `cases-O0`.
+
+**Done when** at least five cases pass, among them `case:a_stack_without_debug_information` up to its `finish`, or a smaller one like it that's new.
+
+### WP-05 — Proofs and planted faults
+
+**Read.** Doc 05 §8. `../npkmake/tests/proofs.py` and `planted.py`. `npkc --obligations` in `.nitpick/meta/specs/VERIFICATION_REFERENCE.md`.
+
+**Do.**
+1. `tests/proofs.py`: let the compiler write down what has to hold in `x64_spec.npk` and `dwarf_spec.npk`, let Z3 decide it, and count what was decided. Then change each contract, and one line of each function, and see the proof fail. Z3 goes into `.github/ci/requirements.txt` with its checksum. Gate `proofs`.
+2. `tests/planted.py`: copies the source, puts one change in, runs the gate that should find it. At least 25 for Stage 1. In CI ten of them run.
+3. `docs/FINDINGS.md`: the compiler's points from research and doc 06 §8, each with a small program.
+
+**Done when** both gates have been red for a contract that was weakened by hand.
+
+**Checkpoint CP-1.** Follow doc 06 §5.5.
+
+---
+
+## Stage 2 — What's in the files
+
+### WP-06 — The language of commands
+
+**Read.** Doc 02 §2, §10, §11. `commands.tsv`.
+
+**Do.**
+1. `scripts/gen_commands.py` makes `gdb_names.npk` from the ledger, so that each name is known, with its package or its reason. `tests/check_plan.py` checks that the file is the script's.
+2. `table.npk` (`PORT-13`): commands with short names, options, and what they take; the rows and events that they make. `text.npk`: how these look as text.
+3. `settings.npk`: kinds of settings, `show` sentences, `with`. `help.npk`: a line and a paragraph for each command, in our own words.
+4. `complete.npk`, and `line_editor.npk` with keys, history and search, on a terminal that's put back in any case.
+
+**Done when** the cases of `commands.talk` pass that need no program, every command of the ledger answers, and the editor passes a talk through a pseudo terminal.
+
+### WP-07 — Programs and symbols
+
+**Read.** Doc 01 §1. `../npkld/src/input/elf_reader.npk`, `../npkld/src/io/inflate.npk`, `zstd.npk`.
+
+**Do.** `image.npk` (`PORT-05`), `elf.npk`, `symbols.npk` with both ways of looking, `separate.npk`, `unpack.npk`, `xz.npk` for `.gnu_debugdata`. `file`, `symbol-file`, `add-symbol-file`, `info files`, `info symbol`.
+
+**Done when** a table of 2 million symbols is ready in 0.2 s, and `case:debug_information_in_a_file_of_its_own` finds its file.
+
+### WP-08 — Units and entries
+
+**Read.** Doc 01 §2. The DWARF 5 standard, chapter 7. `../npkld/src/input/dwarf_bytes.npk`.
+
+**Do.** `forms.npk` for all forms; `units.npk` with heads and abbreviations; `entries.npk` with a walk that knows children, siblings and what to skip; `ranges.npk`. Every walk has a measure that ends it.
+
+**Done when** the unit test walks all entries of the values programs and counts what `llvm-dwarfdump` counts.
+
+### WP-09 — The index
+
+**Read.** Doc 00 §5, doc 01 §3. `.nitpick/meta/specs/CONCURRENCY_REFERENCE.md` on `thread`, joins and leases. `../npkmake` has none of it; this is the suite's first program with threads.
+
+**Do.**
+1. `index.npk` (`PORT-06`) with one thread: rows, sorting, looking up by name and address.
+2. `index_threads.npk`: units dealt out by size, an arena for each thread, joining.
+3. `index_files.npk`: `.debug_names`, `.gdb_index`, `save gdb-index`.
+4. Settle doc 06 §7, point 5.
+
+**Done when** the index is the same with one thread and with sixteen, and the generator's large program is ready in the time of doc 05 §7.
+
+### WP-10 — Lines and source
+
+**Read.** Doc 01 §3, doc 02 §8. `../npkld/src/input/line_table.npk`. `../nitpick-regex` for patterns, or `../npkld/src/resolve/name_rules.npk`.
+
+**Do.** `lines.npk`, `files.npk` with folders and substitutes, `list.npk`, `pattern.npk`. `list`, `info line`, `info source`, `info sources`, `search`, `directory`.
+
+**Done when** the cases of `source.talk` pass, but for `info scope`.
+
+### WP-11 — Types
+
+**Read.** Doc 01 §5.
+
+**Do.** `types.npk`, `print_type.npk`, `layout.npk`. `ptype`, `whatis` of types and names, `info types`.
+
+**Done when** `case:types_by_their_names` and `case:the_layout_of_a_structure` pass, but for `print`.
+
+### WP-12 — Names and places of values
+
+**Read.** Doc 01 §4, §7.
+
+**Do.** `scopes.npk`: blocks, functions, names from inside to outside. `places.npk` (`PORT-07`): DWARF's machine with its limits, lists of places, pieces, values at the entry. `names.npk` in `cmd/`: `info functions`, `variables`, `scope`, `address`, `locals`, `args`.
+
+**Done when** the unit test has every operation once, and an expression that goes round in a circle ends with an error.
+
+### WP-13 — Split information and macros
+
+**Read.** Doc 01 §2, §9. `../npkcee/src/pp/macro_expand.npk`.
+
+**Do.** `split.npk` for `.dwo`, `.dwp` and `.gnu_debugaltlink`; `macros.npk` with the state of a file at a line; `macro_expand.npk`. `macro`, `info macro`, `info macros`.
+
+**Done when** `case:split_debug_information_is_found` passes as far as there's `print`, and a `.dwo` that's missing costs one warning.
+
+### WP-14 — Second opinion and damaged files
+
+**Read.** Doc 05 §3, §5. `../npkld/tests/` for its random and damaged inputs.
+
+**Do.** `tests/type_maker.py` makes C files with random types; `tests/dwarf.py` compares what `npkdebug` knows of a program with `llvm-dwarfdump` and `readelf`; `tests/malformed.py`. Gates `dwarf`, `malformed`.
+
+**Done when** 100,000 damaged inputs cause no crash, no hang and no more memory than allowed.
+
+**Checkpoint CP-2.** Follow doc 06 §5.5.
+
+---
+
+## Stage 3 — Values
+
+### WP-15 — How values look
+
+**Read.** Doc 02 §4. All of `values.talk`. `../npkcee/src/sema/softfloat.npk`.
+
+**Do.** `value.npk` (`PORT-08`), `formats.npk`, `floats.npk` with the shortest digits rule of doc 02 §4 for five sizes, `strings.npk`, `print_value.npk`, `history.npk`.
+
+**Done when** a million random `float`, `double` and `long double` look as gdb's `printf` and `print` say, in a comparison with `printf` of the C library.
+
+### WP-16 — From text to a tree
+
+**Read.** Doc 02 §3. `case:the_input_of_an_expression_can_be_wrong`.
+
+**Do.** `lexer.npk`, `parser.npk` by precedence, `type_names.npk` for casts and `sizeof`, where a name decides whether it's a type. Trees are rows in a table, with a limit to their depth.
+
+**Done when** the unit test has 300 expressions with their trees, and 100,000 random texts end with a tree or an error.
+
+### WP-17 — From a tree to a value
+
+**Read.** Doc 02 §3. `expressions.talk`. `../npkcee/src/sema/operators.npk`, `convert.npk`.
+
+**Do.** `numbers.npk` with C's conversions and gdb's ways, `eval.npk` (`PORT-09`), `assign.npk`, `variables.npk` for `$name` and registers, `functions.npk` for `$_strlen` and the like. `print`, `output`, `set var`, `whatis EXPR`.
+
+**Done when** `expressions.talk`, `types.talk` and `values.talk` pass, but for calls into the program.
+
+### WP-18 — Memory
+
+**Read.** Doc 02 §5. `memory.talk`.
+
+**Do.** `x`, `display`, `find`, `dump`, `append`, `restore`, `compare-sections`, `mem`.
+
+**Done when** `memory.talk` passes, but for `x/i`.
+
+### WP-19 — Calls into the program
+
+**Read.** Doc 03 §12. The System V ABI on classes. `../npkcee/src/abi/sysv.npk`.
+
+**Do.** `abi.npk`: where arguments and results go. `call.npk`: the frame, the trap at the end, what happens if it stops or dies on the way.
+
+**Done when** 500 random signatures, made by `tests/type_maker.py`, get their arguments and give back their results.
+
+**Checkpoint CP-3.** Follow doc 06 §5.5.
+
+---
+
+## Stage 4 — Instructions and the stack
+
+### WP-20 — From bytes to an instruction
+
+**Read.** Doc 01 §8. `../npkasm/src/contracts/encoder_spec.npk` on what a row means, `../npkasm/src/encode/insn_table.npk`. Intel's manual, volume 2, chapter 2 and appendix A.
+
+**Do.**
+1. `scripts/gen_insns.py`: the table by prefix, map and opcode, from npkasm's. It says which forms it leaves out and why.
+2. `decode.npk` (`PORT-10`): prefixes with REX, REX2, VEX, EVEX and XOP; ModRM, SIB, displacement and immediate; length; what's read, written and jumped to.
+3. `registers.npk`: names by size and prefix. Settle doc 06 §7, point 6.
+
+**Done when** every form of npkasm's table goes from bytes back to the same instruction and operands.
+
+### WP-21 — The text of instructions
+
+**Read.** `code.talk`. `objdump --help` on the ways of writing.
+
+**Do.** `att.npk` with suffixes only where they're needed, `intel.npk`, `disassemble.npk` with its letters, `x/i`, `disassemble-next-line`, a second opinion in `tests/insns.py`. Gate `insns`.
+
+**Done when** all code of `clang-20`, `libc.so.6` and gdb itself has the same lengths as with `llvm-objdump`, and the same text as with gdb.
+
+### WP-22 — The way back up
+
+**Read.** Doc 01 §10. The DWARF 5 standard, §6.4. `../npkld/src/input/eh_split.npk`.
+
+**Do.** `rules.npk` from both sections, `unwind.npk`, `guess.npk`; `tests/unwind.py` with its shadow stack. Gate `unwind`.
+
+**Done when** the caller is right at every single instruction of the tests' programs, prologues, epilogues, stubs and handlers included.
+
+### WP-23 — Frames
+
+**Read.** Doc 02 §6. `stack.talk`, `fast.talk`.
+
+**Do.** `frames.npk` (`PORT-11`), `folded.npk`, `show.npk`, `cmd/frames.npk`: `bt` with all options, `frame`, `up`, `down`, `info frame`, `frame apply`, `faas`.
+
+**Done when** the frames of `stack.talk` and `fast.talk` are gdb's, as far as breakpoints get there.
+
+**Checkpoint CP-4.** Follow doc 06 §5.5.
+
+---
+
+## Stage 5 — Control
+
+### WP-24 — Breakpoints
+
+**Read.** Doc 02 §7, doc 03 §4. `breakpoints.talk`.
+
+**Do.** `where.npk` from text to addresses, `stops.npk` (`PORT-12`) with locations and what's decided at a stop, `conditions.npk`, `cmd/breakpoints.npk`. Debug registers for `hbreak`.
+
+**Done when** `breakpoints.talk` passes, but for `watch` and scripts.
+
+### WP-25 — Steps
+
+**Read.** Doc 03 §5. `stepping.talk`.
+
+**Do.** `ways_out.npk` finds a line's exits; `steps.npk` has one plan for all commands of the table; `skip.npk`; values returned, `return`, `jump`.
+
+**Done when** `next` over a line that turns a million times takes as many stops as the line has exits.
+
+### WP-26 — Watching
+
+**Read.** Doc 03 §6. `watching.talk`. Intel's manual, volume 3, on debug registers.
+
+**Do.** `watch.npk` deals the four registers out over all threads; `watched.npk` takes an expression apart, compares, and ends with a frame; stepping as the last resort until `WP-51`.
+
+**Done when** `watching.talk` passes, but for the kernel's writes.
+
+### WP-27 — Signals and system calls
+
+**Read.** Doc 03 §7. `signals.talk`. `signal(7)`, `sigaction(2)`.
+
+**Do.** `signals.npk` with `handle`'s table; `siginfo.npk`; `scripts/gen_syscalls.py` makes `syscall_names.npk`; `syscalls.npk` with both stops of a call and the compared watches.
+
+**Done when** `signals.talk` passes, and `case:the_kernel_writes_into_watched_memory` too.
+
+### WP-28 — Shared libraries
+
+**Read.** Doc 03 §9. `libraries.talk`. `rtld-audit(7)`, `<link.h>`.
+
+**Do.** `probes.npk`, `libraries.npk` with namespaces, waiting breakpoints, `catch load`, `sysroot`, the `vdso`.
+
+**Done when** `libraries.talk` passes with glibc, and a program with musl does the same.
+
+### WP-29 — Threads
+
+**Read.** Doc 03 §3, §8. `threads.talk`.
+
+**Do.** Many threads in the loop of `WP-03`; all stop, `scheduler-locking`, `non-stop`; stepping over a trap beside others; `thread_local.npk`.
+
+**Done when** `threads.talk` passes 200 times in a row under load.
+
+### WP-30 — Processes
+
+**Read.** Doc 03 §8, §10. `processes.talk`. `proc(5)`.
+
+**Do.** `forks.npk`, `inferiors.npk`, `attach.npk`, `proc.npk`, `tests/stress.py`. Gate `stress`.
+
+**Done when** 500 times `attach` and `detach` leave no trace.
+
+### WP-31 — Core files, random talks
+
+**Read.** Doc 03 §10, doc 05 §4. `core(5)`.
+
+**Do.** `core.npk`, `core_out.npk`; `tests/diff_gdb.py`. Gate `talks`.
+
+**Done when** gdb reads our core files and we read gdb's and the kernel's, and 10,000 random talks are the same.
+
+**Checkpoint CP-5.** Follow doc 06 §5.5.
+
+---
+
+## Stage 6 — Languages
+
+### WP-32 — C++
+
+**Read.** Doc 01 §6. `classes.talk`. The Itanium C++ ABI on tables of virtual functions and names. `../npkld/src/resolve/demangle.npk`.
+
+**Do.** `demangle.npk` from npkld, with its commit; `cpp_names.npk` for looking up; `cpp.npk` for objects, bases, references and exceptions; `overloads.npk`.
+
+**Done when** `classes.talk` passes, but for the standard library's types.
+
+### WP-33 — Rust
+
+**Read.** Doc 01 §6. `rustc`'s debug information, by looking at it with `llvm-dwarfdump`. `../npkld/src/resolve/rust_name.npk`.
+
+**Do.** First a program in Rust and its cases, with gdb's answers; the compiler comes pinned from Ubuntu's archive. Then `rust.npk` and `rust_expr.npk`.
+
+**Done when** at least ten new cases hold.
+
+### WP-34 — Nitpick
+
+**Read.** Doc 04 §6. `nitpick.talk`. In `.nitpick/meta/specs/`: `TYPE_REFERENCE.md` on layouts, `runtime/npkrt.ll` on `%npk.exec`.
+
+**Do.** `scripts/gen_npk_errors.py` makes `npk_errors.npk`; `npk.npk` for names, traps, `failsafe`, chains and lines nearby; `npk_expr.npk` for the language's own values and expressions, tried with IR that has debug information added by hand.
+
+**Done when** `npkdebug` names function and cause of a planted trap in each of the five sisters.
+
+### WP-35 — The suite
+
+**Read.** `../npkcee/tests/debug.py`, `../npkasm/src/emit/debug_sections.npk`.
+
+**Do.** `tests/suite.py`: the cases' programs compiled by npkcee and assembled by npkasm, at the commits of their `main`, pinned here. `dwarf` and `talks` with these programs too.
+
+**Done when** each difference to GCC's program is explained by the compiler, or is a fault with an entry in doc 06 §8.
+
+### WP-36 — Views
+
+**Read.** Doc 04 §7. What gdb says of the types there, for each of them first as a case.
+
+**Do.** `parse.npk`, `show.npk`, `built_in.view`. `info pretty-printer`, `explore`.
+
+**Done when** all views of doc 04 §7 have a case, and a list that comes back to itself ends.
+
+**Checkpoint CP-6.** Follow doc 06 §5.5.
+
+---
+
+## Stage 7 — Interfaces
+
+### WP-37 — Scripts
+
+**Read.** Doc 02 §2. `scripts.talk`.
+
+**Do.** `script.npk`, `printf.npk`, `logging.npk`, `shell.npk` with `pipe`.
+
+**Done when** `scripts.talk` passes, and `commands.talk` is empty of pending cases.
+
+### WP-38 — MI
+
+**Read.** Doc 04 §8. gdb's manual on the machine interface.
+
+**Do.** First the talks in `tests/mi/`, at least 60, with gdb's answers. Then `mi.npk` and `mi_variables.npk`. Gate `mi`.
+
+**Done when** an editor that speaks MI can debug `calls` without noticing.
+
+### WP-39 — DAP
+
+**Read.** Doc 04 §8. The protocol's specification and its schema.
+
+**Do.** First the talks in `tests/dap/`, at least 40. Then `json.npk` and `dap.npk`. Gate `dap`.
+
+**Done when** VS Code's own test client gets through a session.
+
+### WP-40 — The full screen
+
+**Read.** Doc 04 §8. `../nitpick-tui` for terminals.
+
+**Do.** `screen.npk`, `windows.npk`, `colours.npk`. Tests draw into a table of characters and compare it.
+
+**Done when** a terminal is as it was after every way to end, a crash included.
+
+### WP-41 — The remote's client
+
+**Read.** Doc 03 §11. gdb's manual on the remote protocol. `../nitpick-sockets`.
+
+**Do.** `packets.npk`, `remote.npk`, `remote_files.npk`, `tests/remote.py` with `gdbserver` and QEMU. Gate `remote`.
+
+**Done when** a breakpoint in a kernel under QEMU is hit, and random packets do no harm.
+
+### WP-42 — The remote's server
+
+**Read.** Doc 03 §11.
+
+**Do.** `serve.npk`: `--serve`, for gdb and for ourselves.
+
+**Done when** the cases pass over it, from both.
+
+**Checkpoint CP-7.** Follow doc 06 §5.5.
+
+---
+
+## Stage 8 — Beyond
+
+### WP-43 — Made code
+
+**Read.** Doc 04 §2. `../npkasm/src/encode/x86_64.npk`.
+
+**Do.** `page.npk`: a page in the program, and its end. `bytes.npk`: the few instructions that we make. `moved.npk`: an instruction at another address. Contracts for all distances, and their proofs. `tests/made.py`. Gate `made`.
+
+**Done when** each form of the table does the same moved as in place, for 100 random states of the registers, or is refused.
+
+### WP-44 — Conditions in the program
+
+**Read.** Doc 04 §2, and the rules there for when it's not allowed.
+
+**Do.** `condition.npk` from a tree to code; `places.npk` decides whether a jump fits; counting; faults inside; `set breakpoint condition-evaluation`.
+
+**Done when** 5,000 random conditions stop at the same passes as with a trap, also with 16 threads, and the limit of doc 05 §7 is kept.
+
+### WP-45 — Printing without stopping
+
+**Read.** Doc 04 §2. gdb's manual on tracepoints.
+
+**Do.** `ring.npk`, `trace.npk`: `dprintf` in the program, `trace`, `collect`, `tstart`, `tfind`, `tdump`, `tsave`.
+
+**Done when** a million passes are written and read without a gap, and an overflow is told.
+
+### WP-46 — Recording
+
+**Read.** Doc 04 §3. The paper named in the plan's README. `man 2` of every call in the table.
+
+**Do.** Settle doc 06 §7, points 3 and 4, with small programs, and write the answer into doc 04. Then `format.npk`, `recorder.npk`, `call_table.npk`, `inputs.npk`. `tests/tape.py`. Gate `tape`.
+
+**Done when** the 60 programs of doc 05 §9 are recorded, or refused by name.
+
+### WP-47 — Playing
+
+**Read.** Doc 04 §3.
+
+**Do.** `player.npk` (`PORT-14`), `copies.npk` with thinning; `checkpoint`, `restart`; `record save`, `--tape`.
+
+**Done when** each of the 60 is played five times with the same checksums.
+
+### WP-48 — Going back
+
+**Read.** Doc 04 §3. `reverse.talk`.
+
+**Do.** `back.npk`: every `reverse-` command as forward play with a memory of the last hit; `exec-direction`; bookmarks.
+
+**Done when** `reverse.talk` passes, and 200 random positions of each program go back and forth.
+
+### WP-49 — Questions to the tape
+
+**Read.** Doc 04 §4.
+
+**Do.** `questions.npk`: `when`, `goto`, `last-write`, `values`, `first`, `last`, `calls`. Each gets cases of its own with `differs: D`.
+
+**Done when** `last-write` agrees with the programs' own logs.
+
+### WP-50 — Explaining
+
+**Read.** Doc 04 §5.
+
+**Do.** First the 60 programs that fail, with the sentence that a good answer has. Then `fault.npk`, `words.npk`, `locks.npk`, `report.npk` with its schema. Gate `explain`.
+
+**Done when** the cause is named in all 60, and in 20 more that somebody else wrote it's named or "not known", never wrong.
+
+### WP-51 — Wide watching
+
+**Read.** Doc 04 §2.
+
+**Do.** `wide_watch.npk`: pages without the right to write, the one instruction, system calls. `tests/cases/pending.txt` is empty then, and goes.
+
+**Done when** an array of 1 MB is watched in a program with 8 threads, and every change is told once.
+
+**Checkpoint CP-8.** Follow doc 06 §5.5.
+
+---
+
+## Stage 9 — Ready for others
+
+### WP-52 — Speed
+
+**Read.** Doc 05 §7.
+
+**Do.** `tests/speed.py`, then find what's slow and make it quick. `docs/PERFORMANCE.md` with numbers, machine and date. Gate `speed`.
+
+**Done when** all limits are kept.
+
+### WP-53 — Real programs
+
+**Read.** Doc 05 §3.
+
+**Do.** `tests/real.py`: every program in `/usr/bin` is started, stopped and followed up its stack; every library with debug information is compared.
+
+**Done when** nothing on this machine and on GitHub's makes it fail.
+
+### WP-54 — The documents
+
+**Read.** All documents, and what `help` says.
+
+**Do.** The manual with a first session, the list of commands and settings made from the program, differences, codes, views, the architecture. `tests/check_docs.py` tries every example. Gate `docs`.
+
+**Done when** somebody who knows gdb and somebody who doesn't both get through the manual's first session.
+
+**Checkpoint CP-9.** Follow doc 06 §5.5.
+
+---
+
+## Stage 10 — The ladder
+
+### WP-55 — Rungs 1 to 3
+
+**Read.** Doc 05 §10. `../npkmake/tests/` for the pinned programs.
+
+**Do.** `tools.py`, `pins.toml`, the three rungs, and their gates in CI.
+
+**Done when** all three pass here and on GitHub.
+
+### WP-56 — Rungs 4 to 6
+
+**Read.** Doc 05 §10.
+
+**Do.** The three rungs, and in docs/TESTING.md what they need.
+
+**Done when** all three pass here.
+
+### WP-57 — Version 0.1.0
+
+**Read.** Doc 06 §5.5, §6.
+
+**Do.** `CHANGELOG.md`; the version in the program; a release with the static file, its checksum and how to build the same one.
+
+**Done when** the file from GitHub debugs a program on a machine that has none of our tools.
+
+**Checkpoint CP-10.** Follow doc 06 §5.5.

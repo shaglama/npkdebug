@@ -1,0 +1,198 @@
+# Types and what's known of them (plan doc 01 §5).
+
+== whatis_names_and_ptype_opens
+program: values
+>> break show
+>> run
+>> up
+> whatis all
+type = struct everything
+> whatis here
+type = place
+> ptype here
+type = struct point {
+    int x;
+    int y;
+}
+> whatis place
+type = struct point
+> ptype place
+type = struct point {
+    int x;
+    int y;
+}
+> ptype struct node
+type = struct node {
+    int v;
+    struct node *next;
+}
+> whatis struct node
+type = struct node
+> ptype all
+type = struct everything {
+    char name[12];
+    enum color c;
+    struct point p[2];
+    union number u;
+    struct bits b;
+    struct node *head;
+    operation f;
+}
+> whatis blue
+type = enum color
+> ptype blue
+type = enum color {RED, GREEN = 5, BLUE}
+> ptype operation
+type = int (*)(int, int)
+> whatis all.f
+type = operation
+> ptype pi
+type = int *
+> whatis matrix
+type = int [2][3]
+> whatis matrix[0]
+type = int [3]
+> whatis &matrix
+type = int (*)[2][3]
+> whatis words
+type = const char *[3]
+> ptype unnamed
+type = struct {
+    int inner;
+    union {
+        int left;
+        float right;
+    };
+}
+> whatis v
+type = volatile int
+> ptype union number
+type = union number {
+    int i;
+    float f;
+}
+> ptype struct bits
+type = struct bits {
+    unsigned int a : 3;
+    unsigned int b : 5;
+    int c : 7;
+}
+
+== types_of_functions
+program: calls
+> whatis main
+type = int (int, char **)
+> ptype leaf
+type = int (int)
+> whatis two
+type = struct pair (long)
+> ptype two
+type = struct pair {
+    long a;
+    long b;
+} (long)
+> whatis leaf(1)
+type = int
+> whatis nothing
+type = void (void)
+> ptype down
+type = int (int, const char *)
+
+== types_by_their_names
+program: values
+> whatis int
+type = int
+> ptype unsigned long
+type = unsigned long
+> whatis unsigned
+type = unsigned int
+> whatis long unsigned int
+type = unsigned long
+> whatis char *
+type = char *
+> whatis int [3]
+type = int [3]
+> whatis int (*)(char)
+type = int (*)(char)
+> ptype struct point *
+type = struct point {
+    int x;
+    int y;
+} *
+> whatis struct nosuch
+! No struct type named nosuch.
+> print sizeof(struct everything)
+$1 = 56
+> print sizeof(long double)
+$2 = 16
+> print (int) sizeof(struct point) * 2
+$3 = 16
+
+== the_layout_of_a_structure
+program: values
+> ptype/o struct everything
+/* offset      |    size */  type = struct everything {
+/*      0      |      12 */    char name[12];
+/*     12      |       4 */    enum color c;
+/*     16      |      16 */    struct point p[2];
+/*     32      |       4 */    union number {
+/*                     4 */        int i;
+/*                     4 */        float f;
+
+                                   /* total size (bytes):    4 */
+                               } u;
+/*     36      |       4 */    struct bits {
+/*     36: 0   |       4 */        unsigned int a : 3;
+/*     36: 3   |       4 */        unsigned int b : 5;
+/*     37: 0   |       4 */        int c : 7;
+/* XXX  1-bit padding    */
+/* XXX  2-byte padding   */
+
+                                   /* total size (bytes):    4 */
+                               } b;
+/*     40      |       8 */    struct node *head;
+/*     48      |       8 */    operation f;
+
+                               /* total size (bytes):   56 */
+                             }
+> ptype/o struct bits
+/* offset      |    size */  type = struct bits {
+/*      0: 0   |       4 */    unsigned int a : 3;
+/*      0: 3   |       4 */    unsigned int b : 5;
+/*      1: 0   |       4 */    int c : 7;
+/* XXX  1-bit padding    */
+/* XXX  2-byte padding   */
+
+                               /* total size (bytes):    4 */
+                             }
+> ptype/ox struct node
+/* offset      |    size */  type = struct node {
+/* 0x0000      |  0x0004 */    int v;
+/* XXX  4-byte hole      */
+/* 0x0008      |  0x0008 */    struct node *next;
+
+                               /* total size (bytes):   16 */
+                             }
+> print &((struct everything *) 0)->head
+$1 = (struct node **) 0x28
+> print/d &((struct everything *) 0)->b
+$2 = 36
+
+== an_expression_has_a_type_without_a_running_program
+program: values
+> whatis counter + 1l
+type = long
+> whatis counter == 1
+type = int
+> whatis &counter
+type = int *
+> whatis counter
+type = int
+> print counter
+$1 = 41
+> print matrix
+$2 = {{1, 2, 3}, {4, 5, 6}}
+> print &matrix[1][1]
+$3 = (int *) {addr} <matrix+16>
+> print words[0]
+$4 = {addr} "one"

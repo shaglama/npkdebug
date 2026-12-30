@@ -1,0 +1,258 @@
+# Going through a program in small steps (plan doc 03 §5).
+
+== step_goes_in_and_next_goes_over
+program: calls
+>> break calls.c:35
+>> run
+> step
+down (depth=3, why={addr} "because") at calls.c:15
+15	    if (depth == 0)
+> step
+17	    below = down(depth - 1, why);
+> step 3
+down (depth=1, why={addr} "because") at calls.c:15
+15	    if (depth == 0)
+> next
+17	    below = down(depth - 1, why);
+> next 2
+19	}
+
+== next_goes_over_a_recursion
+program: calls
+>> break down if depth == 1
+>> run
+> next
+17	    below = down(depth - 1, why);
+> next
+18	    return below + 1;
+> print below
+$1 = 14
+> next
+19	}
+> next
+18	    return below + 1;
+
+== finish_shows_what_a_function_returns
+program: calls
+>> break leaf if n == 7
+>> run
+> finish
+{addr} in down (depth=0, why={addr} "because") at calls.c:16
+16	        return leaf(7);
+Value returned is $1 = 14
+> finish
+{addr} in down (depth=1, why={addr} "because") at calls.c:17
+17	    below = down(depth - 1, why);
+Value returned is $2 = 14
+> print $
+$3 = 14
+> tbreak two
+Temporary breakpoint 2 at {addr}: file calls.c, line 20.
+> continue
+Temporary breakpoint 2, two (x=5) at calls.c:20
+20	struct pair two(long x) { struct pair p = {x, x + 1}; return p; }
+> finish
+{addr} in main (argc=1, argv={addr}) at calls.c:36
+36	    struct pair p = two(5);
+Value returned is $4 = {a = 5, b = 6}
+> tbreak half
+Temporary breakpoint 3 at {addr}: file calls.c, line 22.
+> continue
+Temporary breakpoint 3, half (x=5) at calls.c:22
+22	double half(double x) { return x / 2; }
+> finish
+{addr} in main (argc=1, argv={addr}) at calls.c:38
+38	    double h = half(5);
+Value returned is $5 = 2.5
+> print $$2
+$6 = 14
+> tbreak nothing
+Temporary breakpoint 4 at {addr}: file calls.c, line 23.
+> continue
+Temporary breakpoint 4, nothing () at calls.c:23
+23	void nothing(void) { total++; }
+> finish
+{addr} in main (argc=1, argv={addr}) at calls.c:39
+39	    nothing();
+
+== finish_of_a_large_structure
+program: calls
+>> break many
+>> run
+> finish
+main (argc=1, argv={addr}) at calls.c:38
+38	    double h = half(5);
+Value returned is $1 = {n = {6, 7, 0, 0, 0, 0, 0, 0, 0, 0}}
+
+== until_and_advance
+program: calls
+>> tbreak calls.c:34
+>> run
+> until 35
+main (argc=1, argv={addr}) at calls.c:35
+35	    sum += down(3, "because");
+> advance half
+half (x=5) at calls.c:22
+22	double half(double x) { return x / 2; }
+> until
+main (argc=1, argv={addr}) at calls.c:39
+39	    nothing();
+> advance calls.c:40
+main (argc=1, argv={addr}) at calls.c:40
+40	    sum += inlined(argc);
+
+== until_does_not_go_back_in_a_loop
+program: calls
+>> break main
+>> run
+> next 3
+34	        sum += leaf(i);
+> until
+33	    for (i = 0; i < 5; i++)
+> until
+35	    sum += down(3, "because");
+
+== stepi_goes_by_instructions
+program: bare
+>> break again
+>> run
+> stepi
+13	    cmp $3, %rbx
+> stepi
+14	    jne again
+> stepi 2
+Breakpoint 1, again () at bare.S:12
+12	    inc %rbx
+> x/i $pc
+=> {addr} <again>:	inc    %rbx
+> nexti
+13	    cmp $3, %rbx
+> info registers rip
+rip            {addr}            {addr} <again+3>
+> print $rbx
+$1 = 2
+
+== nexti_goes_over_a_call
+program: bare
+>> break again if $rbx == 2
+>> run
+> nexti 3
+15	    call spot
+> nexti
+16	    mov %ebx, %edi
+> stepi
+17	    mov $60, %eax
+
+== step_does_not_go_where_there_are_no_lines
+program: loads {built}/plain.so
+>> break 10
+>> run
+> step
+11	    dlclose(h);
+> print r
+$1 = 15
+
+== return_leaves_a_function_early
+program: calls
+>> break leaf if n == 7
+>> run
+> return 100
+> next
+19	}
+> print below
+$1 = 0
+> bt 1
+#0  down (depth=0, why={addr} "because") at calls.c:19
+
+== jump_goes_on_somewhere_else
+program: calls
+>> break calls.c:35
+>> run
+> tbreak 40
+Temporary breakpoint 2 at {addr}: file calls.c, line 40.
+> jump 40
+Temporary breakpoint 2, main (argc=1, argv={addr}) at calls.c:40
+40	    sum += inlined(argc);
+> print sum
+$1 = 20
+> jump 9999
+! No compiled code for line 9999 in the current file.
+
+== a_call_that_stops_keeps_a_frame_of_its_own
+program: calls
+>> break calls.c:35
+>> run
+> tbreak two
+Temporary breakpoint 2 at {addr}: file calls.c, line 20.
+> print two(1)
+Temporary breakpoint 2, two (x=1) at calls.c:20
+20	struct pair two(long x) { struct pair p = {x, x + 1}; return p; }
+! The program being debugged stopped while in a function called from GDB.
+> bt
+#0  two (x=1) at calls.c:20
+#1  <function called from gdb>
+#2  main (argc=1, argv={addr}) at calls.c:35
+> finish
+main (argc=1, argv={addr}) at calls.c:35
+35	    sum += down(3, "because");
+Value returned is $1 = {a = 1, b = 2}
+
+== skip_goes_over_functions
+program: calls
+>> break calls.c:35
+>> run
+> skip function down
+Function down will be skipped when stepping.
+> info skip
+Num   Enb Glob File                 RE Function
+1     y      n <none>                n down
+> step
+36	    struct pair p = two(5);
+> skip delete
+> skip file calls.c
+File calls.c will be skipped when stepping.
+> info skip
+Num   Enb Glob File                 RE Function
+2     y      n calls.c               n <none>
+
+== a_program_starts_and_ends
+program: calls one two
+> start
+Temporary breakpoint 1 at {addr}: file calls.c, line 31.
+
+Temporary breakpoint 1, main (argc=3, argv={addr}) at calls.c:31
+31	{
+> next
+32	    int i, sum = 0;
+> info program
+Last stopped for thread 1 (Thread {addr} (LWP {n})).
+	Using the running image of child process {n}.
+Program stopped at {addr}.
+It stopped after being stepped.
+> continue
+sum 140, 6, 7, 2.5, one
+[Inferior 1 (process {n}) exited with code 03]
+> print $_exitcode
+$1 = 3
+> print $_isvoid($_siginfo)
+$2 = 1
+> continue
+! The program is not being run.
+> step
+! The program is not being run.
+> info program
+The program being debugged is not being run.
+
+== step_follows_a_folded_function
+program: calls
+>> break calls.c:39
+>> run
+> next
+40	    sum += inlined(argc);
+> step
+inlined (q=1) at calls.c:26
+26	    int inside = q + 100;
+> bt 1
+#0  inlined (q=1) at calls.c:26
+> next
+27	    total += inside;

@@ -1,0 +1,66 @@
+# Shared libraries (plan doc 03 §9).
+
+== a_breakpoint_waits_for_its_library
+program: loads {built}/plugin.so
+> set breakpoint pending on
+> break plugin_entry
+Breakpoint 1 (plugin_entry) pending.
+! Function "plugin_entry" not defined.
+> run
+Breakpoint 1, plugin_entry (n=4) at plugin.c:3
+3	int plugin_entry(int n) { return n + plugged; }
+> bt
+#0  plugin_entry (n=4) at plugin.c:3
+#1  {addr} in main (argc=2, argv={addr}) at loads.c:10
+> print plugged
+$1 = 11
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in plugin_entry at plugin.c:3
+	breakpoint already hit 1 time
+> finish
+{addr} in main (argc=2, argv={addr}) at loads.c:10
+10	    int r = f(4);
+Value returned is $2 = 15
+
+== catch_a_library
+program: loads {built}/plugin.so
+> catch load plugin
+Catchpoint 1 (load)
+> catch unload plugin
+Catchpoint 2 (unload)
+> run
+Catchpoint 1
+  Inferior loaded {built}/plugin.so
+{...}
+> info breakpoints
+Num     Type           Disp Enb Address    What
+1       catchpoint     keep y              load of library matching plugin
+	catchpoint already hit 1 time
+2       catchpoint     keep y              unload of library matching plugin
+> continue
+Catchpoint 2
+  Inferior unloaded {built}/plugin.so
+{...}
+
+== libraries_are_listed
+program: loads {built}/plugin.so
+>> break 10
+>> run
+> info sharedlibrary plugin
+From                To                  Syms Read   Shared Object Library
+{addr}  {addr}  Yes         {built}/plugin.so
+> print plugin_entry(1)
+$1 = 12
+> next
+11	    dlclose(h);
+> print r
+$2 = 15
+
+== step_goes_into_a_library
+program: loads {built}/plugin.so
+>> break 10
+>> run
+> step
+plugin_entry (n=4) at plugin.c:3
+3	int plugin_entry(int n) { return n + plugged; }
