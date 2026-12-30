@@ -1,0 +1,171 @@
+# 02 — What's Said: Commands, Expressions, Answers
+
+The rule is doc 00 §2: as gdb 17.1, or a row in §9.
+
+## 1. The command line
+
+```
+npkdebug [OPTION]... [PROGRAM [CORE | PID]]
+npkdebug [OPTION]... --args PROGRAM [ARGUMENT]...
+```
+
+Options have one dash or two, and a value behind `=` or as the next word.
+
+| Option | Meaning |
+| :--- | :--- |
+| `--args` | what follows are the program and its arguments |
+| `-batch`, `-batch-silent` | end after the commands of `-ex` and `-x`; no questions, no pages |
+| `-ex CMD`, `-x FILE`, `-iex CMD`, `-ix FILE` | commands, before or (`i`) before the program is loaded; in the order given |
+| `-p PID`, `-c FILE`, `-e FILE`, `-s FILE` | a process, a core file, the program, the symbols |
+| `-i=mi`, `-i=mi2` to `mi4`, `-i=dap` | the interface (doc 04 §8) |
+| `-q`, `-nx`, `-nh` | no greeting; no files with settings |
+| `-cd DIR`, `-d DIR`, `-tty NAME`, `-tui`, `-w`, `-l N` | as in gdb |
+| `--return-child-result` | the exit code is the program's |
+| `--serve PLACE` | be the other side of `target remote` (doc 03 §11) |
+| `--report[=json]` | run the program, and explain its end (doc 04 §5) |
+| `--version`, `--help`, `--configuration` | say so, and end |
+
+`-readnow`, `-readnever`, `-statistics`, `-data-directory` and the like, which are about gdb's insides, are taken and do nothing. `-P` and other options for Python are refused.
+
+**Files with settings**: `$XDG_CONFIG_HOME/npkdebug/init`, then `.npkdebuginit` in the current folder if `set auto-load safe-path` has it. gdb's own files aren't read: they often have Python in them.
+
+## 2. The language of commands
+
+- **Names can be shortened** as long as it's clear what's meant, and some short names are fixed: `b`, `c`, `n`, `s`, `p`, `i`, `l`, `u`, `r`, `k`, `d`, `f`, `h`, `x`, `bt`. What isn't clear is an error that lists the choices (`case:short_names_that_are_not_clear`).
+- **An empty line** at a terminal repeats the last command; `x` and `list` go on where they ended (`case:x_goes_on_where_it_ended`).
+- **Settings** are read with `show` and set with `set`: `on` and `off`, numbers, `unlimited`, one word of several, text. `show` answers in a sentence (`case:settings_are_shown_in_a_sentence`). `with SETTING -- COMMAND` sets one for one command.
+- **Scripts**: `define` with `$arg0` and `$argc`, `document`, hooks, `if`, `while`, `loop_break`, `loop_continue`, `source`, `printf`, `echo`, `eval`, `output`, `alias`, `pipe`, `shell`, `set logging` (`case:functions_loops_and_decisions`, `case:words_are_put_together`). An error ends the script (`case:an_error_ends_a_script`).
+- **Commands of a breakpoint** run when it stops the program, and `silent` keeps the stop quiet (`case:commands_run_at_a_breakpoint`).
+- **The line editor** has Emacs' keys and vi's, history in a file, search with Ctrl-R, and completion of commands, settings, names, files and members (`case:completion_lists_what_fits`).
+- **Pages**: long output stops at each screenful at a terminal only.
+
+**There's no Python.** An interpreter would need a C library in a program that has none. What people use it for has another way here: how a type is shown is a *view* (doc 04 §7), editors and larger tools use MI or DAP, and an agent uses `--report`. `python` says so, and names these.
+
+## 3. Expressions
+
+The language is that of the frame: C, C++, Rust, assembly (as C) or Nitpick; `set language` chooses. For C and C++ it's the language's expressions with these on top:
+
+| | |
+| :--- | :--- |
+| `$name`, `$1`, `$`, `$$`, `$$n` | convenience variables, which keep any value, and the history |
+| `$rip`, `$eax`, `$xmm0.v4_float` | registers, whole or in parts (`case:registers_are_values`, `case:vector_registers_have_many_faces`) |
+| `a@n` | `n` things in a row, beginning with `a` |
+| `{type} address` | what's there, taken as this type |
+| `file::name`, `function::name` | a name from there |
+| `$_siginfo`, `$_exitcode`, `$_thread`, `$_`, `$__`, `$bpnum`, … | what the debugger knows |
+| `$_strlen(s)`, `$_streq(a, b)`, `$_regex(s, r)`, … | functions of the debugger |
+
+- **Types of numbers** and conversions are C's, with gdb's own ways: a comparison is an `int` (`case:constants_have_types`), arithmetic wraps, and dividing by zero is an error (`case:constants_and_operators_of_c`).
+- **Assignments** change the program's memory or registers. Only what has a place can be assigned to.
+- **Calls** run in the program (doc 03 §12). A function without debug information needs a cast that says what it returns (`case:a_function_without_debug_information`).
+- **Without a program** the language is C for x86-64 (§9, letter E).
+
+The parser is written for this. It isn't npkcee's: expressions here have parts that C hasn't, and names that are looked up in a running program.
+
+## 4. How values look
+
+`print [OPTION]... [--] [/FORMAT] EXPR` answers `$N = VALUE`. The number is used up only by a value.
+
+| Kind | Text | Case |
+| :--- | :--- | :--- |
+| numbers | decimal by their type | `case:numbers_are_printed_by_their_type` |
+| characters | number, then the character: `65 'A'`, `-5 '\373'` | `case:characters_have_their_number_and_their_sign` |
+| floating point | `%g` with as many digits as tell the value from its neighbours at 9, 17 or 18 digits; `inf`, `-nan(0x8000000000000)` | `case:floating_point_has_as_many_digits_as_it_needs` |
+| enums | the name, `(A \| B)` for flags, the number if there's none | `case:enums_are_names_or_flags_or_numbers` |
+| pointers | `(TYPE) 0x…`, with `<symbol+n>` where one is there; to `char` with the text and without the type | `case:pointers_say_what_they_point_to` |
+| arrays | `{1, 2, 3}`; equal neighbours from 10 on as `<repeats N times>`; at most 200 elements, then `...` | `case:arrays_repeat_and_stop` |
+| arrays of `char` | text; the zeros at its end are left out from a full run on, and shown otherwise | `case:arrays_of_characters_are_strings` |
+| structures | `{a = 1, b = {…}}`, or in lines with `set print pretty` | `case:structures_show_their_fields`, `case:structures_can_be_laid_out_in_lines` |
+| functions | `{int (int, int)} 0x… <add>` | `case:pointers_say_what_they_point_to` |
+
+**Formats**: `x d u o t z a c f s i r`. They act on the bits of a value, and go into arrays and structures (`case:a_letter_chooses_the_format_of_integers`, `case:a_format_goes_into_arrays_and_structures`, `case:a_format_of_floating_point`).
+
+**Settings** (`set print …`) and options of `print` with the same names: `address`, `array`, `array-indexes`, `characters`, `elements`, `max-depth`, `nibbles`, `null-stop`, `object`, `pretty`, `repeats`, `static-members`, `symbol`, `union`, `vtbl` (`case:raw_and_plain_options_of_print`).
+
+**Text** is read in the program's character set and written in the terminal's (UTF-8). What isn't a character is written as `\` and three octal digits.
+
+## 5. Memory
+
+`x/NFU ADDRESS` (`case:x_takes_count_format_and_size`), `find` (`case:find_searches_memory`), `dump`, `append` and `restore` as raw bytes, Intel hex, S-records, Tektronix hex and Verilog (`case:memory_goes_to_files_and_back`), `compare-sections`, `display` (`case:an_instruction_is_shown_at_each_stop`), `mem`. What can't be read is an error that names the address (`case:memory_that_is_not_there`).
+
+## 6. The stack
+
+```
+#1  0x00000000004011c2 in down (depth=0, why=0x402010 "because") at calls.c:16
+```
+
+The number, the address unless the frame is at the start of a line, the function, its arguments, the place. `bt` takes `N`, `-N`, `full`, and options (`case:a_backtrace_names_functions_arguments_and_lines`). A frame is chosen by `frame`, `up`, `down` (`case:frames_are_chosen_by_number_and_function`), and `frame apply` does a command in each (`case:frame_apply_does_the_same_in_each`). `info frame` says where it is and what it saved.
+
+## 7. Places to stop
+
+**A place** is one of: nothing (here), `LINE`, `+N`, `-N`, `FILE:LINE`, `FUNCTION`, `FILE:FUNCTION`, `FUNCTION:LABEL`, `*ADDRESS`, `-probe NAME`, or options (`-source`, `-function`, `-line`, `-label`, `-qualified`). One place can be several addresses: a function folded into others, a template, two files of the same name. They're one breakpoint with the locations `1.1`, `1.2` (`case:names_of_cpp`).
+
+`break`, `tbreak`, `hbreak`, `thbreak`, `rbreak`, `dprintf`, with `if CONDITION`, `thread N`, `-force-condition`. `condition`, `ignore`, `commands`, `enable once|delete|count`, `disable`, `delete`, `clear`, `save breakpoints` (`case:break_on_a_function_and_on_lines`, `case:a_condition_decides`, `case:ignore_counts_down`, `case:breakpoints_can_be_saved`).
+
+**A place that isn't there** can wait for a library that has it (`case:a_breakpoint_waits_for_its_library`). At a terminal it's asked for; with `-batch` the answer is no.
+
+**A condition that can't be worked out** stops the program and says why (`case:a_condition_that_fails_stops`).
+
+## 8. Source
+
+`list` in all its forms (`case:list_shows_ten_lines_at_a_time`), `info line`, `info source`, `info scope`, `search`, `reverse-search`, `directory`, `set substitute-path`, `edit`. A file is looked for under its name in the compiler's folder, then along `directory`. If it's newer than the program, a warning says so. Source is coloured at a terminal only, for C, C++, assembly, Rust and Nitpick.
+
+## 9. Where `npkdebug` differs from gdb 17.1
+
+| Case | | What gdb does, and what `npkdebug` does |
+| :--- | :---: | :--- |
+| `case:an_answer_is_whole_or_an_error` | C | gdb writes `$1 = ` and then finds that it can't go on, and the number is used up. `npkdebug` shows `print/a main` as an address, and refuses an unknown format before it answers. |
+| `case:the_kernel_writes_into_watched_memory` | C | gdb doesn't notice that `read` changed a watched buffer. `npkdebug` compares at the end of the system call. |
+| `case:recording_knows_every_instruction` | D | gdb's recorder stops at AES, SHA and many vector instructions. `npkdebug` lets the processor run them. |
+| `case:nitpick_names_are_whole` | C | gdb shows `npk.traps.third` as `npk.traps[third]`. |
+
+**Letter E, without a case**, for the harness leaves these lines out or no case asks:
+
+- `[Thread debugging using libthread_db enabled]` and the line behind it. There's no `libthread_db` here.
+- `help`, `show version`, `show copying`, `show warranty`, `info record`, `maintenance`: words and numbers of our own.
+- Without a program, gdb takes the machine for one of 32 bits. Here a `long` has 64.
+- `show python` and what else is `out` in the ledger.
+
+## 10. Messages
+
+An error is one line on standard error, in plain words, with the name or address it's about. It has a code, which MI, DAP and `--report` carry and which a terminal shows only with `set verbose on`.
+
+| Code | Severity | Meaning |
+| :--- | :--- | :--- |
+| `NPKDEBUG-CLI-001` | Error | unknown option, or one without its value |
+| `NPKDEBUG-CLI-002` | Error | unknown command or setting, or a short name that isn't clear |
+| `NPKDEBUG-CLI-003` | Error | a command of gdb that `npkdebug` leaves out, with what to do instead |
+| `NPKDEBUG-CLI-004` | Error | wrong words behind a command |
+| `NPKDEBUG-CLI-005` | Error | a command that isn't built yet, with its package |
+| `NPKDEBUG-FILE-001` | Error | a file can't be read or written |
+| `NPKDEBUG-FILE-002` | Error | it's no program, no core file, or not for this processor |
+| `NPKDEBUG-FILE-003` | Warning | debug information in another file isn't there, or doesn't fit |
+| `NPKDEBUG-FILE-004` | Warning | the source is newer than the program |
+| `NPKDEBUG-DWARF-001` | Warning | a unit is damaged from a certain place on |
+| `NPKDEBUG-DWARF-002` | Warning | an unknown form or version |
+| `NPKDEBUG-DWARF-003` | Error | the description of a value's place is wrong, or needs what isn't there |
+| `NPKDEBUG-NAME-001` | Error | no such name here |
+| `NPKDEBUG-NAME-002` | Error | no such line, file, function or type |
+| `NPKDEBUG-EXPR-001` | Error | the text isn't an expression |
+| `NPKDEBUG-EXPR-002` | Error | the types don't go together |
+| `NPKDEBUG-EXPR-003` | Error | nothing to assign to, or no address to take |
+| `NPKDEBUG-EXPR-004` | Error | division by zero |
+| `NPKDEBUG-RUN-001` | Error | there's no program, or it isn't running |
+| `NPKDEBUG-RUN-002` | Error | it can't be started, with the kernel's reason |
+| `NPKDEBUG-RUN-003` | Error | it can't be attached to, with what to do about `ptrace_scope` |
+| `NPKDEBUG-RUN-004` | Error | memory can't be read or written |
+| `NPKDEBUG-RUN-005` | Error | no register for that, or it can't be set |
+| `NPKDEBUG-RUN-006` | Error | a function called in the program stopped or died |
+| `NPKDEBUG-STOP-001` | Error | no such breakpoint, or none at this place |
+| `NPKDEBUG-STOP-002` | Error | a condition can't be worked out |
+| `NPKDEBUG-STOP-003` | Error | the processor can't watch that, or not so much |
+| `NPKDEBUG-LINK-001` | Error | the remote doesn't answer, or not as the protocol says |
+| `NPKDEBUG-TAPE-001` | Error | nothing is recorded |
+| `NPKDEBUG-TAPE-002` | Error | the program does something that can't be recorded, by name |
+| `NPKDEBUG-TAPE-003` | Fatal | playing went another way than the recording |
+
+## 11. The ledger
+
+[`commands.tsv`](./commands.tsv) has every command and setting that `help all` of gdb 17.1 lists, 1,622 of them, with the package that brings it or the reason why it's left out. 1,096 are brought and 526 are left out: 359 about gdb's insides, 91 for other processors and languages, 60 for Python or Guile, and 16 old ones.
+
+`tests/check_plan.py` compares it with gdb. A command that's `out` answers with `NPKDEBUG-CLI-003`, and one whose package isn't done with `NPKDEBUG-CLI-005`. So nobody wonders whether a word was misspelt.

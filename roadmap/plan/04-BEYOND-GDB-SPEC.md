@@ -1,0 +1,126 @@
+# 04 — What gdb Can't Do, or Not Well
+
+## 1. What's here and why
+
+| | gdb 17.1 | `npkdebug` |
+| :--- | :--- | :--- |
+| a condition that's false | 430 µs each time | about 20 ns, where the place allows it (§2) |
+| going back | records each instruction, thousands of times slower, and stops at a `printf` | records what comes from outside, and lets the processor work (§3) |
+| "who wrote this value?" | go back, with a watchpoint, step by step | one command (§4) |
+| "why did it crash?" | a person looks at it | `explain`, for people and for programs (§5) |
+| Nitpick | names only, and garbled | names, traps, errors and their ways, `failsafe` (§6) |
+| how a type is shown | Python | a few lines of text (§7) |
+| many or large watched things | a step for each instruction | pages that can't be written to (§2) |
+
+All of it can be turned off, and none of it changes an answer that gdb gives too.
+
+## 2. Made code
+
+`npkdebug` can put a page of its own into the program: `mmap`, called by the stopped program itself, within 2 GiB of the code. What's in it was made by `npkdebug`, is never run by `npkdebug`, and is taken out before the program is let go.
+
+**A condition in the program.** At a breakpoint with a condition, a jump of 5 bytes leads to code that keeps the flags and the registers it uses, works the condition out, and runs `int3` if it's true. Then it runs the instructions that the jump covers, and jumps back. This is used if all of these hold, and an ordinary trap otherwise:
+
+- The condition has only numbers, comparisons, arithmetic, fields, pointers and registers, and places that are known without a call.
+- The covered instructions can be moved: places behind `rip` and short jumps are rewritten, and calls push the address they'd have pushed.
+- No jump leads into the middle of the 5 bytes. The decoder looks at the whole function, and a function with a jump through a table counts only if one instruction has 5 bytes or more by itself.
+- No thread stands in the 5 bytes when they're written.
+
+A fault inside made code, for instance through a null pointer in the condition, arrives as a signal at an address of ours. It's reported as a condition that can't be worked out, as without made code. How often a place was passed is counted there too, for `ignore` and `info breakpoints`. `set breakpoint condition-evaluation host` turns it off, `target` insists, `auto` is the default.
+
+**Printing without stopping.** `dprintf` and `trace` with `collect` write what they see to a ring in shared memory, with a number that grows. `npkdebug` reads the ring while the program runs, or when it stops. If it's full, the oldest is lost and counted, and the answer says so.
+
+**Wide watching.** Watched memory that doesn't fit into four debug registers is made read-only, page by page, by a system call that the program makes. An instruction that writes there faults, is run once with the page open while the other threads stand, and the value is compared. System calls that write there fail with `EFAULT`: such a call is seen at its start, the page is opened for it, and closed at its end.
+
+## 3. The tape
+
+`record` makes a tape from here on: `set record full` and its settings are taken and do nothing, for the commands are the same as gdb's. `record save FILE` keeps it, and `npkdebug --tape FILE` opens it later, or on another machine with a processor that has the same instructions.
+
+**What's on it.** A program with the same memory, the same registers and the same input does the same. So the tape has the start and everything that comes from outside:
+
+| Source | How it's caught |
+| :--- | :--- |
+| system calls | what they return, and the memory that they wrote. Which memory that is comes from a table with a row for each call |
+| signals | which, and where exactly (below) |
+| `rdtsc`, `cpuid` | trapped by the kernel (research, "Recording"), their answers recorded |
+| `rdrand`, `rdseed` | `cpuid` says that they aren't there |
+| time without a system call (`vdso`) | the program isn't told of the `vdso`, so its C library makes system calls |
+| other threads | only one runs at a time, and the tape says when another one's turn comes |
+| files that are mapped | a copy, once for each content |
+| memory shared with other processes, `io_uring` | refused by name (`NPKDEBUG-TAPE-002`); `io_uring_setup` answers that there's no such call, and programs do without |
+
+**A position** is a pair: the number of the last event, and what has run since then. gdb counts instructions, rr counts branches with the processor's counter. That counter isn't there in most virtual machines, this one and GitHub's among them. So `npkdebug` keeps to positions that need none: a thread's turn ends, and a signal reaches it, **only at an event**, or at a trap that made code counts. If a program computes for long without any system call and a signal waits, a trap is set at a backward jump of the loop it's in, and the count of passes is written down. Where the counter is there, it may make this quicker, never different.
+
+**Playing.** The program starts again from the first memory. System calls aren't made: their results are put in. Every half second of playing time the program makes a copy of itself (`fork`, by a call that's put in), stopped at once. Copies share memory, and old ones are thinned out so that there are at most 32, dense near the end.
+
+**Going back** is going forward from an earlier copy. `reverse-continue` plays from the copy before with all breakpoints and watchpoints, notes each hit without telling, and at the present position knows the last one. Then it plays to that one. If there was none, it does so from the copy before that. `reverse-step`, `-next`, `-finish` and `-stepi` do the same with other stops (`case:back_by_lines_and_functions`, `case:back_to_where_a_value_was_written`). At the end `continue` goes on with the live program, which is still there (`case:the_beginning_and_the_end`).
+
+**Changing the past.** A program that's played can be changed or made to call a function in a copy of it, which is thrown away. What comes after isn't true any more, and the answer says so.
+
+**If playing goes another way**, a system call comes that isn't the next one on the tape. That's `NPKDEBUG-TAPE-003`, with both, and it's a fault of `npkdebug`.
+
+**Copies without a tape**: `checkpoint` and `restart`, as in gdb, use the same `fork`, and don't touch the positions in files.
+
+## 4. Questions to the tape
+
+| Command | Answer |
+| :--- | :--- |
+| `when` | the present position, as `EVENT.COUNT`, which `goto` takes |
+| `last-write EXPR` | goes to the instruction that wrote this value last |
+| `values EXPR` | every value it has had, each with its position and line |
+| `first COND`, `last COND` | goes to the first or last breakpoint hit or line where this holds |
+| `calls FUNCTION` | every call with its arguments and what it returned |
+
+They work on any tape, also with `-batch`. Memory is looked for by playing with a watchpoint. Its cost is that of playing, not of stepping.
+
+## 5. Explaining a fault
+
+`explain` says in a few sentences why the program stands where it does, from the instruction, the values that made its address, and the source:
+
+```
+(npkdebug) explain
+SIGSEGV: follow (signals.c:8) reads 4 bytes at address 0x0.
+  The address is i->next, which is a null pointer; `size` is at offset 0 of struct item.
+  i is 0x7fffffffe2a0, an argument from main (signals.c:20).
+```
+
+What it knows: null pointers and members behind them, addresses that no memory can have, memory that isn't mapped or is read-only and what's nearest, the end of the stack and the recursion that got there, jumps to where no code is, division by zero, `abort` with the message of `assert`, `malloc` or the stack protector, `_FORTIFY_SOURCE`, an uncaught exception with its `what()`, sanitizers, and every trap of Nitpick. With a tape it adds where the wrong value was written. If it doesn't know, it says what it sees, and doesn't guess.
+
+`info deadlocks` shows threads that wait for each other: for each that stands in `futex` below `pthread_mutex_lock`, the mutex and its owner, and a circle if there is one.
+
+`npkdebug --report=json PROGRAM ARGS…` runs a program or opens a core file, and writes one JSON object: how it ended, the signal, the explanation, the threads with frames, arguments and locals, the source lines around, and the libraries. It's for CI and for agents. The schema comes with it (`docs/report.schema.json`).
+
+## 6. Nitpick
+
+`npkc` writes no debug information yet (research, "What a Nitpick program tells a debugger"). A program is known as Nitpick's by its symbol `npk_trap`. Then:
+
+- **Names** are shown and taken whole: `npk.traps.third` or shorter `traps.third` (`case:nitpick_names_are_whole`).
+- **`catch trap [NAME]`** stops at a trap before `failsafe` runs, with its name: `Trap OutOfBounds in traps.third` (`case:a_trap_of_nitpick_has_a_stack`). `catch failsafe` stops there. The names of the prelude's errors are in `src/lang/npk_errors.npk`, made from the pinned compiler. A program's own errors have numbers only.
+- **`info error-chain`** reads the thread's block and lists the places that an error came through, with file and line if the program has the tables.
+- **Lines**: built with `-O0`, a program has the tables. Each `npk_chain_push(N)` and `npk_chain_reset(N)` in the code belongs to a line, so that an address between two of them is known to stand between two lines. It's shown as `near traps.npk:7`, never as if it were certain.
+- **Values** of a returned `Result` in `rax` and `rdx` as `value` or `error NAME`.
+- **When the compiler writes DWARF**, all of doc 01 and 02 works for it, with Nitpick's own way of writing values and types, and its expressions. The parser and printer for it are part of `WP-34`, checked with IR to which debug information was added by hand.
+
+The rest of the suite's programs, npkcee's and npkasm's, have DWARF, and `WP-35` holds `npkdebug` to them.
+
+## 7. Views
+
+How a type is shown can be said in a file, without a program:
+
+```
+view std::vector<*>
+  let   n = _M_impl._M_finish - _M_impl._M_start
+  label "std::vector of length {n}, capacity {_M_impl._M_end_of_storage - _M_impl._M_start}"
+  items n at _M_impl._M_start[i]
+```
+
+A view has a pattern for the type's name, `let` for values, `label` for the line, `text` for a string, `items` for a list, `pairs` for a map, `next` for linked things, and `if`. Expressions are those of doc 02 §3, without assignments and calls. A list has a limit, and a chain that comes back to itself ends there.
+
+Built in are views for libstdc++ and libc++ (strings, vectors, lists, maps, sets, smart pointers, `optional`, `variant`, `pair`, `tuple`) that say what gdb's Python says (`case:objects_and_their_bases`), for Rust's own types, and for Nitpick's `List` and `string`. `print/r` shows the bare structure. `info pretty-printer` lists them, `source FILE.view` adds more.
+
+## 8. Interfaces for programs
+
+- **MI** (`-i=mi`, versions 2 to 4): all commands of gdb's manual but those for Python, tracepoints on remotes, and Ada, with the same result records and the same asynchronous ones.
+- **DAP** (`-i=dap`): what gdb 17.1 offers, and besides `stepBack`, `reverseContinue`, `dataBreakpoints`, `restart`, `gotoTargets`, `exceptionInfo` (from `explain`) and `writeMemory`.
+- **Full screen** (`-tui`, Ctrl-X A): windows for source, instructions, registers and commands, with gdb's layouts and keys, and one for the stack and one for threads.
+
+Rows and events come from `PORT-13` for all of them. So an answer in one is the same in the others.
