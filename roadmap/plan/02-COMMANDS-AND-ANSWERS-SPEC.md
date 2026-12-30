@@ -120,6 +120,8 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:recording_knows_every_instruction` | D | gdb's recorder stops at AES, SHA and many vector instructions. `npkdebug` lets the processor run them. |
 | `case:a_breakpoint_at_a_chosen_function` | C | A function such as `strlen` is chosen by a resolver. In a program that binds all its names at the start, the resolver has done that before gdb looks, so gdb waits for it in vain. `npkdebug` reads what was chosen from the program's own table. |
 | `case:a_frame_that_goes_ends_frame_apply` | B | gdb goes on with another frame when the command let one go, and with `-c` it never ends. `npkdebug` ends there. |
+| `case:a_step_goes_on_where_a_handler_says` | A | A step that meets a signal waits until the handler comes back to the same place. If the handler goes on elsewhere, as one for `SIGILL` does, gdb loses the step and the program runs to its end. `npkdebug` waits until the handler is done, wherever it goes on. |
+| `case:a_value_at_the_entry_is_kept_in_front_of_a_jump` | C | If a function ends with a jump into a library, gdb gives up on the values that its parameters had at the entry. `npkdebug` has them from the caller. |
 | `case:nitpick_names_are_whole` | C | gdb shows `npk.traps.third` as `npk.traps[third]`. It takes the names of all symbols for Ada's, so `main.cold` is `main[cold]` and `foo__bar` is `foo.bar` in C too. `npkdebug` shows each name as it's in the file. |
 
 **Small ones** that no case asks for are named in `ALLOWED` of `tests/talks.py`, each with its reason: gdb loses the sign of a `_Float16`, or a character in front of an incomplete one.

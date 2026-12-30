@@ -135,6 +135,7 @@ func:leave_handler = bool(Desk->:d) never fails {
 func:one_insn = bool(Desk->:d, bool:goes_in) never fails {
     // Each round takes a signal, or does the instruction
     while (true) unbounded {
+        uint64:pc = raw rip(d);
         drop let_run(d, true, true);
         if (d.run.why != Why.Step) { pass false; }
         if (!d.run.entered || goes_in) { pass true; }
@@ -144,6 +145,8 @@ func:one_insn = bool(Desk->:d, bool:goes_in) never fails {
         drop let_run(d, false, false);
         if (d.run.why != Why.Trap || (raw rip(d)) != home) { pass false; }
         if (!(raw leave_handler(d))) { pass false; }
+        // It came behind the instruction, or the handler says where to go on
+        if ((raw rip(d)) != pc) { pass true; }
     }
     pass true;
 };

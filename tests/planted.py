@@ -40,6 +40,7 @@ GATES = {
     "threads": OURS + "tests/commands.py threads",
     "cases": OURS + "tests/cases/run.py --pending tests/cases/pending.txt",
     "floats": "tests/units/run.py floats",
+    "insns": OURS + "tests/insns.py",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
 }
 FEW = True
@@ -195,8 +196,8 @@ PLANTED = [
     # WP-25
     ("src/run/steps.npk", "if ((raw rsp(d)) >= above) { d.run.why = Why.Step; pass true; }", "d.run.why = Why.Step; pass true;", "talks next folded", FEW),
     ("src/run/steps.npk", "if ((raw called_at(d, e)) != b.line) { pass true; }", "", "talks"),
-    ("src/run/steps.npk", "if (until_ && b.function != 0u64) { b.low = b.function; }", "", "talks"),
-    ("src/run/steps.npk", "if (raw has_called(d, pc, sp)) {", "if (false && (raw has_called(d, pc, sp))) {", "talks"),
+    ("src/run/steps.npk", "if (until_ && lines && b.function != 0u64) { b.low = b.function; }", "", "talks"),
+    ("src/run/steps.npk", "if (!back && (raw has_called(d, pc, sp))) {", "if (false && (raw has_called(d, pc, sp))) {", "talks"),
     ("src/dwarf/lines.npk", "bool:joined = !ends && (", "bool:joined = false && (", "talks"),
     ("src/stack/jumped.npk", "if (ways != 1i64) {", "if (true) {", "talks"),
     ("src/run/steps.npk", "if (at_row && within.at == b.within.at && within.of.i == b.within.of.i) { continue; }", "", "talks"),
@@ -245,6 +246,35 @@ PLANTED = [
     ("src/run/stops.npk", "if (to != 0u64) { drop note_chosen(d, d.run.resolving[i], to); }", "", "talks chosen"),
     ("src/source/spots.npk", "if (raw begins(raw section_name(@d.s, @d.f, c), \".plt\")) { continue; }", "", "talks chosen"),
     ("src/cmd/probing.npk", "int64:row = (ends - 1i64) - (k - at);", "int64:row = k;", "talks probes"),
+    # WP-20
+    ("src/insn/decode.npk", "x.base = is (rm == 4i64) : NO_REGISTER : IS_RIP;", "x.base = is (rm == 4i64) : IS_RIP : NO_REGISTER;", "insns forms", FEW),
+    ("src/insn/decode.npk", "y.disp = y.disp * (1i64 << (raw form_cell(x.line, row, F_SHIFT)));", "", "insns forms"),
+    ("src/insn/decode.npk", "x.vvvv = 15i64 - ((third >> 3i64) & 15i64);", "x.vvvv = 7i64 - ((third >> 3i64) & 7i64);", "insns forms"),
+    ("src/insn/decode.npk", "if ((flags & FLAG_ADDRESS32) != 0i64 && !x.address32) { pass false; }", "", "insns forms"),
+    ("src/insn/decode.npk", "if (!has_v && x.vvvv != 0i64 && x.line != (MAPS_VEX * 256i64) + 77hexi64) { pass true; }", "", "insns random"),
+    ("src/insn/decode.npk", "pass is ((raw cell(x, F_IMMS)) % 5i64 == 2i64) : to & 65535u64 : to;", "pass to;", "insns forms"),
+    ("src/insn/table.npk", '    "eq|lt|le|unord|neq|nlt|nle|ord",', '    "eq|le|lt|unord|neq|nlt|nle|ord",', "insns forms"),
+    # WP-21
+    ("src/insn/insn_text.npk", "if (last && (raw elides_lock(x, c == 0F3hexu8)))", "if (last && (raw elides_lock(x, true)))", "insns random"),
+    ("src/insn/insn_text.npk", "if (swapped && k >= count - 2i64) { k = (count - 1i64) - (k - (count - 2i64)); }", "", "insns forms", FEW),
+    ("src/insn/insn_text.npk", "if (c == 0F2hexu8 && (raw is_jump(x))) { drop put(o, \"bnd \"); continue; }", "", "insns code"),
+    ("src/insn/insn_text.npk", "bool:shorter = x.length != 2i64 ||", "bool:shorter = x.length == 0i64 ||", "insns forms"),
+    ("src/insn/insn_text.npk", "pass x.scale != 1i64 || (x.base", "pass x.scale == 1i64 || (x.base", "insns forms"),
+    ("src/cmd/disassemble.npk", "if (all[all.count - 1i64].low != at) { break; } drop list_truncate(@all, all.count - 1i64);", "break;", "talks disassembled pieces"),
+    ("src/cmd/disassemble.npk", "if (how.function && at >= how.ends) { }\n    else if", "if", "talks disassembled fast"),
+    ("src/cmd/disassemble.npk", "else if (s.file == file && s.line > line) {", "else if (false) {", "talks disassembled calls"),
+    ("src/cmd/framing.npk", "if (!at.calls) { drop show_line_code(d, f, at.file, at.line); }", "drop show_line_code(d, f, at.file, at.line);", "talks disassembled folded-2"),
+    # What the talks about instructions found besides: signals amid steps, stubs, names in several files
+    ("src/run/going.npk", "if (code == TRAP_ENTERED) { d.run.entered = true; }", "", "talks handlers", FEW),
+    ("src/run/steps.npk", "if ((raw rip(d)) != pc) { pass true; }", "", "cases"),
+    ("src/run/steps.npk", "if (!(raw has_line(d, now))) { pass true; }\n            back = true;", "back = true;", "talks by signal"),
+    ("src/run/steps.npk", "(<-there) = d.s.symbols[n.symbol.i].kind != SymbolKind.Resolver;", "(<-there) = true;", "talks tails"),
+    ("src/run/stops.npk", "if (raw has_memory_at(d, l.address)) { l.fits = true;", "if (true) { l.fits = true;", "talks no memory", FEW),
+    ("src/run/stops.npk", "if (l.inserted || l.fits) { l.inserted = false; l.fits = false;", "if (l.inserted) { l.inserted = false;", "talks no memory"),
+    ("src/source/spots.npk", "if (!(raw lies_in_code(d, at)) || (raw is_described(d, at))) { continue; }", "if (!(raw lies_in_code(d, at))) { continue; }", "cases"),
+    ("src/image/symbols.npk", "if (s.symbols[y.i].rank < 2u8) { pass n; }", "pass n;", "talks doubles"),
+    ("src/expr/parser.npk", "if (fits) { fits = (raw tag_at(d, m.entry)) == TAG_FORMAL_PARAMETER; }", "", "talks tails"),
+    ("src/run/prologue.npk", "pass n == LANG_MIPS_ASSEMBLER || n == LANG_ASSEMBLY;", "pass false;", "talks disassembled beginnings"),
 ]
 
 
@@ -272,9 +302,9 @@ def plant(fault):
         if text.count(there) < 1:
             return f"{path}: there's no {there!r} any more", 0
         (folder / path).write_text(text.replace(there, instead, 1))
-        # "talks folded,step" has only the talks with these words, for all of them take a minute
+        # "talks folded,step" has only the talks with these words, for all of them take a minute, and "insns forms" only that part
         name, _, only = gate.partition(" ")
-        r = subprocess.run(["bash", "-c", GATES[name] + (f" --only '{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ})
+        r = subprocess.run(["bash", "-c", GATES[name] + (f" {'' if name == 'insns' else '--only '}'{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ})
     said = r.stdout + r.stderr
     took = time.monotonic() - began
     if r.returncode == 0:

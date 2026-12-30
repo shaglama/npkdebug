@@ -27,7 +27,7 @@ Talks over MI and DAP are cases of the same kind, with the answers of `gdb -i=mi
 | Gate | What | Against |
 | :--- | :--- | :--- |
 | `AT-11` `dwarf` | for each program of the tests, the libraries of the system with debug information, and 200 made by a generator of C types: every function with its range, every line of the line tables, every type with size and layout, every variable's place | `llvm-dwarfdump`, `readelf` |
-| `AT-13` `insns` | every form of the table, every length of prefix, 5 million random byte strings, and all code of the machine's programs: length and text in both ways of writing | `llvm-objdump`; for the text gdb |
+| `AT-13` `insns` | length and text in both ways of writing: each form of the table twice with random registers, addresses and numbers; 6 million answers about random bytes, of which at most one in a hundred may differ, for hardly any of that is code; and all code of the C library with a megabyte each of gdb and Clang. All of gdb and Clang before a checkpoint | gdb; for the lengths `llvm-objdump` too |
 | `AT-14` `unwind` | a program is stepped through one instruction at a time, and at each the caller's address, `rsp` and kept registers are compared with what a shadow stack knows | the shadow stack, kept from calls and returns |
 
 ## 4. Random talks (`tests/diff_gdb.py`, `AT-15`)

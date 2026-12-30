@@ -84,11 +84,11 @@ DWARF says it with a small program for a machine with a stack. All operations of
 
 ## 8. Instructions
 
-`src/insn/table.npk` is made by `scripts/gen_insns.py` from the table of `../npkasm/src/encode/insn_table.npk`: 8,957 forms of 2,616 instructions, turned from "name to bytes" into "bytes to name". It's the way back of an assembler that's checked against NASM, and `AT-13` compares it with `llvm-objdump` besides.
+`src/insn/table.npk` is made by `scripts/gen_insns.py` from the table of `../npkasm/src/encode/insn_table.npk` (commit `b3d7f74`), which is checked against NASM. The script encodes a sample of each form, asks gdb what it is in both ways of writing, and learns from the answers what the operands are, where they come from, in which order they stand, which bits say nothing, and where a prefix makes nothing of an instruction. That gives 13,763 forms with 2,546 names, by prefix, map and opcode. So the table goes from bytes to gdb's words, and `AT-13` compares the lengths with `llvm-objdump` besides.
 
-One decoder gives for an address: length, prefixes, operands with what's read and written, whether it's a call, a jump, a return or a system call, and where to. Everything that needs to know an instruction uses this one: `disassemble`, `x/i`, steps over calls, made code, unwinding without information, and explaining a fault.
+One decoder gives for an address: length, prefixes, operands, whether it's a call, a jump, a return or a system call, and where to. What's read and written is still to come with the packages that need it. Everything that needs to know an instruction uses this one: `disassemble`, `x/i`, steps over calls, made code, unwinding without information, and explaining a fault.
 
-**Two texts**: AT&T's as gdb and `objdump` write it (default), and Intel's (`set disassembly-flavor intel`) (`case:disassemble_a_function`). `disassemble` has `/r`, `/b`, `/m` and `/s` with source. A place behind `rip` is worked out and shown with its symbol. Bytes that are no instruction are `(bad)`, and it goes on with the next byte.
+**Two texts**: AT&T's as gdb and `objdump` write it (default), and Intel's (`set disassembly-flavor intel`) (`case:disassemble_a_function`). `disassemble` has `/r`, `/b`, `/m` and `/s` with source. A place behind `rip` is worked out and shown with its symbol. Bytes that are no instruction are `(bad)`, and it goes on behind what the processor would have read of it, as in gdb.
 
 ## 9. Macros
 

@@ -471,6 +471,24 @@ def by_signal():
     yield from ["handle SIGUSR1 stop print", "run", "break *$pc", "continue", "continue", "delete", "run", "signal 0", "run", "signal SIGUSR1", "run", "nexti", "nexti", "until", "until", "advance send"]
 
 
+def tails():
+    """Steps through stubs at the end of functions, and values that parameters had at the entry."""
+    for way in ("step", "next", "until"):
+        yield from ["break says", "run", "delete", *[way] * (4 if way == "next" else 15), "kill"]
+    for way in ("step", "next", "finish"):
+        yield from ["break long_", "run", "delete", "stepi 3", way, "bt", "kill"]
+    yield from ("break goes ;; run ;; print n@entry ;; print n@entry + 1 ;; print &n@entry ;; whatis n@entry ;; ptype n@entry ;; print sizeof(n@entry) ;; print n@ entry ;; print n @entry ;; print n@entry2 ;; print n@entr ;; print sink@entry"
+                " ;; print nosuch@entry ;; print main@entry ;; print n@entry@2 ;; print n@entry = 3 ;; print sink@1 ;; display n@entry ;; info display ;; step ;; output n@entry ;; print (long)n@entry ;; print/x n@entry ;; up ;; print argc@entry"
+                " ;; print n@entry ;; info scope goes").split(" ;; ")
+    for way in ("no", "only", "preferred", "if-needed", "both", "compact", "default"):
+        yield from [f"set print entry-values {way}", "bt", "frame 0", "info frame", "info args"]
+
+
+def doubles():
+    yield from ("break helper ;; break both ;; info breakpoints ;; print helper ;; print both ;; info line both ;; info scope helper ;; list both ;; run ;; bt ;; print &helper ;; break *helper ;; tbreak both ;; info symbol both ;; clear helper"
+                " ;; info breakpoints ;; continue ;; continue ;; continue ;; continue ;; until helper ;; advance both ;; x/2i both").split(" ;; ")
+
+
 def no_memory():
     """Breakpoints where there's no memory: the program isn't let run past them."""
     yield from ("break *5 ;; info breakpoints ;; run ;; next ;; info breakpoints ;; delete ;; break leaf ;; run ;; break *5 ;; break *6 ;; info breakpoints ;; continue ;; bt ;; info program ;; stepi ;; next ;; step ;; finish ;; tbreak *7 ;; until"
@@ -562,7 +580,7 @@ TALKS = {
     "stubs": ("calls", stubs), "chosen": ("chosen", chosen), "spaces": ("spaces", spaces), "probes": ("calls", probes), "patterns": ("calls", patterns), "logging": ("calls", logging), "odd signs": ("calls", odd_signs),
     **{f"lists {p}": (p, lists(p)) for p in ("calls", "values", "values-clang", "kinds", "scopes", "scopes-fast", "scopes-clang", "fast", "pieces", "pieces-clang", "parts", "folded-2", "folded-clang", "threads", "values-dwarf4", "values-dwarf3", "calls-symbols", "registers")},
     "instructions": ("calls", instructions), **{f"disassembled {p}": (p, disassembled(p)) for p in ("calls", "values-clang", "fast", "folded-2", "folded-clang", "pieces", "pieces-clang", "scopes-fast", "parts", "bare", "beginnings")},
-    "handlers": ("handled", handlers), "by signal": ("signals", by_signal), "no memory": ("calls", no_memory),
+    "handlers": ("handled", handlers), "by signal": ("signals", by_signal), "no memory": ("calls", no_memory), "tails": ("tails", tails), "doubles": ("doubles", doubles),
     "files": ("calls", files), "broken calls": ("signals", broken_calls),
     "names parts": ("parts", names), "libraries": ("loads", libraries), "red zone": ("calls", red_zone), "layouts": ("layouts", layouts), "texts": ("values", texts), "regions": ("values", regions), "files of memory": ("values", files_of_memory), "displays": ("calls", displays), "elsewhere": ("calls", elsewhere), "next folded": ("folded", by_lines("again", 14, "next")), "next folded-2": ("folded-2", by_lines("again", 14, "next")),
     "insns beginnings": ("beginnings", by_instructions("*main", 75, "info frame", "up", "info frame")),
@@ -613,6 +631,9 @@ def even(name, text):
     if name == "spaces" and "loaded in linker namespace" in text:
         # In the lists behind the first one, gdb has them in no order
         text = "\n".join(sorted(text.splitlines()))
+    if name == "tails":
+        # It gives up on the value at the entry if the function ends with a jump into a library (doc 02 §9)
+        text = re.sub(r"(says \(s=)s@entry=", r"\1", text)
     if name.startswith("lists"):
         # gdb takes `calls.1` for a name of Ada (doc 02 §9)
         text = re.sub(r"(?m)^(0x\w+  \w+)\.\d+$", r"\1", text).replace("nested[calls]", "nested.calls")

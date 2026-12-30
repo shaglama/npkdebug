@@ -183,3 +183,32 @@ SIGCHLD       No	No	Yes		Child status changed
 > info signals SIGTRAP
 Signal        Stop	Print	Pass to program	Description
 SIGTRAP       Yes	Yes	No		Trace/breakpoint trap
+
+== a_step_goes_on_where_a_handler_says
+program: handled
+differs: A it waits for the place where the signal came. The handler goes on elsewhere, so the program runs to its end
+>> handle SIGILL nostop noprint
+>> handle SIGUSR1 nostop noprint
+>> break 18
+>> run
+> next
+19	    __asm__("ud2");
+> print seen
+$1 = 12
+> next
+20	    return b;
+
+== a_step_leads_into_a_handler
+program: signals
+>> run
+> step
+Single stepping until exit from function kill,
+which has no line number information.
+handler (n={n}) at signals.c:7
+7	void handler(int n) { seen = n; }
+> finish
+<signal handler called>
+> stepi
+<signal handler called>
+> step
+! Cannot find bounds of current function
