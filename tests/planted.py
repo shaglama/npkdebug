@@ -79,7 +79,7 @@ PLANTED = [
     # WP-06
     ("src/cmd/table.npk", "if (last.len == word.len) { pass id; }", "", "commands"),
     ("src/cmd/table.npk", "MOST_CHOICES = 95i64", "MOST_CHOICES = 40i64", "commands"),
-    ("src/cmd/interp.npk", "if (bad) {\n            if (l.kind == LineKind.EndOfFile) { drop in_file(d, l.file, l.number); }\n            continue;", "if (bad) {\n            continue;", "commands", FEW),
+    ("src/cmd/interp.npk", "if (bad) {\n            if (l.kind == LineKind.AfterCommand) { drop in_file(d, l.file, l.number); }\n            continue;", "if (bad) {\n            continue;", "commands", FEW),
     ("src/cmd/settings.npk", "if (how == 2i64) { drop keep(d, id, \"unlimited\", NO_LIMIT); pass NIL; }", "", "commands"),
     ("src/cmd/plain.npk", "pass v & 255i64;", "pass v & 63i64;", "commands"),
     ("src/cmd/complete.npk", "if (raw less(x, word)) { lo = mid + 1i64; } else { hi = mid; }", "lo = mid + 1i64;", "commands"),
