@@ -1,0 +1,74 @@
+// Where the processor keeps its wide registers (plan doc 03 §3, WP-03).
+//
+// Only `cpuid` says that, and Nitpick can't run it. So a child of our own, which is npkdebug standing at its first
+// instruction, gets a `cpuid` put there, runs this one instruction for each part, and is ended. That takes about two
+// milliseconds, once, when somebody asks for a register that needs it.
+
+mod:processor;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "./trace.npk".*;
+use "./wait.npk".*;
+use "./memory.npk".*;
+use "./registers.npk".*;
+use "./start.npk".*;
+
+func:number = RegBytes(uint64:v) pure never fails { pass RegBytes{ len: 8i64, first: v, second: 0u64, third: 0u64, fourth: 0u64 }; };
+
+// What leaf 13 says of part `n`: where it begins, or 0 if the processor doesn't have it. -1 if it can't be asked.
+func:ask_part = int64(Live->:l, int64:process, uint64:at, uint64:n) never fails {
+    // Row 0 of the stores is nobody's
+    if (!(raw write_register(l, NO_THREAD, process, RIP, raw number(at)))) { pass 0i64 - 1i64; }
+    discard(raw write_register(l, NO_THREAD, process, RAX, raw number(13u64)));
+    discard(raw write_register(l, NO_THREAD, process, RCX, raw number(n)));
+    if ((raw settle_registers(l, NO_THREAD, process)) < 0i64) { pass 0i64 - 1i64; }
+    if ((raw k_ptrace(PTRACE_SINGLESTEP, process, 0i64, 0i64)) < 0i64) { pass 0i64 - 1i64; }
+    News:news = raw news_from(l, process);
+    if (news.status.told != Told.Stopped || news.status.code != SIGTRAP) { pass 0i64 - 1i64; }
+    if ((raw read_register(l, NO_THREAD, process, RAX)).first == 0u64) { pass 0i64; }
+    uint64:where_ = (raw read_register(l, NO_THREAD, process, RBX)).first & 0FFFFFFFFhexu64;
+    pass is (where_ > 65536u64) : 0i64 : where_ =>! int64;
+};
+
+pub func:learn_layout = NIL(Live->:l) never fails {
+    if (l.layout_known) { pass NIL; }
+    l.layout_known = true;                                 // or it stays unknown: nobody asks twice
+    StartOrder:o = StartOrder{ program: "/proc/self/exe", words: "", environment: raw list_init::<string>(1i64), folder: "", shell: "",
+                               wrapper: "", random_places: false };
+    Started:c = raw start_program(l, @o);
+    if (c.process == 0i64) { pass NIL; }
+    uint64:at = (raw read_register(l, NO_THREAD, c.process, RIP)).first;
+    Block:b = raw block_new(16i64);
+    drop put16(b, 0i64, 0A20Fhexu16);
+    if ((raw write_memory(l, c.process, at, b, 0i64, 2i64)) == 2i64) {
+        uint64[5]:parts = [2u64, 5u64, 6u64, 7u64, 9u64];
+        int64[5]:found = [0i64, 0i64, 0i64, 0i64, 0i64];
+        for (int64:i in 0i64...5i64) {
+            int64:where_ = raw ask_part(l, c.process, at, parts[i]);
+            if (where_ > 0i64) { found[i] = where_; }
+        }
+        l.layout = XLayout{ ymm: found[0i64], k: found[1i64], zmm_low: found[2i64], zmm_high: found[3i64], pkru: found[4i64] };
+    }
+    drop block_free(@b);
+    int64:r = raw k_kill(c.process, SIGKILL);
+    // ends when it's gone
+    while (r >= 0i64) unbounded {
+        News:n = raw news_from(l, c.process);
+        if (n.task <= 0i64 || n.status.told == Told.Killed || n.status.told == Told.Exited) { break; }
+    }
+    drop child_gone(l, c.process);
+    if (NO_THREAD.i < l.stores.count) {
+        RegStore:s = l.stores[NO_THREAD.i];
+        s.has_general = false;
+        s.has_wide = false;
+        s.changed_general = false;
+        s.changed_wide = false;
+        l.stores[NO_THREAD.i] = s;
+    }
+    drop memory_is_new(l);
+    pass NIL;
+};

@@ -12,11 +12,11 @@ The runtime can only start a child that becomes a program at once (research, "A 
 2. puts all signals back to their defaults, and unblocks them;
 3. leads a process group of its own, and gets the terminal if there is one;
 4. changes to `set cwd`, and turns off the random places of memory (`set disable-randomization`);
-5. asks to be traced, and becomes `$SHELL -c "exec PROGRAM ARGS"`, so that the shell reads the arguments with their `>`, `*` and `$` (`case:the_shell_reads_the_arguments`), or the program itself with `set startup-with-shell off`.
+5. says over a socket that it's ready, waits until it's being traced (`PTRACE_SEIZE`), and becomes `$SHELL -c "exec PROGRAM ARGS"`, so that the shell reads the arguments with their `>`, `*` and `$` (`case:the_shell_reads_the_arguments`), or the program itself with `set startup-with-shell off`.
 
-The tracer goes on until the last `execve` that belongs to the start, the shell's. If one of these steps fails, the child says which one and why through its exit code and a pipe. `set exec-wrapper` puts one more program in between.
+The tracer goes on until the last `execve` that belongs to the start, the shell's. If one of these steps fails, the child says over the socket which one and why. The socket closes by itself at the first `execve`. `set exec-wrapper` puts one more program in between.
 
-`run` stops at the first breakpoint, `start` at `main`, `starti` at the first instruction. The options are `EXITKILL`, `TRACEFORK`, `TRACEVFORK`, `TRACECLONE`, `TRACEEXEC`, `TRACEEXIT` and `TRACESYSGOOD`. `EXITKILL` is taken off before anything is let go.
+`run` stops at the first breakpoint, `start` at `main`, `starti` at the first instruction. The options are `EXITKILL`, `TRACEFORK`, `TRACEVFORK`, `TRACEVFORKDONE`, `TRACECLONE`, `TRACEEXEC` and `TRACESYSGOOD`. `EXITKILL` is taken off before anything is let go.
 
 **The terminal** is the program's while it runs and ours while it stands. Ctrl-C goes to the program's group and stops it as `SIGINT`; a program that blocks `SIGINT` is stopped with `PTRACE_INTERRUPT` instead.
 
@@ -55,6 +55,7 @@ A breakpoint is `int3` in the program's memory, written through `/proc/PID/mem`,
 - `finish` shows structures by the ABI's classes: in registers, or in memory whose address is in `rax` (`case:finish_of_a_large_structure`).
 - `return` takes the return address off the shadow stack too, if the program has one.
 - `skip` names functions and files that `step` doesn't enter (`case:skip_goes_over_functions`).
+- **A step out of the middle of a system call**, as after `execve` or `fork`, ends when the call does, before any instruction ran. The kernel says `TRAP_BRKPT` then and not `TRAP_TRACE`, and one more step is due.
 - A signal that arrives during a step runs its handler to the end, unless a breakpoint is in it.
 
 ## 6. Watching

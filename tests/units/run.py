@@ -14,8 +14,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/cases"))
+import harness  # noqa: E402
+
 LEVELS = ("-O0", "-O2")
 FAULT = 95          # what `failsafe` of these programs answers to a bus error
 
@@ -39,7 +43,8 @@ def run(program, *args, folder, want=0, env=None):
         said = out.read().decode("utf-8", "backslashreplace")
     if code != want:
         return f"exit code {code}, and it should be {want}\n{said[-3000:]}"
-    return f"it leaves {len(left)} processes behind" if code == 0 and left else ""
+    # What was let go may still be there for a moment. It isn't in this session's group any more.
+    return f"it leaves {len(left)} processes behind" if code == 0 and len(left) > 1 else ""
 
 
 def io(program, folder):
@@ -51,7 +56,25 @@ def io(program, folder):
             "" if not any(inside.iterdir()) else "it leaves files behind"]
 
 
-RUNS = {"io": io}
+def live(program, folder):
+    calls, bare = harness.build("calls"), harness.build("bare")
+
+    def address(path, name):
+        return next(int(line.split()[0], 16) for line in subprocess.run(["nm", path], capture_output=True, text=True, check=True).stdout.splitlines() if line.split()[-1] == name)
+
+    wrong = [run(program, calls, address(calls, "leaf"), address(calls, "total"), bare, address(bare, "again"), folder, folder=folder)]
+    # The program that was let go writes this after its debugger has ended
+    written = pathlib.Path(folder, "written")
+    for _ in range(50):
+        if written.exists() and written.stat().st_size:
+            break
+        time.sleep(0.1)
+    if not written.exists() or written.read_text() != "sum 139, 6, 7, 2.5, alone\n":
+        wrong.append("the program that was let go didn't go on")
+    return wrong
+
+
+RUNS = {"io": io, "live": live}
 
 
 def one(job):

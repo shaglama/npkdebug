@@ -68,6 +68,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** the unit tests start a program with arguments, stop it at a place, read and change a register and memory, let it go on, and see it end; one that can't be started says why; and nothing is left of any of them.
 
+**As built.** The child is traced with `PTRACE_SEIZE`, so threads can be stopped without a signal. It says that it's ready first: whoever traced it earlier would take its own `execve` into npkdebug for the program's. After the last `execve` one step is taken that runs no instruction (doc 03 §5), so that the next one does. `cpuid` is run in a child that's npkdebug itself. `t_go` answers `-ESRCH` for a thread that was killed; its end is still to be waited for. `news_from` waits for one task or for anybody; `wait_for_any` can wait for the terminal or a front end as well, and nobody uses that yet.
+
 ### WP-04 — The thin path
 
 **Read.** Doc 02 §1, §6. `../npkld/src/npkld.npk` for `main` and `failsafe`.

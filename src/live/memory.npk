@@ -1,0 +1,102 @@
+// The program's memory (plan doc 00 §5, doc 03 §4, WP-03).
+//
+// It's read in pages, which stay until the program goes on. `process_vm_readv` is quick and keeps to the program's own
+// rights; `/proc/PID/mem` also reads and writes what the program itself may not, such as its code.
+
+mod:memory;
+
+use "../contracts/linux_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "./trace.npk".*;
+
+func:memory_file = int64(Live->:l, int64:process) never fails {
+    if (l.memory_of == process && l.memory_file >= 0i64) { pass l.memory_file; }
+    drop k_close(l.memory_file);
+    Buf:b = raw buf_new();
+    drop put(@b, "/proc/");
+    drop put_signed(@b, process);
+    drop put(@b, "/mem");
+    l.memory_file = raw k_open(raw buf_view(@b), OPEN_READ_WRITE);
+    l.memory_of = process;
+    drop buf_free(@b);
+    pass l.memory_file;
+};
+
+// After `execve` the file still means the old memory.
+pub func:memory_is_new = NIL(Live->:l) never fails {
+    drop k_close(l.memory_file);
+    l.memory_file = 0i64 - 1i64;
+    l.memory_of = 0i64;
+    drop forget_memory(l);
+    pass NIL;
+};
+
+// Straight from the program to an address of ours. The answer is how many bytes there are, which can be fewer.
+func:fetch = int64(Live->:l, int64:process, uint64:from, int64:to, int64:n) never fails {
+    int64:got = raw k_peek(process, from, to, n, Block{ at: l.words.at + W_SMALL, len: 64i64 });
+    if (got == n) { pass got; }
+    if (got == 0i64 - ESRCH) { pass got; }
+    int64:file = raw memory_file(l, process);
+    if (file < 0i64) { pass is (got > 0i64) : got : file; }
+    int64:done = is (got > 0i64) : got : 0i64;
+    while (done < n) decreases n - done {
+        // an address above 2^63 is a negative place in the file, which the kernel takes for this one
+        int64:r = raw k_pread(file, to + done, n - done, (from +% (done =>! uint64)) =>! int64);
+        if (r <= 0i64) { break; }
+        done = done + r;
+    }
+    pass is (done == 0i64) : 0i64 - EIO : done;
+};
+
+// The place in `pages` where page `at` is, or -1 if the program has no such page.
+func:page_place = int64(Live->:l, int64:process, uint64:at) never fails {
+    int64:i = ((at >> 12u64) & 63u64) =>! int64;
+    if (l.page_at[i] == at && l.memory_of == process) { pass i * PAGE_LEN; }
+    if (l.memory_of != process) {
+        drop forget_memory(l);
+        int64:file = raw memory_file(l, process);
+        if (file < 0i64) { }                               // reading may still work without it
+    }
+    int64:got = raw fetch(l, process, at, l.pages.at + (i * PAGE_LEN), PAGE_LEN);
+    if (got != PAGE_LEN) { l.page_at[i] = 1u64; pass 0i64 - 1i64; }
+    l.page_at[i] = at;
+    pass i * PAGE_LEN;
+};
+
+// `n` bytes from the program to place `at` of a block. The answer is how many could be read, from the first one on.
+pub func:read_memory = int64(Live->:l, int64:process, uint64:from, Block:to, int64:at, int64:n) never fails {
+    if (n <= 0i64 || at < 0i64 || n > to.len || at > (to.len - n)) { pass 0i64; }
+    if (n > (PAGE_LEN * 16i64)) {
+        int64:got = raw fetch(l, process, from, to.at + at, n);
+        pass is (got < 0i64) : 0i64 : got;
+    }
+    int64:done = 0i64;
+    while (done < n) decreases n - done {
+        uint64:here = from +% (done =>! uint64);
+        uint64:inside = here & 4095u64;
+        int64:take = PAGE_LEN - (inside =>! int64);
+        if (take > (n - done)) { take = n - done; }
+        int64:page = raw page_place(l, process, here - inside);
+        if (page < 0i64) { break; }
+        drop block_copy(to, at + done, l.pages, page + (inside =>! int64), take);
+        done = done + take;
+    }
+    pass done;
+};
+
+// Writes to anything that's there, also to code. The answer is how many bytes were written.
+pub func:write_memory = int64(Live->:l, int64:process, uint64:to, Block:b, int64:at, int64:n) never fails {
+    if (n <= 0i64 || at < 0i64 || n > b.len || at > (b.len - n)) { pass 0i64; }
+    int64:file = raw memory_file(l, process);
+    if (file < 0i64) { pass 0i64; }
+    drop forget_memory(l);
+    int64:done = 0i64;
+    while (done < n) decreases n - done {
+        int64:r = raw k_pwrite(file, b.at + at + done, n - done, (to +% (done =>! uint64)) =>! int64);
+        if (r <= 0i64) { break; }
+        done = done + r;
+    }
+    pass done;
+};
