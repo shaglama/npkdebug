@@ -244,6 +244,10 @@ def fits(want, got):
     return re.fullmatch(pattern, "".join(line + "\n" for line in got)) is not None
 
 
+# How npkdebug refuses a command that it doesn't have (plan doc 02 §11). That's never the error that a case asks for.
+NOT_YET = "npkdebug doesn't have"
+
+
 def judge(case, said, ended):
     """What's wrong, or an empty text."""
     for step, (out, err) in zip(case.steps, said):
@@ -251,6 +255,8 @@ def judge(case, said, ended):
             return f"it never came to \"{step.command}\" ({ended})"
         if out and out[-1].startswith("(and here"):
             return f"it ended at \"{step.command}\" ({ended})\n" + "\n".join("    " + line for line in out + err)
+        if any(e.startswith(NOT_YET) for e in err):
+            return f"\"{step.command}\" isn't built yet"
         if step.counts:
             if not fits(step.says, out):
                 show = ["    it should say:"] + ["      " + x for x in step.says] + ["    it says:"] + ["      " + x for x in out + ["! " + e for e in err]]

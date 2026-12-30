@@ -124,15 +124,27 @@ pub func:process_ended = NIL(Session->:s, Target->:g, ProcId:p, Status:status) n
     pass NIL;
 };
 
-// Ends a process, and waits until it's gone.
+// News that nobody asked for just now stays with its thread, as the word that `waitpid` gave.
+func:keep_news = NIL(Session->:s, Target->:g, ProcId:but_not, int64:task) never fails {
+    int64:word = raw wait_word(g.live.words);
+    for (int64:i in 1i64...s.threads.count) {
+        Thread:t = s.threads[i];
+        if (t.task == task && t.process.i != but_not.i && t.state != RunState.Gone) { t.status = word; t.state = RunState.Stopped; s.threads[i] = t; }
+    }
+    pass NIL;
+};
+
+// Ends a process, and waits until it's gone. The kernel tells of its end only when the end of each other thread was
+// asked for, whether we know that thread or not. So everybody's news is taken, and what's another process's is kept.
 pub func:t_kill = NIL(Session->:s, Target->:g, ProcId:p) never fails {
     int64:id = s.processes[p.i].id;
     if (g.kind != TargetKind.Living || id == 0i64) { pass NIL; }
     int64:r = raw k_kill(id, SIGKILL);
     // ends when the kernel has said that it's gone, or knows nothing of it
     while (r >= 0i64) unbounded {
-        News:n = raw news_from(@g.live, id);
+        News:n = raw news_from(@g.live, 0i64 - 1i64);
         if (n.task <= 0i64) { break; }
+        if (n.task != id) { drop keep_news(s, g, p, n.task); continue; }
         if (n.status.told == Told.Exited || n.status.told == Told.Killed) {
             drop process_ended(s, g, p, n.status);
             pass NIL;

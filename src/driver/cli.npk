@@ -1,0 +1,103 @@
+// The command line (plan doc 02 §1, WP-04).
+
+mod:cli;
+
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../live/start.npk".*;
+
+pub struct:Asked = { Options:options; bool:help; bool:version; string:wrong; };       // `wrong` says what is, or is empty
+
+func:word = string(cstring:c) never fails { pass string_from_bytes(c.ptr, c.len); };
+
+func:own = NIL(List<string>->:l, string:s) never fails { string:c = raw copy_of(s); drop list_push(l, move(c)); pass NIL; };
+
+// Whether an option of gdb's that takes a value, or one that doesn't, is about its insides. They're taken and do nothing.
+func:is_ignored = bool(string:name) never fails {
+    pass (raw same(name, "readnow")) || (raw same(name, "r")) || (raw same(name, "readnever")) || (raw same(name, "statistics")) || (raw same(name, "nw"))
+         || (raw same(name, "nowindows")) || (raw same(name, "fullname")) || (raw same(name, "f")) || (raw same(name, "return-child-results"));
+};
+func:is_ignored_with_value = bool(string:name) never fails {
+    pass (raw same(name, "data-directory")) || (raw same(name, "D")) || (raw same(name, "b")) || (raw same(name, "annotate"));
+};
+
+pub func:read_command_line = Asked(cstring[]:argv) never fails {
+    Options:o = raw options_default();
+    Asked:a = Asked{ options: move(o), help: false, version: false, wrong: "" };
+    int64:i = 1i64;
+    int64:names = 0i64;                          // how many words that aren't options there were
+    bool:only_words = false;
+    while (i < argv.len) decreases argv.len - i {
+        string:w = raw word(argv[i]);
+        i = i + 1i64;
+        if (only_words || w.len < 2i64 || (raw byte_at(w, 0i64)) != 45u8) {
+            if (a.options.has_arguments && names > 0i64) { drop own(@a.options.arguments, w); }
+            else if (names == 0i64) { a.options.program = raw copy_of(w); if (a.options.has_arguments) { only_words = true; } }
+            else if (names == 1i64) {
+                Number:n = raw digits(w, 0i64, 10u64);
+                if (n.good && n.len == w.len) { a.options.attach_to = n.value =>! int64; } else { a.options.core = raw copy_of(w); }
+            } else { a.wrong = string_concat("too many words: ", w); pass a; }
+            names = names + 1i64;
+            continue;
+        }
+        string:name = raw from(w, is (raw begins(w, "--")) : 2i64 : 1i64);
+        if (name.len == 0i64) { only_words = true; continue; }
+        int64:equals = raw find_byte(name, 61u8, 0i64);
+        string:value = "";
+        bool:has_value = equals >= 0i64;
+        string:key = raw copy_of(name);
+        if (has_value) { key = raw copy_of(raw part(name, 0i64, equals)); value = raw copy_of(raw from(name, equals + 1i64)); }
+
+        if (raw same(key, "args")) { a.options.has_arguments = true; continue; }
+        if (raw same(key, "batch")) { a.options.batch = true; continue; }
+        if (raw same(key, "batch-silent")) { a.options.batch = true; a.options.silent = true; continue; }
+        if ((raw same(key, "q")) || (raw same(key, "quiet")) || (raw same(key, "silent"))) { a.options.quiet = true; continue; }
+        if ((raw same(key, "nx")) || (raw same(key, "n"))) { a.options.no_settings = true; continue; }
+        if (raw same(key, "nh")) { a.options.no_home_settings = true; continue; }
+        if ((raw same(key, "w")) || (raw same(key, "write"))) { a.options.write = true; continue; }
+        if (raw same(key, "return-child-result")) { a.options.child_result = true; continue; }
+        if (raw same(key, "tui")) { a.options.interface = Interface.Screen; continue; }
+        if (raw same(key, "report")) { a.options.interface = Interface.Report; a.options.json = raw same(value, "json"); continue; }
+        if ((raw same(key, "help")) || (raw same(key, "h"))) { a.help = true; continue; }
+        if ((raw same(key, "version")) || (raw same(key, "v"))) { a.version = true; continue; }
+        if (raw is_ignored(key)) { continue; }
+
+        // The others have a value, behind = or as the next word
+        if (!has_value) {
+            if (i >= argv.len) { a.wrong = string_concat(string_concat("option '", w), "' needs a value, or isn't known"); pass a; }
+            value = raw copy_of(raw word(argv[i]));
+            i = i + 1i64;
+        }
+        if ((raw same(key, "ex")) || (raw same(key, "eval-command")) || (raw same(key, "iex")) || (raw same(key, "init-eval-command"))) {
+            drop list_push(@a.options.work, StartWork{ kind: AtStart.Execute, early: raw begins(key, "i"), text: move(value) });
+        } else if ((raw same(key, "x")) || (raw same(key, "command")) || (raw same(key, "ix")) || (raw same(key, "init-command"))) {
+            drop list_push(@a.options.work, StartWork{ kind: AtStart.Source, early: raw begins(key, "i"), text: move(value) });
+        }
+        else if ((raw same(key, "e")) || (raw same(key, "exec"))) { a.options.program = move(value); names = 1i64; }
+        else if ((raw same(key, "se"))) { a.options.symbols = raw copy_of(value); a.options.program = move(value); names = 1i64; }
+        else if ((raw same(key, "s")) || (raw same(key, "symbols"))) { a.options.symbols = move(value); }
+        else if ((raw same(key, "c")) || (raw same(key, "core"))) { a.options.core = move(value); }
+        else if ((raw same(key, "p")) || (raw same(key, "pid"))) {
+            Number:n = raw digits(value, 0i64, 10u64);
+            if (!n.good || n.len != value.len) { a.wrong = string_concat("not the number of a process: ", value); pass a; }
+            a.options.attach_to = n.value =>! int64;
+        }
+        else if ((raw same(key, "d")) || (raw same(key, "directory"))) { drop list_push(@a.options.source_folders, move(value)); }
+        else if (raw same(key, "cd")) { a.options.folder = move(value); }
+        else if ((raw same(key, "tty")) || (raw same(key, "t"))) { a.options.terminal = move(value); }
+        else if (raw same(key, "tape")) { a.options.tape = move(value); }
+        else if (raw same(key, "serve")) { a.options.serve_at = move(value); a.options.interface = Interface.Serve; }
+        else if (raw same(key, "l")) { Number:n = raw digits(value, 0i64, 10u64); a.options.remote_seconds = n.value =>! int64; }
+        else if ((raw same(key, "i")) || (raw same(key, "interpreter")) || (raw same(key, "ui"))) {
+            if ((raw same(value, "mi")) || (raw same(value, "mi4"))) { a.options.interface = Interface.Mi; }
+            else if (raw same(value, "mi2")) { a.options.interface = Interface.Mi; a.options.mi_version = 2i64; }
+            else if (raw same(value, "mi3")) { a.options.interface = Interface.Mi; a.options.mi_version = 3i64; }
+            else if (raw same(value, "dap")) { a.options.interface = Interface.Dap; }
+            else if (raw same(value, "tui")) { a.options.interface = Interface.Screen; }
+            else if (!(raw same(value, "console"))) { a.wrong = string_concat("no such interface: ", value); pass a; }
+        }
+        else if (raw is_ignored_with_value(key)) { }
+        else { a.wrong = string_concat(string_concat("no such option: '", w), "'"); pass a; }
+    }
+    pass a;
+};

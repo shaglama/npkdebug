@@ -1,6 +1,6 @@
 // A program that's started, stopped, looked into, changed and let go (WP-03, gate AT-07).
 //
-//   live CALLS LEAF TOTAL BARE AGAIN FOLDER       two programs, and addresses in them
+//   live CALLS LEAF TOTAL BARE AGAIN FOLDER THREADS MEET       three programs, and addresses in them
 
 mod:live;
 
@@ -202,6 +202,30 @@ func:try_ends = NIL(Checks->:c, string:program, string:bare, string:folder) neve
     pass NIL;
 };
 
+// A program with threads that nobody knows of: it ends all the same, and no thread stays.
+func:try_threads = NIL(Checks->:c, string:program, uint64:meet) never fails {
+    Session:s = raw session_init();
+    Target:g = raw target_new();
+    StartOrder:o = raw order(program, "", "");
+    Begun:r = raw t_start(@s, @g, @o, NO_IMAGE);
+    int64:task = s.threads[r.thread_.i].task;
+    drop ok(c, "a trap where the threads are there", (raw t_trap(@s, @g, r.process, meet)) >= 0i64);
+    drop same_number(c, "it goes there", raw t_go(@s, @g, r.thread_, Going.On, 0i64), 0i64);
+    int64:others = 0i64;
+    // ends when the first thread comes to the trap
+    while (true) unbounded {
+        News:n = raw t_news(@g, 0i64 - 1i64);
+        if (n.task <= 0i64 || (raw is_trap(n, task))) { break; }
+        if (n.status.told == Told.Event && n.status.event == PTRACE_EVENT_CLONE) { others = others + 1i64; }
+        if ((raw k_ptrace(PTRACE_CONT, n.task, 0i64, 0i64)) < 0i64) { }
+    }
+    drop same_number(c, "two threads began", others, 2i64);
+    drop t_kill(@s, @g, r.process);
+    drop same_number(c, "it's killed", s.processes[r.process.i].exit_signal, SIGKILL);
+    drop same_number(c, "with all threads", (raw t_news(@g, 0i64 - 1i64)).task, 0i64 - ECHILD);
+    pass NIL;
+};
+
 func:try_quoted = NIL(Checks->:c) never fails {
     drop same_text(c, "a plain word", raw quoted("a-b/c.d_1"), "a-b/c.d_1");
     drop same_text(c, "one with a blank", raw quoted("a b"), "a\\ b");
@@ -212,12 +236,13 @@ func:try_quoted = NIL(Checks->:c) never fails {
 
 func:main = int32(cstring[]:argv) {
     drop become_if_asked(argv);
-    if (argv.len != 7i64) { exit 2i32; }
+    if (argv.len != 9i64) { exit 2i32; }
     Checks:c = raw checks_new();
     drop try_quoted(@c);
     drop try_calls(@c, raw words_of(argv[1i64]), raw address_of(argv[2i64]), raw address_of(argv[3i64]));
     drop try_bare(@c, raw words_of(argv[4i64]), raw address_of(argv[5i64]));
     drop try_ends(@c, raw words_of(argv[1i64]), raw words_of(argv[4i64]), raw words_of(argv[6i64]));
+    drop try_threads(@c, raw words_of(argv[7i64]), raw address_of(argv[8i64]));
     exit (raw checks_end(@c, "live"));
 };
 func:failsafe = int32(Error:e) {

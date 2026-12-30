@@ -83,6 +83,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** at least five cases pass, among them `case:a_stack_without_debug_information` up to its `finish`, or a smaller one like it that's new.
 
+**As built.** Six new cases in `thin.talk`, recorded from gdb without debug information; five cases pass. Some cases ask for nothing but errors, and a debugger that has nothing passed them. So the harness takes no "npkdebug doesn't have" for an answer. The names, the stack by frame pointers and the commands are all in `src/npkdebug.npk`, for others to take apart: `WP-06` the commands, `WP-07` the names, `WP-23` the stack, `WP-24` the breakpoints. A shell's command runs in a child like the program's, without being traced. `kill` has to ask for the end of every thread, or the kernel never tells of the program's.
+
 ### WP-05 — Proofs and planted faults
 
 **Read.** Doc 05 §8. `../npkmake/tests/proofs.py` and `planted.py`. `npkc --obligations` in `.nitpick/meta/specs/VERIFICATION_REFERENCE.md`.

@@ -1,0 +1,539 @@
+// npkdebug: a debugger for Linux programs on x86-64 (plan doc 06).
+//
+// This is the thin path of WP-04: a few commands, names from the symbol table, and a stack by frame pointers. WP-06 and
+// those behind it put their own parts in the place of what's here.
+
+mod:npkdebug;
+
+use "../.nitpick/lib/nio.npk".*;
+use "./contracts/handles.npk".*;
+use "./contracts/linux_spec.npk".*;
+use "./contracts/elf_spec.npk".*;
+use "./contracts/x64_spec.npk".*;
+use "./contracts/rows.npk".*;
+use "./contracts/diag_catalog.npk".*;
+use "./contracts/session.npk".*;
+use "./io/block.npk".*;
+use "./io/calls.npk".*;
+use "./io/errors.npk".*;
+use "./io/region.npk".*;
+use "./io/bytes.npk".*;
+use "./io/text.npk".*;
+use "./io/paths.npk".*;
+use "./live/trace.npk".*;
+use "./live/wait.npk".*;
+use "./live/registers.npk".*;
+use "./live/start.npk".*;
+use "./live/traps.npk".*;
+use "./target/target.npk".*;
+use "./driver/cli.npk".*;
+
+struct:Thin = {
+    Session:s;
+    Target:g;
+    Buf:out;
+    Buf:said;                    // an error, in words
+    FileBytes:file;
+    List<Symbol>:functions;      // names in .symtab
+    int64:texts_at;              // where their names begin
+    int64:texts_end;
+    Block:b;
+    ProcId:process;
+    ThreadId:task;
+    string:words;                // the program's arguments
+    string:program;
+    bool:quit;
+};
+
+func:view_of = uint8[](Thin->:t) never fails { pass raw file_view(t.file); };
+
+func:refuse = NIL(Thin->:t, string:what) never fails { drop buf_clear(@t.said); drop put(@t.said, what); pass NIL; };
+
+// --- names -------------------------------------------------------------------------------------------------------------------
+
+func:read_symbols = NIL(Thin->:t) never fails {
+    uint8[]:v = raw view_of(t);
+    if ((raw u32_at(v, 0i64)) => uint64 != ELF_MAGIC) { drop refuse(t, "not in executable format"); pass NIL; }
+    int64:at = (raw u64_at(v, 40i64)) =>! int64;
+    int64:count = (raw u16_at(v, 60i64)) => int64;
+    for (int64:i in 0i64...count) {
+        int64:h = at + (i * SHDR_LEN);
+        if (((raw u32_at(v, h + 4i64)) => uint64) != SHT_SYMTAB) { continue; }
+        int64:table = (raw u64_at(v, h + 24i64)) =>! int64;
+        int64:size = (raw u64_at(v, h + 32i64)) =>! int64;
+        int64:texts = at + (((raw u32_at(v, h + 40i64)) => int64) * SHDR_LEN);
+        t.texts_at = (raw u64_at(v, texts + 24i64)) =>! int64;
+        t.texts_end = t.texts_at + ((raw u64_at(v, texts + 32i64)) =>! int64);
+        for (int64:k in 0i64...(size / SYM_LEN)) {
+            Cur:r = raw cur_of(v, table + (k * SYM_LEN), v.len);
+            int64:name = (raw r32(v, @r)) => int64;
+            uint8:info = raw r8(v, @r);
+            drop skip(@r, 1i64);
+            int64:section = (raw r16(v, @r)) => int64;
+            uint64:value = raw r64(v, @r);
+            uint64:len = raw r64(v, @r);
+            if (r.bad) { break; }
+            if (section == 0i64 || ((info & 15u8) != 2u8 && (info & 15u8) != 0u8)) { continue; }
+            drop list_push(@t.functions, Symbol{ address: value, size: len, name_at: t.texts_at + name, section: section =>! int32,
+                                                 kind: SymbolKind.Function, rank: 0u8 });
+        }
+    }
+    pass NIL;
+};
+
+func:name_at = string(Thin->:t, int64:i) never fails {
+    uint8[]:v = raw view_of(t);
+    pass raw copy_of(raw view(v, raw text_of(v, t.functions[i].name_at, t.texts_end)));
+};
+
+func:function_named = int64(Thin->:t, string:name) never fails {
+    for (int64:i in 0i64...t.functions.count) { if (raw same(raw name_at(t, i), name)) { pass i; } }
+    pass 0i64 - 1i64;
+};
+
+// The function that an address is in, or -1.
+func:function_at = int64(Thin->:t, uint64:at) never fails {
+    int64:best = 0i64 - 1i64;
+    for (int64:i in 0i64...t.functions.count) {
+        Symbol:f = t.functions[i];
+        if (f.address > at || (f.size > 0u64 && at >= (f.address +% f.size)) || (at - f.address) > 1048576u64) { continue; }
+        if (best < 0i64) { best = i; }
+        else if (f.address > t.functions[best].address) { best = i; }
+    }
+    pass best;
+};
+
+// Behind what every function begins with: endbr64, push %rbp, mov %rsp,%rbp.
+func:behind_prologue = uint64(Thin->:t, uint64:at) never fails {
+    uint8[]:v = raw view_of(t);
+    // the file's place of this address, by the program heads
+    int64:heads = (raw u64_at(v, 32i64)) =>! int64;
+    for (int64:i in 0i64...((raw u16_at(v, 56i64)) => int64)) {
+        int64:h = heads + (i * PHDR_LEN);
+        uint64:start = raw u64_at(v, h + 16i64);
+        if (((raw u32_at(v, h)) => uint64) != PT_LOAD || at < start || (at - start) >= (raw u64_at(v, h + 32i64))) { continue; }
+        int64:p = ((raw u64_at(v, h + 8i64)) +% (at - start)) =>! int64;
+        uint64:skipped = 0u64;
+        if ((raw u32_at(v, p)) == 0FA1E0FF3hexu32) { skipped = 4u64; p = p + 4i64; }
+        uint32:next = raw u32_at(v, p);
+        if (next == 0E5894855hexu32) { pass at + skipped + 4u64; }
+        if ((next & 255u32) == 55hexu32) { pass at + skipped + 1u64; }
+        pass at + skipped;
+    }
+    pass at;
+};
+
+func:put_place = NIL(Thin->:t, uint64:at) never fails {
+    drop put_hex(@t.out, at);
+    int64:f = raw function_at(t, at);
+    if (f >= 0i64) {
+        drop put(@t.out, " <");
+        drop put(@t.out, raw name_at(t, f));
+        if (at != t.functions[f].address) { drop put_byte(@t.out, 43u8); drop put_unsigned(@t.out, at - t.functions[f].address); }
+        drop put_byte(@t.out, 62u8);
+    }
+    pass NIL;
+};
+
+// --- the program --------------------------------------------------------------------------------------------------------------
+
+func:runs = bool(Thin->:t) never fails { pass t.process.i != 0i64; };
+
+func:register = uint64(Thin->:t, int64:reg) never fails { pass (raw t_register(@t.s, @t.g, t.task, reg)).first; };
+func:one = RegBytes(uint64:v) pure never fails { pass RegBytes{ len: 8i64, first: v, second: 0u64, third: 0u64, fourth: 0u64 }; };
+
+func:say_out = NIL(Thin->:t) never fails { if (!(raw flush_to(@t.out, 1i64))) { t.quit = true; } pass NIL; };
+
+func:ended = NIL(Thin->:t, Status:how) never fails {
+    int64:id = t.s.processes[t.process.i].id;
+    if (how.told == Told.Exited) {
+        drop put(@t.out, "[Inferior 1 (process ");
+        drop put_signed(@t.out, id);
+        if (how.code == 0i64) { drop put(@t.out, ") exited normally]\n"); }
+        else { drop put(@t.out, ") exited with code "); drop put_base(@t.out, how.code =>! uint64, 8u64, 2i64); drop put(@t.out, "]\n"); }
+    } else {
+        drop put(@t.out, "\nProgram terminated with signal ");
+        drop put_signed(@t.out, how.code);
+        drop put(@t.out, ".\nThe program no longer exists.\n");
+    }
+    drop process_ended(@t.s, @t.g, t.process, how);
+    t.process = NO_PROC;
+    t.task = NO_THREAD;
+    pass NIL;
+};
+
+func:set_traps = NIL(Thin->:t, bool:in_) never fails {
+    for (int64:i in 1i64...t.s.locations.count) {
+        Location:l = t.s.locations[i];
+        if (in_ && l.enabled && !l.inserted) {
+            int64:c = raw t_trap(@t.s, @t.g, t.process, l.address);
+            if (c >= 0i64) { l.covered = c =>! uint8; l.inserted = true; }
+        } else if (!in_ && l.inserted) { discard(raw t_untrap(@t.s, @t.g, t.process, l.address, l.covered)); l.inserted = false; }
+        t.s.locations[i] = l;
+    }
+    pass NIL;
+};
+
+func:show_stop = NIL(Thin->:t, int64:number) never fails {
+    drop put(@t.out, "\nBreakpoint ");
+    drop put_signed(@t.out, number);
+    drop put(@t.out, ", ");
+    drop put_frame(t, raw register(t, RIP));
+    pass NIL;
+};
+
+// Goes on until there's something to tell.
+func:go_on = NIL(Thin->:t) never fails {
+    int64:id = t.s.threads[t.task.i].task;
+    int64:signal = 0i64;
+    drop say_out(t);
+    // One step first, so that a trap at this very place doesn't stop it again
+    if ((raw t_go(@t.s, @t.g, t.task, Going.Step, 0i64)) >= 0i64) {
+        News:n = raw t_news(@t.g, id);
+        if (n.status.told == Told.Exited || n.status.told == Told.Killed) { drop ended(t, n.status); pass NIL; }
+        if (n.status.told == Told.Stopped && n.status.code != SIGTRAP) { signal = n.status.code; }
+    }
+    drop set_traps(t, true);
+    // ends at a breakpoint of ours, or with the program
+    while (true) unbounded {
+        int64:r = raw t_go(@t.s, @t.g, t.task, Going.On, signal);
+        if (r < 0i64) { }                                             // it was killed: that's the next news
+        News:n = raw t_news(@t.g, 0i64 - 1i64);
+        // Threads and children go their way until WP-29 and WP-30 look after them
+        while (n.task > 0i64 && n.task != id) unbounded {              // ends with news of the program itself
+            if (n.status.told != Told.Exited && n.status.told != Told.Killed) {
+                discard(raw k_ptrace(PTRACE_CONT, n.task, 0i64, is (n.status.told == Told.Stopped && n.status.code != SIGSTOP) : n.status.code : 0i64));
+            }
+            n = raw t_news(@t.g, 0i64 - 1i64);
+        }
+        signal = 0i64;
+        if (n.task <= 0i64 || n.status.told == Told.Exited || n.status.told == Told.Killed) {
+            for (int64:i in 1i64...t.s.locations.count) { Location:l = t.s.locations[i]; l.inserted = false; t.s.locations[i] = l; }
+            drop ended(t, n.status);
+            pass NIL;
+        }
+        if (n.status.told != Told.Stopped) { continue; }
+        if (n.status.code != SIGTRAP) { signal = n.status.code; continue; }
+        uint64:at = (raw register(t, RIP)) -% 1u64;
+        for (int64:i in 1i64...t.s.locations.count) {
+            Location:l = t.s.locations[i];
+            if (l.inserted && l.address == at) {
+                discard(raw t_set_register(@t.s, @t.g, t.task, RIP, raw one(at)));
+                drop set_traps(t, false);
+                drop show_stop(t, t.s.stops[l.stop.i].number);
+                pass NIL;
+            }
+        }
+        signal = SIGTRAP;                                             // the program's own
+    }
+    pass NIL;
+};
+
+// --- the stack ------------------------------------------------------------------------------------------------------------------
+
+func:put_frame = NIL(Thin->:t, uint64:pc) never fails {
+    drop put_address(@t.out, pc);
+    drop put(@t.out, " in ");
+    int64:f = raw function_at(t, pc);
+    drop put(@t.out, is (f >= 0i64) : raw name_at(t, f) : "??");
+    drop put(@t.out, " ()\n");
+    pass NIL;
+};
+
+func:word_at = uint64(Thin->:t, uint64:at) never fails {
+    if ((raw t_read(@t.s, @t.g, t.process, at, t.b, 0i64, 8i64)) != 8i64) { pass 0u64; }
+    pass raw get64(t.b, 0i64);
+};
+
+func:backtrace = NIL(Thin->:t) never fails {
+    uint64:pc = raw register(t, RIP);
+    uint64:bp = raw register(t, RBP);
+    uint64:sp = raw register(t, RSP);
+    int64:f = raw function_at(t, pc);
+    bool:at_start = f >= 0i64;
+    if (at_start) { at_start = pc == t.functions[f].address; }
+    int64:level = 0i64;
+    while (level < 1000i64) decreases 1000i64 - level {
+        drop put_byte(@t.out, 35u8);
+        int64:from = t.out.len;
+        drop put_signed(@t.out, level);
+        drop pad(@t.out, from, 3i64);
+        drop put_frame(t, pc);
+        f = raw function_at(t, pc);
+        if (f < 0i64) { break; }
+        if (raw same(raw name_at(t, f), "main")) { break; }
+        if (at_start) { pc = raw word_at(t, sp); at_start = false; }          // nothing is pushed yet
+        else {
+            pc = raw word_at(t, bp + 8u64);
+            uint64:next = raw word_at(t, bp);
+            if (next <= bp) { break; }
+            bp = next;
+        }
+        if (pc == 0u64) { break; }
+        level = level + 1i64;
+    }
+    pass NIL;
+};
+
+// --- commands ---------------------------------------------------------------------------------------------------------------------
+
+func:next_word = string(string:line, int64->:at) never fails {
+    int64:i = <-at;
+    while (i < line.len) decreases line.len - i { if (!(raw is_blank(line.ptr[i]))) { break; } i = i + 1i64; }
+    int64:from = i;
+    while (i < line.len) decreases line.len - i { if (raw is_blank(line.ptr[i])) { break; } i = i + 1i64; }
+    (<-at) = i;
+    pass raw copy_of(raw part(line, from, i));
+};
+
+func:do_break = NIL(Thin->:t, string:rest) never fails {
+    int64:f = raw function_named(t, rest);
+    if (f < 0i64) { drop refuse(t, string_concat(string_concat("Function \"", rest), "\" not defined.")); pass NIL; }
+    uint64:at = raw behind_prologue(t, t.functions[f].address);
+    t.s.last_stop_number = t.s.last_stop_number + 1i64;
+    drop list_push(@t.s.stops, Stop{ number: t.s.last_stop_number, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false,
+                                     place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64, ignore: 0i64, enable_count: 0i64,
+                                     hits: 0i64, first_location: LocationId{ i: t.s.locations.count }, location_count: 1i64 });
+    drop list_push(@t.s.locations, Location{ stop: StopId{ i: t.s.stops.count - 1i64 }, address: at, enabled: true, inserted: false, covered: 0u8,
+                                             slot: 0i8 - 1i8, process: NO_PROC, line: 0i64, file: NO_NAME, function: NO_DIE });
+    drop put(@t.out, "Breakpoint ");
+    drop put_signed(@t.out, t.s.last_stop_number);
+    drop put(@t.out, " at ");
+    drop put_hex(@t.out, at);
+    drop put_byte(@t.out, 10u8);
+    pass NIL;
+};
+
+func:do_run = NIL(Thin->:t, string:rest) never fails {
+    if (t.program.len == 0i64) { drop refuse(t, "No executable file specified."); pass NIL; }
+    if (rest.len > 0i64) { t.words = raw copy_of(rest); }
+    if (raw runs(t)) { drop t_kill(@t.s, @t.g, t.process); t.process = NO_PROC; }
+    drop say_out(t);
+    List<string>:env = raw list_init::<string>(64i64);
+    cstring[]:mine = environ();
+    string:shell = "/bin/sh";
+    for (int64:i in 0i64...mine.len) {
+        string:e = raw copy_of(string_from_bytes(mine[i].ptr, mine[i].len));
+        if (raw begins(e, "SHELL=/")) { shell = raw copy_of(raw from(e, 6i64)); }
+        drop list_push(@env, move(e));
+    }
+    StartOrder:o = StartOrder{ program: raw copy_of(t.program), words: raw copy_of(t.words), environment: move(env), folder: "", shell: move(shell),
+                               wrapper: "", random_places: false };
+    Begun:r = raw t_start(@t.s, @t.g, @o, NO_IMAGE);
+    if (r.process.i == 0i64) { drop refuse(t, r.fault); pass NIL; }
+    t.process = r.process;
+    t.task = r.thread_;
+    drop go_on(t);
+    pass NIL;
+};
+
+func:do_registers = NIL(Thin->:t, string:rest) never fails {
+    if (!(raw runs(t))) { drop refuse(t, "The program has no registers now."); pass NIL; }
+    for (int64:r in 0i64...REG_COUNT) {
+        string:name = string_from_bytes(REG_NAMES[r].ptr, REG_NAMES[r].len);
+        if (name.len == 0i64 || (raw user_word(r)) < 0i64 || r == ORIG_RAX) { continue; }
+        if (rest.len > 0i64 && !(raw same(rest, name))) { continue; }
+        uint64:v = raw register(t, r);
+        int64:from = t.out.len;
+        drop put(@t.out, name);
+        drop pad(@t.out, from, 15i64);
+        int64:second = t.out.len;
+        drop put_hex(@t.out, v);
+        drop pad(@t.out, second, 19i64);
+        if (r == RIP) { drop put_place(t, v); }
+        else if (r == RSP || r == RBP) { drop put_hex(@t.out, v); }
+        else if (r == EFLAGS) {
+            drop put(@t.out, "[ ");
+            string[18]:flags = ["CF", "", "PF", "", "AF", "", "ZF", "SF", "TF", "IF", "DF", "OF", "", "", "NT", "", "RF", "VM"];
+            for (int64:i in 0i64...18i64) {
+                if (((v >> (i =>! uint64)) & 1u64) == 1u64 && flags[i].len > 0i64) { drop put(@t.out, string_from_bytes(flags[i].ptr, flags[i].len)); drop put_byte(@t.out, 32u8); }
+            }
+            drop put_byte(@t.out, 93u8);
+        }
+        else { drop put_signed(@t.out, v =>! int64); }
+        drop put_byte(@t.out, 10u8);
+    }
+    pass NIL;
+};
+
+// x/NxbPLACE, where the place is $pc, a function, or a number
+func:do_bytes = NIL(Thin->:t, string:format, string:rest) never fails {
+    Number:n = raw digits(format, 0i64, 10u64);
+    int64:count = is (n.good) : n.value =>! int64 : 1i64;
+    uint64:at = 0u64;
+    int64:f = raw function_named(t, rest);
+    if (raw same(rest, "$pc")) { if (!(raw runs(t))) { drop refuse(t, "No registers."); pass NIL; } at = raw register(t, RIP); }
+    else if (f >= 0i64) { at = t.functions[f].address; }
+    else if (raw begins(rest, "0x")) { at = (raw digits(rest, 2i64, 16u64)).value; }
+    else { drop refuse(t, string_concat(string_concat("No symbol \"", rest), "\" in current context.")); pass NIL; }
+    if (count < 0i64 || count > 4096i64) { drop refuse(t, "too many"); pass NIL; }
+    int64:got = raw t_read(@t.s, @t.g, t.process, at, t.b, 0i64, count);
+    for (int64:i in 0i64...count) {
+        if ((i % 8i64) == 0i64) {
+            if (i > 0i64) { drop put_byte(@t.out, 10u8); }
+            drop put_place(t, at +% (i =>! uint64));
+            drop put_byte(@t.out, 58u8);
+        }
+        if (i >= got) {
+            Buf:w = raw buf_new();
+            drop put(@w, "Cannot access memory at address ");
+            drop put_hex(@w, at +% (i =>! uint64));
+            drop refuse(t, raw buf_view(@w));
+            drop buf_free(@w);
+            break;
+        }
+        drop put_byte(@t.out, 9u8);
+        drop put(@t.out, "0x");
+        drop put_base(@t.out, (raw get8(t.b, i)) => uint64, 16u64, 2i64);
+    }
+    drop put_byte(@t.out, 10u8);
+    pass NIL;
+};
+
+func:do_echo = NIL(Thin->:t, string:rest) never fails {
+    int64:i = 0i64;
+    while (i < rest.len) decreases rest.len - i {
+        uint8:c = rest.ptr[i];
+        i = i + 1i64;
+        if (c == 92u8 && i < rest.len) {
+            uint8:e = rest.ptr[i];
+            i = i + 1i64;
+            if (e == 110u8) { c = 10u8; } else if (e == 116u8) { c = 9u8; } else { c = e; }
+        }
+        drop put_byte(@t.out, c);
+    }
+    pass NIL;
+};
+
+func:do_delete = NIL(Thin->:t, string:rest) never fails {
+    Number:n = raw digits(rest, 0i64, 10u64);
+    for (int64:i in 1i64...t.s.locations.count) {
+        Location:l = t.s.locations[i];
+        if (rest.len == 0i64 || (n.good && t.s.stops[l.stop.i].number == (n.value =>! int64))) { l.enabled = false; t.s.locations[i] = l; }
+    }
+    pass NIL;
+};
+
+func:do_kill = NIL(Thin->:t) never fails {
+    int64:id = t.s.processes[t.process.i].id;
+    drop t_kill(@t.s, @t.g, t.process);
+    t.process = NO_PROC;
+    t.task = NO_THREAD;
+    drop put(@t.out, "[Inferior 1 (process ");
+    drop put_signed(@t.out, id);
+    drop put(@t.out, ") killed]\n");
+    pass NIL;
+};
+
+func:execute = NIL(Thin->:t, string:text) never fails {
+    string:line = raw copy_of(raw trim(text));
+    drop buf_clear(@t.said);
+    if (line.len == 0i64) { pass NIL; }
+    int64:at = 0i64;
+    string:word = raw next_word(line, @at);
+    int64:slash = raw find_byte(word, 47u8, 0i64);
+    string:format = "";
+    if (slash > 0i64) { format = raw copy_of(raw from(word, slash + 1i64)); word = raw copy_of(raw part(word, 0i64, slash)); }
+    string:rest = raw copy_of(raw trim(raw from(line, at)));
+
+    if (raw same(word, "echo")) { drop do_echo(t, raw from(text, is (text.len > 5i64) : 5i64 : text.len)); }
+    else if (raw same(word, "shell")) {
+        drop say_out(t);
+        List<string>:env = raw list_init::<string>(64i64);
+        cstring[]:mine = environ();
+        for (int64:i in 0i64...mine.len) { string:e = raw copy_of(string_from_bytes(mine[i].ptr, mine[i].len)); drop list_push(@env, move(e)); }
+        discard(raw run_command(@t.g.live, "/bin/sh", rest, @env));
+    }
+    else if (raw same(word, "set")) {
+        if (!(raw begins(rest, "width ")) && !(raw begins(rest, "height ")) && !(raw begins(rest, "confirm "))) { drop refuse(t, "npkdebug doesn't have this yet"); }
+    }
+    else if (raw same(word, "break")) { drop do_break(t, rest); }
+    else if (raw same(word, "delete")) { drop do_delete(t, rest); }
+    else if (raw same(word, "run")) { drop do_run(t, rest); }
+    else if (raw same(word, "x")) { drop do_bytes(t, format, rest); }
+    else if (raw same(word, "quit")) { t.quit = true; }
+    else if ((raw same(word, "continue")) || (raw same(word, "kill"))) {
+        if (!(raw runs(t))) { drop refuse(t, "The program is not being run."); }
+        else if (raw same(word, "kill")) { drop do_kill(t); }
+        else { drop go_on(t); }
+    }
+    else if ((raw same(word, "backtrace")) || (raw same(word, "bt"))) {
+        if (!(raw runs(t))) { drop refuse(t, "No stack."); } else { drop backtrace(t); }
+    }
+    else if ((raw same(word, "info")) && (raw begins(rest, "registers"))) { drop do_registers(t, raw trim(raw from(rest, 9i64))); }
+    else { drop refuse(t, string_concat(string_concat("npkdebug doesn't have '", word), "' yet")); }
+    pass NIL;
+};
+
+func:say_error = NIL(Thin->:t) never fails {
+    drop say_out(t);
+    if (t.said.len > 0i64) { drop put_byte(@t.said, 10u8); discard(raw flush_to(@t.said, 2i64)); }
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    drop become_if_asked(argv);
+    Asked:a = raw read_command_line(argv);
+    Buf:o = raw buf_new();
+    if (a.wrong.len > 0i64) {
+        drop put(@o, "npkdebug: ");
+        drop put(@o, a.wrong);
+        drop put_byte(@o, 10u8);
+        discard(raw flush_to(@o, 2i64));
+        drop buf_free(@o);
+        exit EXIT_USAGE;
+    }
+    drop buf_free(@o);
+    Thin:t = Thin{ s: raw session_init(), g: raw target_new(), out: raw buf_new(), said: raw buf_new(),
+                   file: FileBytes{ fault: 0i64, held: NO_BLOCK, len: 0i64, mapped: false, changed: 0i64 },
+                   functions: raw list_init::<Symbol>(1024i64), texts_at: 0i64, texts_end: 0i64, b: raw block_new(4096i64), process: NO_PROC,
+                   task: NO_THREAD, words: "", program: "", quit: false };
+    if (a.options.program.len > 0i64) {
+        t.program = raw absolute(a.options.program);
+        t.file = raw file_bytes(t.program);
+        if (t.file.fault != 0i64) {
+            drop refuse(@t, string_concat(string_concat(a.options.program, ": "), raw errno_words(0i64 - t.file.fault)));
+            t.program = "";
+        } else { drop read_symbols(@t); }
+        drop say_error(@t);
+    }
+    for (int64:i in 0i64...a.options.arguments.count) {
+        string:q = raw quoted(string_from_bytes(a.options.arguments[i].ptr, a.options.arguments[i].len));
+        if (i > 0i64) { t.words = string_concat(t.words, " "); }
+        t.words = string_concat(t.words, q);
+    }
+    int32:code = EXIT_OK;
+    for (int64:i in 0i64...a.options.work.count) {
+        if (t.quit) { break; }
+        string:c = raw copy_of(string_from_bytes(a.options.work[i].text.ptr, a.options.work[i].text.len));
+        drop execute(@t, c);
+        code = is (t.said.len > 0i64) : EXIT_FAILED : EXIT_OK;
+        drop say_error(@t);
+    }
+    if (raw runs(@t)) { drop t_kill(@t.s, @t.g, t.process); }
+    drop buf_free(@t.out);
+    drop buf_free(@t.said);
+    if (!a.options.batch) { code = EXIT_OK; }
+    exit code;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (RequiresViolated)  { exit EXIT_DEFECT; },
+        (EnsuresViolated)   { exit EXIT_DEFECT; },
+        (IntOverflow)       { exit EXIT_DEFECT; },
+        (OutOfBounds)       { exit EXIT_DEFECT; },
+        (LimitViolated)     { exit EXIT_DEFECT; },
+        (DecreasesViolated) { exit EXIT_DEFECT; },
+        (ShiftRange)        { exit EXIT_DEFECT; },
+        (DivByZero)         { exit EXIT_DEFECT; },
+        (DivOverflow)       { exit EXIT_DEFECT; },
+        (HeapOom)           { exit EXIT_DEFECT; },
+        (HeapBadRequest)    { exit EXIT_DEFECT; },
+        (Unreachable)       { exit EXIT_DEFECT; },
+        (WildLeak)          { exit EXIT_DEFECT; },
+        (StackExhausted)    { exit EXIT_DEFECT; },
+        (MachineFault)      { exit EXIT_DEFECT; },
+        (*)                  { exit EXIT_DEFECT; }
+    }
+    exit EXIT_DEFECT;
+};

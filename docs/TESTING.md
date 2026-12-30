@@ -1,6 +1,6 @@
 # Testing npkdebug
 
-There's no npkdebug yet. What there is: the tests that it has to pass, and proof that they're right about gdb, the debugger that it's measured by. What they'll grow into is in [doc 05 of the plan](../roadmap/plan/05-VERIFICATION-ORACLES-AND-TARGET-LADDER.md).
+npkdebug has just begun, and its tests are ahead of it. They say what it has to do, and there's proof that they're right about gdb, the debugger that it's measured by. What they'll grow into is in [doc 05 of the plan](../roadmap/plan/05-VERIFICATION-ORACLES-AND-TARGET-LADDER.md).
 
 - [Running the tests](#running-the-tests)
 - [What the tests need](#what-the-tests-need)
@@ -25,6 +25,7 @@ The first run gets the Nitpick compiler into `.nitpick/` and builds it, which ta
 | `scripts/verify_all.sh --skip nikos` | runs all others |
 | `scripts/verify_all.sh --list` | names the gates |
 | `tests/cases/run.py --tool gdb watch` | has the talks with "watch" in their name or file, with gdb |
+| `tests/cases/run.py watch` | the same with npkdebug, `build/npkdebug` |
 | `tests/cases/run.py --list` | names all cases, where they stand, and where gdb differs |
 
 ## What the tests need
@@ -54,6 +55,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 | `cases-gdb` | AT-03 | Each case holds for gdb, or says why it doesn't, and then it mustn't. |
 | `cases-dirty` | AT-03 | The same with junk on the stack: no answer shows a variable that has no value yet. |
 | `self-test` | AT-03 | The cases notice 15 debuggers that do something wrong. |
+| `cases`, `cases-O0` | AT-08 | npkdebug, built at `-O2` and at `-O0`, passes the cases that it has to by now, and fails those of `tests/cases/pending.txt`. |
 | `plan` | AT-04 | The plan, the list of commands, the cases, the scripts and all documents agree with each other. |
 | `tracer` | AT-05 | A small program in Nitpick traces others, and lets one go that lives on. |
 | `contracts` | AT-06 | The numbers of registers, DWARF, ELF and Linux are those of gdb, LLVM, binutils, the C headers and the processor. |
@@ -61,9 +63,11 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 
 ## The cases
 
-A case is a small talk with a debugger, with every answer known: 193 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
+A case is a small talk with a debugger, with every answer known: 199 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
 
 Where gdb does something else than the case says, the case has a line `differs`, with a letter and a reason. It then **has to** fail with gdb. So a reason can't stay when it no longer holds, and npkdebug can't be given an expectation that nobody else shares without a word about it.
+
+While npkdebug grows, `tests/cases/pending.txt` lists the cases that it can't pass yet. They **have to** fail: one that passes comes off the list. An answer such as "npkdebug doesn't have 'x' yet" is never the error that a case asks for.
 
 ## Writing a case
 

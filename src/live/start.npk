@@ -111,14 +111,17 @@ pub func:become_if_asked = NIL(cstring[]:argv) never fails {
     Block:b = raw block_new(4096i64);
     int64:r = raw k_close_on_exec(CHANNEL);
     if (r < 0i64) { drop k_exit(126i64); }
-    r = raw k_prctl(PR_SET_PDEATHSIG, 0i64);                   // we may outlive who started us
-    if (r < 0i64) { drop give_up("d", r); }
-    // A group of our own, which gets the terminal if there is one
-    r = raw k_setpgid(0i64, 0i64);
-    if (r < 0i64) { drop give_up("g", r); }
-    r = raw k_signal_ignore(SIGTTOU, b);
-    drop put32(b, 64i64, (raw k_getpid()) =>! uint32);
-    r = raw k_ioctl(0i64, TIOCSPGRP, b.at + 64i64);            // an error means that there's none
+    bool:traced = !(raw begins(how, "c"));                     // or it's only a command, which stays in our group
+    if (traced) {
+        r = raw k_prctl(PR_SET_PDEATHSIG, 0i64);               // we may outlive who started us
+        if (r < 0i64) { drop give_up("d", r); }
+        // A group of our own, which gets the terminal if there is one
+        r = raw k_setpgid(0i64, 0i64);
+        if (r < 0i64) { drop give_up("g", r); }
+        r = raw k_signal_ignore(SIGTTOU, b);
+        drop put32(b, 64i64, (raw k_getpid()) =>! uint32);
+        r = raw k_ioctl(0i64, TIOCSPGRP, b.at + 64i64);        // an error means that there's none
+    }
     for (int64:n in 1i64...65i64) { r = raw k_signal_default(n, b); }          // two of them can't be changed
     r = raw k_block_signals(0u64, b);
     if (r < 0i64) { drop give_up("s", r); }
@@ -133,11 +136,13 @@ pub func:become_if_asked = NIL(cstring[]:argv) never fails {
     }
     // We say that we're here, and wait until the other side traces us. Had it begun before we became npkdebug, it
     // would take that for the program.
-    drop put8(b, 0i64, 114u8);
-    r = raw k_write(CHANNEL, b.at, 1i64);
-    if (r != 1i64) { drop k_exit(126i64); }
-    r = raw k_read(CHANNEL, b.at, 1i64);
-    if (r != 1i64) { drop k_exit(126i64); }
+    if (traced) {
+        drop put8(b, 0i64, 114u8);
+        r = raw k_write(CHANNEL, b.at, 1i64);
+        if (r != 1i64) { drop k_exit(126i64); }
+        r = raw k_read(CHANNEL, b.at, 1i64);
+        if (r != 1i64) { drop k_exit(126i64); }
+    }
     List<string>:words = raw list_init::<string>(argv.len);
     for (int64:i in 5i64...argv.len) { drop add(@words, string_from_bytes(argv[i].ptr, argv[i].len)); }
     cstring[]:mine = environ();
@@ -169,6 +174,29 @@ pub func:child_gone = NIL(Live->:l, int64:process) never fails {
         i = i + 3i64;
     }
     pass NIL;
+};
+
+// A child that's npkdebug with these words, and `theirs` as its end of the socket. The runtime's place for it is in
+// `b` at 128 then, and a file for it at 136. The process, or the error.
+func:child_of = int64(List<string>->:words, List<string>->:environment, int64:theirs, Block:b) never fails {
+    Block:w = raw words_block(words);
+    defer { drop block_free(@w); }
+    Block:e = raw words_block(environment);
+    defer { drop block_free(@e); }
+    if (!(raw put_text(b, 256i64, "/proc/self/exe"))) { pass 0i64 - ENOMEM; }
+    // The ten words that the runtime reads: path, words, environment, the three files, the socket, who we are, and two
+    // that it fills
+    int64:in_ = raw k_above(0i64, 10i64);
+    int64:out = raw k_above(1i64, 10i64);
+    int64:err = raw k_above(2i64, 10i64);
+    defer { drop k_close(in_); drop k_close(out); drop k_close(err); }
+    int64[8]:block = [b.at + 256i64, w.at, e.at, in_, out, err, theirs, raw k_getpid()];
+    for (int64:i in 0i64...8i64) { drop put_int(b, 64i64 + (i * 8i64), block[i]); }
+    drop put_int(b, 128i64, 0i64 - 1i64);
+    drop put_int(b, 136i64, 0i64 - 1i64);
+    Result<int64>:child = clone_exec(#wild_ptr<int8>(b.at + 64i64));
+    if (child.is_error) { pass 0i64 - (raw errno_of(child.err)); }
+    pass child.value;
 };
 
 // What the child said before it gave up.
@@ -203,7 +231,7 @@ pub func:start_program = Started(Live->:l, StartOrder->:o) never fails {
     defer { drop k_close(theirs); }
     if (theirs < 0i64) { pass raw no_start("no socket", theirs); }
 
-    List<string>:words = raw list_init::<string>(8i64);
+    List<string>:words = raw list_init::<string>(10i64);
     drop add(@words, "npkdebug");
     drop add(@words, BECOME);
     drop add(@words, is (o.random_places) : "r" : "f");
@@ -227,25 +255,8 @@ pub func:start_program = Started(Live->:l, StartOrder->:o) never fails {
         drop add(@words, o.program);
         drop cut_at_blanks(@words, o.words);
     }
-    Block:w = raw words_block(@words);
-    defer { drop block_free(@w); }
-    Block:e = raw words_block(@o.environment);
-    defer { drop block_free(@e); }
-    if (!(raw put_text(b, 256i64, "/proc/self/exe"))) { pass raw no_start("no room", 0i64); }
-
-    // The ten words that the runtime reads: path, words, environment, the three files, the socket, who we are, and two
-    // that it fills: its place for the child, and a file for it
-    int64:in_ = raw k_above(0i64, 10i64);
-    int64:out = raw k_above(1i64, 10i64);
-    int64:err = raw k_above(2i64, 10i64);
-    defer { drop k_close(in_); drop k_close(out); drop k_close(err); }
-    int64[8]:block = [b.at + 256i64, w.at, e.at, in_, out, err, theirs, raw k_getpid()];
-    for (int64:i in 0i64...8i64) { drop put_int(b, 64i64 + (i * 8i64), block[i]); }
-    drop put_int(b, 128i64, 0i64 - 1i64);
-    drop put_int(b, 136i64, 0i64 - 1i64);
-    Result<int64>:child = clone_exec(#wild_ptr<int8>(b.at + 64i64));
-    if (child.is_error) { pass raw no_start("no child", 0i64 - (raw errno_of(child.err))); }
-    int64:process = child.value;
+    int64:process = raw child_of(@words, @o.environment, theirs, b);
+    if (process < 0i64) { pass raw no_start("no child", process); }
     drop list_push(@l.children, process);
     drop list_push(@l.children, raw int64_at(b, 128i64));
     drop list_push(@l.children, raw int64_at(b, 136i64));
@@ -302,6 +313,39 @@ pub func:start_program = Started(Live->:l, StartOrder->:o) never fails {
         }
     }
     pass Started{ process: process, fault: "" };
+};
+
+// Has the shell do a command, and waits for its end. The program that we trace isn't touched.
+pub func:run_command = Status(Live->:l, string:shell, string:command, List<string>->:environment) never fails {
+    Status:none = Status{ told: Told.Exited, code: 127i64, event: 0i64 };
+    Block:b = raw block_new(4096i64);
+    defer { drop block_free(@b); }
+    if ((raw k_socket_pair(b)) < 0i64) { pass none; }
+    int64:ours = raw int32_at(b, 0i64);
+    int64:theirs = raw k_above(raw int32_at(b, 4i64), 10i64);
+    drop k_close(raw int32_at(b, 4i64));
+    defer { drop k_close(ours); drop k_close(theirs); }
+    List<string>:words = raw list_init::<string>(10i64);
+    drop add(@words, "npkdebug");
+    drop add(@words, BECOME);
+    drop add(@words, "c");
+    drop add(@words, "");
+    drop add(@words, shell);
+    drop add(@words, shell);
+    if (command.len > 0i64) { drop add(@words, "-c"); drop add(@words, command); }
+    int64:process = raw child_of(@words, environment, theirs, b);
+    if (process < 0i64) { pass none; }
+    int64:slot = raw int64_at(b, 128i64);
+    int64:file = raw int64_at(b, 136i64);
+    // ends with the command
+    while (true) unbounded {
+        News:n = raw news_from(l, process);
+        if (n.task <= 0i64) { break; }
+        if (n.status.told == Told.Exited || n.status.told == Told.Killed) { none = n.status; break; }
+    }
+    driver_retire(slot);
+    drop k_close(file);
+    pass none;
 };
 
 // --- the terminal -------------------------------------------------------------------------------------------------------------

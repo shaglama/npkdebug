@@ -26,6 +26,8 @@ gates=(
     "cases-gdb|tests/cases/run.py --tool gdb|AT-03: what the cases say of gdb is so"
     "cases-dirty|tests/cases/run.py --tool gdb --dirty|AT-03: no case shows a variable without a value"
     "self-test|tests/cases/self_test.py|AT-03: the cases notice a faulty debugger"
+    "cases|tests/cases/run.py --pending tests/cases/pending.txt|AT-08: npkdebug passes the cases that it has to by now"
+    "cases-O0|tests/cases/run.py --tool build/npkdebug-O0 --pending tests/cases/pending.txt|AT-08: and so it does when it is built at -O0"
     "plan|python3 tests/check_plan.py --self-test|AT-04: plan, ledger, cases, scripts and documents agree"
     "tracer|tests/at05_tracer.sh|AT-05: a program in Nitpick traces others"
     "units|tests/units/run.py|AT-07: the parts of the program do what their tables say"
@@ -69,6 +71,11 @@ rm -rf "$LOGS"
 mkdir -p "$LOGS"
 # The compiler first, once: several gates want it, and they'd all build it.
 scripts/toolchain.sh >"$LOGS/toolchain.log" 2>&1 || { tail -n 5 "$LOGS/toolchain.log"; echo "there's no compiler" >&2; exit 1; }
+
+# npkdebug itself, at both levels side by side
+scripts/build.sh -O0 src/npkdebug.npk build/npkdebug-O0 >"$LOGS/build-O0.log" 2>&1 &
+scripts/build.sh -O2 src/npkdebug.npk build/npkdebug >"$LOGS/build.log" 2>&1 || { tail -n 20 "$LOGS/build.log"; echo "npkdebug can't be built" >&2; exit 1; }
+wait $! || { tail -n 20 "$LOGS/build-O0.log"; echo "npkdebug can't be built at -O0" >&2; exit 1; }
 
 run_gate() { # run_gate NAME COMMAND...
     local name=$1 began=$EPOCHREALTIME status

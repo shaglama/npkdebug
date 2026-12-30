@@ -1,0 +1,120 @@
+# The thin path: the least that a debugger does (plan doc 06, WP-04).
+
+== the_thin_path
+program: calls-symbols one
+> break leaf
+Breakpoint 1 at {addr}
+> run
+Breakpoint 1, {addr} in leaf ()
+> backtrace
+#0  {addr} in leaf ()
+#1  {addr} in main ()
+> info registers rip
+rip            {addr}            {addr} <leaf+8>
+> x/2xb $pc
+{addr} <leaf+8>:	0x89	0x7d
+> continue
+Breakpoint 1, {addr} in leaf ()
+> kill
+[Inferior 1 (process {n}) killed]
+> info registers rip
+! The program has no registers now.
+
+== a_program_without_a_debugger_in_its_way
+program: calls-symbols one two
+> run
+sum 140, 6, 7, 2.5, one
+[Inferior 1 (process {n}) exited with code 03]
+> run
+sum 140, 6, 7, 2.5, one
+[Inferior 1 (process {n}) exited with code 03]
+> run "a b" >/dev/null
+[Inferior 1 (process {n}) exited with code 03]
+
+== a_breakpoint_that_is_deleted
+program: calls-symbols
+> break nothing
+Breakpoint 1 at {addr}
+> break half
+Breakpoint 2 at {addr}
+> run
+Breakpoint 2, {addr} in half ()
+> delete 1
+> delete
+> continue
+sum 138, 6, 7, 2.5, no argument
+[Inferior 1 (process {n}) exited with code 03]
+
+== commands_that_need_no_program
+> echo one two\n
+one two
+> shell echo three
+three
+> echo \ttab\\\n
+	tab\
+> continue
+! The program is not being run.
+> backtrace
+! No stack.
+> kill
+! The program is not being run.
+
+== memory_by_symbol
+program: bare
+> break spot
+Breakpoint 1 at {addr}: file bare.S, line 20.
+> run
+hello
+
+Breakpoint 1, spot () at bare.S:20
+20	    pcmpeqd %xmm1, %xmm1
+> x/4xb spot
+{addr} <spot>:	0x66	0x0f	0x76	0xc9
+> x/xb &message
+{addr}:	0x68
+> x/3xb $pc
+{addr} <spot>:	0x66	0x0f	0x76
+> info registers rbx rip
+rbx            0x3                 3
+rip            {addr}            {addr} <spot>
+> backtrace
+#0  spot () at bare.S:20
+#1  {addr} in again () at bare.S:15
+#2  {addr} in ?? ()
+#3  {addr} in ?? ()
+#4  {addr} in ?? ()
+> continue
+[Inferior 1 (process {n}) exited with code 03]
+
+== every_general_register
+program: bare
+>> break spot
+>> run
+> info registers
+rax            0x6                 6
+rbx            0x3                 3
+rcx            {addr}            4198424
+rdx            0x6                 6
+rsi            {addr}            4202496
+rdi            0x1                 1
+rbp            0x0                 0x0
+rsp            {addr}      {addr}
+r8             0x0                 0
+r9             0x0                 0
+r10            0x0                 0
+r11            0x202               514
+r12            0x0                 0
+r13            0x0                 0
+r14            0x0                 0
+r15            0x0                 0
+rip            {addr}            {addr} <spot>
+eflags         0x246               [ PF ZF IF ]
+cs             0x33                51
+ss             0x2b                43
+ds             0x0                 0
+es             0x0                 0
+fs             0x0                 0
+gs             0x0                 0
+{...}
+fs_base        0x0                 0
+gs_base        0x0                 0
