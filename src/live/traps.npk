@@ -1,0 +1,47 @@
+// Traps in the program's code (plan doc 03 §4, WP-03).
+
+mod:traps;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "./trace.npk".*;
+use "./memory.npk".*;
+use "./registers.npk".*;
+
+fixed int64:SPOT = 1024i64;          // behind what memory.npk uses of W_SMALL
+
+// Writes one byte of code. Where /proc/PID/mem can't, `ptrace` can, a word at a time.
+func:write_byte = bool(Live->:l, int64:process, uint64:at, uint8:c) never fails {
+    drop put8(l.words, W_SMALL + SPOT, c);
+    if ((raw write_memory(l, process, at, l.words, W_SMALL + SPOT, 1i64)) == 1i64) { pass true; }
+    uint64:inside = at & 7u64;
+    int64:word_at = (at - inside) =>! int64;
+    int64:r = raw k_ptrace(PTRACE_PEEKTEXT, process, word_at, l.words.at + W_SMALL + SPOT);
+    if (r < 0i64) { pass false; }
+    uint64:word = raw get64(l.words, W_SMALL + SPOT);
+    if (c == 204u8) { word = raw trap_in(word, inside); }
+    else { word = raw trap_out(word, (c => uint64) << (inside * 8u64), inside); }
+    r = raw k_ptrace(PTRACE_POKETEXT, process, word_at, word =>! int64);
+    drop forget_memory(l);
+    pass r >= 0i64;
+};
+
+// Puts a trap at an address. The answer is the byte that was there, or -1 if there's no memory.
+pub func:trap_put = int64(Live->:l, int64:process, uint64:at) never fails {
+    if ((raw read_memory(l, process, at, l.words, W_SMALL + SPOT + 8i64, 1i64)) != 1i64) { pass 0i64 - 1i64; }
+    uint8:covered = raw get8(l.words, W_SMALL + SPOT + 8i64);
+    if (!(raw write_byte(l, process, at, 204u8))) { pass 0i64 - 1i64; }
+    pass covered => int64;
+};
+
+pub func:trap_take = bool(Live->:l, int64:process, uint64:at, uint8:covered) never fails {
+    pass raw write_byte(l, process, at, covered);
+};
+
+// Where a thread stands that an `int3` stopped: behind it. If the trap was one of ours, the thread goes back by one.
+pub func:trap_hit_at = uint64(Live->:l, ThreadId:t, int64:task) never fails {
+    pass (raw program_counter(l, t, task)) -% 1u64;
+};

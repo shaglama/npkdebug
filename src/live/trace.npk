@@ -1,0 +1,125 @@
+// A live program, seen from its tracer (plan doc 03 §3, WP-03).
+//
+// `Live` has what all of src/live shares: a block for the kernel's small structures, the file that tells of children,
+// and for each thread a place for its registers. Every call may find that the thread was killed just now. That's
+// -ESRCH, and its end is still to be waited for: never a failure.
+
+mod:trace;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+
+// What's where in `words`
+pub fixed int64:W_STATUS  = 0i64;        // of waitpid
+pub fixed int64:W_VECTOR  = 16i64;       // an address and a length
+pub fixed int64:W_MESSAGE = 48i64;       // of an event
+pub fixed int64:W_POLL    = 64i64;
+pub fixed int64:W_SIGNAL  = 512i64;      // siginfo, 128 bytes
+pub fixed int64:W_NEWS    = 1024i64;     // signalfd_siginfo, 128 bytes
+pub fixed int64:W_SMALL   = 2048i64;     // whatever is read next
+
+// A thread's registers as they were read. They're good until it goes on.
+#[derive(Copy)]
+pub struct:RegStore = {
+    Block:held;                  // the general ones at 0, the area of XSAVE at 1024
+    int64:wide_len;
+    bool:has_general;
+    bool:has_wide;
+    bool:changed_general;        // and to be written before it goes on
+    bool:changed_wide;
+};
+
+pub struct:Live = {
+    Block:words;
+    int64:news;                  // can be read when a child has something to say, or -1
+    List<RegStore>:stores;       // a row for each row of Session.threads
+    int64:memory_file;           // /proc/PID/mem of the process below, or -1
+    int64:memory_of;
+    Block:pages;                 // memory that was read lately
+    List<uint64>:page_at;        // which page each of them is, or 1 for none
+    XLayout:layout;
+    bool:layout_known;
+    List<int64>:children;        // process, place in the runtime's table of children, and file, in threes
+};
+
+pub fixed int64:PAGES = 64i64;
+pub fixed int64:PAGE_LEN = 4096i64;
+fixed int64:STORE_LEN = 16384i64;
+
+pub func:live_new = Live() never fails {
+    Block:w = raw block_new(4096i64);
+    uint64:children = 1u64 << ((SIGCHLD - 1i64) =>! uint64);
+    int64:blocked = raw k_block_signals(children, w);
+    int64:news = 0i64 - 1i64;
+    if (blocked == 0i64) { news = raw k_signal_file(children, w); }
+    List<uint64>:p = raw list_init::<uint64>(PAGES);
+    for (int64:i in 0i64...PAGES) { drop list_push(@p, 1u64); }
+    pass Live{ words: w, news: news, stores: raw list_init::<RegStore>(8i64), memory_file: 0i64 - 1i64, memory_of: 0i64,
+               pages: raw block_new(PAGES * PAGE_LEN), page_at: move(p), layout: X_OLD, layout_known: false,
+               children: raw list_init::<int64>(6i64) };
+};
+
+// What was read of the program's memory isn't good any more.
+pub func:forget_memory = NIL(Live->:l) never fails {
+    for (int64:i in 0i64...PAGES) { l.page_at[i] = 1u64; }
+    pass NIL;
+};
+
+pub func:store_of = RegStore(Live->:l, ThreadId:t) never fails requires t.i >= 0i64 {
+    while (l.stores.count <= t.i) decreases (t.i - l.stores.count) + 1i64 {
+        drop list_push(@l.stores, RegStore{ held: NO_BLOCK, wide_len: 0i64, has_general: false, has_wide: false,
+                                            changed_general: false, changed_wide: false });
+    }
+    RegStore:s = l.stores[t.i];
+    if (s.held.len == 0i64) {
+        s.held = raw block_new(STORE_LEN);
+        l.stores[t.i] = s;
+    }
+    pass s;
+};
+
+// --- asking ------------------------------------------------------------------------------------------------------------
+
+pub fixed int64:OPTIONS_AT_START = 1048592i64;      // PTRACE_O_EXITKILL | PTRACE_O_TRACEEXEC
+
+pub func:all_options = int64(bool:ours) pure never fails {
+    int64:o = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEVFORKDONE;
+    pass is (ours) : o | PTRACE_O_EXITKILL : o;
+};
+
+// What an event has to say: the new process, the exit code, or who the thread was before `execve`.
+pub func:event_message = int64(Live->:l, int64:task) never fails {
+    drop put_int(l.words, W_MESSAGE, 0i64);
+    int64:r = raw k_ptrace(PTRACE_GETEVENTMSG, task, 0i64, l.words.at + W_MESSAGE);
+    if (r < 0i64) { pass r; }
+    pass raw int64_at(l.words, W_MESSAGE);
+};
+
+// Why a signal came: `siginfo` goes to W_SIGNAL. False if there's none.
+pub func:read_signal = bool(Live->:l, int64:task) never fails {
+    drop block_clear(l.words, W_SIGNAL, 128i64);
+    pass (raw k_ptrace(PTRACE_GETSIGINFO, task, 0i64, l.words.at + W_SIGNAL)) >= 0i64;
+};
+pub func:signal_code = int64(Live->:l) never fails { pass raw int32_at(l.words, W_SIGNAL + 8i64); };
+pub func:signal_address = uint64(Live->:l) never fails { pass raw get64(l.words, W_SIGNAL + 16i64); };
+
+pub func:write_signal = int64(Live->:l, int64:task) never fails {
+    pass raw k_ptrace(PTRACE_SETSIGINFO, task, 0i64, l.words.at + W_SIGNAL);
+};
+
+pub func:interrupt = int64(int64:task) never fails { pass raw k_ptrace(PTRACE_INTERRUPT, task, 0i64, 0i64); };
+
+// --- the debug registers --------------------------------------------------------------------------------------------------
+
+pub func:debug_register = uint64(Live->:l, int64:task, int64:n) never fails {
+    drop put_int(l.words, W_SMALL, 0i64);
+    int64:r = raw k_ptrace(PTRACE_PEEKUSER, task, DEBUG_REGS_AT + (n * 8i64), l.words.at + W_SMALL);
+    if (r < 0i64) { pass 0u64; }
+    pass raw get64(l.words, W_SMALL);
+};
+pub func:set_debug_register = int64(int64:task, int64:n, uint64:v) never fails {
+    pass raw k_ptrace(PTRACE_POKEUSER, task, DEBUG_REGS_AT + (n * 8i64), v =>! int64);
+};

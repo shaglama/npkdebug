@@ -1,0 +1,243 @@
+// A program that's started, stopped, looked into, changed and let go (WP-03, gate AT-07).
+//
+//   live CALLS LEAF TOTAL BARE AGAIN FOLDER       two programs, and addresses in them
+
+mod:live;
+
+use "../../src/contracts/handles.npk".*;
+use "../../src/contracts/linux_spec.npk".*;
+use "../../src/contracts/x64_spec.npk".*;
+use "../../src/contracts/rows.npk".*;
+use "../../src/contracts/session.npk".*;
+use "../../src/io/block.npk".*;
+use "../../src/io/calls.npk".*;
+use "../../src/io/text.npk".*;
+use "../../src/live/trace.npk".*;
+use "../../src/live/wait.npk".*;
+use "../../src/live/registers.npk".*;
+use "../../src/live/start.npk".*;
+use "../../src/live/traps.npk".*;
+use "../../src/target/target.npk".*;
+use "./check.npk".*;
+
+func:words_of = string(cstring:c) never fails { pass string_from_bytes(c.ptr, c.len); };
+func:address_of = uint64(cstring:c) never fails { pass (raw digits(raw words_of(c), 0i64, 10u64)).value; };
+
+func:order = StartOrder(string:program, string:words, string:shell) never fails {
+    List<string>:e = raw list_init::<string>(4i64);
+    drop list_push(@e, "PATH=/usr/bin:/bin");
+    drop list_push(@e, "COLOUR=blue");
+    pass StartOrder{ program: raw copy_of(program), words: raw copy_of(words), environment: move(e), folder: "", shell: raw copy_of(shell),
+                     wrapper: "", random_places: false };
+};
+
+func:one = RegBytes(uint64:v) never fails { pass RegBytes{ len: 8i64, first: v, second: 0u64, third: 0u64, fourth: 0u64 }; };
+
+func:is_trap = bool(News:n, int64:task) never fails { pass n.task == task && n.status.told == Told.Stopped && n.status.code == SIGTRAP; };
+
+// Counts how often `at` comes by. Everything that a breakpoint needs happens on the way.
+func:count_hits = int64(Checks->:c, Session->:s, Target->:g, ProcId:p, ThreadId:t, uint64:at, News->:last) never fails {
+    int64:task = s.threads[t.i].task;
+    int64:covered = raw t_trap(s, g, p, at);
+    drop ok(c, "a trap goes in", covered >= 0i64 && covered != 204i64);
+    int64:hits = 0i64;
+    // ends when the program does
+    while (true) unbounded {
+        if ((raw t_go(s, g, t, Going.On, 0i64)) < 0i64) { break; }
+        News:n = raw t_news(g, task);
+        if (!(raw is_trap(n, task))) { (<-last) = n; break; }
+        uint64:pc = (raw t_register(s, g, t, RIP)).first;
+        if (pc != at + 1u64) { (<-last) = n; break; }
+        hits = hits + 1i64;
+        // back by one, the instruction alone, and the trap again
+        discard(raw t_set_register(s, g, t, RIP, raw one(at)));
+        discard(raw t_untrap(s, g, p, at, covered =>! uint8));
+        if ((raw t_go(s, g, t, Going.Step, 0i64)) < 0i64) { break; }
+        n = raw t_news(g, task);
+        if (!(raw is_trap(n, task))) { (<-last) = n; break; }
+        if ((raw t_trap(s, g, p, at)) < 0i64) { break; }
+    }
+    pass hits;
+};
+
+func:try_calls = NIL(Checks->:c, string:program, uint64:leaf, uint64:total) never fails {
+    Session:s = raw session_init();
+    Target:g = raw target_new();
+    Block:b = raw block_new(4096i64);
+    StartOrder:o = raw order(program, "'a word' \"$COLOUR\" >/dev/null", "/bin/sh");
+    Begun:r = raw t_start(@s, @g, @o, NO_IMAGE);
+    drop same_text(c, "it starts", r.fault, "");
+    if (r.process.i == 0i64) { pass NIL; }
+    int64:task = s.threads[r.thread_.i].task;
+
+    // At the first instruction: the registers, the words on the stack, memory
+    uint64:sp = (raw t_register(@s, @g, r.thread_, RSP)).first;
+    drop ok(c, "the stack is where it always is", (sp >> 40u64) == 127u64 && (sp & 15u64) == 0u64);
+    drop same_number(c, "its arguments are three", raw t_read(@s, @g, r.process, sp, b, 0i64, 40i64), 40i64);
+    drop same_number(c, "and say so", raw int64_at(b, 0i64), 3i64);
+    drop same_number(c, "the first one is read", raw t_read(@s, @g, r.process, raw get64(b, 16i64), b, 100i64, 7i64), 7i64);
+    drop same_text(c, "as the shell read it", raw text_at(b, 100i64, 7i64), "a word\0");
+    drop same_number(c, "the second too", raw t_read(@s, @g, r.process, raw get64(b, 24i64), b, 100i64, 5i64), 5i64);
+    drop same_text(c, "with the variable put in", raw text_at(b, 100i64, 5i64), "blue\0");
+    drop same_number(c, "nothing is at 0", raw t_read(@s, @g, r.process, 0u64, b, 0i64, 8i64), 0i64);
+    drop same_number(c, "and nothing at the end of all", raw t_read(@s, @g, r.process, ~0u64 - 3u64, b, 0i64, 8i64), 0i64);
+    drop same_number(c, "much at once", raw t_read(@s, @g, r.process, leaf & ~4095u64, b, 0i64, 4096i64), 4096i64);
+    drop ok(c, "its code begins a function", (raw get32(b, (leaf & 4095u64) =>! int64)) == 0FA1E0FF3hexu32);
+
+    // Change a variable and a wide register, and find them changed
+    drop put32(b, 0i64, 1000u32);
+    drop same_number(c, "a variable is written", raw t_write(@s, @g, r.process, total, b, 0i64, 4i64), 4i64);
+    RegBytes:x = RegBytes{ len: 16i64, first: 01122334455667788hexu64, second: 099AABBCCDDEEFFhexu64, third: 0u64, fourth: 0u64 };
+    drop ok(c, "xmm5 is set", raw t_set_register(@s, @g, r.thread_, XMM0 + 5i64, x));
+    drop same_number(c, "a step", raw t_go(@s, @g, r.thread_, Going.Step, 0i64), 0i64);
+    News:n = raw t_news(@g, task);
+    drop ok(c, "is a trap", raw is_trap(n, task));
+    drop ok(c, "of the right kind", (raw read_signal(@g.live, task)) && (raw signal_code(@g.live)) == TRAP_TRACE);
+    RegBytes:y = raw t_register(@s, @g, r.thread_, XMM0 + 5i64);
+    drop ok(c, "and xmm5 is still so", y.len == 16i64 && y.first == x.first && y.second == x.second);
+    drop same_number(c, "the variable is, too", raw t_read(@s, @g, r.process, total, b, 8i64, 4i64), 4i64);
+    drop same_number(c, "with its value", raw int32_at(b, 8i64), 1000i64);
+    // The upper half of ymm5, where the processor has one: written, stepped over, read, and the lower half untouched
+    RegBytes:u = raw t_register(@s, @g, r.thread_, YMM0H + 5i64);
+    if (g.live.layout.ymm > 0i64) {
+        drop ok(c, "the upper half is empty", u.len == 16i64 && u.first == 0u64 && u.second == 0u64);
+        drop ok(c, "it's set", raw t_set_register(@s, @g, r.thread_, YMM0H + 5i64, RegBytes{ len: 16i64, first: 7u64, second: 8u64, third: 0u64, fourth: 0u64 }));
+        drop same_number(c, "one more step", raw t_go(@s, @g, r.thread_, Going.Step, 0i64), 0i64);
+        n = raw t_news(@g, task);
+        u = raw t_register(@s, @g, r.thread_, YMM0H + 5i64);
+        y = raw t_register(@s, @g, r.thread_, XMM0 + 5i64);
+        drop ok(c, "and holds that", u.first == 7u64 && u.second == 8u64 && y.first == x.first && y.second == x.second);
+    }
+    drop ok(c, "the processor said where they are", g.live.layout_known);
+    drop same_number(c, "a register that this one doesn't have", (raw t_register(@s, @g, r.thread_, 73i64)).len, 0i64);
+
+    News:last = n;
+    drop same_number(c, "leaf comes by six times", raw count_hits(c, @s, @g, r.process, r.thread_, leaf, @last), 6i64);
+    drop ok(c, "and then it's at its end", last.status.told == Told.Exited);
+    drop same_number(c, "with this code", last.status.code, 3i64);
+    drop process_ended(@s, @g, r.process, last.status);
+    drop same_number(c, "which is kept", s.processes[r.process.i].exit_code, 3i64);
+    drop same_number(c, "and nobody is left", (raw t_news(@g, 0i64 - 1i64)).task, 0i64 - ECHILD);
+    drop block_free(@b);
+    pass NIL;
+};
+
+func:try_bare = NIL(Checks->:c, string:program, uint64:again) never fails {
+    Session:s = raw session_init();
+    Target:g = raw target_new();
+    StartOrder:o = raw order(program, "one  two ", "");
+    Begun:r = raw t_start(@s, @g, @o, NO_IMAGE);
+    drop same_text(c, "without a shell", r.fault, "");
+    int64:task = s.threads[r.thread_.i].task;
+    Block:b = raw block_new(4096i64);
+    uint64:sp = (raw t_register(@s, @g, r.thread_, RSP)).first;
+    drop same_number(c, "the stack is read", raw t_read(@s, @g, r.process, sp, b, 0i64, 8i64), 8i64);
+    drop same_number(c, "and has three words", raw int64_at(b, 0i64), 3i64);
+    // From one system call to the next
+    drop same_number(c, "to the first call", raw t_go(@s, @g, r.thread_, Going.ToCall, 0i64), 0i64);
+    News:n = raw t_news(@g, task);
+    drop ok(c, "it's told as one", n.status.told == Told.SystemCall);
+    drop same_number(c, "and it's write", (raw t_register(@s, @g, r.thread_, ORIG_RAX)).first =>! int64, 1i64);
+    drop ok(c, "for file 1", (raw t_register(@s, @g, r.thread_, RDI)).first == 1u64);
+    discard(raw t_set_register(@s, @g, r.thread_, RDX, raw one(0u64)));              // it writes nothing, then
+    drop same_number(c, "to its end", raw t_go(@s, @g, r.thread_, Going.ToCall, 0i64), 0i64);
+    n = raw t_news(@g, task);
+    drop ok(c, "it wrote nothing", (raw t_register(@s, @g, r.thread_, RAX)).first == 0u64);
+    // A signal that it doesn't get, and one that ends it
+    drop same_number(c, "a signal is sent", raw k_kill(task, SIGUSR1), 0i64);
+    drop same_number(c, "it goes on", raw t_go(@s, @g, r.thread_, Going.On, 0i64), 0i64);
+    n = raw t_news(@g, task);
+    drop ok(c, "and is stopped by it", n.status.told == Told.Stopped && n.status.code == SIGUSR1);
+    News:last = n;
+    drop same_number(c, "without it, again comes by three times", raw count_hits(c, @s, @g, r.process, r.thread_, again, @last), 3i64);
+    drop ok(c, "and it ends by itself", last.status.told == Told.Exited && last.status.code == 3i64);
+    drop process_ended(@s, @g, r.process, last.status);
+    drop block_free(@b);
+    pass NIL;
+};
+
+func:try_ends = NIL(Checks->:c, string:program, string:bare, string:folder) never fails {
+    Session:s = raw session_init();
+    Target:g = raw target_new();
+    // Killed while it stands
+    StartOrder:o = raw order(bare, "", "");
+    Begun:r = raw t_start(@s, @g, @o, NO_IMAGE);
+    drop t_kill(@s, @g, r.process);
+    drop same_number(c, "a program is killed", s.processes[r.process.i].exit_signal, SIGKILL);
+    drop same_number(c, "and nobody is left", (raw t_news(@g, 0i64 - 1i64)).task, 0i64 - ECHILD);
+    drop same_number(c, "whoever is gone", raw t_go(@s, @g, r.thread_, Going.On, 0i64), 0i64 - ESRCH);
+    // Killed by somebody else while it runs
+    StartOrder:w = raw order("/bin/sleep", "60", "");
+    r = raw t_start(@s, @g, @w, NO_IMAGE);
+    int64:task = s.threads[r.thread_.i].task;
+    drop same_number(c, "one that sleeps goes on", raw t_go(@s, @g, r.thread_, Going.On, 0i64), 0i64);
+    drop same_number(c, "is stopped", raw interrupt(task), 0i64);
+    News:n = raw t_news(@g, task);
+    drop ok(c, "without a signal", n.status.told == Told.Event && n.status.event == PTRACE_EVENT_STOP);
+    drop same_number(c, "goes on", raw t_go(@s, @g, r.thread_, Going.On, 0i64), 0i64);
+    drop same_number(c, "is killed", raw k_kill(task, SIGKILL), 0i64);
+    drop same_number(c, "which can be waited for", raw wait_for_any(@g.live, 0i64 - 1i64, 5000i64), 1i64);
+    n = raw t_news(@g, task);
+    drop ok(c, "and is told", n.status.told == Told.Killed && n.status.code == SIGKILL);
+    drop process_ended(@s, @g, r.process, n.status);
+    for (int64:i in 0i64...3i64) { discard(raw wait_for_any(@g.live, 0i64 - 1i64, 0i64)); }       // what was known already
+    drop same_number(c, "and then there's no news", raw wait_for_any(@g.live, 0i64 - 1i64, 0i64), 0i64);
+    // What can't be started says why
+    StartOrder:x = raw order("/nosuch/program", "", "");
+    drop same_text(c, "no such program", (raw t_start(@s, @g, @x, NO_IMAGE)).fault, "/nosuch/program: No such file or directory");
+    x = raw order("/etc/passwd", "", "");
+    drop same_text(c, "what's no program", (raw t_start(@s, @g, @x, NO_IMAGE)).fault, "/etc/passwd: Permission denied");
+    x = raw order("/nosuch/program", "", "/bin/sh");
+    drop same_text(c, "a shell that doesn't find it", (raw t_start(@s, @g, @x, NO_IMAGE)).fault, "During startup program exited with code 127");
+    x = raw order(bare, "", "");
+    x.folder = "/nosuch";
+    drop same_text(c, "no such folder", (raw t_start(@s, @g, @x, NO_IMAGE)).fault, "the folder /nosuch: No such file or directory");
+    // Let go, it lives on: what it writes is looked for outside
+    StartOrder:y = raw order(program, "alone >written", "/bin/sh");
+    y.folder = raw copy_of(folder);
+    r = raw t_start(@s, @g, @y, NO_IMAGE);
+    drop same_text(c, "one more starts", r.fault, "");
+    drop same_number(c, "and is let go", raw t_let_go(@s, @g, r.thread_, 0i64), 0i64);
+    drop let_go_of(@s, @g, r.process);
+    pass NIL;
+};
+
+func:try_quoted = NIL(Checks->:c) never fails {
+    drop same_text(c, "a plain word", raw quoted("a-b/c.d_1"), "a-b/c.d_1");
+    drop same_text(c, "one with a blank", raw quoted("a b"), "a\\ b");
+    drop same_text(c, "none", raw quoted(""), "''");
+    drop same_text(c, "marks and a new line", raw quoted("'$x\n"), "\\'\\$x'\n'");
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    drop become_if_asked(argv);
+    if (argv.len != 7i64) { exit 2i32; }
+    Checks:c = raw checks_new();
+    drop try_quoted(@c);
+    drop try_calls(@c, raw words_of(argv[1i64]), raw address_of(argv[2i64]), raw address_of(argv[3i64]));
+    drop try_bare(@c, raw words_of(argv[4i64]), raw address_of(argv[5i64]));
+    drop try_ends(@c, raw words_of(argv[1i64]), raw words_of(argv[4i64]), raw words_of(argv[6i64]));
+    exit (raw checks_end(@c, "live"));
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (RequiresViolated)  { exit 81i32; },
+        (EnsuresViolated)   { exit 82i32; },
+        (IntOverflow)       { exit 83i32; },
+        (OutOfBounds)       { exit 84i32; },
+        (LimitViolated)     { exit 85i32; },
+        (DecreasesViolated) { exit 86i32; },
+        (ShiftRange)        { exit 87i32; },
+        (DivByZero)         { exit 88i32; },
+        (DivOverflow)       { exit 89i32; },
+        (HeapOom)           { exit 90i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (Unreachable)       { exit 92i32; },
+        (WildLeak)          { exit 93i32; },
+        (StackExhausted)    { exit 94i32; },
+        (MachineFault)      { exit 95i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 99i32;
+};

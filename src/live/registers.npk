@@ -1,0 +1,156 @@
+// The registers of a stopped thread (plan doc 03 §3, WP-03).
+//
+// They're read when somebody asks, kept, and written back before the thread goes on if one was changed.
+
+mod:registers;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "./trace.npk".*;
+
+fixed int64:WIDE_AT = 1024i64;
+fixed int64:WIDE_ROOM = 15360i64;
+
+// A register's bytes, at most 64, the lowest first. `len` is 0 if the thread or the processor doesn't have it.
+#[derive(Copy)]
+pub struct:RegBytes = { int64:len; uint64:first; uint64:second; uint64:third; uint64:fourth; };
+
+pub fixed RegBytes:NO_BYTES = RegBytes{ len: 0i64, first: 0u64, second: 0u64, third: 0u64, fourth: 0u64 };
+
+func:set_of = int64(Live->:l, int64:request, int64:task, uint64:which, int64:at, int64:len) never fails {
+    drop put_int(l.words, W_VECTOR, at);
+    drop put_int(l.words, W_VECTOR + 8i64, len);
+    int64:r = raw k_ptrace(request, task, which =>! int64, l.words.at + W_VECTOR);
+    if (r < 0i64) { pass r; }
+    pass raw int64_at(l.words, W_VECTOR + 8i64);
+};
+
+func:load_general = bool(Live->:l, ThreadId:t, int64:task) never fails {
+    RegStore:s = raw store_of(l, t);
+    if (s.has_general) { pass true; }
+    int64:n = raw set_of(l, PTRACE_GETREGSET, task, NT_PRSTATUS, s.held.at, USER_REGS_LEN);
+    if (n != USER_REGS_LEN) { pass false; }
+    s.has_general = true;
+    l.stores[t.i] = s;
+    pass true;
+};
+
+func:load_wide = bool(Live->:l, ThreadId:t, int64:task) never fails {
+    RegStore:s = raw store_of(l, t);
+    if (s.has_wide) { pass true; }
+    drop block_clear(s.held, WIDE_AT, WIDE_ROOM);
+    int64:n = raw set_of(l, PTRACE_GETREGSET, task, NT_X86_XSTATE, s.held.at + WIDE_AT, WIDE_ROOM);
+    if (n <= 0i64) { n = raw set_of(l, PTRACE_GETREGSET, task, NT_FPREGSET, s.held.at + WIDE_AT, 512i64); }
+    if (n <= 0i64) { pass false; }
+    s.has_wide = true;
+    s.wide_len = n;
+    l.stores[t.i] = s;
+    pass true;
+};
+
+// Whether the part of the area that has this register holds anything. If not, the register is 0, and its bytes there
+// may be old ones.
+func:part_in_use = bool(Block:held, int64:reg) never fails {
+    if (reg < YMM0H) { pass true; }                       // the old ones have a rule of their own, which the kernel sees to
+    uint64:bits = raw get64(held, WIDE_AT + X_COMPONENTS_AT);
+    uint64:which = 128u64;                                // the upper 16 of zmm
+    if (reg < XMM16) { which = 4u64; }
+    else if (reg >= K0 && reg < ZMM0H) { which = 32u64; }
+    else if (reg >= ZMM0H && reg < (ZMM0H + 16i64)) { which = 64u64; }
+    else if (reg == PKRU) { which = 512u64; }
+    pass (bits & which) != 0u64;
+};
+
+func:word_or_none = uint64(Block:b, int64:at, int64:have, int64:from) never fails {
+    if (from >= have) { pass 0u64; }
+    int64:n = have - from;
+    if (n >= 8i64) { pass raw get64(b, at + from); }
+    uint64:v = 0u64;
+    for (int64:i in 0i64...8i64) { if (i < n) { v = v | (((raw get8(b, at + from + i)) => uint64) << ((i * 8i64) =>! uint64)); } }
+    pass v;
+};
+
+pub func:read_register = RegBytes(Live->:l, ThreadId:t, int64:task, int64:reg) never fails {
+    int64:word = raw user_word(reg);
+    if (word >= 0i64) {
+        if (!(raw load_general(l, t, task))) { pass NO_BYTES; }
+        RegStore:s = raw store_of(l, t);
+        pass RegBytes{ len: 8i64, first: raw get64(s.held, word * 8i64), second: 0u64, third: 0u64, fourth: 0u64 };
+    }
+    if (reg == PL3_SSP) {
+        int64:n = raw set_of(l, PTRACE_GETREGSET, task, NT_X86_SHSTK, l.words.at + W_SMALL, 8i64);
+        if (n != 8i64) { pass NO_BYTES; }
+        pass RegBytes{ len: 8i64, first: raw get64(l.words, W_SMALL), second: 0u64, third: 0u64, fourth: 0u64 };
+    }
+    RegPlace:p = raw x_place(reg, l.layout);
+    if (p.len == 0i64 || !(raw load_wide(l, t, task))) { pass NO_BYTES; }
+    RegStore:s = raw store_of(l, t);
+    if (p.at + p.len > s.wide_len) { pass NO_BYTES; }
+    if (!(raw part_in_use(s.held, reg))) { pass RegBytes{ len: p.len, first: 0u64, second: 0u64, third: 0u64, fourth: 0u64 }; }
+    int64:at = WIDE_AT + p.at;
+    pass RegBytes{ len: p.len, first: raw word_or_none(s.held, at, p.len, 0i64), second: raw word_or_none(s.held, at, p.len, 8i64),
+                   third: raw word_or_none(s.held, at, p.len, 16i64), fourth: raw word_or_none(s.held, at, p.len, 24i64) };
+};
+
+pub func:write_register = bool(Live->:l, ThreadId:t, int64:task, int64:reg, RegBytes:v) never fails {
+    int64:word = raw user_word(reg);
+    if (word >= 0i64) {
+        if (!(raw load_general(l, t, task))) { pass false; }
+        RegStore:s = raw store_of(l, t);
+        drop put64(s.held, word * 8i64, v.first);
+        s.changed_general = true;
+        l.stores[t.i] = s;
+        pass true;
+    }
+    if (reg == PL3_SSP) {
+        drop put64(l.words, W_SMALL, v.first);
+        pass (raw set_of(l, PTRACE_SETREGSET, task, NT_X86_SHSTK, l.words.at + W_SMALL, 8i64)) == 8i64;
+    }
+    RegPlace:p = raw x_place(reg, l.layout);
+    if (p.len == 0i64 || !(raw load_wide(l, t, task))) { pass false; }
+    RegStore:s = raw store_of(l, t);
+    if (p.at + p.len > s.wide_len) { pass false; }
+    uint64[4]:part = [v.first, v.second, v.third, v.fourth];
+    for (int64:i in 0i64...p.len) {
+        uint64:byte = (part[i / 8i64] >> (((i % 8i64) * 8i64) =>! uint64)) & 255u64;
+        drop put8(s.held, WIDE_AT + p.at + i, byte =>! uint8);
+    }
+    if (reg >= YMM0H && s.wide_len > 520i64) {
+        // From now on this part holds something. What it didn't hold before were zeros, but for what's written here.
+        uint64:which = is (reg < XMM16) : 4u64 : is (reg >= K0 && reg < ZMM0H) : 32u64 : is (reg >= ZMM0H && reg < (ZMM0H + 16i64)) : 64u64 : is (reg == PKRU) : 512u64 : 128u64;
+        drop put64(s.held, WIDE_AT + X_COMPONENTS_AT, (raw get64(s.held, WIDE_AT + X_COMPONENTS_AT)) | which);
+    } else if (s.wide_len > 520i64) {
+        uint64:which = is (reg < XMM0) : 1u64 : 2u64;
+        drop put64(s.held, WIDE_AT + X_COMPONENTS_AT, (raw get64(s.held, WIDE_AT + X_COMPONENTS_AT)) | which);
+    }
+    s.changed_wide = true;
+    l.stores[t.i] = s;
+    pass true;
+};
+
+// Before the thread goes on: what was changed is written, and what was read isn't good any more. 0, or the error.
+pub func:settle_registers = int64(Live->:l, ThreadId:t, int64:task) never fails {
+    if (t.i >= l.stores.count) { pass 0i64; }
+    RegStore:s = l.stores[t.i];
+    int64:r = 0i64;
+    if (s.changed_general) { r = raw set_of(l, PTRACE_SETREGSET, task, NT_PRSTATUS, s.held.at, USER_REGS_LEN); }
+    if (s.changed_wide && r >= 0i64) {
+        uint64:which = is (s.wide_len > 512i64) : NT_X86_XSTATE : NT_FPREGSET;
+        r = raw set_of(l, PTRACE_SETREGSET, task, which, s.held.at + WIDE_AT, s.wide_len);
+    }
+    s.changed_general = false;
+    s.changed_wide = false;
+    s.has_general = false;
+    s.has_wide = false;
+    l.stores[t.i] = s;
+    pass is (r < 0i64) : r : 0i64;
+};
+
+pub func:program_counter = uint64(Live->:l, ThreadId:t, int64:task) never fails { pass (raw read_register(l, t, task, RIP)).first; };
+pub func:set_program_counter = bool(Live->:l, ThreadId:t, int64:task, uint64:at) never fails {
+    pass raw write_register(l, t, task, RIP, RegBytes{ len: 8i64, first: at, second: 0u64, third: 0u64, fourth: 0u64 });
+};

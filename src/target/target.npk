@@ -1,0 +1,174 @@
+// What's being looked at: a live program, a core file, a tape, a remote one, or a file that doesn't run (PORT-04, plan
+// doc 03 §1, WP-03).
+//
+// All five answer the same questions, and nobody above asks which one it is. What a kind can't do is -ENOSYS here.
+
+mod:target;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../live/memory.npk".*;
+use "../live/registers.npk".*;
+use "../live/start.npk".*;
+use "../live/traps.npk".*;
+use "../live/processor.npk".*;
+
+#[derive(Copy)]
+pub enum:TargetKind = { Still; Living; Core; Tape; Remote; };
+
+pub struct:Target = {
+    TargetKind:kind;
+    Live:live;
+};
+
+pub func:target_new = Target() never fails { pass Target{ kind: TargetKind.Still, live: raw live_new() }; };
+
+func:process_of = int64(Session->:s, ThreadId:t) never fails { pass s.processes[s.threads[t.i].process.i].id; };
+
+// --- memory and registers --------------------------------------------------------------------------------------------------
+
+// `n` bytes of a process to place `at` of a block. The answer is how many there are from the first one on.
+pub func:t_read = int64(Session->:s, Target->:g, ProcId:p, uint64:from, Block:to, int64:at, int64:n) never fails {
+    pick (g.kind) {
+        (TargetKind.Living) { pass raw read_memory(@g.live, s.processes[p.i].id, from, to, at, n); },
+        (TargetKind.Still)  { pass 0i64; },
+        (TargetKind.Core)   { pass 0i64; },
+        (TargetKind.Tape)   { pass 0i64; },
+        (TargetKind.Remote) { pass 0i64; }
+    }
+};
+pub func:t_write = int64(Session->:s, Target->:g, ProcId:p, uint64:to, Block:b, int64:at, int64:n) never fails {
+    if (g.kind != TargetKind.Living) { pass 0i64; }
+    pass raw write_memory(@g.live, s.processes[p.i].id, to, b, at, n);
+};
+pub func:t_register = RegBytes(Session->:s, Target->:g, ThreadId:t, int64:reg) never fails {
+    if (g.kind != TargetKind.Living || t.i <= 0i64) { pass NO_BYTES; }
+    if (reg >= YMM0H && reg <= PKRU) { drop learn_layout(@g.live); }
+    pass raw read_register(@g.live, t, s.threads[t.i].task, reg);
+};
+pub func:t_set_register = bool(Session->:s, Target->:g, ThreadId:t, int64:reg, RegBytes:v) never fails {
+    if (g.kind != TargetKind.Living || t.i <= 0i64) { pass false; }
+    if (reg >= YMM0H && reg <= PKRU) { drop learn_layout(@g.live); }
+    pass raw write_register(@g.live, t, s.threads[t.i].task, reg, v);
+};
+
+// --- going on ----------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:Going = { On; Step; ToCall; };       // ToCall: up to the start or end of the next system call
+
+// Lets a thread go on, with a signal or 0. 0, or the error; -ESRCH means that its end is the next news.
+pub func:t_go = int64(Session->:s, Target->:g, ThreadId:t, Going:how, int64:signal) never fails {
+    if (g.kind != TargetKind.Living) { pass 0i64 - ENOSYS; }
+    int64:task = s.threads[t.i].task;
+    int64:r = raw settle_registers(@g.live, t, task);
+    if (r < 0i64) { pass r; }
+    drop forget_memory(@g.live);
+    int64:request = PTRACE_CONT;
+    if (how == Going.Step) { request = PTRACE_SINGLESTEP; }
+    if (how == Going.ToCall) { request = PTRACE_SYSCALL; }
+    r = raw k_ptrace(request, task, 0i64, signal);
+    Thread:row = s.threads[t.i];
+    if (r >= 0i64) { row.state = RunState.Running; row.status = 0i64 - 1i64; row.signal = 0i64; } else { row.state = RunState.Leaving; }
+    s.threads[t.i] = row;
+    pass r;
+};
+
+pub func:t_news = News(Target->:g, int64:task) never fails { pass raw news_from(@g.live, task); };
+
+// --- the program's life ------------------------------------------------------------------------------------------------------------
+
+// A row for a process that begins, and one for its first thread.
+pub func:add_process = ProcId(Session->:s, int64:id, ImageId:program, bool:ours) never fails {
+    Process:p = Process{ number: s.processes.count, id: id, program: program, ours: ours, exit_code: 0i64 - 1i64, exit_signal: 0i64 };
+    drop list_push(@s.processes, p);
+    pass ProcId{ i: s.processes.count - 1i64 };
+};
+pub func:add_thread = ThreadId(Session->:s, ProcId:p, int64:task) never fails {
+    s.last_thread_number = s.last_thread_number + 1i64;
+    drop list_push(@s.threads, Thread{ number: s.last_thread_number, task: task, process: p, state: RunState.Stopped, status: 0i64 - 1i64,
+                                       signal: 0i64, in_call: false, asked_to_stop: false });
+    pass ThreadId{ i: s.threads.count - 1i64 };
+};
+
+pub struct:Begun = { ProcId:process; ThreadId:thread_; string:fault; };
+
+pub func:t_start = Begun(Session->:s, Target->:g, StartOrder->:o, ImageId:program) never fails {
+    Started:r = raw start_program(@g.live, o);
+    if (r.process == 0i64) { pass Begun{ process: NO_PROC, thread_: NO_THREAD, fault: move(r.fault) }; }
+    g.kind = TargetKind.Living;
+    drop memory_is_new(@g.live);
+    ProcId:p = raw add_process(s, r.process, program, true);
+    ThreadId:t = raw add_thread(s, p, r.process);
+    pass Begun{ process: p, thread_: t, fault: "" };
+};
+
+// The process ended by itself or was killed: `status` says how.
+pub func:process_ended = NIL(Session->:s, Target->:g, ProcId:p, Status:status) never fails {
+    Process:row = s.processes[p.i];
+    drop child_gone(@g.live, row.id);
+    if (status.told == Told.Exited) { row.exit_code = status.code; } else { row.exit_signal = status.code; }
+    row.id = 0i64;
+    s.processes[p.i] = row;
+    for (int64:i in 1i64...s.threads.count) {
+        if (s.threads[i].process.i == p.i) { Thread:t = s.threads[i]; t.state = RunState.Gone; s.threads[i] = t; }
+    }
+    drop memory_is_new(@g.live);
+    pass NIL;
+};
+
+// Ends a process, and waits until it's gone.
+pub func:t_kill = NIL(Session->:s, Target->:g, ProcId:p) never fails {
+    int64:id = s.processes[p.i].id;
+    if (g.kind != TargetKind.Living || id == 0i64) { pass NIL; }
+    int64:r = raw k_kill(id, SIGKILL);
+    // ends when the kernel has said that it's gone, or knows nothing of it
+    while (r >= 0i64) unbounded {
+        News:n = raw news_from(@g.live, id);
+        if (n.task <= 0i64) { break; }
+        if (n.status.told == Told.Exited || n.status.told == Told.Killed) {
+            drop process_ended(s, g, p, n.status);
+            pass NIL;
+        }
+    }
+    drop process_ended(s, g, p, Status{ told: Told.Killed, code: SIGKILL, event: 0i64 });
+    pass NIL;
+};
+
+// Lets a stopped thread go for good. The process isn't ours any more when the last one is gone.
+pub func:t_let_go = int64(Session->:s, Target->:g, ThreadId:t, int64:signal) never fails {
+    if (g.kind != TargetKind.Living) { pass 0i64 - ENOSYS; }
+    int64:task = s.threads[t.i].task;
+    int64:r = raw settle_registers(@g.live, t, task);
+    if (r >= 0i64) { r = raw k_ptrace(PTRACE_DETACH, task, 0i64, signal); }
+    Thread:row = s.threads[t.i];
+    row.state = RunState.Gone;
+    s.threads[t.i] = row;
+    pass r;
+};
+pub func:let_go_of = NIL(Session->:s, Target->:g, ProcId:p) never fails {
+    Process:row = s.processes[p.i];
+    drop child_gone(@g.live, row.id);
+    row.id = 0i64;
+    s.processes[p.i] = row;
+    drop memory_is_new(@g.live);
+    pass NIL;
+};
+
+// --- traps ---------------------------------------------------------------------------------------------------------------------------
+
+pub func:t_trap = int64(Session->:s, Target->:g, ProcId:p, uint64:at) never fails {
+    if (g.kind != TargetKind.Living) { pass 0i64 - 1i64; }
+    pass raw trap_put(@g.live, s.processes[p.i].id, at);
+};
+pub func:t_untrap = bool(Session->:s, Target->:g, ProcId:p, uint64:at, uint8:covered) never fails {
+    if (g.kind != TargetKind.Living) { pass false; }
+    pass raw trap_take(@g.live, s.processes[p.i].id, at, covered);
+};
