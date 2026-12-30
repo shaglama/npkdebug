@@ -418,3 +418,42 @@ Num     Type           Disp Enb Address            What
 2       breakpoint     del  y   <MULTIPLE>         
 2.1                         y   {addr} in send at signals.c:9
 2.2                         y   {addr} <send>
+
+== a_breakpoint_by_an_address_moves_with_the_program
+program: calls-pie
+>> break *main+4
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   0x00000000000012ea in main at calls.c:31
+> run
+
+Breakpoint 1, {addr} in main (argc={n}, argv={addr}) at calls.c:31
+31	{
+> print $pc - (long)main
+$1 = (void (*)()) 0x4
+
+== a_breakpoint_at_a_register_stays
+program: calls
+differs: A it works the register out again when the program starts, so the breakpoint is at the first instruction of the dynamic linker
+>> break leaf
+>> run
+>> break *$pc
+>> delete 1
+> run
+
+Breakpoint 2, leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+
+== a_breakpoint_by_a_name_waits_for_its_library
+program: calls
+differs: C it says that there's no such name, and switches the breakpoint off, though the library comes a moment later
+>> break main
+>> run
+>> break *puts
+> run
+
+Breakpoint 1, main (argc=1, argv={addr}) at calls.c:31
+31	{
+> info breakpoints 2
+Num     Type           Disp Enb Address            What
+2       breakpoint     keep y   {addr} <puts>

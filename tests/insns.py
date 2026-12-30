@@ -36,8 +36,8 @@ def table():
             yield n, [ord(c) - BASE for c in row[i : i + ROW]]
 
 
-def sample(line, c, rnd):
-    """Bytes of this form: decode.npk says what each value means."""
+def sample(line, c, rnd, last=None):
+    """Bytes of this form: decode.npk says what each value means. `last` is an immediate of one byte."""
     group, code = line // 256, line % 256
     byte = lambda at: None if c[at] == 16 else c[at] * 16 + c[at + 1]
     modrm, pp, size, w, length, flags = c[1], c[6] & 3, c[7], c[8] // 5, c[8] % 5, c[11]
@@ -73,11 +73,11 @@ def sample(line, c, rnd):
         r = x = b = 0
     else:
         r = x = 0
-    imms = b"".join(rnd.randbytes(1 << (k % 5) - 1) for k in c[23:25] if k)
+    imms = b"".join(rnd.randbytes(1 << (k % 5) - 1) for k in c[23:25] if k) if last is None else bytes([last])
     if any(place == 10 for place, _ in operands):
         imms = rnd.randbytes(8) + imms
     tail = b"" if byte(4) is None else bytes([byte(4)])
-    v = rnd.randrange(1, 8) if any(place == 4 for place, _ in operands) else 0
+    v = rnd.randrange(1, 16) if any(place == 4 for place, _ in operands) else 0
     if group < 4:
         front = (b"\x9b" if c[6] & 4 else b"") + (b"\x67" if flags & 1 else b"") + (b"\x66" if size == 1 or pp == 1 else b"") + {2: b"\xf3", 3: b"\xf2"}.get(pp, b"")
         rex = (8 if size == 3 else 0) | r << 2 | x << 1 | b
@@ -94,7 +94,10 @@ def sample(line, c, rnd):
         else:
             mask = rnd.randrange(1, 8) if vector else rnd.randrange(8) if not c[26] & 8 and map_ < 7 else 0
             ll = length if length < 4 else rnd.randrange(3)
-            front = bytes([0x62, (1 - r) << 7 | (1 - x) << 6 | (1 - b) << 5 | 0x10 | map_, (w & 1) << 7 | (15 - v) << 3 | 4 | pp, ll << 5 | (16 if c[0] >= 6 else 0) | 8 | mask])
+            # Registers from 16 on, half of the time: the fifth bits of ModR/M's reg, its base, and vvvv or the index
+            r4, b4, v4 = (rnd.random() < 0.5 for _ in range(3))
+            v4 = v4 and (v > 0 or vector > 0)
+            front = bytes([0x62, (1 - r) << 7 | (1 - x) << 6 | (1 - b) << 5 | (1 - r4) << 4 | b4 << 3 | map_, (w & 1) << 7 | (15 - v) << 3 | 4 | pp, ll << 5 | (16 if c[0] >= 6 else 0) | (1 - v4) << 3 | mask])
     return front + bytes([code]) + body + imms + tail
 
 
@@ -139,6 +142,8 @@ def forms(ours):
     rnd = random.Random(2030)
     # Twice, so that most have been seen with memory of two kinds
     samples = [s for line, c in table() for _ in range(2) if (s := sample(line, c, rnd))]
+    # Where the last byte is a part of the name, with each that may have one
+    samples += [s for line, c in table() if c[31] for n in range(36) if (s := sample(line, c, rnd, n))]
     asked, wrong = compared(samples, ours)
     # A sample may name one register twice where the processor wants two, and gdb says so behind it
     partly = [w for w in wrong if "bad" in w[1] and not w[1].startswith("(bad)")]

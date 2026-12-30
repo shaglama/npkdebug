@@ -272,6 +272,12 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
     // Blanks at the end go, but one stays behind a backslash
     string:words = raw copy_of(raw trim(raw from(line, m.at)));
     if ((raw ends_in(words, "\\")) && m.at + words.len < line.len) { words = string_concat(words, " "); }
+    // `eval` makes ends of lines, and `echo` says them
+    if (m.id == C_ECHO) {
+        int64:ends = line.len;
+        while (ends > m.at) decreases ends { uint8:c = raw byte_at(line, ends - 1i64); if (c != 32u8 && c != 9u8) { break; } ends = ends - 1i64; }
+        if (ends > m.at + words.len && (raw byte_at(line, ends - 1i64)) == 10u8) { words = raw copy_of(raw part(line, m.at, ends)); }
+    }
     // A prompt has a blank at its end, as a rule
     if (m.id == C_SET) { if (raw begins(words, "prompt ")) { words = raw copy_of(raw from(line, m.at)); } drop set(d, words); pass NIL; }
     if (m.id == C_HELP) { drop help_words(d, words); pass NIL; }

@@ -81,6 +81,11 @@ def memory():
 x/3uh ;; x/c text ;; x/20c text ;; x/8xb &matrix ;; x/9xb &matrix ;; x/17xh &zeros ;; x/9xw &zeros ;; x/s words ;; x/4s text ;; set print elements 5 ;; x/s text ;; x ;; x/ws text""".replace("\n", " ;; ").split(" ;; ")
 
 
+def nothing_much():
+    """No piece of memory at all, and what comes behind it."""
+    yield from "x/0x matrix ;; x ;; x/0i main ;; x/0xb matrix ;; print $_ ;; print $__ ;; x/2xb matrix ;; x/0xb ;; x ;; x/0a $sp ;; x/0s bytes ;; x ;; output/x 0 ;; echo".split(" ;; ")
+
+
 def expressions():
     yield from (f"print {e}" for e in EXPRESSIONS)
     for letter in "xduotacfsz":
@@ -485,8 +490,14 @@ def tails():
 
 
 def doubles():
-    yield from ("break helper ;; break both ;; info breakpoints ;; print helper ;; print both ;; info line both ;; info scope helper ;; list both ;; run ;; bt ;; print &helper ;; break *helper ;; tbreak both ;; info symbol both ;; clear helper"
+    yield from ("break helper ;; break both ;; info breakpoints ;; print helper ;; print both ;; info line both ;; info scope helper ;; list both ;; print listen ;; run ;; print listen ;; info symbol listen ;; break listen ;; info line listen ;; bt ;; print &helper ;; break *helper ;; tbreak both ;; info symbol both ;; clear helper"
                 " ;; info breakpoints ;; continue ;; continue ;; continue ;; continue ;; until helper ;; advance both ;; x/2i both").split(" ;; ")
+
+
+def moved():
+    """Breakpoints by address in a program that lies elsewhere once it runs."""
+    yield from ("break *main+4 ;; break *leaf ;; break *&down ;; info breakpoints ;; run ;; info breakpoints ;; continue ;; bt ;; kill ;; run ;; info breakpoints ;; break *0x555555555189 ;; info breakpoints ;; delete 1 ;; kill ;; run ;; continue"
+                " ;; info breakpoints ;; clear *leaf ;; info breakpoints").split(" ;; ")
 
 
 def no_memory():
@@ -494,6 +505,10 @@ def no_memory():
     yield from ("break *5 ;; info breakpoints ;; run ;; next ;; info breakpoints ;; delete ;; break leaf ;; run ;; break *5 ;; break *6 ;; info breakpoints ;; continue ;; bt ;; info program ;; stepi ;; next ;; step ;; finish ;; tbreak *7 ;; until"
                 " ;; advance down ;; print leaf(3) ;; disable 2 ;; continue ;; disable ;; enable 2 ;; continue ;; enable 1 ;; enable 2 ;; disable 1 ;; condition 2 1 == 0 ;; continue ;; info breakpoints ;; kill ;; starti ;; continue ;; stepi"
                 " ;; info program ;; delete ;; dprintf *9,\"x\" ;; continue ;; delete").split(" ;; ")
+    # An address in a library, which isn't there yet when the program starts again
+    out = subprocess.run(["gdb", "-q", "-nx", "-batch", "-iex", "set debug-file-directory /nonexistent", "-ex", "break main", "-ex", "run", "-ex", "print (long)puts", harness.build("calls")], capture_output=True, text=True, check=True).stdout
+    at = re.search(r"\$1 = (\d+)", out)[1]
+    yield from ("break leaf", "run", f"break *{at}", "info breakpoints", "run", "info breakpoints", "continue", "kill", "starti", "info breakpoints", "continue")
 
 
 def script(name):
@@ -580,7 +595,7 @@ TALKS = {
     "stubs": ("calls", stubs), "chosen": ("chosen", chosen), "spaces": ("spaces", spaces), "probes": ("calls", probes), "patterns": ("calls", patterns), "logging": ("calls", logging), "odd signs": ("calls", odd_signs),
     **{f"lists {p}": (p, lists(p)) for p in ("calls", "values", "values-clang", "kinds", "scopes", "scopes-fast", "scopes-clang", "fast", "pieces", "pieces-clang", "parts", "folded-2", "folded-clang", "threads", "values-dwarf4", "values-dwarf3", "calls-symbols", "registers")},
     "instructions": ("calls", instructions), **{f"disassembled {p}": (p, disassembled(p)) for p in ("calls", "values-clang", "fast", "folded-2", "folded-clang", "pieces", "pieces-clang", "scopes-fast", "parts", "bare", "beginnings")},
-    "handlers": ("handled", handlers), "by signal": ("signals", by_signal), "no memory": ("calls", no_memory), "tails": ("tails", tails), "doubles": ("doubles", doubles),
+    "handlers": ("handled", handlers), "by signal": ("signals", by_signal), "no memory": ("calls", no_memory), "moved": ("calls-pie", moved), "tails": ("tails", tails), "doubles": ("doubles", doubles),
     "files": ("calls", files), "broken calls": ("signals", broken_calls),
     "names parts": ("parts", names), "libraries": ("loads", libraries), "red zone": ("calls", red_zone), "layouts": ("layouts", layouts), "texts": ("values", texts), "regions": ("values", regions), "files of memory": ("values", files_of_memory), "displays": ("calls", displays), "elsewhere": ("calls", elsewhere), "next folded": ("folded", by_lines("again", 14, "next")), "next folded-2": ("folded-2", by_lines("again", 14, "next")),
     "insns beginnings": ("beginnings", by_instructions("*main", 75, "info frame", "up", "info frame")),
@@ -596,7 +611,7 @@ TALKS = {
     "step scopes-fast": ("scopes-fast", by_lines("main", 25, "step")), "next pieces": ("pieces", by_lines("main", 14, "next")), "step pieces": ("pieces", by_lines("main", 30, "step")), "step pieces-clang": ("pieces-clang", by_lines("main", 30, "step")),
     "mixed calls": ("calls", by_lines("leaf", 40, "step", "next", "finish", "nexti", "stepi 3", "up", "finish", "step 2", "until", "advance down")),
     "step fast": ("fast", by_lines("main", 20, "step")), "finish fast": ("fast", by_lines("last", 6, "finish")),
-    "kinds": ("kinds", kinds), "looks": ("kinds", looks), "values": ("values", values), "memory": ("values", memory), "expressions": ("values", expressions), "words": ("calls", words),
+    "kinds": ("kinds", kinds), "looks": ("kinds", looks), "values": ("values", values), "memory": ("values", memory), "nothing much": ("values", nothing_much), "expressions": ("values", expressions), "words": ("calls", words),
     **{f"places {program}": (program, places(last)) for program, last in {"calls": 45, "values": 60, "fast": 30, "pieces": 45, "pieces-clang": 45, "values-clang": 60, "threads": 40,
                                                                          "signals": 30, "kinds": 60, "parts": 40, "values-dwarf4": 60}.items()},
 }
@@ -624,7 +639,6 @@ def plain(text):
 
 def even(name, text):
     """An answer without what's gdb's mistake in this talk."""
-    text = text.strip()
     if name.startswith("folded") and text.startswith("Line "):
         # gdb goes over the copies by where it keeps them in its own memory
         text = "\n".join(sorted(text.splitlines()))

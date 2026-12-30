@@ -257,7 +257,7 @@ PLANTED = [
     # WP-21
     ("src/insn/insn_text.npk", "if (last && (raw elides_lock(x, c == 0F3hexu8)))", "if (last && (raw elides_lock(x, true)))", "insns random"),
     ("src/insn/insn_text.npk", "if (swapped && k >= count - 2i64) { k = (count - 1i64) - (k - (count - 2i64)); }", "", "insns forms", FEW),
-    ("src/insn/insn_text.npk", "if (c == 0F2hexu8 && (raw is_jump(x))) { drop put(o, \"bnd \"); continue; }", "", "insns code"),
+    ("src/insn/insn_text.npk", "if (c == 0F2hexu8 && (raw is_jump(x))) { drop put(o, \"bnd \"); continue; }", "", "insns random"),
     ("src/insn/insn_text.npk", "bool:shorter = x.length != 2i64 ||", "bool:shorter = x.length == 0i64 ||", "insns forms"),
     ("src/insn/insn_text.npk", "pass x.scale != 1i64 || (x.base", "pass x.scale == 1i64 || (x.base", "insns forms"),
     ("src/cmd/disassemble.npk", "if (all[all.count - 1i64].low != at) { break; } drop list_truncate(@all, all.count - 1i64);", "break;", "talks disassembled pieces"),
@@ -272,6 +272,8 @@ PLANTED = [
     ("src/run/stops.npk", "if (raw has_memory_at(d, l.address)) { l.fits = true;", "if (true) { l.fits = true;", "talks no memory", FEW),
     ("src/run/stops.npk", "if (l.inserted || l.fits) { l.inserted = false; l.fits = false;", "if (l.inserted) { l.inserted = false;", "talks no memory"),
     ("src/source/spots.npk", "if (!(raw lies_in_code(d, at)) || (raw is_described(d, at))) { continue; }", "if (!(raw lies_in_code(d, at))) { continue; }", "cases"),
+    ("src/run/stops.npk", "if (how == Again.Stays) { continue; }", "continue;", "talks moved"),
+    ("src/source/spots.npk", "x.kind != NodeKind.Constant && x.kind != NodeKind.Unary", "x.kind != NodeKind.Constant && x.kind != NodeKind.Register && x.kind != NodeKind.Unary", "cases"),
     ("src/image/symbols.npk", "if (s.symbols[y.i].rank < 2u8) { pass n; }", "pass n;", "talks doubles"),
     ("src/expr/parser.npk", "if (fits) { fits = (raw tag_at(d, m.entry)) == TAG_FORMAL_PARAMETER; }", "", "talks tails"),
     ("src/run/prologue.npk", "pass n == LANG_MIPS_ASSEMBLER || n == LANG_ASSEMBLY;", "pass false;", "talks disassembled beginnings"),

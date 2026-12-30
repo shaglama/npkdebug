@@ -226,7 +226,19 @@ pub func:renew_stops = NIL(Desk->:d) never fails {
         if (t.number <= 0i64 || !(raw is_break(t.kind))) { continue; }
         string:place = raw stop_text(d, t.place);
         if ((raw byte_at(place, 0i64)) == 42u8 && !t.waits) {
-            // An address stays what it is
+            uint64:to = 0u64;
+            Again:how = raw address_again(d, place, @to);
+            if (how == Again.Stays) { continue; }
+            List<Spot>:there = raw list_init::<Spot>(1i64);
+            if (how == Again.Moved) {
+                if (t.location_count > 0i64) { if (d.s.locations[t.first_location.i].address == to) { continue; } }
+                Spot:x = NO_SPOT;
+                x.by_address = true;
+                x.address = to;
+                drop add_place(d, @there, x, to, NO_DIE);
+            }
+            // Without its library nobody knows the name, and it waits for that
+            drop set_locations(d, i, @there);
             continue;
         }
         bool:was = d.failed;
@@ -336,15 +348,27 @@ pub func:put_traps = NIL(Desk->:d, bool:in_, uint64:but) never fails {
 // Whether a trap can be put wherever one belongs. If not, the program mustn't go on, for it would run past that place. The error
 // names them all.
 pub func:traps_fit = bool(Desk->:d) never fails {
-    Buf:o = raw buf_new();
+    List<Goal>:bad = raw list_init::<Goal>(1i64);              // `cfa` has the number of the breakpoint, 0 for our own
     for (int64:i in 1i64...d.s.locations.count) {
         Location:l = d.s.locations[i];
         if (l.fits || l.inserted || !(raw counts(d, l))) { continue; }
         if (raw has_memory_at(d, l.address)) { l.fits = true; d.s.locations[i] = l; continue; }
-        drop put_no_trap(@o, is (d.s.stops[l.stop.i].number > 0i64) : d.s.stops[l.stop.i].number : 0i64, l.address);
+        int64:number = d.s.stops[l.stop.i].number;
+        drop list_push(@bad, raw goal_of_frame(l.address, is (number > 0i64) : number =>! uint64 : 0u64));
     }
-    for (int64:i in 0i64...d.run.goals.count) { if (!(raw has_memory_at(d, d.run.goals[i].address))) { drop put_no_trap(@o, 0i64, d.run.goals[i].address); } }
-    if (o.len == 0i64) { drop buf_free(@o); pass true; }
+    for (int64:i in 0i64...d.run.goals.count) { if (!(raw has_memory_at(d, d.run.goals[i].address))) { drop list_push(@bad, raw goal_of_frame(d.run.goals[i].address, 0u64)); } }
+    if (bad.count == 0i64) { pass true; }
+    // By their addresses
+    Buf:o = raw buf_new();
+    for (int64:k in 0i64...bad.count) {
+        int64:next = 0i64 - 1i64;
+        for (int64:i in 0i64...bad.count) { if (!bad[i].inserted && (next < 0i64 || bad[i].address < bad[is (next < 0i64) : 0i64 : next].address)) { next = i; } }
+        if (next < 0i64) { break; }
+        Goal:g = bad[next];
+        drop put_no_trap(@o, g.cfa =>! int64, g.address);
+        g.inserted = true;
+        bad[next] = g;
+    }
     drop wrong(d, Code.RunMemory, "Warning:\n");
     drop put(@d.said, raw buf_view(@o));
     if (!d.run.beginning) { drop put(@d.said, "\nCommand aborted."); }
