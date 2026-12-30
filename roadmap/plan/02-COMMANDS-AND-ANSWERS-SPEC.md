@@ -71,7 +71,7 @@ The parser is written for this. It isn't npkcee's: expressions here have parts t
 | :--- | :--- | :--- |
 | numbers | decimal by their type | `case:numbers_are_printed_by_their_type` |
 | characters | number, then the character: `65 'A'`, `-5 '\373'` | `case:characters_have_their_number_and_their_sign` |
-| floating point | `%g` with as many digits as tell the value from its neighbours at 9, 17 or 18 digits; `inf`, `-nan(0x8000000000000)` | `case:floating_point_has_as_many_digits_as_it_needs` |
+| floating point | `%g` with as many digits as tell the value from its neighbours at 9, 17, 21 or 36 digits; `inf`, `-nan(0x8000000000000)` | `case:floating_point_has_as_many_digits_as_it_needs` |
 | enums | the name, `(A \| B)` for flags, the number if there's none | `case:enums_are_names_or_flags_or_numbers` |
 | pointers | `(TYPE) 0x…`, with `<symbol+n>` where one is there; to `char` with the text and without the type | `case:pointers_say_what_they_point_to` |
 | arrays | `{1, 2, 3}`; equal neighbours from 10 on as `<repeats N times>`; at most 200 elements, then `...` | `case:arrays_repeat_and_stop` |
@@ -119,6 +119,8 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:the_kernel_writes_into_watched_memory` | C | gdb doesn't notice that `read` changed a watched buffer. `npkdebug` compares at the end of the system call. |
 | `case:recording_knows_every_instruction` | D | gdb's recorder stops at AES, SHA and many vector instructions. `npkdebug` lets the processor run them. |
 | `case:nitpick_names_are_whole` | C | gdb shows `npk.traps.third` as `npk.traps[third]`. It takes the names of all symbols for Ada's, so `main.cold` is `main[cold]` and `foo__bar` is `foo.bar` in C too. `npkdebug` shows each name as it's in the file. |
+
+**Small ones** that no case asks for are named in `ALLOWED` of `tests/talks.py`, each with its reason: gdb loses the sign of a `_Float16`, or a character in front of an incomplete one.
 
 **Letter E, without a case**, for the harness leaves these lines out or no case asks:
 

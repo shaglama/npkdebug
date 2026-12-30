@@ -1,12 +1,13 @@
 # Testing npkdebug
 
-npkdebug has just begun, and its tests are ahead of it. They say what it has to do, and there's proof that they're right about gdb, the debugger that it's measured by. What they'll grow into is in [doc 05 of the plan](../roadmap/plan/05-VERIFICATION-ORACLES-AND-TARGET-LADDER.md).
+The tests are ahead of npkdebug. They say what it has to do, and there's proof that they're right about gdb, the debugger that it's measured by. What they'll grow into is in [doc 05 of the plan](../roadmap/plan/05-VERIFICATION-ORACLES-AND-TARGET-LADDER.md).
 
 - [Running the tests](#running-the-tests)
 - [What the tests need](#what-the-tests-need)
 - [The gates](#the-gates)
 - [The cases](#the-cases)
 - [Writing a case](#writing-a-case)
+- [The long talks](#the-long-talks)
 - [On GitHub](#on-github)
 - [When something fails](#when-something-fails)
 
@@ -57,7 +58,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 | `cases-dirty` | AT-03 | The same with junk on the stack: no answer shows a variable that has no value yet. |
 | `self-test` | AT-03 | The cases notice 15 debuggers that do something wrong. |
 | `cases`, `cases-O0` | AT-08 | npkdebug, built at `-O2` and at `-O0`, passes the cases that it has to by now, and fails those of `tests/cases/pending.txt`. |
-| `commands` | AT-08 | Each beginning of a command's name, each setting with each of its values, and 180 other lines are answered in gdb's words, errors too: over six thousand answers. |
+| `commands` | AT-08 | npkdebug answers in gdb's words, errors too, over 33,000 times: to each beginning of a command's name, to each setting with each of its values, and in [long talks](#the-long-talks) about values, types, the stack, breakpoints and steps. It also calls 540 functions with random parameters, and runs a program with threads 80 times. |
 | `terminal` | AT-08 | Whoever types the same keys to npkdebug and to gdb, sees the same screen: editing, old lines, search, completion, long lines. |
 | `symbols` | AT-08 | npkdebug names 10,000 addresses in 23 programs as gdb does, also where the names are in another file or packed. |
 | `plan` | AT-04 | The plan, the list of commands, the cases, the scripts and all documents agree with each other. |
@@ -116,6 +117,17 @@ tests/cases/run.py --record new.talk > tests/cases/words.talk
 What has to be out of an answer: numbers of processes, addresses, which of two threads comes first, a variable that the program hasn't given a value yet (`tests/cases/run.py --tool gdb --dirty` finds those), and everything from the insides of the C library, for that's another one on another machine. A difference from gdb also needs a row in doc 02 §9, and the gate `plan` asks for it.
 
 **Every repair comes with a case that fails without it.** That's how npkdebug's regression tests grow.
+
+## The long talks
+
+[`tests/talks.py`](../tests/talks.py) has talks for a machine to read: each goes through a program line by line or instruction by instruction and asks everything after each step. gdb and npkdebug hear the same, and each word is compared. So nothing has to be written down, and whoever adds a program to `TALKS` tests all of it at once, compiled by GCC and Clang, slow and fast.
+
+```bash
+tests/commands.py talks                    # all of them, the first twelve differences
+tests/commands.py --all talks calls        # these two parts, with every difference
+```
+
+`ALLOWED` lists the few answers that differ on purpose, each with its reason, and `even()` takes gdb's own mistakes out. What a new talk finds is repaired, or gets a reason there.
 
 ## On GitHub
 

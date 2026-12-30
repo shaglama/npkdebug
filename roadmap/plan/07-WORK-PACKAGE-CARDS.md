@@ -169,6 +169,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** `case:types_by_their_names` and `case:the_layout_of_a_structure` pass, but for `print`.
 
+**As built so far.** Types are rows that are made when somebody asks for one, and their parts when somebody asks for those. `ptype` opens a structure, one without a name inside of it, and no more: gdb counts so. `ptype/o` leaves out the room that gdb finds in some unions, for there is none.
+
 ### WP-12 — Names and places of values
 
 **Read.** Doc 01 §4, §7.
@@ -176,6 +178,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Do.** `scopes.npk`: blocks, functions, names from inside to outside. `places.npk` (`PORT-07`): DWARF's machine with its limits, lists of places, pieces, values at the entry. `names.npk` in `cmd/`: `info functions`, `variables`, `scope`, `address`, `locals`, `args`.
 
 **Done when** the unit test has every operation once, and an expression that goes round in a circle ends with an error.
+
+**As built so far.** `scene.npk` finds what a name means, from the innermost block outwards; `places.npk` runs DWARF's machine, also for values at the entry of a function, which count only if the call names this very function. gdb knows nothing of a function that was folded into all its callers but its copies, so `print` of it is an error and `break` stops in each copy. Where a variable is, `describe.npk` says in gdb's words, down to DWARF's operations. A variable that the program only declares, such as `stdout`, has a row in the index too, for its type. Unit tests of each operation are still to come.
 
 ### WP-13 — Split information and macros
 
@@ -207,6 +211,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** a million random `float`, `double` and `long double` look as gdb's `printf` and `print` say, in a comparison with `printf` of the C library.
 
+**As built so far.** `tests/talks.py` has long talks with gdb and with npkdebug and compares every word: 75 of them, with over 24,000 answers. It found more in a day than reading gdb's manual did in a week of planning. What stays different is listed there with its reason. Of all characters behind a number in hexadecimal only the first is written as a number too. A million random numbers against `printf` are still to come.
+
 ### WP-16 — From text to a tree
 
 **Read.** Doc 02 §3. `case:the_input_of_an_expression_can_be_wrong`.
@@ -214,6 +220,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Do.** `lexer.npk`, `parser.npk` by precedence, `type_names.npk` for casts and `sizeof`, where a name decides whether it's a type. Trees are rows in a table, with a limit to their depth.
 
 **Done when** the unit test has 300 expressions with their trees, and 100,000 random texts end with a tree or an error.
+
+**As built so far.** The tree is built by precedence, and names are looked up on the way, for only they tell a cast from a product. `sizeof` takes a type in brackets only. Unit tests of trees and random texts are still to come.
 
 ### WP-17 — From a tree to a value
 
@@ -223,6 +231,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** `expressions.talk`, `types.talk` and `values.talk` pass, but for calls into the program.
 
+**As built so far.** `$_siginfo` has a type of its own, for the program may know nothing of signals. The functions of the debugger are values that can be printed but not changed. Of gdb's variables those for probes, traces and exceptions are missing.
+
 ### WP-18 — Memory
 
 **Read.** Doc 02 §5. `memory.talk`.
@@ -231,6 +241,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** `memory.talk` passes, but for `x/i`.
 
+**As built.** The files of `dump` are gdb's, byte for byte, in all five formats; Tektronix' leaves lines of zeros out, and its last pages come first. `restore` reads three of them. A text or a list in braces that's asked for its address goes into the program, with the program's own `malloc`. `compare-sections` of a program that was moved compares it where it is, and gdb where it isn't. `x/i` comes with `WP-21`.
+
 ### WP-19 — Calls into the program
 
 **Read.** Doc 03 §12. The System V ABI on classes. `../npkcee/src/abi/sysv.npk`.
@@ -238,6 +250,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Do.** `abi.npk`: where arguments and results go. `call.npk`: the frame, the trap at the end, what happens if it stops or dies on the way.
 
 **Done when** 500 random signatures, made by `tests/type_maker.py`, get their arguments and give back their results.
+
+**As built so far.** `tests/calls.py` calls 540 functions with random parameters, at `-O0` and `-O2`; each compares what it gets with what it should get. 40 of them are written the old way, which has no types for its callers. That a structure is packed isn't said anywhere; its members show it. A function comes back to a trap on the stack, as with gdb. Where the stack holds no code that's a fault at a known address, and as good. If a call was given up and comes back later, all is put back without a word.
 
 **Checkpoint CP-3.** Follow doc 06 §5.5.
 
@@ -272,6 +286,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** the caller is right at every single instruction of the tests' programs, prologues, epilogues, stubs and handlers included.
 
+**As built so far.** The rules of both sections are read, and code without any is seen through by its first instructions, as gdb does: registers pushed, room made once, or a frame pointer. `tests/programs/beginnings.S` has one of each kind. The gate `unwind` is still to come.
+
 ### WP-23 — Frames
 
 **Read.** Doc 02 §6. `stack.talk`, `fast.talk`.
@@ -279,6 +295,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Do.** `frames.npk` (`PORT-11`), `folded.npk`, `show.npk`, `cmd/frames.npk`: `bt` with all options, `frame`, `up`, `down`, `info frame`, `frame apply`, `faas`.
 
 **Done when** the frames of `stack.talk` and `fast.talk` are gdb's, as far as breakpoints get there.
+
+**As built so far.** Frames of functions that were folded in, of handlers, of our own calls, and of functions whose last call was a jump. `frame apply` and `faas` are still to come.
 
 **Checkpoint CP-4.** Follow doc 06 §5.5.
 
@@ -294,6 +312,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** `breakpoints.talk` passes, but for `watch` and scripts.
 
+**As built so far.** A place is looked up again when a library comes or goes and when the program's file changes. Conditions, counters, commands, `dprintf`, `save` and `clear` are there; `hbreak` uses ordinary traps so far, and `rbreak` is still to come.
+
 ### WP-25 — Steps
 
 **Read.** Doc 03 §5. `stepping.talk`.
@@ -301,6 +321,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Do.** `ways_out.npk` finds a line's exits; `steps.npk` has one plan for all commands of the table; `skip.npk`; values returned, `return`, `jump`.
 
 **Done when** `next` over a line that turns a million times takes as many stops as the line has exits.
+
+**As built so far.** `step` and `next` go by single instructions and run over calls at full speed. Hard were rows of the line table that are no statements, and functions folded in that go on in several pieces: the talks `step folded-2` and `step pieces` have them all.
 
 ### WP-26 — Watching
 
@@ -326,6 +348,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** `libraries.talk` passes with glibc, and a program with musl does the same.
 
+**As built so far.** The dynamic linker has probes for each change of its list (`probes.npk`), and stops of our own wait at three of them, where gdb's wait too. `info sharedlibrary`, `catch load` and `catch unload` are there.
+
 ### WP-29 — Threads
 
 **Read.** Doc 03 §3, §8. `threads.talk`.
@@ -333,6 +357,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Do.** Many threads in the loop of `WP-03`; all stop, `scheduler-locking`, `non-stop`; stepping over a trap beside others; `thread_local.npk`.
 
 **Done when** `threads.talk` passes 200 times in a row under load.
+
+**As built so far.** All threads are stopped before anybody looks at one of them. The first thread's end is told only when all others are gone, so it's waited for last. A thread that was asked to stop may have stopped for something else already; its stop then comes when it's stepping. `tests/commands.py threads` runs one program 80 times for that. The commands about threads are still to come.
 
 ### WP-30 — Processes
 
