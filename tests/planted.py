@@ -27,6 +27,7 @@ GATES = {
     "plan": "python3 tests/check_plan.py",
     "io": "tests/units/run.py io",
     "live": "tests/units/run.py live",
+    "index": "tests/units/run.py index",
     "entries": "tests/units/run.py entries",
     "unpack": "tests/units/run.py unpack",
     "terminal": OURS + "tests/terminal.py",
@@ -102,6 +103,14 @@ PLANTED = [
     ("src/dwarf/entries.npk", "if (x.tag == 0u64) { depth = depth - 1i64; }", "if (x.tag == 0u64) { depth = 0i64; }", "entries"),
     ("src/dwarf/ranges.npk", "drop add(out, base +% low, base +% high);", "drop add(out, low, high);", "entries"),
     ("src/dwarf/ranges.npk", "if (low == ~0u64) { base = high; continue; }", "", "entries"),
+    # WP-09
+    ("src/dwarf/index.npk", "counts = has_code || folded_only;", "counts = has_code;", "index", FEW),
+    ("src/dwarf/index.npk", "passed = row < 0i64 || (what == What.Enum && !enum_class);", "passed = row < 0i64;", "index"),
+    ("src/dwarf/index.npk", "&& x.from_ > from_) {", ") {", "index"),
+    ("src/dwarf/index.npk", "((new_one + 1u64) << 32u64)", "(new_one << 32u64)", "index"),
+    ("src/dwarf/index.npk", "if (next > r.at) { r.at = next; } else { drop skip_children(b, @r, @c.kinds, t, @u); }", "r.at = is (next > r.at) : next + 1i64 : r.at;", "index"),
+    ("src/dwarf/index_threads.npk", "drop put_int(answers, (k * 64i64) + 32i64, u - first);", "drop put_int(answers, (k * 64i64) + 32i64, (u - first) / 2i64 + 1i64);", "index"),
+    ("src/dwarf/index.npk", "if (!fits || (whole && in_row >= 0i64)) { continue; }", "if (fits) { continue; }", "index"),
 ]
 
 

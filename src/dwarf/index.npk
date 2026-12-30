@@ -1,0 +1,582 @@
+// The index: which entries have a name, and which unit has an address (PORT-06, plan doc 01 §3, WP-09).
+//
+// Both are made when somebody asks for the first time. For addresses the first entry of each unit is enough. For names all
+// entries at the level of files, namespaces and types are gone over once. A row has the hash of a name and the place of its
+// entry, and not the name itself: that's compared in the file. The rows lie in buckets by the highest bits of their hashes.
+
+mod:index;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/text.npk".*;
+use "./forms.npk".*;
+use "./units.npk".*;
+use "./entries.npk".*;
+use "./ranges.npk".*;
+
+// --- addresses -----------------------------------------------------------------------------------------------------------------------
+
+func:goes_before = bool(Cover:a, Cover:b) pure never fails { pass a.low < b.low || (a.low == b.low && a.high < b.high); };
+
+// Sorts rows from `first` on. Units come in the order of their addresses, as a rule, so putting each in its place is quick;
+// where they don't, a merge does the rest.
+func:sort_covers = NIL(List<Cover>->:l, int64:first) never fails {
+    int64:n = (<-l).count - first;
+    bool:sorted = true;
+    for (int64:i in 1i64...n) { if (raw goes_before((<-l)[first + i], (<-l)[(first + i) - 1i64])) { sorted = false; break; } }
+    if (sorted) { pass NIL; }
+    List<Cover>:other = raw list_init::<Cover>(n + 1i64);
+    for (int64:i in 0i64...n) { drop list_push(@other, (<-l)[first + i]); }
+    int64:step = 1i64;
+    while (step < n) decreases n - step {
+        int64:lo = 0i64;
+        while (lo < n) decreases n - lo {
+            int64:mid = is (lo + step < n) : lo + step : n;
+            int64:hi = is (mid + step < n) : mid + step : n;
+            int64:a = lo;
+            int64:b = mid;
+            for (int64:k in lo...hi) {
+                bool:left_one = a < mid;
+                if (left_one && b < hi) { left_one = !(raw goes_before((<-l)[first + b], (<-l)[first + a])); }
+                if (left_one) { other[k] = (<-l)[first + a]; a = a + 1i64; } else { other[k] = (<-l)[first + b]; b = b + 1i64; }
+            }
+            lo = hi;
+        }
+        for (int64:i in 0i64...n) { (<-l)[first + i] = other[i]; }
+        step = step * 2i64;
+    }
+    pass NIL;
+};
+
+func:make_covers = NIL(Session->:s, DebugInfo->:g, int64:file) never fails {
+    Dwarf:d = g.files[file];
+    d.first_cover = g.covers.count;
+    List<Range>:ranges = raw list_init::<Range>(16i64);
+    Abbrevs:one = raw abbrevs_new();
+    for (int64:i in d.first_unit...(d.first_unit + d.unit_count)) {
+        Unit:u = s.units[i];
+        if (u.kind == (UT_TYPE =>! uint8)) { continue; }
+        // Only the first kind of entry is read, and not the whole table
+        uint8[]:b = raw bytes_in(d.info);
+        Cur:r = raw cur_of(b, u.first_entry, u.ends);
+        uint64:code = raw r_uleb(b, @r);
+        drop list_clear(@one.rows);
+        drop list_clear(@one.parts);
+        AbbrevTable:t = raw read_abbrevs(@one, d.abbrevs, u.abbrevs_at, u.offset_len => int64, u.version => int64, code);
+        Walk:w = Walk{ of: UnitId{ i: i }, head: u, dwarf: d, table: t, section: d.info };
+        drop list_clear(@ranges);
+        drop ranges_of(@one, @w, raw first_entry(@one, @w), @ranges);
+        for (int64:k in 0i64...ranges.count) { drop list_push(@g.covers, Cover{ low: ranges[k].low, high: ranges[k].high, of: UnitId{ i: i } }); }
+    }
+    d.cover_count = g.covers.count - d.first_cover;
+    drop sort_covers(@g.covers, d.first_cover);
+    g.files[file] = d;
+    pass NIL;
+};
+
+// The unit that has an address of a file, or NO_UNIT.
+pub func:unit_at = UnitId(Session->:s, DebugInfo->:g, int64:file, uint64:address) never fails {
+    if (file == 0i64) { pass NO_UNIT; }
+    if (g.files[file].cover_count < 0i64) { drop make_covers(s, g, file); }
+    Dwarf:d = g.files[file];
+    int64:lo = d.first_cover;
+    int64:hi = d.first_cover + d.cover_count;
+    while (lo < hi) decreases hi - lo {
+        int64:mid = lo + ((hi - lo) / 2i64);
+        if (g.covers[mid].low <= address) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    // Ranges don't lie in each other, but a damaged file may say so: a few steps back are enough
+    for (int64:back in 1i64...9i64) {
+        int64:i = lo - back;
+        if (i < d.first_cover) { break; }
+        if (address < g.covers[i].high) { pass g.covers[i].of; }
+    }
+    pass NO_UNIT;
+};
+
+// --- names ----------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:NameKind = { Function; Variable; Type; Tag; Constant; Space; };        // Tag: struct, union, class and enum; Space: namespace
+
+// A row takes 24 bytes: the hash; the place of the entry with its kind and some flags above it; and the row of what it's in,
+// or -1, and the unit.
+fixed int64:ROW_LEN = 24i64;
+fixed uint64:PLACE_BITS = 48u64;
+pub fixed uint64:NAME_GLOBAL = 1u64;             // flags: seen from other files
+pub fixed uint64:NAME_IN_TYPES = 2u64;           // its unit is in .debug_types
+
+#[derive(Copy)]
+pub struct:NameRow = { uint64:hash; NameKind:kind; uint64:flags; DieRef:entry; int64:inside; };
+
+func:kind_number = uint64(NameKind:k) pure never fails {
+    pass is (k == NameKind.Function) : 0u64 : is (k == NameKind.Variable) : 1u64 : is (k == NameKind.Type) : 2u64 : is (k == NameKind.Tag) : 3u64 : is (k == NameKind.Constant) : 4u64 : 5u64;
+};
+func:kind_numbered = NameKind(uint64:n) pure never fails {
+    pass is (n == 0u64) : NameKind.Function : is (n == 1u64) : NameKind.Variable : is (n == 2u64) : NameKind.Type : is (n == 3u64) : NameKind.Tag : is (n == 4u64) : NameKind.Constant : NameKind.Space;
+};
+
+pub func:name_row = NameRow(NameIndex:x, int64:i) never fails {
+    int64:at = i * ROW_LEN;
+    uint64:place = raw get64(x.rows, at + 8i64);
+    uint64:more = raw get64(x.rows, at + 16i64);
+    pass NameRow{ hash: raw get64(x.rows, at), kind: raw kind_numbered((place >> PLACE_BITS) & 7u64), flags: place >> 51u64,
+                  entry: DieRef{ of: UnitId{ i: (more & 4294967295u64) =>! int64 }, at: (place & 281474976710655u64) =>! int64 },
+                  inside: ((more >> 32u64) =>! int64) - 1i64 };
+};
+
+// --- hashing: a name is one in our own memory, `len` bytes from `at` on ---
+
+// A template's parameters aren't hashed, for who asks may leave them out.
+func:hashed_len = int64(Block:b) never fails {
+    if (b.len > 1i64 && (raw get8(b, b.len - 1i64)) == 62u8) {
+        for (int64:i in 1i64...b.len) {
+            if ((raw get8(b, i)) == 60u8) { if (i == 8i64 && (raw get8(b, 0i64)) == 111u8) { pass b.len; } pass i; }       // not of `operator<`
+        }
+    }
+    pass b.len;
+};
+pub func:hash_of_name = uint64(Block:b) never fails {
+    int64:len = raw hashed_len(b);
+    uint64:h = 04BF29CE484222325hexu64;
+    int64:i = 0i64;
+    while (i + 8i64 <= len) decreases len - i {
+        h = (h ^ (raw get64(b, i))) *% 05851F42D4C957F2Dhexu64;
+        h = h ^ (h >> 29u64);
+        i = i + 8i64;
+    }
+    uint64:rest = 0u64;
+    while (i < len) decreases len - i { rest = (rest << 8u64) | ((raw get8(b, i)) => uint64); i = i + 1i64; }
+    h = (h ^ rest) *% 05851F42D4C957F2Dhexu64;
+    pass h ^ (h >> 32u64);
+};
+
+// The same for a text of ours, whose bytes don't lie in a block.
+pub func:hash_of_text = uint64(string:n) never fails {
+    Block:b = raw block_new(n.len + 8i64);
+    discard(raw put_text(b, 0i64, n));
+    uint64:h = raw hash_of_name(Block{ at: b.at, len: n.len });
+    drop block_free(@b);
+    pass h;
+};
+
+// --- going over units ------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+struct:Later = { int64:row; int64:target; };                   // a definition whose name is said by another entry
+#[derive(Copy)]
+struct:Inside = { int64:from_; int64:to; int64:row; };         // what lies in a namespace or a class
+#[derive(Copy)]
+struct:Around = { int64:row; int64:from_; };     // the namespaces and classes that are open; nothing lies in one that's only passed
+
+// What one thread needs, and what it finds.
+pub struct:Scan = {
+    Abbrevs:kinds;
+    Block:rows;                  // it grows
+    int64:count;
+    List<Around>:around;
+    List<Inside>:inside;
+    List<Later>:later;
+};
+pub func:scan_new = Scan() never fails {
+    pass Scan{ kinds: raw abbrevs_new(), rows: raw block_new(393216i64), count: 0i64, around: raw list_init::<Around>(16i64), inside: raw list_init::<Inside>(16i64),
+               later: raw list_init::<Later>(16i64) };
+};
+
+pub func:scan_empty = Scan() never fails {
+    pass Scan{ kinds: raw abbrevs_new(), rows: NO_BLOCK, count: 0i64, around: raw list_init::<Around>(1i64), inside: raw list_init::<Inside>(1i64), later: raw list_init::<Later>(1i64) };
+};
+
+func:add_row = NIL(Scan->:c, uint64:hash, NameKind:kind, uint64:flags, int64:at, int64:inside, int64:u) never fails {
+    int64:to = c.count * ROW_LEN;
+    if (to + ROW_LEN > c.rows.len) {
+        Block:more = raw block_new(c.rows.len * 2i64);
+        drop block_copy(more, 0i64, c.rows, 0i64, to);
+        Block:old_one = c.rows;
+        drop block_free(@old_one);
+        c.rows = more;
+    }
+    drop put64(c.rows, to, hash);
+    drop put64(c.rows, to + 8i64, (at =>! uint64) | ((raw kind_number(kind)) << PLACE_BITS) | (flags << 51u64));
+    drop put64(c.rows, to + 16i64, ((inside + 1i64) =>! uint64) << 32u64 | (u =>! uint64));
+    c.count = c.count + 1i64;
+    pass NIL;
+};
+
+#[derive(Copy)]
+enum:What = { Other; Function; Variable; Type; Tag; Enum; Constant; Space; Member; };
+
+func:what_is = What(int64:tag) pure never fails {
+    uint64:t = tag =>! uint64;
+    if (t == TAG_SUBPROGRAM) { pass What.Function; }
+    if (t == TAG_VARIABLE || t == TAG_CONSTANT) { pass What.Variable; }
+    if (t == TAG_TYPEDEF || t == TAG_BASE_TYPE || t == TAG_SUBRANGE_TYPE || t == TAG_UNSPECIFIED_TYPE || t == TAG_TEMPLATE_ALIAS) { pass What.Type; }
+    if (t == TAG_STRUCTURE_TYPE || t == TAG_CLASS_TYPE || t == TAG_UNION_TYPE || t == TAG_INTERFACE_TYPE) { pass What.Tag; }
+    if (t == TAG_ENUMERATION_TYPE) { pass What.Enum; }
+    if (t == TAG_ENUMERATOR) { pass What.Constant; }
+    if (t == TAG_NAMESPACE || t == TAG_MODULE) { pass What.Space; }
+    if (t == TAG_MEMBER) { pass What.Member; }
+    pass What.Other;
+};
+
+pub func:is_c = bool(uint64:language) pure never fails {
+    pass language == LANG_C || language == LANG_C89 || language == LANG_C99 || language == LANG_C11 || language == LANG_C17
+        || language == LANG_MIPS_ASSEMBLER || language == LANG_ASSEMBLY || language == 0u64;
+};
+
+// Goes over the units from `first` up to in front of `ends`. It reads and changes nothing but `c`.
+// `units` has the unit number `base` first.
+pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first, int64:ends, Scan->:c) never fails {
+    for (int64:i in first...ends) {
+        Unit:u = (<-units)[i - base];
+        Block:section = is (u.in_types) : d.types : d.info;
+        uint8[]:b = raw bytes_in(section);
+        int64:o = u.offset_len => int64;
+        int64:version = u.version => int64;
+        uint64:base_flags = is (u.in_types) : NAME_IN_TYPES : 0u64;
+        drop list_clear(@c.kinds.rows);
+        drop list_clear(@c.kinds.parts);
+        drop list_clear(@c.around);
+        drop list_clear(@c.inside);
+        drop list_clear(@c.later);
+        AbbrevTable:t = raw read_abbrevs(@c.kinds, d.abbrevs, u.abbrevs_at, o, version, 0u64);
+        bool:plain = raw is_c(u.language);
+        Cur:r = raw cur_of(b, u.first_entry, u.ends);
+        drop list_push(@c.around, Around{ row: 0i64 - 1i64, from_: u.first_entry });
+        bool:at_top = false;                      // the unit's own entry comes first
+        // ends with the unit, or with the zero behind its last entry
+        while (r.at < u.ends && !r.bad) unbounded {
+            int64:at = r.at;
+            uint64:code = raw r_uleb(b, @r);
+            if (code == 0u64) {
+                Around:done = raw list_pop(@c.around);
+                if (done.row >= 0i64) { drop list_push(@c.inside, Inside{ from_: done.from_, to: at, row: done.row }); }
+                if (c.around.count == 0i64) { break; }
+                continue;
+            }
+            int64:n = raw abbrev_row(@c.kinds, t, code);
+            if (n < 0i64) { break; }
+            Abbrev:a = c.kinds.rows[n];
+            What:what = raw what_is(a.tag => int64);
+            if (!at_top) {
+                // Into the unit itself
+                at_top = true;
+                drop skip_parts(b, @r, @c.kinds, a, o, version);
+                if (!a.children) { break; }
+                continue;
+            }
+            if (what == What.Other) { drop skip_entry(b, @r, @c.kinds, t, a, @u, at); continue; }
+            Around:here_ = c.around[c.around.count - 1i64];
+            Saying:name = NOT_SAID;
+            bool:declared = false;
+            bool:has_code = false;
+            bool:has_place = false;
+            bool:is_global = false;
+            bool:folded_only = false;
+            bool:enum_class = false;
+            int64:target = 0i64 - 1i64;
+            int64:next = 0i64;
+            int64:from_ = a.first => int64;
+            for (int64:k in from_...(from_ + (a.count => int64))) {
+                AbbrevPart:p = c.kinds.parts[k];
+                uint64:x = (p.attribute => int64) =>! uint64;
+                uint64:form = (p.form => int64) =>! uint64;
+                if (x == AT_NAME) { name = raw say(d, @u, b, section, @r, form, p.constant); }
+                else if (x == AT_DECLARATION) { declared = (raw say(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
+                else if (x == AT_EXTERNAL) { is_global = (raw say(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
+                else if (x == AT_SPECIFICATION || x == AT_ABSTRACT_ORIGIN) { Saying:v = raw say(d, @u, b, section, @r, form, p.constant); if (v.what == Said.Entry && v.number < (section.len =>! uint64)) { target = v.number =>! int64; } }
+                else if (x == AT_SIBLING) { Saying:v = raw say(d, @u, b, section, @r, form, p.constant); if (v.what == Said.Entry && v.number <= (u.ends =>! uint64)) { next = v.number =>! int64; } }
+                else {
+                    if (x == AT_LOW_PC || x == AT_RANGES) { has_code = true; }
+                    else if (x == AT_LOCATION || x == AT_CONST_VALUE) { has_place = true; }
+                    else if (x == AT_INLINE) { folded_only = true; }
+                    else if (x == AT_ENUM_CLASS) { enum_class = true; }
+                    if (p.len >= 0i32) { drop skip(@r, p.len => int64); } else { drop skip_form(b, @r, form, o, version); }
+                }
+            }
+            if (r.bad) { break; }
+            NameKind:kind = NameKind.Function;
+            bool:counts = false;
+            bool:goes_in = false;
+            if (what == What.Function) { counts = has_code || folded_only; }
+            else if (what == What.Variable || what == What.Member) { kind = NameKind.Variable; counts = has_place || (what == What.Variable && !declared); if (what == What.Member) { counts = is_global && has_place; } }
+            else if (what == What.Type) { kind = NameKind.Type; counts = !declared; }
+            else if (what == What.Tag) { kind = NameKind.Tag; counts = !declared; goes_in = !plain; }
+            else if (what == What.Enum) { kind = NameKind.Tag; counts = !declared; goes_in = true; }
+            else if (what == What.Constant) { kind = NameKind.Constant; counts = true; }
+            else { kind = NameKind.Space; counts = true; goes_in = true; }
+            int64:row = 0i64 - 1i64;
+            int64:in_row = here_.row;
+            uint64:flags = base_flags | (is (is_global) : NAME_GLOBAL : 0u64);
+            if (counts && name.what == Said.Text && name.len > 0i64) {
+                row = c.count;
+                drop add_row(c, raw hash_of_name(raw said_bytes(name)), kind, flags, at, in_row, i);
+            }
+            else if (counts && target >= 0i64 && name.what == Said.Nothing) {
+                row = c.count;
+                drop add_row(c, 0u64, kind, flags, at, in_row, i);
+                drop list_push(@c.later, Later{ row: row, target: target });
+            }
+            if (!a.children) { continue; }
+            if (goes_in) {
+                // The values of a plain enum belong to what's around it
+                bool:passed = row < 0i64 || (what == What.Enum && !enum_class);
+                drop list_push(@c.around, Around{ row: is (passed) : in_row : row, from_: is (passed) : u.ends : at });
+                continue;
+            }
+            if (next > r.at) { r.at = next; } else { drop skip_children(b, @r, @c.kinds, t, @u); }
+        }
+        // Those whose name another entry says
+        for (int64:k in 0i64...c.later.count) { drop name_later(d, @u, section, b, t, c, c.later[k]); }
+    }
+    pass NIL;
+};
+
+func:skip_parts = NIL(uint8[]:b, Cur->:r, Abbrevs->:kinds, Abbrev:a, int64:o, int64:version) never fails {
+    if (a.len >= 0i32) { drop skip(r, a.len => int64); pass NIL; }
+    int64:first = a.first => int64;
+    for (int64:k in first...(first + (a.count => int64))) {
+        AbbrevPart:p = kinds.parts[k];
+        if (p.len >= 0i32) { drop skip(r, p.len => int64); } else { drop skip_form(b, r, (p.form => int64) =>! uint64, o, version); }
+    }
+    pass NIL;
+};
+
+// Behind an entry with all that's below it. `r` is behind its code.
+func:skip_entry = NIL(uint8[]:b, Cur->:r, Abbrevs->:kinds, AbbrevTable:t, Abbrev:a, Unit->:u, int64:at) never fails {
+    if (a.children && a.sibling_at >= 0i32) {
+        Cur:x = raw cur_of(b, r.at + (a.sibling_at => int64), u.ends);
+        int64:next = u.at + ((raw r32(b, @x)) => int64);
+        if (!x.bad && next > at && next <= u.ends) { r.at = next; pass NIL; }
+    }
+    drop skip_parts(b, r, kinds, a, u.offset_len => int64, u.version => int64);
+    if (a.children) { drop skip_children(b, r, kinds, t, u); }
+    pass NIL;
+};
+
+// Behind the zero that ends the entries at `r`.
+func:skip_children = NIL(uint8[]:b, Cur->:r, Abbrevs->:kinds, AbbrevTable:t, Unit->:u) never fails {
+    int64:depth = 1i64;
+    while (depth > 0i64 && r.at < u.ends && !r.bad) unbounded {         // each round takes a byte or more
+        int64:at = r.at;
+        uint64:code = raw r_uleb(b, r);
+        if (code == 0u64) { depth = depth - 1i64; continue; }
+        int64:n = raw abbrev_row(kinds, t, code);
+        if (n < 0i64) { r.bad = true; break; }
+        Abbrev:a = kinds.rows[n];
+        if (a.children && a.sibling_at >= 0i32) {
+            Cur:x = raw cur_of(b, r.at + (a.sibling_at => int64), u.ends);
+            int64:next = u.at + ((raw r32(b, @x)) => int64);
+            if (!x.bad && next > at && next <= u.ends) { r.at = next; continue; }
+        }
+        drop skip_parts(b, r, kinds, a, u.offset_len => int64, u.version => int64);
+        if (a.children) { depth = depth + 1i64; }
+    }
+    pass NIL;
+};
+
+// Gives a row the name that another entry of the unit says, and puts it into what that one is in.
+func:name_later = NIL(Dwarf->:d, Unit->:u, Block:section, uint8[]:b, AbbrevTable:t, Scan->:c, Later:l) never fails {
+    int64:target = l.target;
+    for (int64:turn in 0i64...4i64) {
+        if (target < u.first_entry || target >= u.ends) { pass NIL; }            // in another unit: only link-time optimization does that
+        Cur:r = raw cur_of(b, target, u.ends);
+        int64:n = raw abbrev_row(@c.kinds, t, raw r_uleb(b, @r));
+        if (n < 0i64) { pass NIL; }
+        Abbrev:a = c.kinds.rows[n];
+        int64:next = 0i64 - 1i64;
+        int64:first = a.first => int64;
+        for (int64:k in first...(first + (a.count => int64))) {
+            AbbrevPart:p = c.kinds.parts[k];
+            Saying:v = raw say(d, u, b, section, @r, (p.form => int64) =>! uint64, p.constant);
+            if ((p.attribute => int64) =>! uint64 == AT_NAME && v.what == Said.Text && v.len > 0i64) {
+                // The innermost namespace or class around it
+                int64:in_row = 0i64 - 1i64;
+                int64:from_ = 0i64 - 1i64;
+                for (int64:m in 0i64...c.inside.count) { Inside:x = c.inside[m]; if (target > x.from_ && target < x.to && x.from_ > from_) { from_ = x.from_; in_row = x.row; } }
+                int64:to = l.row * ROW_LEN;
+                drop put64(c.rows, to, raw hash_of_name(raw said_bytes(v)));
+                drop put64(c.rows, to + 16i64, ((in_row + 1i64) =>! uint64) << 32u64 | ((raw get64(c.rows, to + 16i64)) & 4294967295u64));
+                pass NIL;
+            }
+            uint64:x = (p.attribute => int64) =>! uint64;
+            if ((x == AT_SPECIFICATION || x == AT_ABSTRACT_ORIGIN) && v.what == Said.Entry && v.number < (section.len =>! uint64)) { next = v.number =>! int64; }
+        }
+        if (next < 0i64) { pass NIL; }
+        target = next;
+    }
+    pass NIL;
+};
+
+// --- putting it together ------------------------------------------------------------------------------------------------------------------
+
+// Deals the rows of all scans out to buckets. A row that names another one names its place among those of its scan, so it's
+// told the new place.
+pub func:gather = NameIndex(List<Scan>->:scans) never fails {
+    int64:count = 0i64;
+    for (int64:i in 0i64...(<-scans).count) { count = count + (<-scans)[i].count; }
+    NameIndex:x = NameIndex{ ready: true, rows: raw block_new((count * ROW_LEN) + 8i64), count: count, starts: NO_BLOCK, shift: 0u64 };
+    int64:bits = 8i64;
+    while ((1i64 << bits) < count && bits < 30i64) decreases 30i64 - bits { bits = bits + 1i64; }
+    x.shift = (64i64 - bits) =>! uint64;
+    int64:buckets = 1i64 << bits;
+    x.starts = raw block_new((buckets + 2i64) * 4i64);
+    for (int64:i in 0i64...(<-scans).count) {
+        Block:from_ = (<-scans)[i].rows;
+        for (int64:k in 0i64...(<-scans)[i].count) {
+            int64:slot = (((raw get64(from_, k * ROW_LEN)) >> x.shift) =>! int64) * 4i64;
+            drop put32(x.starts, slot + 4i64, (raw get32(x.starts, slot + 4i64)) + 1u32);
+        }
+    }
+    uint32:sum = 0u32;
+    for (int64:k in 0i64...(buckets + 1i64)) { sum = sum + (raw get32(x.starts, k * 4i64)); drop put32(x.starts, k * 4i64, sum); }
+    // Each row goes to where its bucket is filled up to, and that's written down for those that name it
+    Block:filled = raw block_new((buckets + 2i64) * 4i64);
+    drop block_copy(filled, 0i64, x.starts, 0i64, (buckets + 1i64) * 4i64);
+    for (int64:i in 0i64...(<-scans).count) {
+        Block:from_ = (<-scans)[i].rows;
+        int64:n = (<-scans)[i].count;
+        Block:places = raw block_new((n * 4i64) + 8i64);
+        for (int64:k in 0i64...n) {
+            uint64:hash = raw get64(from_, k * ROW_LEN);
+            int64:slot = ((hash >> x.shift) =>! int64) * 4i64;
+            uint32:place = raw get32(filled, slot);
+            drop put32(filled, slot, place + 1u32);
+            drop put32(places, k * 4i64, place);
+            int64:to = (place => int64) * ROW_LEN;
+            drop put64(x.rows, to, hash);
+            drop put64(x.rows, to + 8i64, raw get64(from_, (k * ROW_LEN) + 8i64));
+            drop put64(x.rows, to + 16i64, raw get64(from_, (k * ROW_LEN) + 16i64));
+        }
+        for (int64:k in 0i64...n) {
+            int64:to = ((raw get32(places, k * 4i64)) => int64) * ROW_LEN;
+            uint64:more = raw get64(x.rows, to + 16i64);
+            uint64:in_row = more >> 32u64;
+            if (in_row != 0u64) {
+                uint64:new_one = (raw get32(places, ((in_row =>! int64) - 1i64) * 4i64)) => uint64;
+                drop put64(x.rows, to + 16i64, ((new_one + 1u64) << 32u64) | (more & 4294967295u64));
+            }
+        }
+        drop block_free(@places);
+    }
+    drop block_free(@filled);
+    pass x;
+};
+
+// --- looking up ----------------------------------------------------------------------------------------------------------------------------
+
+// The index of a file, made now if it isn't there.
+pub func:index_of = NameIndex(Session->:s, DebugInfo->:g, int64:file) never fails {
+    if (g.indexes[file].ready) { pass g.indexes[file]; }
+    Dwarf:d = g.files[file];
+    List<Scan>:scans = raw list_init::<Scan>(1i64);
+    Scan:c = raw scan_new();
+    drop scan_units(@s.units, 0i64, @d, d.first_unit, d.first_unit + d.unit_count, @c);
+    drop list_push(@scans, move(c));
+    NameIndex:x = raw gather(@scans);
+    Block:rows = scans[0i64].rows;
+    drop block_free(@rows);
+    g.indexes[file] = x;
+    pass x;
+};
+
+// What an entry is called, also if another entry says it. A view.
+pub func:entry_name = Saying(Session->:s, DebugInfo->:g, DieRef:e) never fails {
+    DieRef:at = e;
+    for (int64:turn in 0i64...8i64) {
+        if (at.of.i == 0i64) { break; }
+        Place:p = raw place_of(s, g, at);
+        Saying:n = raw said_by(@g.abbrevs, @p.walk, p.entry, AT_NAME);
+        if (n.what == Said.Text && n.len > 0i64) { pass n; }
+        Saying:v = raw said_by(@g.abbrevs, @p.walk, p.entry, AT_SPECIFICATION);
+        if (v.what == Said.Nothing) { v = raw said_by(@g.abbrevs, @p.walk, p.entry, AT_ABSTRACT_ORIGIN); }
+        if (v.what == Said.Nothing) { break; }
+        at = raw led_to(s, g, @p.walk, v);
+    }
+    pass NOT_SAID;
+};
+
+// The parts of a name between `::`, as places in it. What's in < > or ( ) belongs together.
+#[derive(Copy)]
+pub struct:NamePart = { int64:from_; int64:to; };
+pub func:name_parts = List<NamePart>(string:n) never fails {
+    List<NamePart>:out = raw list_init::<NamePart>(4i64);
+    int64:from_ = 0i64;
+    int64:depth = 0i64;
+    int64:i = 0i64;
+    while (i < n.len) unbounded {                              // each round takes a byte or two
+        uint8:c = raw byte_at(n, i);
+        if (c == 60u8 || c == 40u8) { depth = depth + 1i64; }
+        else if ((c == 62u8 || c == 41u8) && depth > 0i64) { depth = depth - 1i64; }
+        else if (c == 58u8 && depth == 0i64 && (raw byte_at(n, i + 1i64)) == 58u8) {
+            if (i > from_) { drop list_push(@out, NamePart{ from_: from_, to: i }); }
+            from_ = i + 2i64;
+            i = i + 2i64;
+            continue;
+        }
+        i = i + 1i64;
+    }
+    if (n.len > from_) { drop list_push(@out, NamePart{ from_: from_, to: n.len }); }
+    pass out;
+};
+
+// Whether an entry's own name is the one that's asked for. Who leaves out a template's parameters means all of them.
+pub func:is_called = bool(Saying:own, string:asked) never fails {
+    string:n = raw said_text(own);
+    if (raw same(n, asked)) { pass true; }
+    if (n.len <= asked.len || (raw byte_at(n, asked.len)) != 60u8 || (raw find_byte(asked, 60u8, 0i64)) >= 0i64) { pass false; }
+    pass raw begins(n, asked);
+};
+
+#[derive(Copy)]
+pub struct:Found = { DieRef:entry; NameKind:kind; uint64:flags; int64:file; int64:row; };
+
+// Puts all entries of a file with this name into `out`. A name of several parts has to fit the namespaces and classes from
+// inside to outside; one of fewer parts fits in all of them.
+pub func:find_names = NIL(Session->:s, DebugInfo->:g, int64:file, string:name, List<Found>->:out) never fails {
+    NameIndex:x = raw index_of(s, g, file);
+    List<NamePart>:parts = raw name_parts(name);
+    if (parts.count == 0i64 || x.count == 0i64) { pass NIL; }
+    bool:whole = raw begins(name, "::");
+    string:last = raw copy_of(raw part(name, parts[parts.count - 1i64].from_, parts[parts.count - 1i64].to));
+    uint64:hash = raw hash_of_text(last);
+    int64:slot = ((hash >> x.shift) =>! int64) * 4i64;
+    int64:ends = (raw get32(x.starts, slot + 4i64)) => int64;
+    for (int64:i in ((raw get32(x.starts, slot)) => int64)...ends) {
+        if ((raw get64(x.rows, i * ROW_LEN)) != hash) { continue; }
+        NameRow:row = raw name_row(x, i);
+        if (!(raw is_called(raw entry_name(s, g, row.entry), last))) { continue; }
+        int64:in_row = row.inside;
+        bool:fits = true;
+        int64:k = parts.count - 2i64;
+        while (k >= 0i64) decreases k + 1i64 {
+            if (in_row < 0i64) { fits = false; break; }
+            NameRow:o = raw name_row(x, in_row);
+            string:want = raw copy_of(raw part(name, parts[k].from_, parts[k].to));
+            if (!(raw is_called(raw entry_name(s, g, o.entry), want))) { fits = false; break; }
+            in_row = o.inside;
+            k = k - 1i64;
+        }
+        if (!fits || (whole && in_row >= 0i64)) { continue; }
+        drop list_push(out, Found{ entry: row.entry, kind: row.kind, flags: row.flags, file: file, row: i });
+    }
+    pass NIL;
+};
+
+// The whole name of a row: with all that it's in, from outside to inside.
+pub func:put_whole_name = NIL(Session->:s, DebugInfo->:g, NameIndex:x, int64:row, Buf->:o) never fails {
+    List<int64>:chain = raw list_init::<int64>(4i64);
+    int64:i = row;
+    while (i >= 0i64 && chain.count < 64i64) decreases 64i64 - chain.count { drop list_push(@chain, i); i = (raw name_row(x, i)).inside; }
+    int64:k = chain.count;
+    while (k > 0i64) decreases k {
+        k = k - 1i64;
+        drop put(o, raw said_text(raw entry_name(s, g, (raw name_row(x, chain[k])).entry)));
+        if (k > 0i64) { drop put(o, "::"); }
+    }
+    pass NIL;
+};
