@@ -43,6 +43,8 @@ use "../dwarf/places.npk".*;
 use "./going.npk".*;
 use "../contracts/linux_spec.npk".*;
 use "../live/syscall_names.npk".*;
+use "./spaces.npk".*;
+use "./forks.npk".*;
 
 // --- where a place is -------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -174,21 +176,104 @@ pub func:set_stop_text = NameId(Desk->:d, string:t) never fails { pass is (t.len
 
 // Gives a stop these places instead of those that it had.
 pub func:set_locations = NIL(Desk->:d, int64:row, List<Spot>->:places) never fails {
+    discard(raw inferior_here(d));
+    List<Location>:all = raw list_init::<Location>(2i64);
     Stop:t = d.s.stops[row];
-    // What the user switched off stays so
-    List<bool>:off = raw list_init::<bool>(2i64);
-    for (int64:i in 0i64...t.location_count) { drop list_push(@off, !d.s.locations[t.first_location.i + i].enabled); Location:o = d.s.locations[t.first_location.i + i]; o.enabled = false; o.stop = NO_STOP; d.s.locations[t.first_location.i + i] = o; }
-    t.first_location = LocationId{ i: d.s.locations.count };
-    t.location_count = (<-places).count;
-    for (int64:i in 0i64...(<-places).count) {
-        Spot:x = (<-places)[i];
-        bool:on_ = is (i < off.count) : !off[i] : true;
-        NameId:file = is (x.file > 0i64) : d.src.files[x.file].shown : NO_NAME;
-        drop list_push(@d.s.locations, Location{ stop: StopId{ i: row }, address: x.address, enabled: on_, inserted: false, fits: false, covered: 0u8, slot: 0i8 - 1i8, process: d.s.here_process,
-                                                 line: x.line, file: file, function: x.entry, resolver: x.resolver });
+    // Each program that has these files gets its own. What the user switched off stays so
+    for (int64:n in 0i64...d.run.inferiors.count) {
+        if (d.run.inferiors[n].space != d.run.here_space) { continue; }
+        int64:number = d.run.inferiors[n].number;
+        if (t.only_thread != 0i64 && d.s.processes[d.s.threads[t.only_thread].process.i].number != number) { continue; }
+        if (t.only_inferior != 0i64 && t.only_inferior != number) { continue; }
+        int64:before = 0i64;
+        for (int64:i in 0i64...(<-places).count) {
+            Spot:x = (<-places)[i];
+            // The next one that was there
+            while (before < t.location_count) decreases t.location_count - before { if (d.s.locations[t.first_location.i + before].inferior == number) { break; } before = before + 1i64; }
+            bool:on_ = is (before < t.location_count) : d.s.locations[t.first_location.i + before].enabled : true;
+            before = before + 1i64;
+            NameId:file = is (x.file > 0i64) : d.src.files[x.file].shown : NO_NAME;
+            drop list_push(@all, Location{ stop: StopId{ i: row }, address: x.address, enabled: on_, inserted: false, fits: false, covered: 0u8, slot: 0i8 - 1i8, inferior: number,
+                                           line: x.line, file: file, function: x.entry, resolver: x.resolver });
+        }
     }
+    // Those of other programs stay
+    for (int64:i in 0i64...t.location_count) {
+        Location:l = d.s.locations[t.first_location.i + i];
+        int64:n = raw inferior_numbered(d, l.inferior);
+        if (n >= 0i64) { if (d.run.inferiors[n].space != d.run.here_space && d.run.inferiors[n].space != 0i64) { drop list_push(@all, l); } }
+    }
+    drop put_locations(d, row, @all);
+    pass NIL;
+};
+// Gives a stop these places in the order in which they're counted: by address, and then by program.
+func:put_locations = NIL(Desk->:d, int64:row, List<Location>->:all) never fails {
+    Stop:t = d.s.stops[row];
+    for (int64:i in 0i64...t.location_count) { Location:o = d.s.locations[t.first_location.i + i]; o.enabled = false; o.stop = NO_STOP; d.s.locations[t.first_location.i + i] = o; }
+    if (d.run.inferiors.count > 1i64) {
+        for (int64:i in 1i64...(<-all).count) {
+            Location:l = (<-all)[i];
+            int64:k = i;
+            while (k > 0i64) decreases k {
+                Location:o = (<-all)[k - 1i64];
+                if (o.address < l.address || (o.address == l.address && o.inferior <= l.inferior)) { break; }
+                (<-all)[k] = o;
+                k = k - 1i64;
+            }
+            (<-all)[k] = l;
+        }
+    }
+    t.first_location = LocationId{ i: d.s.locations.count };
+    t.location_count = (<-all).count;
+    for (int64:i in 0i64...(<-all).count) { drop list_push(@d.s.locations, (<-all)[i]); }
     t.waits = t.location_count == 0i64;
     d.s.stops[row] = t;
+    pass NIL;
+};
+// The places of one program become those of another too, or only of the other: a fork has made it, or has taken its place.
+pub func:share_locations = NIL(Desk->:d, int64:from_, int64:to, bool:both) never fails {
+    int64:stops = d.s.stops.count;
+    for (int64:row in 1i64...stops) {
+        Stop:t = d.s.stops[row];
+        if (t.number == 0i64 || t.location_count == 0i64) { continue; }
+        if (!both) { for (int64:i in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + i]; if (l.inferior == from_) { l.inferior = to; d.s.locations[t.first_location.i + i] = l; } } }
+        List<Location>:all = raw list_init::<Location>(2i64);
+        if (t.number > 0i64) {
+            for (int64:i in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + i]; l.inserted = false; drop list_push(@all, l); if (both && l.inferior == from_ && t.only_thread == 0i64 && t.only_inferior == 0i64) { l.inferior = to; drop list_push(@all, l); } }
+            drop put_locations(d, row, @all);
+            continue;
+        }
+        // Where the dynamic linker tells of libraries, each program has a stop of its own
+        if (!both || t.number != LINKED) { continue; }
+        for (int64:i in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + i]; if (l.inferior == from_) { l.inferior = to; l.inserted = false; drop list_push(@all, l); } }
+        if (all.count == 0i64) { continue; }
+        t.location_count = 0i64;
+        drop list_push(@d.s.stops, t);
+        for (int64:i in 0i64...all.count) { all[i].stop = StopId{ i: d.s.stops.count - 1i64 }; }
+        drop put_locations(d, d.s.stops.count - 1i64, @all);
+    }
+    if (!both) { for (int64:i in 0i64...d.run.watches.count) { if (d.run.watches[i].inferior == from_) { d.run.watches[i].inferior = to; } } }
+    pass NIL;
+};
+// A program isn't there any more, and no stop has a place in it.
+pub func:drop_locations = NIL(Desk->:d, int64:number) never fails {
+    for (int64:row in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[row];
+        if (t.number > 0i64 && t.only_inferior == number) {
+            drop put(@d.out, "Inferior-specific breakpoint ");
+            drop put_signed(@d.out, t.number);
+            drop put(@d.out, " deleted - inferior ");
+            drop put_signed(@d.out, number);
+            drop put(@d.out, " has been removed.\n");
+            drop delete_stop(d, row);
+            continue;
+        }
+        List<Location>:all = raw list_init::<Location>(2i64);
+        for (int64:i in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + i]; if (l.inferior != number) { drop list_push(@all, l); } }
+        if (all.count == t.location_count) { continue; }
+        if (all.count == 0i64 && t.number < 0i64) { drop delete_stop(d, row); continue; }
+        drop put_locations(d, row, @all);
+    }
     pass NIL;
 };
 
@@ -196,7 +281,7 @@ pub func:new_stop = int64(Desk->:d, StopKind:kind, string:place, List<Spot>->:pl
     d.s.last_stop_number = d.s.last_stop_number + 1i64;
     if (!d.run.in_batch) { d.run.first_of_batch = d.s.last_stop_number; }
     NameId:own = raw set_stop_text(d, place);
-    drop list_push(@d.s.stops, Stop{ number: d.s.last_stop_number, kind: kind, afterwards: Afterwards.Keep, enabled: true, waits: false, place: own, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64,
+    drop list_push(@d.s.stops, Stop{ number: d.s.last_stop_number, kind: kind, afterwards: Afterwards.Keep, enabled: true, waits: false, place: own, condition: NO_NAME, commands: NO_NAME, only_thread: d.run.for_thread, only_inferior: d.run.for_inferior,
                                      ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 0i64 });
     int64:row = d.s.stops.count - 1i64;
     drop set_locations(d, row, places);
@@ -209,7 +294,7 @@ pub func:delete_stop = NIL(Desk->:d, int64:row) never fails {
     for (int64:i in 0i64...t.location_count) {
         int64:k = t.first_location.i + i;
         Location:l = d.s.locations[k];
-        if (l.inserted) { discard(raw t_untrap(@d.s, @d.g, d.s.here_process, l.address, l.covered)); l.inserted = false; }
+        if (l.inserted) { discard(raw t_untrap(@d.s, @d.g, raw process_that_runs(d, l.inferior), l.address, l.covered)); l.inserted = false; }
         l.enabled = false;
         l.stop = NO_STOP;
         d.s.locations[k] = l;
@@ -234,47 +319,75 @@ pub func:stop_with = int64(Desk->:d, int64:number) never fails {
     for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number == number && number != 0i64) { pass i; } }
     pass 0i64;
 };
+pub func:is_catch = bool(StopKind:k) pure never fails { pass k == StopKind.CatchSignal || k == StopKind.CatchCall || k == StopKind.CatchFork || k == StopKind.CatchVfork || k == StopKind.CatchExec; };
 pub func:is_break = bool(StopKind:k) pure never fails { pass k == StopKind.Break || k == StopKind.HardBreak || k == StopKind.Print; };
 
 // Looks all places up again, for files have come or gone or moved.
 pub func:renew_stops = NIL(Desk->:d) never fails {
-    for (int64:i in 1i64...d.s.stops.count) {
-        Stop:t = d.s.stops[i];
-        if (t.number <= 0i64 || !(raw is_break(t.kind))) { continue; }
-        string:place = raw stop_text(d, t.place);
-        if ((raw byte_at(place, 0i64)) == 42u8 && !t.waits) {
-            uint64:to = 0u64;
-            Again:how = raw address_again(d, place, @to);
-            if (how == Again.Stays) { continue; }
-            List<Spot>:there = raw list_init::<Spot>(1i64);
-            if (how == Again.Moved) {
-                if (t.location_count > 0i64) { if (d.s.locations[t.first_location.i].address == to) { continue; } }
-                Spot:x = NO_SPOT;
-                x.by_address = true;
-                x.address = to;
-                drop add_place(d, @there, x, to, NO_DIE);
-            }
-            // Without its library nobody knows the name, and it waits for that
-            drop set_locations(d, i, @there);
-            continue;
-        }
-        bool:was = d.failed;
-        d.failed = false;
-        Shown:shown = d.shown;
-        Where:w = raw read_where(d, place, 0i64, false);
-        d.shown = shown;
-        if (w.good) {
-            List<Spot>:places = raw stop_places(d, @w.spots, w.line);
-            // A place that can't be found any more stays where it was, as long as it was somewhere
-            if (places.count > 0i64) { drop set_locations(d, i, @places); d.failed = was; continue; }
-        }
-        // Its library has gone, so it waits for another one
-        bool:gone = t.location_count > 0i64;
-        for (int64:k in 0i64...t.location_count) { if ((raw image_at(@d.s, d.s.locations[t.first_location.i + k].address)).i != 0i64) { gone = false; } }
-        if (gone) { List<Spot>:nowhere = raw list_init::<Spot>(1i64); drop set_locations(d, i, @nowhere); }
-        d.failed = was;
-    }
+    for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64 && (raw is_break(d.s.stops[i].kind))) { drop renew_stop(d, i); } }
     pass NIL;
+};
+// A breakpoint that has just been made gets its places in the other programs too.
+pub func:renew_elsewhere = NIL(Desk->:d, int64:row) never fails {
+    if (d.run.inferiors.count <= 1i64) { pass NIL; }
+    int64:here_ = d.run.here_space;
+    if ((raw byte_at(raw stop_text(d, d.s.stops[row].place), 0i64)) == 42u8) { pass NIL; }
+    for (int64:s in 1i64...d.run.kept.count) {
+        bool:used = false;
+        for (int64:i in 0i64...d.run.inferiors.count) { if (d.run.inferiors[i].space == s) { used = true; } }
+        if (!used || s == here_) { continue; }
+        drop enter_space(d, s);
+        drop renew_stop(d, row);
+    }
+    drop enter_space(d, here_);
+    pass NIL;
+};
+// Looks for the places of a breakpoint anew, in the files of the chosen program.
+func:renew_stop = NIL(Desk->:d, int64:i) never fails {
+    Stop:t = d.s.stops[i];
+    string:place = raw stop_text(d, t.place);
+    if ((raw byte_at(place, 0i64)) == 42u8 && !t.waits) {
+        uint64:to = 0u64;
+        Again:how = raw address_again(d, place, @to);
+        if (how == Again.Stays) { pass NIL; }
+        List<Spot>:there = raw list_init::<Spot>(1i64);
+        if (how == Again.Moved) {
+            if (t.location_count > 0i64) { if (d.s.locations[t.first_location.i].address == to) { pass NIL; } }
+            Spot:x = NO_SPOT;
+            x.by_address = true;
+            x.address = to;
+            drop add_place(d, @there, x, to, NO_DIE);
+        }
+        // Without its library nobody knows the name, and it waits for that
+        drop set_locations(d, i, @there);
+        pass NIL;
+    }
+    bool:was = d.failed;
+    d.failed = false;
+    Shown:shown = d.shown;
+    Where:w = raw read_where(d, place, 0i64, false);
+    d.shown = shown;
+    if (w.good) {
+        List<Spot>:places = raw stop_places(d, @w.spots, w.line);
+        // A place that can't be found any more stays where it was, as long as it was somewhere
+        if (places.count > 0i64) { drop set_locations(d, i, @places); d.failed = was; pass NIL; }
+    }
+    // Its library has gone, so it waits for another one
+    bool:gone = t.location_count > 0i64;
+    for (int64:k in 0i64...t.location_count) {
+        Location:l = d.s.locations[t.first_location.i + k];
+        if ((raw is_in_space(d, l)) && (raw image_at(@d.s, l.address)).i != 0i64) { gone = false; }
+    }
+    if (gone) { List<Spot>:nowhere = raw list_init::<Spot>(1i64); drop set_locations(d, i, @nowhere); }
+    d.failed = was;
+    pass NIL;
+};
+// Whether a place lies in the files that the chosen program has.
+func:is_in_space = bool(Desk->:d, Location:l) never fails {
+    if (d.run.inferiors.count <= 1i64) { pass true; }
+    int64:n = raw inferior_numbered(d, l.inferior);
+    if (n < 0i64) { pass false; }
+    pass d.run.inferiors[n].space == d.run.here_space;
 };
 
 // The same after `file` and `symbol-file`, before the program runs. What can't be found any more is switched off, with its reason.
@@ -283,6 +396,10 @@ pub func:renew_for_files = NIL(Desk->:d) never fails {
     for (int64:i in 1i64...d.s.stops.count) {
         Stop:t = d.s.stops[i];
         if (t.number <= 0i64 || !(raw is_break(t.kind))) { continue; }
+        // It may be about another program only
+        int64:here_ = 0i64;
+        for (int64:k in 0i64...t.location_count) { if (raw is_in_space(d, d.s.locations[t.first_location.i + k])) { here_ = here_ + 1i64; } }
+        if (here_ == 0i64 && t.location_count > 0i64) { drop renew_stop(d, i); continue; }
         string:place = raw stop_text(d, t.place);
         bool:by_address = (raw byte_at(place, 0i64)) == 42u8;
         bool:lost = false;
@@ -296,6 +413,8 @@ pub func:renew_for_files = NIL(Desk->:d) never fails {
                 if (places.count > 0i64) { drop set_locations(d, i, @places); continue; }
             }
             if (t.location_count == 0i64) { continue; }         // it waited before
+            // Another program still has it
+            if (here_ < t.location_count) { List<Spot>:nowhere = raw list_init::<Spot>(1i64); drop set_locations(d, i, @nowhere); continue; }
             drop write_out(d);
             Buf:e = raw buf_new();
             drop put(@e, "Error in re-setting breakpoint ");
@@ -316,6 +435,7 @@ pub func:renew_for_files = NIL(Desk->:d) never fails {
         // It stays at its addresses, and what's there now is known anew
         List<Spot>:there = raw list_init::<Spot>(2i64);
         for (int64:k in 0i64...t.location_count) {
+            if (!(raw is_in_space(d, d.s.locations[t.first_location.i + k]))) { continue; }
             Spot:x = NO_SPOT;
             x.by_address = true;
             x.address = d.s.locations[t.first_location.i + k].address;
@@ -331,6 +451,7 @@ pub func:renew_for_files = NIL(Desk->:d) never fails {
 
 func:counts = bool(Desk->:d, Location:l) never fails {
     if (l.stop.i == 0i64 || !l.enabled) { pass false; }
+    if ((raw process_that_runs(d, l.inferior)).i == 0i64) { pass false; }
     Stop:t = d.s.stops[l.stop.i];
     pass t.number != 0i64 && t.enabled && (raw is_break(t.kind)) && t.kind != StopKind.HardBreak;
 };
@@ -345,23 +466,25 @@ pub func:put_traps = NIL(Desk->:d, bool:in_, uint64:but) never fails {
     for (int64:i in 1i64...d.s.locations.count) {
         Location:l = d.s.locations[i];
         if (in_ && !l.inserted && l.address != but && (raw counts(d, l))) {
-            if (raw trap_there(d, l.address)) { continue; }     // another place has it already
-            int64:c = raw t_trap(@d.s, @d.g, d.s.here_process, l.address);
+            if (raw trap_there(d, l.inferior, l.address)) { continue; }     // another place has it already
+            int64:c = raw t_trap(@d.s, @d.g, raw process_that_runs(d, l.inferior), l.address);
             if (c >= 0i64) { l.covered = c =>! uint8; l.inserted = true; d.s.locations[i] = l; }
         } else if (l.inserted && (!in_ || l.address == but)) {
-            discard(raw t_untrap(@d.s, @d.g, d.s.here_process, l.address, l.covered));
+            discard(raw t_untrap(@d.s, @d.g, raw process_that_runs(d, l.inferior), l.address, l.covered));
             l.inserted = false;
             d.s.locations[i] = l;
         }
     }
+    int64:whose = raw inferior_of_goals(d);
+    ProcId:theirs = raw process_that_runs(d, whose);
     for (int64:i in 0i64...d.run.goals.count) {
         Goal:g = d.run.goals[i];
         if (in_ && !g.inserted && g.address != but) {
-            if (raw trap_there(d, g.address)) { continue; }
-            int64:c = raw t_trap(@d.s, @d.g, d.s.here_process, g.address);
+            if (raw trap_there(d, whose, g.address)) { continue; }
+            int64:c = raw t_trap(@d.s, @d.g, theirs, g.address);
             if (c >= 0i64) { g.covered = c =>! uint8; g.inserted = true; d.run.goals[i] = g; }
         } else if (g.inserted && (!in_ || g.address == but)) {
-            discard(raw t_untrap(@d.s, @d.g, d.s.here_process, g.address, g.covered));
+            discard(raw t_untrap(@d.s, @d.g, theirs, g.address, g.covered));
             g.inserted = false;
             d.run.goals[i] = g;
         }
@@ -375,13 +498,14 @@ pub func:traps_fit = bool(Desk->:d) never fails {
     for (int64:i in 1i64...d.s.locations.count) {
         Location:l = d.s.locations[i];
         if (l.fits || l.inserted || !(raw counts(d, l))) { continue; }
+        if (l.inferior != raw inferior_number(d)) { continue; }
         if (raw has_memory_at(d, l.address)) { l.fits = true; d.s.locations[i] = l; continue; }
         int64:number = d.s.stops[l.stop.i].number;
         drop list_push(@bad, raw goal_of_frame(l.address, is (number > 0i64) : number =>! uint64 : 0u64));
     }
     for (int64:i in 0i64...d.run.goals.count) { if (!(raw has_memory_at(d, d.run.goals[i].address))) { drop list_push(@bad, raw goal_of_frame(d.run.goals[i].address, 0u64)); } }
     // Debug registers are shared anew each time, for what's watched may lie elsewhere by now
-    if (d.run.watches_are_old) { d.run.watches_are_old = false; for (int64:i in 0i64...d.run.watches.count) { if (d.s.stops[d.run.watches[i].stop].number > 0i64) { drop learn_value(d, i); } } }
+    for (int64:i in 0i64...d.run.watches.count) { if (d.run.watches[i].is_old && (raw watches_here(d, i))) { drop learn_value(d, i); d.run.watches[i].is_old = false; } }
     string:lacks = raw share_slots(d);
     if (bad.count == 0i64 && lacks.len == 0i64) { pass true; }
     // By their addresses
@@ -411,21 +535,30 @@ func:put_no_trap = NIL(Buf->:o, int64:number, uint64:at) never fails {
     drop put_byte(o, 10u8);
     pass NIL;
 };
-pub func:trap_there = bool(Desk->:d, uint64:at) never fails {
-    for (int64:i in 1i64...d.s.locations.count) { if (d.s.locations[i].inserted && d.s.locations[i].address == at) { pass true; } }
+pub func:trap_there = bool(Desk->:d, int64:inferior, uint64:at) never fails {
+    for (int64:i in 1i64...d.s.locations.count) { if (d.s.locations[i].inserted && d.s.locations[i].address == at && d.s.locations[i].inferior == inferior) { pass true; } }
+    if (inferior != raw inferior_of_goals(d)) { pass false; }
     for (int64:i in 0i64...d.run.goals.count) { if (d.run.goals[i].inserted && d.run.goals[i].address == at) { pass true; } }
     pass false;
 };
-// Whether something of ours wants to stop at an address, with its trap in or not.
-pub func:wants_trap = bool(Desk->:d, uint64:at) never fails {
-    for (int64:i in 1i64...d.s.locations.count) { if (d.s.locations[i].address == at && ((raw counts(d, d.s.locations[i])) || (raw counts_in_register(d, d.s.locations[i])))) { pass true; } }
+// The goals of a command are those of the thread that it's about.
+func:inferior_of_goals = int64(Desk->:d) never fails {
+    if (d.run.goal_thread.i == 0i64 || d.run.inferiors.count <= 1i64) { pass raw inferior_number(d); }
+    pass d.s.processes[d.s.threads[d.run.goal_thread.i].process.i].number;
+};
+// Whether something of ours wants a thread to stop at an address, with its trap in or not.
+pub func:wants_trap = bool(Desk->:d, ThreadId:t, uint64:at) never fails {
+    int64:own = is (d.run.inferiors.count <= 1i64) : (raw inferior_number(d)) : d.s.processes[d.s.threads[t.i].process.i].number;
+    for (int64:i in 1i64...d.s.locations.count) { if (d.s.locations[i].address == at && d.s.locations[i].inferior == own && ((raw counts(d, d.s.locations[i])) || (raw counts_in_register(d, d.s.locations[i])))) { pass true; } }
+    if (own != raw inferior_of_goals(d)) { pass false; }
     for (int64:i in 0i64...d.run.goals.count) { if (d.run.goals[i].address == at) { pass true; } }
     pass false;
 };
-// The program and its memory are gone, and the traps with them.
+// The chosen program and its memory are gone, and the traps with them.
 pub func:traps_are_gone = NIL(Desk->:d) never fails {
-    for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted || l.fits) { l.inserted = false; l.fits = false; d.s.locations[i] = l; } }
-    drop list_clear(@d.run.goals);
+    int64:own = raw inferior_number(d);
+    for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inferior == own && (l.inserted || l.fits)) { l.inserted = false; l.fits = false; d.s.locations[i] = l; } }
+    if (own == raw inferior_of_goals(d)) { drop list_clear(@d.run.goals); }
     pass NIL;
 };
 
@@ -463,6 +596,7 @@ func:condition_holds = bool(Desk->:d, int64:row) never fails {
 
 // --- functions that are chosen ------------------------------------------------------------------------------------------------------------------------------------------------------
 
+pub fixed int64:LINKED = 0i64 - 1i64;                          // the number of the stop where the dynamic linker tells of libraries
 fixed int64:RESOLVED = 0i64 - 2i64;                            // the number of the stop where a resolver goes back to
 // A resolver begins to look for the function that breakpoints wait for. A stop of our own waits where it goes back to.
 func:resolver_begins = NIL(Desk->:d, uint64:address) never fails {
@@ -472,10 +606,10 @@ func:resolver_begins = NIL(Desk->:d, uint64:address) never fails {
     uint64:back = raw get64(b, 0i64);
     drop list_push(@d.run.resolving, address);
     drop list_push(@d.run.resolved_at, back);
-    drop list_push(@d.s.stops, Stop{ number: RESOLVED, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64,
+    drop list_push(@d.s.stops, Stop{ number: RESOLVED, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64, only_inferior: 0i64,
                                      ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 1i64 });
     drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: back, enabled: true, inserted: false, fits: false, covered: 0u8, slot: 0i8 - 1i8,
-                                             process: d.s.here_process, line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
+                                             inferior: raw inferior_number(d), line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
     pass NIL;
 };
 func:resolver_is_done = NIL(Desk->:d, int64:row, uint64:address) never fails {
@@ -494,7 +628,7 @@ func:resolver_is_done = NIL(Desk->:d, int64:row, uint64:address) never fails {
 // Whether a stop that the chosen thread has met is one: for this thread, with its condition, and not to be ignored. It's counted.
 func:is_hit = bool(Desk->:d, int64:i) never fails {
     Stop:t = d.s.stops[i];
-    if (t.only_thread != 0i64 && t.only_thread != d.s.threads[d.s.here_thread.i].number) { pass false; }
+    if (t.only_thread != 0i64 && t.only_thread != d.s.here_thread.i) { pass false; }
     if (!(raw condition_holds(d, i))) { pass false; }
     t = d.s.stops[i];
     t.hits = t.hits + 1i64;
@@ -522,6 +656,7 @@ pub func:watches_hit = bool(Desk->:d, uint64:slots, bool:by_slots, bool:by_steps
         if ((t.kind == StopKind.WatchSteps) != by_steps) { continue; }
         int64:i = raw watched_by(d, row);
         if (i < 0i64) { continue; }
+        if (!(raw watches_here(d, i))) { continue; }
         bool:touched = by_slots && (raw is_seen(d, i, slots));
         if (by_slots && !touched) { continue; }
         if (!by_slots && !(raw differs_now(d, i))) { continue; }
@@ -561,6 +696,7 @@ func:is_listed = bool(string:list, int64:n) never fails {
 };
 func:is_caught = bool(Desk->:d, Stop:t, StopKind:kind, int64:n) never fails {
     if (t.number <= 0i64 || !t.enabled || t.kind != kind) { pass false; }
+    if (kind != StopKind.CatchSignal && kind != StopKind.CatchCall) { pass true; }
     string:list = raw stop_text(d, t.place);
     if (raw same(list, "all")) { pass true; }
     // Without a list these are all signals but the two that a debugger works with
@@ -573,7 +709,11 @@ pub func:catches_call = bool(Desk->:d, int64:n) never fails { for (int64:i in 1i
 pub func:catch_hit = bool(Desk->:d, StopKind:kind, int64:n, string:what) never fails {
     bool:stays = false;
     for (int64:i in 1i64...d.s.stops.count) {
-        if (!(raw is_caught(d, d.s.stops[i], kind, n)) || !(raw is_hit(d, i))) { continue; }
+        if (!(raw is_caught(d, d.s.stops[i], kind, n))) { continue; }
+        // Which process or program it was is told in the table too
+        if (kind == StopKind.CatchFork || kind == StopKind.CatchVfork) { NameId:own = raw set_stop_text(d, raw numbered("process ", n)); d.s.stops[i].place = own; }
+        if (kind == StopKind.CatchExec) { NameId:own = raw set_stop_text(d, d.program_path); d.s.stops[i].place = own; }
+        if (!(raw is_hit(d, i))) { continue; }
         while (d.run.hit_words.count < d.run.hits.count) decreases d.run.hits.count - d.run.hit_words.count { drop list_push(@d.run.hit_words, ""); }
         drop list_push(@d.run.hit_words, raw copy_of(what));
         drop list_push(@d.run.hits, i);
@@ -621,10 +761,10 @@ pub func:wait_for_end = NIL(Desk->:d, int64:i, FrameId:f) never fails {
     if (!(raw step_out(d, d.frames[f.i].physical, @up))) { pass NIL; }
     RegSaid:back = raw kept_value(d, @up, RIP);
     if (!back.good || back.value == 0u64) { pass NIL; }
-    drop list_push(@d.s.stops, Stop{ number: LEFT, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64,
+    drop list_push(@d.s.stops, Stop{ number: LEFT, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64, only_inferior: 0i64,
                                      ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 1i64 });
     drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: back.value, enabled: true, inserted: false, fits: false, covered: 0u8, slot: 0i8 - 1i8,
-                                             process: d.s.here_process, line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
+                                             inferior: raw inferior_number(d), line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
     Watched:w = d.run.watches[i];
     w.ends_with = d.s.stops.count - 1i64;
     d.run.watches[i] = w;
@@ -634,12 +774,13 @@ pub func:wait_for_end = NIL(Desk->:d, int64:i, FrameId:f) never fails {
 pub func:watches_end = NIL(Desk->:d) never fails {
     int64:i = 0i64;
     while (i < d.run.watches.count) decreases d.run.watches.count - i {
+        if (d.run.watches[i].inferior != raw inferior_number(d)) { i = i + 1i64; continue; }
+        d.run.watches[i].is_old = true;
         if (d.run.watches[i].local) { drop delete_stop(d, d.run.watches[i].stop); continue; }
         i = i + 1i64;
     }
-    d.run.watches_are_old = true;
     drop list_clear(@d.run.slots);
-    for (int64:k in 0i64...d.run.armed.count) { d.run.armed[k] = 0u64; }
+    for (int64:k in 1i64...d.run.armed.count) { if (d.s.processes[d.s.threads[k].process.i].number == raw inferior_number(d)) { d.run.armed[k] = 0u64; } }
     pass NIL;
 };
 
@@ -647,12 +788,13 @@ pub func:watches_end = NIL(Desk->:d) never fails {
 // whether the program has to stay here for one of them.
 pub func:hit_at = bool(Desk->:d, uint64:address) never fails {
     bool:stays = false;
+    int64:number = raw inferior_number(d);
     int64:known = d.s.stops.count;
     for (int64:i in 1i64...known) {
         Stop:t = d.s.stops[i];
         if (t.number == 0i64 || !t.enabled || !(raw is_break(t.kind))) { continue; }
         int64:place = 0i64;
-        for (int64:k in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + k]; if (l.address == address && l.enabled) { place = k + 1i64; break; } }
+        for (int64:k in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + k]; if (l.address == address && l.enabled && l.inferior == number) { place = k + 1i64; break; } }
         if (place == 0i64) { continue; }
         if (t.number == RESOLVED) { drop resolver_is_done(d, i, address); continue; }
         if (t.number == LEFT) { if (raw function_left(d, i)) { stays = true; } continue; }

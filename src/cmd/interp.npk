@@ -42,6 +42,11 @@ use "./script.npk".*;
 use "./threads.npk".*;
 use "./probing.npk".*;
 use "./disassemble.npk".*;
+use "./inferiors.npk".*;
+use "../contracts/rows.npk".*;
+use "./proc.npk".*;
+use "../run/checkpoints.npk".*;
+use "../run/going.npk".*;
 
 // Commands that have parts, but mean something with other words behind them too.
 func:takes_words = bool(int64:id) pure never fails {
@@ -298,6 +303,9 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
     if (raw stack_command(d, m.id, words)) { pass NIL; }
     if (raw thread_command(d, m.id, words)) { pass NIL; }
     if (raw break_command(d, m.id, words)) { pass NIL; }
+    if (raw inferior_command(d, m.id, words)) { pass NIL; }
+    if (raw proc_command(d, m.id, words)) { pass NIL; }
+    if (raw checkpoint_command(d, m.id, words)) { pass NIL; }
     if (raw register_command(d, m.id, words)) { pass NIL; }
     if (raw names_command(d, m.id, words)) { pass NIL; }
     if (raw display_command(d, m.id, words)) { pass NIL; }
@@ -309,6 +317,9 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
     if (raw library_command(d, m.id, words)) { pass NIL; }
     if (raw probe_command(d, m.id, words)) { pass NIL; }
     if (m.id == C_CATCH_LOAD || m.id == C_TCATCH_LOAD) { drop catch_library(d, words, true, m.id == C_TCATCH_LOAD); pass NIL; }
+    if (m.id == C_CATCH_FORK || m.id == C_TCATCH_FORK) { drop catch_event(d, words, StopKind.CatchFork, m.id == C_TCATCH_FORK); pass NIL; }
+    if (m.id == C_CATCH_VFORK || m.id == C_TCATCH_VFORK) { drop catch_event(d, words, StopKind.CatchVfork, m.id == C_TCATCH_VFORK); pass NIL; }
+    if (m.id == C_CATCH_EXEC || m.id == C_TCATCH_EXEC) { drop catch_event(d, words, StopKind.CatchExec, m.id == C_TCATCH_EXEC); pass NIL; }
     if (m.id == C_CATCH_SIGNAL || m.id == C_TCATCH_SIGNAL) { drop catch_signal(d, words, m.id == C_TCATCH_SIGNAL); pass NIL; }
     if (m.id == C_CATCH_SYSCALL || m.id == C_TCATCH_SYSCALL) { drop catch_call(d, words, m.id == C_TCATCH_SYSCALL); pass NIL; }
     if (m.id == C_CATCH_UNLOAD || m.id == C_TCATCH_UNLOAD) { drop catch_library(d, words, false, m.id == C_TCATCH_UNLOAD); pass NIL; }
@@ -415,7 +426,7 @@ func:begin_page = NIL(Desk->:d, Editor->:e) never fails {
     pass NIL;
 };
 
-func:ends_here = NIL(Desk->:d) never fails { drop say(d, is (d.input.terminal) : "quit\n" : ""); drop write_out(d); d.quit = true; pass NIL; };
+func:ends_here = NIL(Desk->:d) never fails { drop say(d, is (d.input.terminal) : "quit\n" : ""); d.quit = raw may_leave(d); drop write_out(d); pass NIL; };
 
 // Lines from standard input, until there are no more. An empty one at a terminal does the last command again.
 pub func:listen = NIL(Desk->:d) never fails {
@@ -427,6 +438,7 @@ pub func:listen = NIL(Desk->:d) never fails {
     if (can_edit) { drop load_history(d); }
     while (!d.quit) unbounded {                                 // ends with `quit`, or with the input
         string:text = "";
+        drop settle_all(d);
         d.page = 0i64;
         d.page_left = false;
         if (can_edit && (raw is_on(d, S_EDITING))) {
@@ -434,13 +446,13 @@ pub func:listen = NIL(Desk->:d) never fails {
             // What stands in front of the prompt, for the last output had no end of a line, belongs to what's drawn
             Typed:t = raw edit_line(d, @e, string_concat(d.unfinished, raw text_value(d, S_PROMPT)));
             d.unfinished = "";
-            if (t == Typed.Over) { drop ends_here(d); break; }
+            if (t == Typed.Over) { drop ends_here(d); continue; }
             if (t == Typed.Left) { drop say(d, "Quit\n"); continue; }
             text = raw copy_of(e.line);
         } else {
             drop say(d, raw text_value(d, S_PROMPT));
             drop write_out(d);
-            if (!(raw read_line(@d.input, @line))) { drop ends_here(d); break; }
+            if (!(raw read_line(@d.input, @line))) { drop ends_here(d); continue; }
             text = raw buf_copy(@line);
         }
         d.before = raw copy_of(string_from_bytes(d.again.ptr, d.again.len));

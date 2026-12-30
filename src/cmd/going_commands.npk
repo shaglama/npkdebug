@@ -37,6 +37,7 @@ use "./breaks.npk".*;
 use "./running.npk".*;
 use "./script.npk".*;
 use "../run/watched.npk".*;
+use "../run/spaces.npk".*;
 
 // --- what's said at a stop ---------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -88,7 +89,7 @@ pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails 
             pass NIL;
         }
         if (d.run.most_threads > 1i64) { drop put_who(d, d.s.here_thread, ""); drop say(d, " hit "); }
-        if (t.kind == StopKind.CatchSignal || t.kind == StopKind.CatchCall) {
+        if (raw is_catch(t.kind)) {
             drop say(d, is (temporary) : "Temporary catchpoint " : "Catchpoint ");
             drop say_number(d, t.number);
             drop say(d, " (");
@@ -182,12 +183,14 @@ func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
     StartOrder:o = StartOrder{ program: raw copy_of(d.program_path), words: raw copy_of(raw text_value(d, S_ARGS)), environment: move(env),
                                folder: move(folder), shell: is (raw is_on(d, S_STARTUP_WITH_SHELL)) : raw shell_path(d) : "",
                                wrapper: raw copy_of(raw text_value(d, S_EXEC_WRAPPER)), random_places: !(raw is_on(d, S_DISABLE_RANDOMIZATION)) };
-    d.s.last_thread_number = 0i64;
-    d.run.most_threads = 1i64;
+    if (!(raw has_live(d))) { d.s.last_thread_number = 0i64; d.run.most_threads = 1i64; }
     Begun:r = raw t_start(@d.s, @d.g, @o, d.program);
     if (r.process.i == 0i64) { drop wrong(d, Code.RunStart, r.fault); pass NIL; }
     d.s.here_process = r.process;
     d.s.here_thread = r.thread_;
+    drop note_begun(d, r.process);
+    d.run.inferiors[raw inferior_here(d)].by_fork = false;
+    if (d.s.last_thread_number > d.run.most_threads) { d.run.most_threads = d.s.last_thread_number; }
     // What was hit counts from the start again
     for (int64:i in 1i64...d.s.stops.count) { d.s.stops[i].hits = 0i64; }
     drop place_program(d);
@@ -372,9 +375,12 @@ func:signal = NIL(Desk->:d, string:words) never fails {
 func:info_program = NIL(Desk->:d) never fails {
     if (!(raw runs(d))) { drop say_line(d, "The program being debugged is not being run."); pass NIL; }
     drop say(d, "Last stopped for ");
-    if (d.run.most_threads > 1i64) { drop say(d, "thread "); drop say_number(d, d.s.threads[d.s.here_thread.i].number); drop say(d, " ("); drop put_thread(d, @d.out, d.s.here_thread); drop say_line(d, ")."); }
-    else { drop say(d, "thread 1 ("); drop put_thread(d, @d.out, d.s.here_thread); drop say_line(d, ")."); }
-    drop say(d, "\tUsing the running image of child process ");
+    drop say(d, "thread ");
+    drop put_thread_number(d, @d.out, d.s.here_thread);
+    drop say(d, " (");
+    drop put_thread(d, @d.out, d.s.here_thread);
+    drop say_line(d, ").");
+    drop say(d, is (d.s.processes[d.s.here_process.i].ours) : "\tUsing the running image of child process " : "\tUsing the running image of attached process ");
     drop say_number(d, d.s.processes[d.s.here_process.i].id);
     drop say(d, ".\nProgram stopped at ");
     drop put_hex(@d.out, raw register_of(d, d.s.here_thread, RIP));

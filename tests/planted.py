@@ -41,6 +41,7 @@ GATES = {
     "cases": OURS + "tests/cases/run.py --pending tests/cases/pending.txt",
     "floats": "tests/units/run.py floats",
     "insns": OURS + "tests/insns.py",
+    "stress": OURS + "tests/stress.py",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
 }
 FEW = True
@@ -183,7 +184,7 @@ PLANTED = [
     ("src/run/stops.npk", "t.hits = t.hits + 1i64;\n    if (t.ignore > 0i64) {", "if (t.ignore > 0i64) {", "cases"),
     ("src/run/stops.npk", "if (t.enable_count == 0i64) { t.enabled = false; }", "if (t.enable_count <= 1i64) { t.enabled = false; }", "cases"),
     ("src/source/spots.npk", "if (raw goes_elsewhere(d, l, i)) { continue; }", "", "talks"),
-    ("src/run/going.npk", "        if (one || ((raw wants_trap(d, pc)) && d.s.threads[t.i].signal == 0i64)) {", "        if (one) {", "cases"),
+    ("src/run/going.npk", "        if (one || ((raw wants_trap(d, t, pc)) && (d.s.threads[t.i].signal == 0i64 || meanwhile))) {", "        if (one) {", "cases"),
     ("src/run/going.npk", "is (w.passed) : s.code : 0i64", "s.code", "cases"),
     # WP-19
     ("src/value/abi.npk", "if (((at + q.at) % own) != 0i64) { c.first = Class.Memory; pass NIL; }", "", "calls"),
@@ -217,7 +218,7 @@ PLANTED = [
     ("src/live/libraries.npk", "    drop renew_stops(d);\n", "", "cases", FEW),
     ("src/run/stops.npk", "if (gone) { List<Spot>:nowhere", "if (false) { List<Spot>:nowhere", "cases"),
     ("src/image/probes.npk", "at = (ends + 3i64) & ~3i64;", "at = ends;", "talks"),
-    ("src/live/libraries.npk", "    if (!some) { pass NIL; }", "    pass NIL;", "talks"),
+    ("src/live/libraries.npk", "    if (!some || d.run.nobody_told) { pass NIL; }", "    pass NIL;", "talks"),
     ("src/run/stops.npk", "            t.enabled = false;\n            d.s.stops[i] = t;\n            lost = true;", "            lost = true;", "talks"),
     # WP-20 and WP-29
     ("src/live/registers.npk", "tag = is (power == 32767u64) : 2u64", "tag = is (power == 32767u64) : 1u64", "talks registers", FEW),
@@ -236,8 +237,8 @@ PLANTED = [
     ("src/cmd/threads.npk", "if (d.goings == goings) { drop back_to_level(d, level); }", "", "talks script frames", FEW),
     ("src/cmd/threads.npk", "if (!same_one) { break; }", "", "cases"),
     ("src/cmd/names.npk", "if (twice) { continue; }", "", "talks stubs"),
-    ("src/cmd/threads.npk", "int64:row = is (upward) : i : d.s.threads.count - i;", "int64:row = i;", "talks script threads"),
-    ("src/cmd/threads.npk", "drop stand_at(d, here_.i);\n    drop back_to_level(d, level);", "drop stand_at(d, here_.i);", "talks script threads"),
+    ("src/cmd/threads.npk", "    if (!upward) { for (int64:i in 0i64...(rows.count / 2i64))", "    if (upward) { for (int64:i in 0i64...(rows.count / 2i64))", "talks script threads"),
+    ("src/cmd/threads.npk", "    if (here_.i == 0i64) { pass NIL; }\n    drop back_to_level(d, level);\n", "", "talks script threads"),
     ("src/cmd/names.npk", "if (first == 0i64) { first = d.s.last_stop_number; d.run.in_batch = true; }", "if (first == 0i64) { first = d.s.last_stop_number; }", "talks script stops"),
     ("src/live/libraries.npk", "x.space = space;", "", "talks spaces", FEW),
     ("src/live/libraries.npk", "if (x.space == space) { known = i; } else { twin = i; }", "known = i;", "talks spaces"),
@@ -288,13 +289,27 @@ PLANTED = [
     ("src/run/steps.npk", "if (!(raw has_line(d, now))) { pass true; }\n            back = true;", "back = true;", "talks by signal"),
     ("src/run/steps.npk", "(<-there) = d.s.symbols[n.symbol.i].kind != SymbolKind.Resolver;", "(<-there) = true;", "talks tails"),
     ("src/run/stops.npk", "if (raw has_memory_at(d, l.address)) { l.fits = true;", "if (true) { l.fits = true;", "talks no memory", FEW),
-    ("src/run/stops.npk", "if (l.inserted || l.fits) { l.inserted = false; l.fits = false;", "if (l.inserted) { l.inserted = false;", "talks no memory"),
+    ("src/run/stops.npk", "if (l.inferior == own && (l.inserted || l.fits)) { l.inserted = false; l.fits = false;", "if (l.inferior == own && l.inserted) { l.inserted = false;", "talks no memory"),
     ("src/source/spots.npk", "if (!(raw lies_in_code(d, at)) || (raw is_described(d, at))) { continue; }", "if (!(raw lies_in_code(d, at))) { continue; }", "cases"),
-    ("src/run/stops.npk", "if (how == Again.Stays) { continue; }", "continue;", "talks moved"),
+    ("src/run/stops.npk", "if (how == Again.Stays) { pass NIL; }", "pass NIL;", "talks moved"),
     ("src/source/spots.npk", "x.kind != NodeKind.Constant && x.kind != NodeKind.Unary", "x.kind != NodeKind.Constant && x.kind != NodeKind.Register && x.kind != NodeKind.Unary", "cases"),
     ("src/image/symbols.npk", "if (s.symbols[y.i].rank < 2u8) { pass n; }", "pass n;", "talks doubles"),
     ("src/expr/parser.npk", "if (fits) { fits = (raw tag_at(d, m.entry)) == TAG_FORMAL_PARAMETER; }", "", "talks tails"),
     ("src/run/prologue.npk", "pass n == LANG_MIPS_ASSEMBLER || n == LANG_ASSEMBLY;", "pass false;", "talks disassembled beginnings"),
+    # WP-30
+    ("src/image/image.npk", " || s.images[c.image.i].file < 0i64", "", "talks programs"),
+    ("src/run/stops.npk", "if (o.address < l.address || (o.address == l.address && o.inferior <= l.inferior)) { break; }", "if (o.inferior <= l.inferior) { break; }", "talks programs"),
+    ("src/run/spaces.npk", "    drop copy_texts(@d.run.inferiors[to].environment, @d.environment);\n    pass NIL;", "    pass NIL;", "talks programs"),
+    ("src/run/forks.npk", "if (l.inserted && l.inferior == own) { drop clean_child(d, id, l.address, l.covered); }", "", "stress forks"),
+    ("src/run/forks.npk", "if (l.inserted && l.inferior == own) { discard(raw t_untrap(@d.s, @d.g, p, l.address, l.covered));", "if (l.inserted && l.inferior == own) {", "stress forks"),
+    ("src/run/forks.npk", "{ discard(raw t_set_debug(@d.s, @d.g, t, 7i64, 0u64)); d.run.armed[i] = 0u64; }", "{ d.run.armed[i] = 0u64; }", "stress forks"),
+    ("src/run/going.npk", "if (raw is_behind_trap(d, i)) {", "if (false) {", "stress attach", FEW),
+    ("src/run/going.npk", "            if (raw has_come_again(d, t, at)) { pass Verdict.GoOn; }\n", "", "stress signals"),
+    ("src/run/going.npk", "    drop rest_easily(d);\n", "", "stress killed"),
+    ("src/cmd/plain.npk", "    drop settle_all(d);\n", "", "stress killed"),
+    ("src/run/checkpoints.npk", "COPY_OF_US = 32785i64", "COPY_OF_US = 17i64", "cases"),
+    ("src/run/checkpoints.npk", "        drop set_files(d, to);\n", "", "cases"),
+    ("src/target/target.npk", "if (signal != 0i64 && !(raw stands_at_signal(@g.live, task))) {", "if (false) {", "cases", FEW),
 ]
 
 
@@ -324,7 +339,7 @@ def plant(fault):
         (folder / path).write_text(text.replace(there, instead, 1))
         # "talks folded,step" has only the talks with these words, for all of them take a minute, and "insns forms" only that part
         name, _, only = gate.partition(" ")
-        r = subprocess.run(["bash", "-c", GATES[name] + (f" {'' if name == 'insns' else '--only '}'{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ})
+        r = subprocess.run(["bash", "-c", GATES[name] + (f" {'' if name in ('insns', 'stress') else '--only '}'{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ})
     said = r.stdout + r.stderr
     took = time.monotonic() - began
     if r.returncode == 0:

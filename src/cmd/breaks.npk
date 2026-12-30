@@ -41,11 +41,14 @@ use "../run/watched.npk".*;
 use "./display.npk".*;
 use "../live/signals.npk".*;
 use "../live/syscall_names.npk".*;
+use "../run/spaces.npk".*;
+use "./threads.npk".*;
+use "../run/going.npk".*;
 
 // --- break -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 // What the words behind `break` say, taken apart.
-struct:Order = { string:place; string:condition; int64:only_thread; bool:force; bool:good; };
+struct:Order = { string:place; string:condition; int64:only_thread; int64:only_inferior; bool:force; bool:good; };
 
 func:is_option = bool(string:w) never fails {
     pass (raw byte_at(w, 0i64)) == 45u8 && w.len > 1i64 && !(raw is_digit(raw byte_at(w, 1i64)));
@@ -53,7 +56,7 @@ func:is_option = bool(string:w) never fails {
 
 // `-function leaf -line 9` and the like become the place that they mean.
 func:read_order = Order(Desk->:d, string:words) never fails {
-    Order:o = Order{ place: "", condition: "", only_thread: 0i64, force: false, good: false };
+    Order:o = Order{ place: "", condition: "", only_thread: 0i64, only_inferior: 0i64, force: false, good: false };
     string:source = "";
     string:function = "";
     string:line = "";
@@ -101,11 +104,15 @@ func:read_order = Order(Desk->:d, string:words) never fails {
         if (raw begins(w, "if")) {
             int64:from_ = raw find(rest, "if", k);
             string:c = raw copy_of(raw trim(raw from(rest, from_ + 2i64)));
-            // `thread 2` may stand behind the condition too
+            // `thread 2` or `inferior 2` may stand behind the condition too
             int64:words_from = raw find(c, " thread ", 0i64);
+            int64:len = 8i64;
+            if (words_from <= 0i64) { words_from = raw find(c, " inferior ", 0i64); len = 10i64; }
             if (words_from > 0i64) {
-                Number:n = raw digits(c, words_from + 8i64, 10u64);
-                if (n.good && words_from + 8i64 + n.len == c.len) { rest = raw copy_of(raw from(c, words_from + 1i64)); c = raw copy_of(raw part(c, 0i64, words_from)); o.condition = move(c); k = 0i64; continue; }
+                Number:n = raw digits(c, words_from + len, 10u64);
+                int64:behind = words_from + len + n.len;
+                if (n.good && len == 8i64 && (raw byte_at(c, behind)) == 46u8) { behind = behind + 1i64 + (raw digits(c, behind + 1i64, 10u64)).len; }
+                if (n.good && behind == c.len) { rest = raw copy_of(raw from(c, words_from + 1i64)); c = raw copy_of(raw part(c, 0i64, words_from)); o.condition = move(c); k = 0i64; continue; }
             }
             o.condition = move(c);
             break;
@@ -115,12 +122,20 @@ func:read_order = Order(Desk->:d, string:words) never fails {
             string:v = raw copy_of(raw next_word(rest, @i));
             Number:n = raw digits(v, 0i64, 10u64);
             if (raw same(w, "thread")) {
+                if (o.only_thread != 0i64) { drop wrong(d, Code.CliWords, "You can specify only one thread."); pass o; }
+                if (o.only_inferior != 0i64) { drop wrong(d, Code.CliWords, "You can specify only one of thread, inferior, or task."); pass o; }
                 if (!n.good) { drop wrong_name(d, Code.RunNoProgram, "Invalid thread ID: ", raw from(rest, raw find(rest, v, k)), ""); pass o; }
-                bool:there = false;
-                for (int64:t in 1i64...d.s.threads.count) { if (d.s.threads[t].number == (n.value =>! int64) && d.s.threads[t].state != RunState.Gone) { there = true; } }
-                if (!there) { drop wrong_name(d, Code.RunNoProgram, "Unknown thread ", v, "."); pass o; }
-                o.only_thread = n.value =>! int64;
+                o.only_thread = raw thread_called(d, v);
+                if (o.only_thread == 0i64) { pass o; }
             }
+            else if (raw same(w, "inferior")) {
+                if (o.only_inferior != 0i64) { drop wrong(d, Code.CliWords, "You can specify only one inferior."); pass o; }
+                if (o.only_thread != 0i64) { drop wrong(d, Code.CliWords, "You can specify only one of thread, inferior, or task."); pass o; }
+                if (!n.good || n.len != v.len) { drop wrong_name(d, Code.CliWords, "Junk '", v, "' after inferior keyword."); pass o; }
+                o.only_inferior = (n.value & 1048575u64) =>! int64;
+                if (o.only_inferior == 0i64 || (raw inferior_numbered(d, o.only_inferior)) < 0i64) { drop wrong_name(d, Code.CliWords, "No inferior number '", v, "'"); pass o; }
+            }
+            else { drop wrong(d, Code.RunNoProgram, is (raw runs(d)) : string_concat(string_concat("Unknown task ", v), ".") : "Cannot inspect Ada tasks when program is not running"); pass o; }
             k = i;
             continue;
         }
@@ -203,6 +218,29 @@ func:condition_fits = bool(Desk->:d, string:condition, Spot:at) never fails {
 
 // Makes a breakpoint. The answer is its row, or 0.
 pub func:make_break = int64(Desk->:d, string:words, StopKind:kind, bool:temporary, bool:quiet) never fails {
+    int64:here_ = d.run.here_space;
+    int64:row = raw make_break_there(d, words, kind, temporary, quiet);
+    drop enter_space(d, here_);
+    pass row;
+};
+// Looks for a place in the files of the chosen program, and then in those of the others. The ones where it is stay chosen.
+func:where_in_any = Where(Desk->:d, string:place) never fails {
+    Where:w = raw read_where(d, place, 0i64, false);
+    if (w.good || d.run.inferiors.count <= 1i64) { pass w; }
+    int64:here_ = d.run.here_space;
+    for (int64:i in 0i64...d.run.inferiors.count) {
+        if (d.run.inferiors[i].space == 0i64 || d.run.inferiors[i].space == here_) { continue; }
+        drop enter_space(d, d.run.inferiors[i].space);
+        d.failed = false;
+        w = raw read_where(d, place, 0i64, false);
+        if (w.good) { pass w; }
+    }
+    // For the words that say what's wrong
+    drop enter_space(d, here_);
+    d.failed = false;
+    pass raw read_where(d, place, 0i64, false);
+};
+func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:temporary, bool:quiet) never fails {
     Order:o = raw read_order(d, words);
     if (!o.good) { pass 0i64; }
     List<Spot>:places = raw list_init::<Spot>(2i64);
@@ -223,8 +261,16 @@ pub func:make_break = int64(Desk->:d, string:words, StopKind:kind, bool:temporar
         places = raw stop_places(d, @places, 0i64);
     }
     else {
-        Where:w = raw read_where(d, o.place, 0i64, false);
-        if (w.good && w.next < o.place.len) { if ((raw trim(raw from(o.place, w.next))).len > 0i64) { drop place_junk(d, raw copy_of(raw trim(raw from(o.place, w.next)))); pass 0i64; } }
+        // For one program only its own files count
+        int64:whose = is (o.only_thread != 0i64) : d.s.processes[d.s.threads[o.only_thread].process.i].number : o.only_inferior;
+        if (whose != 0i64) { drop enter_space(d, d.run.inferiors[raw inferior_numbered(d, whose)].space); }
+        Where:w = is (whose != 0i64) : (raw read_where(d, o.place, 0i64, false)) : raw where_in_any(d, o.place);
+        if (w.good && w.next < o.place.len) {
+            string:left = raw copy_of(raw trim(raw from(o.place, w.next)));
+            // Such a word with nothing behind it belongs to the name, and there's no such function
+            if ((raw same(left, "thread")) || (raw same(left, "inferior")) || (raw same(left, "task"))) { w.good = false; drop wrong_name(d, Code.NameUnknown, "Function \"", o.place, "\" not defined."); }
+            else if (left.len > 0i64) { drop place_junk(d, left); pass 0i64; }
+        }
         if (w.good) {
             places = raw stop_places(d, @w.spots, w.line);
             if (places.count == 0i64) {
@@ -275,7 +321,12 @@ pub func:make_break = int64(Desk->:d, string:words, StopKind:kind, bool:temporar
             drop buf_free(@e);
         }
     }
+    d.run.for_thread = o.only_thread;
+    d.run.for_inferior = o.only_inferior;
     int64:row = raw new_stop(d, kind, place, @places);
+    d.run.for_thread = 0i64;
+    d.run.for_inferior = 0i64;
+    if (o.only_thread == 0i64 && o.only_inferior == 0i64 && places.count > 0i64) { drop renew_elsewhere(d, row); }
     Stop:t = d.s.stops[row];
     if (temporary) { t.afterwards = Afterwards.Delete; }
     t.only_thread = o.only_thread;
@@ -512,6 +563,7 @@ func:watch = NIL(Desk->:d, string:words, StopKind:asked) never fails {
     // Behind the expression: `if CONDITION`, or `thread N` as the last words
     int64:ends = words.len;
     int64:only = 0i64;
+    int64:extra = 0i64;
     string:condition = "";
     int64:mask = raw find(words, " mask ", at);
     if (mask >= 0i64) { drop wrong(d, Code.StopWatch, "This target does not support masked watchpoints."); pass NIL; }
@@ -519,16 +571,23 @@ func:watch = NIL(Desk->:d, string:words, StopKind:asked) never fails {
     while (by >= 0i64) unbounded { int64:next = raw find(words, " thread ", by + 1i64); if (next < 0i64) { break; } by = next; }        // each round goes on to the next one
     if (by >= 0i64) {
         Number:n = raw digits(words, by + 8i64, 10u64);
-        if (n.good && by + 8i64 + n.len == words.len) {
-            bool:there = false;
-            for (int64:t in 1i64...d.s.threads.count) { if (d.s.threads[t].number == (n.value =>! int64) && d.s.threads[t].state != RunState.Gone) { there = true; } }
-            if (!there) { drop wrong_name(d, Code.RunNoProgram, "Unknown thread ", raw copy_of(raw from(words, by + 8i64)), "."); pass NIL; }
-            only = n.value =>! int64;
+        int64:behind = by + 8i64 + n.len;
+        if (n.good && (raw byte_at(words, behind)) == 46u8) { behind = behind + 1i64 + (raw digits(words, behind + 1i64, 10u64)).len; }
+        if (n.good && behind == words.len) {
+            only = raw thread_called(d, raw copy_of(raw from(words, by + 8i64)));
+            if (only == 0i64) { pass NIL; }
             ends = by;
+            extra = 1i64;                                      // with gdb, the blank belongs to the condition
         }
     }
+    else {
+        by = raw find(words, " inferior ", at);
+        if (by >= 0i64) { Number:n = raw digits(words, by + 10i64, 10u64); if (n.good && by + 10i64 + n.len == words.len) { drop wrong(d, Code.CliWords, "Cannot use 'inferior' keyword with watchpoints"); pass NIL; } }
+        by = raw find(words, " task ", at);
+        if (by >= 0i64) { Number:n = raw digits(words, by + 6i64, 10u64); if (n.good && by + 6i64 + n.len == words.len) { drop wrong_name(d, Code.CliWords, "Unknown task ", raw copy_of(raw from(words, by + 6i64)), "."); pass NIL; } }
+    }
     int64:depth = raw condition_at(raw part(words, 0i64, ends), at);
-    if (depth >= 0i64) { condition = raw copy_of(raw trim(raw part(words, depth + 2i64, ends))); ends = depth; }
+    if (depth >= 0i64) { condition = raw copy_of(raw trim(raw part(words, depth + 2i64, ends))); if (extra > 0i64) { condition = string_concat(condition, " "); } ends = depth; }
     string:own = raw copy_of(raw trim(raw part(words, at, ends)));
     if (own.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (expression to compute)."); pass NIL; }
     string:place = is (by_place) : string_concat("-location ", own) : string_concat(own, "");
@@ -599,6 +658,16 @@ func:kind_word = string(StopKind:k) pure never fails {
 func:put_location = NIL(Desk->:d, Location:l, string:place) never fails {
     drop put_address(@d.out, l.address);
     drop put_byte(@d.out, 32u8);
+    // What's at another program's address only its own files know
+    int64:here_ = d.run.here_space;
+    int64:i = raw inferior_numbered(d, l.inferior);
+    if (i >= 0i64) { drop enter_space(d, d.run.inferiors[i].space); }
+    drop put_spot(d, l, place);
+    drop enter_space(d, here_);
+    if (raw has_several(d)) { drop say(d, " inf "); drop say_number(d, l.inferior); }
+    pass NIL;
+};
+func:put_spot = NIL(Desk->:d, Location:l, string:place) never fails {
     if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) {
         string:name = is (l.function.of.i != 0i64) : raw name_at(d, l.function) : "";
         if (name.len > 0i64) { drop say(d, "in "); drop say(d, name); drop say(d, " at "); }
@@ -613,7 +682,7 @@ func:put_location = NIL(Desk->:d, Location:l, string:place) never fails {
     pass NIL;
 };
 // What a stop that has no address is about.
-func:say_what = NIL(Desk->:d, Stop:t) never fails {
+func:say_what = NIL(Desk->:d, Stop:t, int64:row) never fails {
     string:words = raw stop_text(d, t.place);
     if (t.kind == StopKind.CatchLoad || t.kind == StopKind.CatchUnload) {
         drop say(d, is (t.kind == StopKind.CatchLoad) : "load of library" : "unload of library");
@@ -632,7 +701,16 @@ func:say_what = NIL(Desk->:d, Stop:t) never fails {
         drop say(d, "\" ");
         pass NIL;
     }
+    if (raw is_catch(t.kind)) {
+        drop say(d, raw catch_word(t.kind));
+        if (words.len == 0i64) { pass NIL; }
+        drop say(d, is (t.kind == StopKind.CatchExec) : ", program \"" : ", ");
+        drop say(d, words);
+        drop say(d, is (t.kind == StopKind.CatchExec) : "\" " : " ");
+        pass NIL;
+    }
     drop say(d, words);
+    if ((raw is_watch(t.kind)) && (raw has_several(d))) { int64:w = raw watched_by(d, row); if (w >= 0i64) { int64:i = raw inferior_numbered(d, d.run.watches[w].inferior); if (i >= 0i64) { if (raw is_live(d, i)) { drop say(d, " inf "); drop say_number(d, d.run.watches[w].inferior); } } } }
     pass NIL;
 };
 // The names of signals or system calls whose numbers a catchpoint has.
@@ -689,10 +767,11 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails 
         else if (t.location_count == 1i64) { drop put_location(d, d.s.locations[t.first_location.i], raw copy_of(raw stop_text(d, t.place))); }
         else { from_ = d.out.len; drop say(d, "<MULTIPLE>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); }
     }
-    else { from_ = d.out.len; drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say_what(d, t); }
+    else { from_ = d.out.len; drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say_what(d, t, row); }
     drop say_line(d, "");
     if (t.condition.i != 0i64) { drop say(d, "\tstop only if "); drop say_line(d, raw stop_text(d, t.condition)); }
-    if (t.only_thread != 0i64) { drop say(d, "\tstop only in thread "); drop say_number(d, t.only_thread); drop say_line(d, ""); }
+    if (t.only_thread != 0i64) { drop say(d, "\tstop only in thread "); drop put_thread_number(d, @d.out, ThreadId{ i: t.only_thread }); drop say_line(d, ""); }
+    if (t.only_inferior != 0i64) { drop say(d, "\tstop only in inferior "); drop say_number(d, t.only_inferior); drop say_line(d, ""); }
     if (t.hits > 0i64) {
         drop say(d, is ((raw is_break(t.kind)) || (raw is_watch(t.kind))) : "\tbreakpoint" : "\tcatchpoint");
         drop say(d, " already hit ");
@@ -814,11 +893,11 @@ func:save = NIL(Desk->:d, string:words) never fails {
             drop put(@o, "catch ");
             drop put(@o, raw catch_word(t.kind));
             // A list of numbers, or a pattern
-            string:list = is (t.kind == StopKind.CatchSignal && !(raw same(place, "all"))) : raw signals_listed(place) : is (t.kind == StopKind.CatchCall) : raw calls_listed(place, false) : raw copy_of(place);
+            string:list = is (t.kind == StopKind.CatchFork || t.kind == StopKind.CatchVfork || t.kind == StopKind.CatchExec) : "" : is (t.kind == StopKind.CatchSignal && !(raw same(place, "all"))) : raw signals_listed(place) : is (t.kind == StopKind.CatchCall) : raw calls_listed(place, false) : raw copy_of(place);
             if (list.len > 0i64) { drop put_byte(@o, 32u8); }
             for (int64:k in 0i64...list.len) { uint8:c = raw byte_at(list, k); if (c != 44u8 || t.kind != StopKind.CatchCall) { drop put_byte(@o, c); } }
         }
-        if (t.only_thread != 0i64) { drop put(@o, " thread "); drop put_signed(@o, t.only_thread); }
+        if (t.only_thread != 0i64) { drop put(@o, " thread "); drop put_thread_number(d, @o, ThreadId{ i: t.only_thread }); }
         drop put_byte(@o, 10u8);
         if (t.condition.i != 0i64) { drop put(@o, "  condition $bpnum "); drop put(@o, raw stop_text(d, t.condition)); drop put_byte(@o, 10u8); }
         if (t.ignore > 0i64) { drop put(@o, "  ignore $bpnum "); drop put_signed(@o, t.ignore); drop put_byte(@o, 10u8); }
@@ -848,6 +927,23 @@ pub func:catch_library = NIL(Desk->:d, string:words, bool:load, bool:temporary) 
     drop say(d, is (temporary) : "Temporary catchpoint " : "Catchpoint ");
     drop say_number(d, t.number);
     drop say_line(d, is (load) : " (load)" : " (unload)");
+    pass NIL;
+};
+
+// `catch fork`, `catch vfork` and `catch exec`, with a condition or without.
+pub func:catch_event = NIL(Desk->:d, string:words, StopKind:kind, bool:temporary) never fails {
+    string:condition = "";
+    if (words.len > 0i64) {
+        if (!(raw begins(words, "if ")) && !(raw begins(words, "if("))) { drop wrong(d, Code.CliWords, "Junk at end of arguments."); pass NIL; }
+        condition = raw copy_of(raw trim(raw from(words, 2i64)));
+        discard(raw read_expression(d, condition, 0i64, raw scene_here(d), false));
+        if (d.failed) { pass NIL; }
+    }
+    int64:row = raw make_catch(d, kind, "", temporary);
+    NameId:own = raw set_stop_text(d, condition);
+    d.s.stops[row].condition = own;
+    drop say(d, raw catch_word(kind));
+    drop say_line(d, ")");
     pass NIL;
 };
 

@@ -104,6 +104,23 @@ pub func:read_signal = bool(Live->:l, int64:task) never fails {
     drop block_clear(l.words, W_SIGNAL, 128i64);
     pass (raw k_ptrace(PTRACE_GETSIGINFO, task, 0i64, l.words.at + W_SIGNAL)) >= 0i64;
 };
+// Whether a signal waits for this very thread, which it hasn't stopped for yet.
+pub func:has_waiting = bool(Live->:l, int64:task, int64:signal) never fails {
+    Block:b = raw block_new(24i64 + (128i64 * 16i64));
+    drop put64(b, 0i64, 0u64);                                   // from the first one on, of its own, and at most 16
+    drop put64(b, 8i64, 16u64 << 32u64);
+    int64:n = raw k_ptrace(PTRACE_PEEKSIGINFO, task, b.at, b.at + 24i64);
+    bool:yes = false;
+    for (int64:i in 0i64...(is (n > 16i64) : 16i64 : is (n < 0i64) : 0i64 : n)) { if ((raw int32_at(b, 24i64 + (i * 128i64))) == signal) { yes = true; } }
+    drop block_free(@b);
+    pass yes;
+};
+// Whether a thread has stopped because of a signal, and not because we asked for it or something happened to it.
+pub func:stands_at_signal = bool(Live->:l, int64:task) never fails {
+    if (!(raw read_signal(l, task))) { pass false; }
+    int64:code = raw signal_code(l);
+    pass !((raw int32_at(l.words, W_SIGNAL)) == SIGTRAP && code > 128i64);
+};
 pub func:signal_code = int64(Live->:l) never fails { pass raw int32_at(l.words, W_SIGNAL + 8i64); };
 pub func:signal_address = uint64(Live->:l) never fails { pass raw get64(l.words, W_SIGNAL + 16i64); };
 

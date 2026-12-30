@@ -23,20 +23,58 @@ use "./framing.npk".*;
 use "./breaks.npk".*;
 use "./running.npk".*;
 use "./script.npk".*;
+use "../run/spaces.npk".*;
 
 // --- which threads -----------------------------------------------------------------------------------------------------------------
 
 func:has_thread = bool(Desk->:d) never fails { if (!(raw runs(d))) { pass false; } pass d.s.here_thread.i != 0i64; };
-func:thread_numbered = int64(Desk->:d, int64:n) never fails {
-    for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].number == n && (raw lives(d, i))) { pass i; } }
+func:thread_numbered = int64(Desk->:d, int64:inferior, int64:n) never fails {
+    for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].number == n && (raw lives(d, i)) && d.s.processes[d.s.threads[i].process.i].number == inferior) { pass i; } }
     pass 0i64;
+};
+// The threads of all programs, in the order of their numbers.
+func:all_threads = List<int64>(Desk->:d) never fails {
+    List<int64>:rows = raw list_init::<int64>(8i64);
+    for (int64:i in 1i64...d.s.threads.count) {
+        if (!(raw lives(d, i))) { continue; }
+        drop list_push(@rows, i);
+        int64:k = rows.count - 1i64;
+        while (k > 0i64) decreases k {
+            int64:before = rows[k - 1i64];
+            if ((raw number_of_program(d, before)) <= raw number_of_program(d, i)) { break; }
+            rows[k] = before;
+            k = k - 1i64;
+        }
+        rows[k] = i;
+    }
+    pass rows;
+};
+func:number_of_program = int64(Desk->:d, int64:row) never fails { pass d.s.processes[d.s.threads[row].process.i].number; };
+// The error for a number that no thread has.
+func:put_unknown = NIL(Desk->:d, Buf->:o, int64:inferior, int64:n) never fails {
+    drop put(o, "Unknown thread ");
+    if (raw has_several(d)) { drop put_signed(o, inferior); drop put_byte(o, 46u8); }
+    drop put_signed(o, n);
+    pass NIL;
+};
+// The row of a thread that somebody names, or 0 with an error.
+pub func:thread_called = int64(Desk->:d, string:words) never fails {
+    int64:at = 0i64;
+    Which:w = raw which_threads(d, words, @at, false);
+    if (d.failed) { pass 0i64; }
+    // As with gdb, what's behind the first one is passed over
+    if (w.first != w.last) { drop wrong_name(d, Code.CliWords, "Invalid thread ID: ", words, ""); pass 0i64; }
+    int64:row = raw thread_numbered(d, w.inferior, w.first);
+    if (row == 0i64) { drop wrong(d, Code.RunNoProgram, ""); drop put_unknown(d, @d.said, w.inferior, w.first); drop put_byte(@d.said, 46u8); }
+    pass row;
 };
 
 // What one word of a list of threads means: `2`, `2-5`, `1.2`, `1.2-4`, `1.*`, `*` or `$n`.
 #[derive(Copy)]
-struct:Which = { bool:good; int64:first; int64:last; };
+struct:Which = { bool:good; int64:inferior; int64:first; int64:last; };
 func:which_threads = Which(Desk->:d, string:words, int64->:at, bool:whole) never fails {
-    Which:none = Which{ good: false, first: 0i64, last: 0i64 - 1i64 };
+    int64:inferior = raw inferior_number(d);
+    Which:none = Which{ good: false, inferior: inferior, first: 0i64, last: 0i64 - 1i64 };
     int64:from_ = <-at;
     string:w = raw copy_of(raw next_word(words, at));
     // What's told of a word that's no thread: all that's left, where a command follows
@@ -44,7 +82,8 @@ func:which_threads = Which(Desk->:d, string:words, int64->:at, bool:whole) never
     int64:i = 0i64;
     Number:n = raw digits(w, 0i64, 10u64);
     if (n.good && (raw byte_at(w, n.len)) == 46u8) {
-        if (n.value != 1u64) {
+        inferior = (n.value & 1048575u64) =>! int64;
+        if (n.value > 1048575u64 || (!whole && (raw inferior_numbered(d, inferior)) < 0i64)) {
             drop wrong(d, Code.CliWords, "No inferior number '");
             drop put_unsigned(@d.said, n.value);
             drop put_byte(@d.said, 39u8);
@@ -53,7 +92,7 @@ func:which_threads = Which(Desk->:d, string:words, int64->:at, bool:whole) never
         i = n.len + 1i64;
         n = raw digits(w, i, 10u64);
     }
-    if ((raw byte_at(w, i)) == 42u8 && w.len == i + 1i64) { pass Which{ good: true, first: 1i64, last: d.s.last_thread_number }; }
+    if ((raw byte_at(w, i)) == 42u8 && w.len == i + 1i64) { pass Which{ good: true, inferior: inferior, first: 1i64, last: d.s.last_thread_number }; }
     int64:first = 0i64;
     int64:next = i;
     if ((raw byte_at(w, i)) == 36u8) {
@@ -68,19 +107,26 @@ func:which_threads = Which(Desk->:d, string:words, int64->:at, bool:whole) never
     else if (n.good && n.value < 1000000000u64) { first = n.value =>! int64; next = i + n.len; }
     else if ((raw byte_at(w, i)) == 45u8 && !whole) { drop wrong_name(d, Code.CliWords, "negative value: ", rest, ""); pass none; }
     if (first <= 0i64) { drop wrong_name(d, Code.CliWords, "Invalid thread ID: ", rest, ""); pass none; }
-    if (next == w.len) { pass Which{ good: true, first: first, last: first }; }
+    if (next == w.len) { pass Which{ good: true, inferior: inferior, first: first, last: first }; }
     if ((raw byte_at(w, next)) != 45u8) { drop wrong_name(d, Code.CliWords, "Invalid thread ID: ", rest, ""); pass none; }
     Number:m = raw digits(w, next + 1i64, 10u64);
     int64:last = is (m.good && m.value < 1000000000u64) : m.value =>! int64 : 0i64;
     if (last < first) { drop wrong(d, Code.CliWords, "inverted range"); pass none; }
-    pass Which{ good: true, first: first, last: last };
+    pass Which{ good: true, inferior: inferior, first: first, last: last };
 };
 
 // --- choosing one --------------------------------------------------------------------------------------------------------------------
 
 func:stand_at = NIL(Desk->:d, int64:row) never fails {
     if (d.s.here_thread.i == row) { pass NIL; }
-    d.s.here_thread = ThreadId{ i: row };
+    drop come_to(d, ThreadId{ i: row });
+    pass NIL;
+};
+// Back to a program and to its thread, if it had one.
+func:go_back = NIL(Desk->:d, int64:inferior, ThreadId:t) never fails {
+    if (d.s.here_thread.i == t.i && d.run.here_inferior == inferior) { pass NIL; }
+    drop enter_inferior(d, inferior);
+    d.s.here_thread = t;
     drop forget_frames(d);
     pass NIL;
 };
@@ -88,23 +134,17 @@ func:select_thread = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) {
         if (!(raw has_thread(d))) { drop wrong(d, Code.RunNoProgram, "No thread selected"); pass NIL; }
         drop say(d, "[Current thread is ");
-        drop say_number(d, d.s.threads[d.s.here_thread.i].number);
+        drop put_thread_number(d, @d.out, d.s.here_thread);
         drop say(d, " (");
         drop put_thread(d, @d.out, d.s.here_thread);
         drop say_line(d, ")]");
         pass NIL;
     }
-    int64:at = 0i64;
-    Which:w = raw which_threads(d, words, @at, false);
+    int64:row = raw thread_called(d, words);
     if (d.failed) { pass NIL; }
-    // As with gdb, what's behind the first one is passed over
-    if (w.first != w.last) { drop wrong_name(d, Code.CliWords, "Invalid thread ID: ", words, ""); pass NIL; }
-    int64:row = is (raw has_thread(d)) : raw thread_numbered(d, w.first) : 0i64;
-    if (row == 0i64) { drop wrong_name(d, Code.RunNoProgram, "Unknown thread ", words, "."); pass NIL; }
-    drop forget_frames(d);
-    d.s.here_thread = ThreadId{ i: row };
+    drop come_to(d, ThreadId{ i: row });
     drop say(d, "[Switching to thread ");
-    drop say_number(d, w.first);
+    drop put_thread_number(d, @d.out, d.s.here_thread);
     drop say(d, " (");
     drop put_thread(d, @d.out, d.s.here_thread);
     drop say_line(d, ")]");
@@ -123,9 +163,10 @@ func:find_threads = NIL(Desk->:d, string:words) never fails {
     Pattern:p = raw pattern_of(words, false);
     if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp (", p.fault, "): "); drop put(@d.said, words); pass NIL; }
     bool:some = false;
-    if (raw has_thread(d)) {
-        for (int64:i in 1i64...d.s.threads.count) {
-            if (!(raw lives(d, i))) { continue; }
+    List<int64>:rows = raw all_threads(d);
+    if (rows.count > 0i64) {
+        for (int64:r in 0i64...rows.count) {
+            int64:i = rows[r];
             string:names = raw given_name(d, ThreadId{ i: i });
             Buf:b = raw buf_new();
             drop put_thread(d, @b, ThreadId{ i: i });
@@ -136,7 +177,7 @@ func:find_threads = NIL(Desk->:d, string:words) never fails {
                 if (n.len == 0i64) { continue; }
                 if (!(raw fits(@p, n))) { continue; }
                 drop say(d, "Thread ");
-                drop say_number(d, d.s.threads[i].number);
+                drop put_thread_number(d, @d.out, ThreadId{ i: i });
                 drop say(d, is (k == 0i64) : " has name '" : is (k == 1i64) : " has target name '" : " has target id '");
                 drop say(d, n);
                 drop say_line(d, "'");
@@ -179,10 +220,11 @@ func:info_threads = NIL(Desk->:d, string:words) never fails {
     while (at < words.len) unbounded {                         // each round takes a word
         Which:w = raw which_threads(d, words, @at, false);
         if (d.failed) { pass NIL; }
-        for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].number >= w.first && d.s.threads[i].number <= w.last) { wanted[i] = true; } }
+        for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].number >= w.first && d.s.threads[i].number <= w.last && (raw number_of_program(d, i)) == w.inferior) { wanted[i] = true; } }
     }
-    if (raw has_thread(d)) { for (int64:i in 1i64...d.s.threads.count) { if (wanted[i] && !only_running && (raw lives(d, i))) { drop list_push(@rows, i); } } }
-    if (rows.count == 0i64) { drop say_line(d, is (all && !only_running) : "No threads." : "No threads matched."); pass NIL; }
+    List<int64>:there = raw all_threads(d);
+    for (int64:k in 0i64...there.count) { if (wanted[there[k]] && !only_running) { drop list_push(@rows, there[k]); } }
+    if (rows.count == 0i64) { drop say_line(d, is ((all && !only_running) || there.count == 0i64) : "No threads." : "No threads matched."); pass NIL; }
     int64:widest = 0i64;
     for (int64:k in 0i64...rows.count) { string:t = raw thread_words(d, ThreadId{ i: rows[k] }); if (t.len > widest) { widest = t.len; } }
     drop say(d, is (global) : "  Id   GId  " : "  Id   ");
@@ -191,14 +233,15 @@ func:info_threads = NIL(Desk->:d, string:words) never fails {
     drop pad(@d.out, from_, widest);
     drop say_line(d, " Frame ");
     ThreadId:here_ = d.s.here_thread;
+    int64:came_from = raw inferior_here(d);
     int64:level = is (d.s.here_frame.i > 0i64) : d.s.here_frame.i - 1i64 : 0i64;
     for (int64:k in 0i64...rows.count) {
         ThreadId:t = ThreadId{ i: rows[k] };
         drop say(d, is (t.i == here_.i) : "* " : "  ");
         from_ = d.out.len;
-        drop say_number(d, d.s.threads[t.i].number);
+        drop put_thread_number(d, @d.out, t);
         drop pad(@d.out, from_, 5i64);
-        if (global) { from_ = d.out.len; drop say_number(d, d.s.threads[t.i].number); drop pad(@d.out, from_, 5i64); }
+        if (global) { from_ = d.out.len; drop say_number(d, d.s.threads[t.i].overall); drop pad(@d.out, from_, 5i64); }
         from_ = d.out.len;
         drop say(d, raw thread_words(d, t));
         drop pad(@d.out, from_, widest);
@@ -207,7 +250,8 @@ func:info_threads = NIL(Desk->:d, string:words) never fails {
         if (raw has_frame(d, 0i64)) { drop put_frame(d, FrameId{ i: 1i64 }, false, SAY_PLACE, raw way(d, S_PRINT_FRAME_ARGUMENTS), raw way(d, S_PRINT_FRAME_INFO), raw way(d, S_PRINT_ENTRY_VALUES)); }
         else { drop say(d, "\n"); }
     }
-    drop stand_at(d, here_.i);
+    drop go_back(d, came_from, here_);
+    if (here_.i == 0i64) { pass NIL; }
     drop back_to_level(d, level);
     pass NIL;
 };
@@ -259,7 +303,7 @@ func:do_here = bool(Desk->:d, Apply->:a, Head:head, int64:which) never fails {
         if (head == Head.OfThread) {
             if (raw lives(d, which)) {
                 drop say(d, "\nThread ");
-                drop say_number(d, d.s.threads[which].number);
+                drop put_thread_number(d, @d.out, ThreadId{ i: which });
                 drop say(d, " (");
                 drop say(d, raw thread_words(d, ThreadId{ i: which }));
                 drop say_line(d, "):");
@@ -379,27 +423,30 @@ func:frame_apply_level = NIL(Desk->:d, string:words) never fails {
     pass NIL;
 };
 
+// A thread that isn't there is a row too: its numbers, below 0.
+fixed int64:MANY = 1000000000i64;
 // Does it for each of these rows of threads, and then we're back where we were.
 func:apply_to_threads = NIL(Desk->:d, Apply->:a, List<int64>->:rows, bool:tells) never fails {
     int64:goings = d.goings;
     ThreadId:here_ = d.s.here_thread;
+    int64:came_from = raw inferior_here(d);
     int64:level = is (d.s.here_frame.i > 0i64) : d.s.here_frame.i - 1i64 : 0i64;
     for (int64:k in 0i64...rows.count) {
         int64:row = (<-rows)[k];
         if (row <= 0i64) {
             // A number that no thread has
-            if (tells) { Buf:b = raw buf_new(); drop put(@b, "Unknown thread "); drop put_signed(@b, 0i64 - row); drop warn(d, raw buf_take(@b)); }
+            if (tells) { Buf:b = raw buf_new(); drop put_unknown(d, @b, (0i64 - row) / MANY, (0i64 - row) % MANY); drop warn(d, raw buf_take(@b)); }
             continue;
         }
-        if (!(raw has_thread(d)) || !(raw lives(d, row))) { continue; }
+        if (!(raw lives(d, row))) { continue; }
         drop stand_at(d, row);
         d.s.here_frame = NO_FRAME;
         if (!(raw do_here(d, a, Head.OfThread, row))) { break; }
     }
     if (d.goings != goings && !(raw lives(d, here_.i))) { pass NIL; }
-    if (!(raw has_thread(d))) { pass NIL; }
     bool:bad = d.failed;
-    drop stand_at(d, here_.i);
+    drop go_back(d, came_from, here_);
+    if (!(raw has_thread(d))) { d.failed = bad; pass NIL; }
     d.s.here_frame = NO_FRAME;
     drop back_to_level(d, is (d.goings == goings) : level : 0i64);
     d.failed = bad;
@@ -415,12 +462,8 @@ func:thread_apply_all = NIL(Desk->:d, string:words) never fails {
     // It may stand behind the other options too
     if (raw begins(a.command, "-ascending ")) { upward = true; a.command = raw copy_of(raw trim(raw from(a.command, 11i64))); }
     if (a.command.len == 0i64) { drop wrong(d, Code.CliWords, "Please specify a command at the end of 'thread apply all'"); pass NIL; }
-    if (!(raw has_thread(d))) { pass NIL; }
-    List<int64>:rows = raw list_init::<int64>(8i64);
-    for (int64:i in 1i64...d.s.threads.count) {
-        int64:row = is (upward) : i : d.s.threads.count - i;
-        if (raw lives(d, row)) { drop list_push(@rows, row); }
-    }
+    List<int64>:rows = raw all_threads(d);
+    if (!upward) { for (int64:i in 0i64...(rows.count / 2i64)) { int64:x = rows[i]; int64:y = rows[rows.count - i - 1i64]; rows[i] = y; rows[rows.count - i - 1i64] = x; } }
     drop apply_to_threads(d, @a, @rows, false);
     pass NIL;
 };
@@ -436,8 +479,8 @@ func:thread_apply = NIL(Desk->:d, string:words) never fails {
         if (d.failed) { pass NIL; }
         bool:named = (raw find_byte(raw part(words, before, at), 42u8, 0i64)) < 0i64;
         for (int64:n in w.first...(w.last + 1i64)) {
-            int64:row = is (raw has_thread(d)) : raw thread_numbered(d, n) : 0i64;
-            if (row != 0i64) { drop list_push(@rows, row); } else if (named && rows.count < 100000i64) { drop list_push(@rows, 0i64 - n); }
+            int64:row = raw thread_numbered(d, w.inferior, n);
+            if (row != 0i64) { drop list_push(@rows, row); } else if (named && rows.count < 100000i64) { drop list_push(@rows, 0i64 - ((w.inferior * MANY) + n)); }
         }
     }
     Apply:a = raw read_apply(d, raw copy_of(raw from(words, at)), "thread apply", false);

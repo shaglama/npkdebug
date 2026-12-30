@@ -383,6 +383,12 @@ Without the processor, each instruction is a step. That takes 5 µs, about half 
 
 **Done when** 500 times `attach` and `detach` leave no trace.
 
+**As built.** What belongs to a program is in `src/run/spaces.npk`: its process, its files, its arguments and environment. The rows of another program's files stay in the tables, but are out of sight, so nobody else has to know that there are several. A breakpoint has its places in all of them, and each place says which program it's in. Processes that a fork made share their files until one becomes another program; a program that `vfork` made borrows memory, and our traps are taken out for the lender before it goes on.
+
+`attach` seizes and doesn't send a signal, so a stopped program stays stopped. A thread that was asked to stop may have run into a trap a moment before, and the kernel tells that second: it's asked for (`PTRACE_PEEKSIGINFO`). While a program that was there before us stands still, nothing is left to do for it: registers are written, debug registers are off, and no thread stands at the signal of a trap. So it goes on unharmed if `npkdebug` is killed then, which it doesn't after gdb.
+
+`checkpoint` has the program make a copy of itself with a system call (`src/run/checkpoints.npk`). The copy is no child of the program, and its places in open files come back with it.
+
 ### WP-31 — Core files, random talks
 
 **Read.** Doc 03 §10, doc 05 §4. `core(5)`.

@@ -1,0 +1,175 @@
+# Coming to a program that runs already, and letting it go again (plan doc 03 §3).
+
+== attach_and_look_around
+program: stays
+beside: stays
+>> attach {pid}
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    process {n}    1 (native)           {built}/stays
+> info threads
+  Id   Target Id                                   Frame
+* 1    Thread {addr} (LWP {n}) "stays" {addr} in ?? () from /usr/lib/x86_64-linux-gnu/libc.so.6
+  2    Thread {addr} (LWP {n}) "stays" {addr} in ?? () from /usr/lib/x86_64-linux-gnu/libc.so.6
+  3    Thread {addr} (LWP {n}) "stays" {addr} in ?? () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> thread 2
+[Switching to thread 2 (Thread {addr} (LWP {n}))]
+#0  {addr} in ?? () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> bt
+#0  {addr} in ?? () from /usr/lib/x86_64-linux-gnu/libc.so.6
+{...}
+#{n}  {addr} in rest (arg=0x1) at stays.c:12
+{...}
+> print leave
+$1 = 0
+> break turn
+Breakpoint 1 at {addr}: file stays.c, line 17.
+> detach
+[Inferior 1 (process {n}) detached]
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    <null>                                 {built}/stays
+> bt
+! No stack.
+
+== attach_finds_the_program
+beside: stays
+>> attach {pid}
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    process {n}    1 (native)           {built}/stays
+> print woken
+$1 = 0
+> list turn
+11	    while (!leave)
+12	        pause();
+13	    return arg;
+14	}
+15	static int turn(int n)
+16	{
+17	    int more = n + 1;
+18	    turns = more;
+19	    pause();
+20	    return more;
+
+== info_program_has_the_whole_address
+beside: stays
+differs: A gdb leaves out the upper half of the address of a process that it's attached to
+>> attach {pid}
+> info program
+Last stopped for thread 1 (Thread {addr} (LWP {n})).
+	Using the running image of attached process {n}.
+Program stopped at 0x7{*}.
+
+== attach_says_why_it_was_refused
+differs: A gdb's words are those of another error
+> attach 1
+! Could not attach to process.  If your uid matches the uid of the target
+> shell true
+
+== attach_to_another_program
+program: calls
+beside: stays
+>> attach {pid}
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    process {n}    1 (native)           {built}/stays
+> print turns
+$1 = 1
+> print total
+! No symbol "total" in current context.
+
+== another_program_keeps_its_file
+program: calls
+beside: stays
+> set exec-file-mismatch off
+>> attach {pid}
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    process {n}    1 (native)           {built}/calls
+> print sizeof(total)
+$1 = 4
+
+== attached_programs_go_on_and_stop
+program: stays
+beside: stays ends
+>> attach {pid}
+> break wake
+Breakpoint 1 at {addr}: file stays.c, line 8.
+> queue-signal SIGUSR1
+> continue
+Thread 1 "stays" hit Breakpoint 1, wake (n=10) at stays.c:8
+8	static void wake(int n) { woken = n; }
+> print woken
+$1 = 0
+> next
+{addr} in ?? () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in wake at stays.c:8
+	breakpoint already hit 1 time
+> thread apply 1 frame function turn
+Thread 1 (Thread {addr} (LWP {n}) "stays"):
+#3  {addr} in turn (n=0) at stays.c:19
+19	    pause();
+> kill
+[Inferior 1 (process {n}) killed]
+
+== a_call_in_an_attached_program
+program: stays
+beside: stays
+>> attach {pid}
+> print wake(0)
+$1 = void
+> print woken
+$2 = 0
+> print turns
+$3 = 1
+> set var woken = 0
+> detach
+[Inferior 1 (process {n}) detached]
+
+== attach_needs_a_number
+program: calls
+> attach
+! Argument required (process-id to attach).
+> attach foo
+! Illegal process-id: foo.
+> attach 0
+! ptrace: No such process.
+> attach 99999999
+! ptrace: No such process.
+> detach
+! The program is not being run.
+> detach 5
+! Undefined detach command: "5".  Try "help detach".
+
+== an_attached_program_can_be_killed
+program: stays
+beside: stays ends
+>> attach {pid}
+> kill
+[Inferior 1 (process {n}) killed]
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    <null>                                 {built}/stays
+
+== attach_ends_the_program_that_runs
+program: stays
+beside: stays ends
+>> break main
+>> run
+>> attach {pid}
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    process {n}    2 (native)           {built}/stays
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in main at stays.c:23
+	breakpoint already hit 1 time
+> run
+Breakpoint 1, main () at stays.c:23
+23	{
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    process {n}    3 (native)           {built}/stays

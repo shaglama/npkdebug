@@ -51,7 +51,7 @@ A file that's cut short while it's mapped is one of them (doc 00 §5).
 - Signals from outside, 1,000 a second, while the program is stepped.
 - Forks and new programs in a loop, followed and let go. A child that was let go is never hit by a trap.
 - `attach` and `detach` 500 times on a program that computes a checksum: it's right at the end, and `/proc/PID` shows no tracer, no changed page, no debug register.
-- `npkdebug` is killed at a random moment: what it started ends, and what it attached to goes on, unless a trap was in.
+- `npkdebug` is killed at a random moment: what it started ends, and what it attached to goes on, if it stood still. gdb leaves its stopped threads with a signal that the kernel then gives them, and the program ends.
 
 ## 7. Speed and memory (`tests/speed.py`, `AT-22`)
 

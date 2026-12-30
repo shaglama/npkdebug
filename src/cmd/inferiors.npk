@@ -1,0 +1,359 @@
+// The programs that are debugged at the same time: which there are, choosing one, making and removing them, coming to a process that
+// runs already, and letting it go again (plan doc 02 §3 and doc 03 §3 and §8, WP-30). What belongs to each of them is in
+// ../run/spaces.npk.
+
+mod:inferiors;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../io/errors.npk".*;
+use "../io/paths.npk".*;
+use "../live/attach.npk".*;
+use "../live/libraries.npk".*;
+use "../live/memory.npk".*;
+use "../target/target.npk".*;
+use "../value/value.npk".*;
+use "../stack/frames.npk".*;
+use "../run/run_store.npk".*;
+use "../run/going.npk".*;
+use "../run/stops.npk".*;
+use "../run/watched.npk".*;
+use "../run/spaces.npk".*;
+use "../run/forks.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./typed.npk".*;
+use "./files.npk".*;
+use "./framing.npk".*;
+use "./display.npk".*;
+use "./running.npk".*;
+use "./going_commands.npk".*;
+use "../expr/eval.npk".*;
+use "../io/calls.npk".*;
+use "../run/checkpoints.npk".*;
+
+// --- choosing one ----------------------------------------------------------------------------------------------------------------------
+
+// `[process 1234]`, or `[<null>]`
+func:put_process = NIL(Desk->:d, int64:i) never fails {
+    drop say(d, "[");
+    if (raw is_live(d, i)) { drop say(d, "process "); drop say_number(d, d.s.processes[d.run.inferiors[i].process.i].id); } else { drop say(d, "<null>"); }
+    drop say(d, "] (");
+    string:path = raw path_of(d, i);
+    drop say(d, raw either(path.len > 0i64, path, "<noexec>"));
+    drop say(d, ")]\n");
+    pass NIL;
+};
+
+func:inferior = NIL(Desk->:d, string:words) never fails {
+    int64:here_ = raw inferior_here(d);
+    if (words.len == 0i64) {
+        drop say(d, "[Current inferior is ");
+        drop say_number(d, d.run.inferiors[here_].number);
+        drop say(d, " ");
+        drop put_process(d, here_);
+        pass NIL;
+    }
+    ValueId:v = raw value_of_words(d, words);
+    if (d.failed) { pass NIL; }
+    int64:n = (raw number_in(d, v)) =>! int64;
+    int64:i = raw inferior_numbered(d, n);
+    if (i < 0i64) { drop wrong(d, Code.CliWords, "Inferior ID "); drop put_signed(@d.said, n); drop put(@d.said, " not known."); pass NIL; }
+    drop enter_inferior(d, i);
+    drop say(d, "[Switching to inferior ");
+    drop say_number(d, n);
+    drop say(d, " ");
+    drop put_process(d, i);
+    if (!(raw runs(d))) { drop drop_ended(d); pass NIL; }
+    drop say(d, "[Switching to thread ");
+    drop put_thread_number(d, @d.out, d.s.here_thread);
+    drop say(d, " (");
+    drop put_thread(d, @d.out, d.s.here_thread);
+    drop say(d, ")]\n");
+    drop show_frame(d, raw chosen_frame(d), SAY_LINE | SAY_PLACE);
+    drop drop_ended(d);
+    pass NIL;
+};
+
+// --- the list --------------------------------------------------------------------------------------------------------------------------
+
+func:info_inferiors = NIL(Desk->:d, string:words) never fails {
+    discard(raw inferior_here(d));
+    List<int64>:rows = raw list_init::<int64>(4i64);
+    if (words.len == 0i64) { for (int64:i in 0i64...d.run.inferiors.count) { drop list_push(@rows, i); } }
+    else {
+        List<int64>:asked = raw list_init::<int64>(4i64);
+        if (!(raw numbers_in(d, words, @asked))) { pass NIL; }
+        for (int64:i in 0i64...d.run.inferiors.count) { for (int64:k in 0i64...asked.count) { if (asked[k] == d.run.inferiors[i].number) { drop list_push(@rows, i); break; } } }
+    }
+    if (rows.count == 0i64) { drop say_line(d, "No inferiors."); pass NIL; }
+    // As wide as the widest one, but not less than this
+    int64:widest = 17i64;
+    for (int64:k in 0i64...rows.count) { if (raw is_live(d, rows[k])) { Buf:b = raw buf_new(); drop put_signed(@b, d.s.processes[d.run.inferiors[rows[k]].process.i].id); if (b.len + 8i64 > widest) { widest = b.len + 8i64; } drop buf_free(@b); } }
+    drop say(d, "  Num  Description");
+    drop put_times(@d.out, 32u8, widest - 11i64);
+    drop say_line(d, " Connection           Executable        ");
+    for (int64:k in 0i64...rows.count) {
+        int64:i = rows[k];
+        drop say(d, is (i == d.run.here_inferior) : "* " : "  ");
+        int64:from_ = d.out.len;
+        drop say_number(d, d.run.inferiors[i].number);
+        drop pad(@d.out, from_, 4i64);
+        drop say(d, " ");
+        from_ = d.out.len;
+        if (raw is_live(d, i)) { drop say(d, "process "); drop say_number(d, d.s.processes[d.run.inferiors[i].process.i].id); } else { drop say(d, "<null>"); }
+        drop pad(@d.out, from_, widest);
+        drop say(d, " ");
+        from_ = d.out.len;
+        if (d.run.inferiors[i].connection != 0i64) { drop say_number(d, d.run.inferiors[i].connection); drop say(d, " (native)"); }
+        drop pad(@d.out, from_, 20i64);
+        drop say(d, " ");
+        from_ = d.out.len;
+        drop say(d, raw path_of(d, i));
+        drop pad(@d.out, from_, 17i64);
+        drop say_line(d, " ");
+        ProcId:p = d.run.inferiors[i].process;
+        if (p.i != 0i64 && d.run.borrower.i != 0i64) {
+            if (p.i == d.run.lender.i) { drop say(d, "\tis vfork parent of inferior "); drop say_number(d, d.s.processes[d.run.borrower.i].number); drop say(d, "\n"); }
+            if (p.i == d.run.borrower.i) { drop say(d, "\tis vfork child of inferior "); drop say_number(d, d.s.processes[d.run.lender.i].number); drop say(d, "\n"); }
+        }
+    }
+    pass NIL;
+};
+// Numbers and ranges of them, `1 3-5`.
+func:numbers_in = bool(Desk->:d, string:words, List<int64>->:out) never fails {
+    int64:at = 0i64;
+    while (at < words.len) unbounded {                         // each round takes a word
+        string:w = raw copy_of(raw next_word(words, @at));
+        Number:n = raw digits(w, 0i64, 10u64);
+        if (!n.good && (raw byte_at(w, 0i64)) == 36u8) { ValueId:v = raw value_of_words(d, w); if (d.failed) { pass false; } drop list_push(out, (raw number_in(d, v)) =>! int64); continue; }
+        if (!n.good || (n.len < w.len && (raw byte_at(w, n.len)) != 45u8)) { drop wrong(d, Code.CliWords, "Arguments must be inferior IDs."); pass false; }
+        int64:first = (n.value & 1048575u64) =>! int64;
+        int64:last = first;
+        if (n.len < w.len) { Number:m = raw digits(w, n.len + 1i64, 10u64); if (m.good) { last = (m.value & 1048575u64) =>! int64; } }
+        if (last < first) { drop wrong(d, Code.CliWords, "inverted range"); pass false; }
+        for (int64:k in first...(last + 1i64)) { drop list_push(out, k); }
+    }
+    pass true;
+};
+
+// --- making and removing them -----------------------------------------------------------------------------------------------------------
+
+func:add_inferiors = NIL(Desk->:d, string:words, bool:clones) never fails {
+    int64:here_ = raw inferior_here(d);
+    int64:copies = 1i64;
+    string:path = "";
+    int64:source_ = here_;
+    bool:alone_ = false;
+    int64:at = 0i64;
+    while (at < words.len) unbounded {                         // each round takes a word
+        string:w = raw copy_of(raw next_word(words, @at));
+        if (raw same(w, "-copies")) {
+            Number:n = raw digits(raw next_word(words, @at), 0i64, 10u64);
+            if (!n.good) { drop wrong(d, Code.CliWords, "No argument to -copies"); pass NIL; }
+            copies = (n.value & 1023u64) =>! int64;
+        }
+        else if (!clones && (raw same(w, "-exec"))) { path = raw copy_of(raw trim(raw from(words, at))); if (path.len == 0i64) { drop wrong(d, Code.CliWords, "-exec requires an argument"); pass NIL; } break; }
+        else if (raw same(w, "-no-connection")) { alone_ = true; continue; }
+        else if (clones) {
+            Number:n = raw digits(w, 0i64, 10u64);
+            if (n.good && n.len == w.len) {
+                source_ = raw inferior_numbered(d, n.value =>! int64);
+                if (source_ < 0i64) { drop wrong_name(d, Code.CliWords, "Inferior ID ", w, " not known."); pass NIL; }
+            }
+            else { drop wrong_name(d, Code.CliWords, "Invalid argument", "", ""); pass NIL; }
+        }
+        // As with gdb, other words mean nothing
+    }
+    if (clones) { path = raw path_of(d, source_); }
+    if (path.len > 0i64) { path = raw absolute(path); }
+    for (int64:k in 0i64...copies) {
+        int64:here_space = d.run.here_space;
+        int64:i = raw new_inferior(d, raw new_space(d));
+        if (clones) { drop clone_settings(d, source_, i); } else { drop fresh_environment(@d.run.inferiors[i].environment); }
+        drop say(d, "[New inferior ");
+        drop say_number(d, d.run.inferiors[i].number);
+        drop say(d, "]\n");
+        drop say(d, "Added inferior ");
+        drop say_number(d, d.run.inferiors[i].number);
+        if (!alone_ && (raw is_live(d, d.run.here_inferior))) { drop say(d, " on connection "); drop say_number(d, d.run.inferiors[d.run.here_inferior].connection); drop say(d, " (native)"); d.run.inferiors[i].connection = d.run.inferiors[d.run.here_inferior].connection; }
+        drop say(d, "\n");
+        if (path.len > 0i64) {
+            drop enter_space(d, d.run.inferiors[i].space);
+            drop load_program(d, path);
+            if (!d.failed) { drop renew_stops(d); }
+            drop enter_space(d, here_space);
+            if (d.failed) { pass NIL; }
+        }
+    }
+    pass NIL;
+};
+func:warn_of = NIL(Desk->:d, string:front, int64:n, string:behind) never fails { Buf:b = raw buf_new(); drop put(@b, front); drop put_signed(@b, n); drop put(@b, behind); drop warn(d, raw buf_take(@b)); pass NIL; };
+func:remove_inferiors = NIL(Desk->:d, string:words) never fails {
+    discard(raw inferior_here(d));
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Requires an argument (inferior id(s) to remove)"); pass NIL; }
+    List<int64>:asked = raw list_init::<int64>(4i64);
+    if (!(raw numbers_in(d, words, @asked))) { pass NIL; }
+    for (int64:k in 0i64...asked.count) {
+        int64:i = raw inferior_numbered(d, asked[k]);
+        if (i < 0i64) { drop warn_of(d, "Inferior ID ", asked[k], " not known."); continue; }
+        if (i == d.run.here_inferior) { drop warn_of(d, "Can not remove current inferior ", asked[k], "."); continue; }
+        if (raw is_live(d, i)) { drop warn_of(d, "Can not remove active inferior ", asked[k], "."); continue; }
+        drop remove(d, i);
+    }
+    pass NIL;
+};
+
+// --- attaching and letting go -------------------------------------------------------------------------------------------------------------
+
+func:detach = NIL(Desk->:d, string:words) never fails {
+    if (!(raw needs_process(d))) { pass NIL; }
+    if (words.len > 0i64) { drop wrong_name(d, Code.CliWords, "Undefined detach command: \"", words, "\".  Try \"help detach\"."); pass NIL; }
+    // As long as there's a copy, the program itself hasn't been let go
+    if ((raw copies_of(d, raw inferior_number(d))) > 0i64) { drop let_process_go(d, d.s.here_process); } else { drop detach_from(d, d.s.here_process); }
+    // Not before, for it forgets which debug registers are in use
+    drop watches_end(d);
+    drop next_copy(d, true);
+    drop drop_stops_of_threads(d);
+    pass NIL;
+};
+func:each_inferior = NIL(Desk->:d, string:words, bool:kills) never fails {
+    discard(raw inferior_here(d));
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, is (kills) : "Requires an argument (inferior id(s) to kill)" : "Requires an argument (inferior id(s) to detach)"); pass NIL; }
+    List<int64>:asked = raw list_init::<int64>(4i64);
+    if (!(raw numbers_in(d, words, @asked))) { pass NIL; }
+    for (int64:k in 0i64...asked.count) {
+        int64:i = raw inferior_numbered(d, asked[k]);
+        if (i < 0i64) { drop warn_of(d, "Inferior ID ", asked[k], " not known."); continue; }
+        if (!(raw is_live(d, i))) { drop warn_of(d, "Inferior ID ", asked[k], " is not running."); continue; }
+        int64:here_ = raw inferior_here(d);
+        ProcId:p = d.run.inferiors[i].process;
+        int64:id = d.s.processes[p.i].id;
+        drop enter_inferior(d, i);
+        if (kills) { drop kill_it(d); }
+        else { drop let_process_go(d, p); drop watches_end(d); drop say_gone(d, asked[k], id, "detached"); }
+        drop enter_inferior(d, here_);
+    }
+    drop drop_stops_of_threads(d);
+    pass NIL;
+};
+
+pub func:attach = NIL(Desk->:d, string:words) never fails {
+    if (raw runs(d)) {
+        if (!(raw yes_to(d, "A program is being debugged already.  Kill it? "))) { drop wrong(d, Code.CliWords, "Not killed."); pass NIL; }
+        drop kill_it(d);
+    }
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (process-id to attach)."); pass NIL; }
+    Number:n = raw digits(words, 0i64, 10u64);
+    if (!n.good || n.len != words.len || n.value > 2147483647u64) { drop wrong_name(d, Code.CliWords, "Illegal process-id: ", words, "."); pass NIL; }
+    int64:id = n.value =>! int64;
+    if (!(raw has_live(d))) { d.s.last_thread_number = 0i64; d.run.most_threads = 1i64; }
+    ProcId:p = raw add_process(@d.s, id, d.program, false);
+    drop note_begun(d, p);
+    int64:r = raw attach_to(d, p, id);
+    if (r < 0i64) {
+        drop note_gone(d, p);
+        d.s.processes[p.i].id = 0i64;
+        bool:zombie = raw is_zombie(id);
+        drop wrong(d, Code.RunAttach, is (r == 0i64 - EPERM) : "Could not attach to process.  If your uid matches the uid of the target\nprocess, check the setting of /proc/sys/kernel/yama/ptrace_scope, or try\nagain as the root user.  For more details, see /etc/sysctl.d/10-ptrace.conf\n" : "");
+        if (zombie) { drop put(@d.said, raw numbered("warning: process ", id)); drop put(@d.said, " is a zombie - the process has already terminated\n"); }
+        drop put(@d.said, "ptrace: ");
+        drop put(@d.said, raw errno_words(0i64 - r));
+        drop put_byte(@d.said, 46u8);
+        pass NIL;
+    }
+    d.s.here_process = p;
+    d.s.here_thread = raw thread_in(d, raw inferior_here(d));
+    drop forget_frames(d);
+    d.run.why = Why.Nothing;
+    drop list_clear(@d.run.hits);
+    if (!d.s.options.batch) {
+        drop say(d, is (d.program.i == 0i64) : "Attaching to " : "Attaching to program: ");
+        drop say(d, d.program_path);
+        drop say(d, is (d.program.i == 0i64) : "process " : ", process ");
+        drop say_number(d, id);
+        drop say(d, "\n");
+    }
+    if (raw say_events(d)) {
+        for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].process.i == p.i && (raw lives(d, i)) && d.s.threads[i].task != id) { drop say(d, "[New LWP "); drop say_number(d, d.s.threads[i].task); drop say(d, "]\n"); } }
+    }
+    // The kernel says which program that is
+    string:path = raw program_of(id);
+    string:own = raw copy_of(string_from_bytes(d.program_path.ptr, d.program_path.len));
+    if (path.len > 0i64 && own.len == 0i64) { drop own_files(d); drop exchange_program(d, path); }
+    else if (path.len > 0i64 && !(raw same(path, raw real_path(own)))) { if (raw takes_other(d, own, path)) { drop leave_shared(d); drop exchange_program(d, path); } }
+    d.s.processes[p.i].program = d.program;
+    drop place_program(d);
+    drop begin_libraries(d);
+    discard(raw libraries_changed(d));
+    drop sort_libraries(d);
+    drop renew_stops(d);
+    d.goings = (d.goings + 1i64) & 1152921504606846975i64;
+    drop show_stop(d);
+    drop show_displays(d);
+    pass NIL;
+};
+// The program is another one than the file that was loaded. Whether it's to be loaded instead, as `exec-file-mismatch` says.
+func:takes_other = bool(Desk->:d, string:own, string:path) never fails {
+    string:how = raw copy_of(raw text_value(d, S_EXEC_FILE_MISMATCH));
+    if (raw same(how, "off")) { pass false; }
+    drop write_out(d);
+    Buf:b = raw buf_new();
+    if (!d.s.options.batch) { drop put_byte(@b, 10u8); }
+    drop put(@b, "warning: Build ID mismatch between current exec-file ");
+    drop put(@b, own);
+    drop put(@b, "\nand automatically determined exec-file ");
+    drop put(@b, path);
+    drop put(@b, "\nexec-file-mismatch handling is currently \"");
+    drop put(@b, how);
+    drop put(@b, "\"\n");
+    drop write_wrong(d, @b);
+    drop buf_free(@b);
+    if (raw same(how, "warn")) { pass false; }
+    if (d.s.options.batch) { pass true; }
+    if (!(raw yes_to(d, string_concat(string_concat("Load new symbol table from \"", path), "\"? ")))) { pass false; }
+    drop say(d, "Reading symbols from ");
+    drop say(d, path);
+    drop say(d, "...\n");
+    pass true;
+};
+// A process that has ended, but nobody has asked how.
+func:is_zombie = bool(int64:id) never fails {
+    int64:f = raw k_open(string_concat(raw numbered("/proc/", id), "/stat"), OPEN_READ);
+    if (f < 0i64) { pass false; }
+    Block:b = raw block_new(512i64);
+    int64:n = raw k_read(f, b.at, 512i64);
+    drop k_close(f);
+    // `1234 (name) Z`, and the name may have brackets itself
+    int64:i = n - 1i64;
+    while (i > 0i64) decreases i { if ((raw get8(b, i)) == 41u8) { break; } i = i - 1i64; }
+    bool:yes = false;
+    if (i > 0i64 && i + 2i64 < n) { yes = (raw get8(b, i + 2i64)) == 90u8; }
+    drop block_free(@b);
+    pass yes;
+};
+
+// --- the commands ---------------------------------------------------------------------------------------------------------------------------
+
+pub func:inferior_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_INFERIOR) { drop inferior(d, words); },
+        (C_INFO_INFERIORS) { drop info_inferiors(d, words); },
+        (C_ADD_INFERIOR) { drop add_inferiors(d, words, false); },
+        (C_CLONE_INFERIOR) { drop add_inferiors(d, words, true); },
+        (C_REMOVE_INFERIORS) { drop remove_inferiors(d, words); },
+        (C_KILL_INFERIORS) { drop each_inferior(d, words, true); },
+        (C_DETACH_INFERIORS) { drop each_inferior(d, words, false); },
+        (C_DETACH) { drop detach(d, words); },
+        (C_ATTACH) { drop attach(d, words); },
+        (*) { pass false; }
+    }
+    pass true;
+};

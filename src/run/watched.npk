@@ -29,11 +29,17 @@ use "../cmd/settings.npk".*;
 use "../cmd/running.npk".*;
 use "./run_store.npk".*;
 use "../io/names.npk".*;
+use "./spaces.npk".*;
 
 pub fixed int64:SLOTS = 4i64;                                  // debug registers that the processor has
 
 pub func:is_watch = bool(StopKind:k) pure never fails { pass k == StopKind.Watch || k == StopKind.WatchRead || k == StopKind.WatchAccess || k == StopKind.WatchSteps; };
 // The row of what a stop watches, or -1.
+// Whether something is watched in the chosen program, and by nobody who has switched it off.
+pub func:watches_here = bool(Desk->:d, int64:i) never fails {
+    Stop:t = d.s.stops[d.run.watches[i].stop];
+    pass t.number > 0i64 && t.enabled && d.run.watches[i].inferior == raw inferior_number(d);
+};
 pub func:watched_by = int64(Desk->:d, int64:row) never fails {
     for (int64:i in 0i64...d.run.watches.count) { if (d.run.watches[i].stop == row) { pass i; } }
     pass 0i64 - 1i64;
@@ -212,7 +218,7 @@ func:take_slots = bool(Desk->:d, uint64:at, int64:len, uint64:bits) never fails 
         for (int64:i in 0i64...d.run.slots.count) { if (d.run.slots[i].at == from_ && d.run.slots[i].len == n && d.run.slots[i].bits == bits) { there = true; } }
         if (!there) {
             if (d.run.slots.count >= SLOTS) { drop list_truncate(@d.run.slots, before); pass false; }          // a part of it is no use
-            drop list_push(@d.run.slots, DebugSlot{ at: from_, len: n, bits: bits });
+            drop list_push(@d.run.slots, DebugSlot{ inferior: raw inferior_number(d), at: from_, len: n, bits: bits });
         }
         done = done + n;
     }
@@ -236,12 +242,13 @@ pub func:share_slots = string(Desk->:d) never fails {
         Stop:t = d.s.stops[i];
         if (t.number <= 0i64 || !t.enabled) { continue; }
         if (t.kind == StopKind.HardBreak) {
-            for (int64:k in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + k]; if (l.enabled) { drop list_push(@all, Wish{ stop: i, at: l.address, len: 1i64, done: false }); } }
+            for (int64:k in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + k]; if (l.enabled && l.inferior == raw inferior_number(d)) { drop list_push(@all, Wish{ stop: i, at: l.address, len: 1i64, done: false }); } }
             continue;
         }
         if (!(raw is_watch(t.kind)) || t.kind == StopKind.WatchSteps) { continue; }
         int64:w = raw watched_by(d, i);
         if (w < 0i64) { continue; }
+        if (d.run.watches[w].inferior != raw inferior_number(d)) { continue; }
         for (int64:k in 0i64...d.run.watches[w].place_count) { WatchPlace:p = d.run.watch_places[d.run.watches[w].first_place + k]; drop list_push(@all, Wish{ stop: i, at: p.at, len: p.len, done: false }); }
     }
     List<bool>:lacks = raw list_init::<bool>(8i64);
@@ -263,7 +270,7 @@ pub func:share_slots = string(Desk->:d) never fails {
         if (!named) { lacks[x.stop] = true; drop list_push(@failed, x); }
     }
     bool:other = were.count != d.run.slots.count;
-    for (int64:i in 0i64...were.count) { if (!other) { DebugSlot:x = were[i]; DebugSlot:y = d.run.slots[i]; other = x.at != y.at || x.len != y.len || x.bits != y.bits; } }
+    for (int64:i in 0i64...were.count) { if (!other) { DebugSlot:x = were[i]; DebugSlot:y = d.run.slots[i]; other = x.at != y.at || x.inferior != y.inferior || x.len != y.len || x.bits != y.bits; } }
     if (other) { d.run.sharing = d.run.sharing + 1i64; }
     if (!some) { pass ""; }
     Buf:o = raw buf_new();
@@ -277,11 +284,12 @@ pub func:share_slots = string(Desk->:d) never fails {
     pass raw buf_take(@o);
 };
 
-func:control_word = uint64(Desk->:d, bool:without_code) never fails {
+func:control_word = uint64(Desk->:d, ThreadId:t, bool:without_code) never fails {
+    int64:own = d.s.processes[d.s.threads[t.i].process.i].number;
     uint64:c = 0u64;
     for (int64:i in 0i64...d.run.slots.count) {
         DebugSlot:x = d.run.slots[i];
-        if (without_code && x.bits == WATCH_RUN) { continue; }
+        if (x.inferior != own || (without_code && x.bits == WATCH_RUN)) { continue; }
         c = c | raw watch_bits(i =>! uint64, x.bits, x.len =>! uint64);
     }
     pass c;
@@ -290,7 +298,7 @@ func:control_word = uint64(Desk->:d, bool:without_code) never fails {
 // stop in front of an instruction, for the thread is to get over it.
 pub func:arm_thread = NIL(Desk->:d, ThreadId:t, bool:without_code) never fails {
     while (d.run.armed.count <= t.i) decreases (t.i - d.run.armed.count) + 1i64 { drop list_push(@d.run.armed, 0u64); drop list_push(@d.run.armed_for, 0i64); }
-    uint64:control = raw control_word(d, without_code);
+    uint64:control = raw control_word(d, t, without_code);
     if (control == d.run.armed[t.i] && (control == 0u64 || d.run.armed_for[t.i] == d.run.sharing)) { pass NIL; }
     // Switched off first, for the kernel checks each address with the bits that are there
     if (d.run.armed[t.i] != 0u64) { discard(raw t_set_debug(@d.s, @d.g, t, 7i64, 0u64)); }
@@ -312,6 +320,7 @@ pub func:seen_slots = uint64(Desk->:d, ThreadId:t) never fails {
 };
 // The same without looking away.
 pub func:has_seen = bool(Desk->:d, ThreadId:t) never fails {
+    if (d.s.threads[t.i].trap_slots != 0u64) { pass true; }
     if (t.i >= d.run.armed.count) { pass false; }
     pass d.run.armed[t.i] != 0u64 && ((raw t_debug(@d.s, @d.g, t, 6i64)) & 15u64) != 0u64;
 };
@@ -334,12 +343,12 @@ pub func:sees_code = bool(Desk->:d, uint64:slots) never fails {
 };
 // Whether something is watched that only single steps can notice.
 pub func:needs_steps = bool(Desk->:d) never fails {
-    for (int64:i in 0i64...d.run.watches.count) { Stop:t = d.s.stops[d.run.watches[i].stop]; if (t.kind == StopKind.WatchSteps && t.enabled && t.number > 0i64) { pass true; } }
+    for (int64:i in 0i64...d.run.watches.count) { if (d.s.stops[d.run.watches[i].stop].kind == StopKind.WatchSteps && (raw watches_here(d, i))) { pass true; } }
     pass false;
 };
 // Whether the kernel may write to something that's watched, which the processor doesn't notice.
 pub func:watches_memory = bool(Desk->:d) never fails {
-    for (int64:i in 0i64...d.run.watches.count) { Stop:t = d.s.stops[d.run.watches[i].stop]; if (t.number > 0i64 && t.enabled && t.kind != StopKind.WatchRead && t.kind != StopKind.WatchSteps) { pass true; } }
+    for (int64:i in 0i64...d.run.watches.count) { StopKind:k = d.s.stops[d.run.watches[i].stop].kind; if (k != StopKind.WatchRead && k != StopKind.WatchSteps && (raw watches_here(d, i))) { pass true; } }
     pass false;
 };
 // Whether the memory below a watched value has other bytes than the value that's kept, as far as that's simply one place.
@@ -355,7 +364,7 @@ pub func:differs_now = bool(Desk->:d, int64:i) never fails {
 };
 
 pub func:no_watched = Watched() pure never fails {
-    pass Watched{ stop: 0i64, skip: 0i64, fixed_at: false, address: 0u64, in_unit: NO_UNIT, debug: 0i64, within: NO_DIE, code_at: 0u64, local: false, by: NO_THREAD, cfa: 0u64, function: 0u64, ends_with: 0i64, readable: false, type: NO_TYPE, bytes: NO_BLOCK, len: 0i64, first_place: 0i64, place_count: 0i64 };
+    pass Watched{ stop: 0i64, inferior: 0i64, is_old: false, skip: 0i64, fixed_at: false, address: 0u64, in_unit: NO_UNIT, debug: 0i64, within: NO_DIE, code_at: 0u64, local: false, by: NO_THREAD, cfa: 0u64, function: 0u64, ends_with: 0i64, readable: false, type: NO_TYPE, bytes: NO_BLOCK, len: 0i64, first_place: 0i64, place_count: 0i64 };
 };
 
 // --- making one ---------------------------------------------------------------------------------------------------------------------------------
@@ -376,7 +385,7 @@ pub enum:WatchHow = { Refused; ByProcessor; BySteps; };
 pub func:prepare_watch = WatchHow(Desk->:d, string:words, int64:skip, bool:by_place, DieRef:block, Watched->:w) never fails {
     Scene:s = raw scene_here(d);
     if (d.failed) { pass WatchHow.Refused; }
-    (<-w) = Watched{ stop: 0i64, skip: skip, fixed_at: false, address: 0u64, in_unit: s.in_unit, debug: s.debug, within: s.function, code_at: s.address, local: false, by: d.s.here_thread, cfa: 0u64, function: 0u64, ends_with: 0i64,
+    (<-w) = Watched{ stop: 0i64, inferior: raw inferior_number(d), is_old: false, skip: skip, fixed_at: false, address: 0u64, in_unit: s.in_unit, debug: s.debug, within: s.function, code_at: s.address, local: false, by: d.s.here_thread, cfa: 0u64, function: 0u64, ends_with: 0i64,
                      readable: false, type: NO_TYPE, bytes: NO_BLOCK, len: 0i64, first_place: 0i64, place_count: 0i64 };
     Mark:m = raw values_mark(d);
     Tree:t = raw read_expression(d, words, skip, s, false);

@@ -145,12 +145,18 @@ pub enum:RunState = { Running; Stopped; Leaving; Gone; };      // Leaving: its e
 
 #[derive(Copy)]
 pub struct:Thread = {
-    int64:number;                // as the user knows it
+    int64:number;                // as the user knows it, within its process
+    int64:overall;               // and among the threads of all processes
     int64:task;                  // as the kernel knows it
     ProcId:process;
     RunState:state;
     int64:status;                // what `waitpid` said last and nobody has been told yet, or -1
     int64:signal;                // to be given to it when it goes on
+    int64:sent;                  // one that we had to send, for it had stopped where none can be given: it's no news when it comes. Or 0
+    // What's left to say of a trap that `status` tells of, once the thread has come to rest: the kernel has forgotten it by then
+    int64:trap_code;             // or -1
+    uint64:trap_slots;           // which debug registers saw something
+    bool:set_back;               // it stands at the trap again, and not behind it
     bool:in_call;                // between the start and the end of a system call
     bool:asked_to_stop;          // by us, so that the stop isn't news
 };
@@ -163,6 +169,8 @@ pub struct:Process = {
     bool:ours;                   // we started it, so we end it too
     int64:exit_code;             // -1 if it has none
     int64:exit_signal;           // 0 if none ended it
+    int64:last_thread;           // the highest number that a thread of it has had
+    bool:resting;                // a copy of the program that somebody may come back to
 };
 
 #[derive(Copy)]
@@ -186,7 +194,8 @@ pub struct:Stop = {
     NameId:place;                // as it was written
     NameId:condition;
     NameId:commands;
-    int64:only_thread;           // the only one that it's for, or 0
+    int64:only_thread;           // the row of the only one that it's for, or 0
+    int64:only_inferior;         // the number of the only program that it's for, or 0
     int64:ignore;                // so many more hits don't count
     int64:enable_count;          // disabled after so many, or 0
     int64:hits;
@@ -203,7 +212,7 @@ pub struct:Location = {
     bool:fits;                   // there is memory for it in the program that runs
     uint8:covered;               // the byte that was there
     int8:slot;                   // the debug register, or -1
-    ProcId:process;
+    int64:inferior;              // the number of the program that it's in
     int64:line;
     NameId:file;
     DieRef:function;

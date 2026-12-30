@@ -521,6 +521,14 @@ def questions(name):
     return talk
 
 
+def alone(program):
+    """The parts of tests/questions/programs-PROGRAM.txt, each in a run of its own: what they leave behind isn't easily put away."""
+    def talk(part):
+        return lambda: part.strip().replace("PROGRAMS/", str(harness.BUILT) + "/").split("\n")
+    parts = (harness.ROOT / "tests/questions" / f"programs-{program}.txt").read_text().split("---\n")
+    return {f"programs {program} {i + 1}": (program, talk(p)) for i, p in enumerate(parts)}
+
+
 def script(name):
     """The parts of tests/scripts/NAME.gdb, each read from a file of its own, so that an error ends only one of them."""
     def talk():
@@ -606,6 +614,7 @@ TALKS = {
     **{f"lists {p}": (p, lists(p)) for p in ("calls", "values", "values-clang", "kinds", "scopes", "scopes-fast", "scopes-clang", "fast", "pieces", "pieces-clang", "parts", "folded-2", "folded-clang", "threads", "values-dwarf4", "values-dwarf3", "calls-symbols", "registers")},
     "instructions": ("calls", instructions), **{f"disassembled {p}": (p, disassembled(p)) for p in ("calls", "values-clang", "fast", "folded-2", "folded-clang", "pieces", "pieces-clang", "scopes-fast", "parts", "bare", "beginnings")},
     **{f"watching {p}": (p, questions(f"watching-{p}")) for p in ("watched", "pointed", "calls", "fast", "folded-2", "values", "signals")},
+    **{name: row for p in ("family", "forks", "lends", "calls", "watched", "reads") for name, row in alone(p).items()},
     "signals": ("signals", questions("signals")), "system calls": ("watched", questions("system-calls")),
     "handlers": ("handled", handlers), "by signal": ("signals", by_signal), "no memory": ("calls", no_memory), "moved": ("calls-pie", moved), "tails": ("tails", tails), "doubles": ("doubles", doubles),
     "files": ("calls", files), "broken calls": ("signals", broken_calls),
@@ -646,7 +655,8 @@ ALLOWED = [
 def plain(text):
     """An answer without the number that it has in the history, or that a breakpoint has."""
     text = re.sub(r"(?m)^\$\d+ = ", "$ = ", text)
-    return re.sub(r"\b(process|LWP) \d+", r"\1 N", text)
+    # What gdb says of itself, npkdebug says of itself
+    return re.sub(r"\b(process|LWP) \d+", r"\1 N", text).replace("GDB", "npkdebug")
 
 
 def even(name, text):
@@ -657,6 +667,12 @@ def even(name, text):
     if name == "spaces" and "loaded in linker namespace" in text:
         # In the lists behind the first one, gdb has them in no order
         text = "\n".join(sorted(text.splitlines()))
+    if name.startswith("programs"):
+        # What the programs say themselves, whenever they come to it. A signal in between has gdb count a hit twice
+        text = re.sub(r"(?m)^(-3 \d+|3 8 2)\n", "", text)
+        text = re.sub(r"(?m)^(\t\w+ already hit) \d+ times?$", r"\1", text)
+        # gdb names a command that isn't there
+        text = text.replace('"set set detach-on-fork"', '"set detach-on-fork"')
     if name == "tails":
         # It gives up on the value at the entry if the function ends with a jump into a library (doc 02 §9)
         text = re.sub(r"(says \(s=)s@entry=", r"\1", text)

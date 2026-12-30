@@ -30,6 +30,7 @@ use "../run/run_store.npk".*;
 use "../run/stops.npk".*;
 use "../run/going.npk".*;
 use "./signals.npk".*;
+use "../run/spaces.npk".*;
 
 func:word = uint64(Desk->:d, uint64:at) never fails {
     Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
@@ -113,11 +114,11 @@ pub func:begin_libraries = NIL(Desk->:d) never fails {
         drop list_push(@places, d.s.symbols[brk.i].address +% base);
     }
     // A stop of our own, which nobody sees
-    drop list_push(@d.s.stops, Stop{ number: 0i64 - 1i64, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64,
+    drop list_push(@d.s.stops, Stop{ number: LINKED, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64, only_inferior: 0i64,
                                      ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: places.count });
     for (int64:k in 0i64...places.count) {
         drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: places[k], enabled: true, inserted: false, fits: false, covered: 0u8, slot: 0i8 - 1i8,
-                                                 process: d.s.here_process, line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
+                                                 inferior: raw inferior_number(d), line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
     }
     pass NIL;
 };
@@ -131,8 +132,12 @@ func:interpreter = string(Desk->:d) never fails {
 };
 
 pub func:forget_libraries = NIL(Desk->:d) never fails {
-    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].kind == ImageKind.Library || d.s.images[i].kind == ImageKind.Kernel) { drop forget_with_debug(d, ImageId{ i: i }); } }
-    for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number < 0i64) { drop delete_stop(d, i); } }
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && (d.s.images[i].kind == ImageKind.Library || d.s.images[i].kind == ImageKind.Kernel)) { drop forget_with_debug(d, ImageId{ i: i }); } }
+    int64:own = raw inferior_number(d);
+    for (int64:i in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[i];
+        if (t.number < 0i64 && t.location_count > 0i64) { if (d.s.locations[t.first_location.i].inferior == own) { drop delete_stop(d, i); } }
+    }
     d.run.linker = NO_IMAGE;
     d.run.link_list = 0u64;
     drop list_clear(@d.run.libraries);
@@ -256,12 +261,12 @@ func:note_lost = NIL(Desk->:d, ImageId:i) never fails {
     bool:some = false;
     for (int64:k in 1i64...d.s.locations.count) {
         Location:l = d.s.locations[k];
-        if (l.stop.i == 0i64 || (raw image_at(@d.s, l.address)).i != i.i) { continue; }
+        if (l.stop.i == 0i64 || l.inferior != (raw inferior_number(d)) || (raw image_at(@d.s, l.address)).i != i.i) { continue; }
         if (d.s.stops[l.stop.i].number <= 0i64) { continue; }
         some = true;
         drop list_push(@d.run.lost, l.stop.i);
     }
-    if (!some) { pass NIL; }
+    if (!some || d.run.nobody_told) { pass NIL; }
     Buf:o = raw buf_new();
     drop put(@o, "Temporarily disabling breakpoints for unloaded shared library \"");
     drop put(@o, raw name_text(@d.s, d.s.images[i.i].path));
@@ -271,7 +276,7 @@ func:note_lost = NIL(Desk->:d, ImageId:i) never fails {
 };
 // Whether a catchpoint is about one of these.
 func:caught = bool(Desk->:d, List<string>->:names, bool:came) never fails {
-    if ((<-names).count == 0i64) { pass false; }
+    if ((<-names).count == 0i64 || d.run.nobody_told) { pass false; }
     bool:stays = false;
     for (int64:i in 1i64...d.s.stops.count) {
         Stop:t = d.s.stops[i];
@@ -391,6 +396,16 @@ func:read_libraries = NIL(Desk->:d, string:words) never fails {
     if (some) { drop forget_frames(d); drop renew_stops(d); }
     pass NIL;
 };
+// Has them stand as in the linker's list, where the linker itself comes last.
+pub func:sort_libraries = NIL(Desk->:d) never fails {
+    for (int64:i in 1i64...d.run.libraries.count) {
+        SharedLibrary:x = d.run.libraries[i];
+        int64:k = i;
+        while (k > 0i64) decreases k { if (d.run.libraries[k - 1i64].order <= x.order) { break; } SharedLibrary:y = d.run.libraries[k - 1i64]; d.run.libraries[k] = y; k = k - 1i64; }
+        d.run.libraries[k] = x;
+    }
+    pass NIL;
+};
 // `nosharedlibrary`: they're known by their names alone.
 func:drop_libraries = NIL(Desk->:d) never fails {
     for (int64:i in 0i64...d.run.libraries.count) {
@@ -400,13 +415,7 @@ func:drop_libraries = NIL(Desk->:d) never fails {
         for (int64:k in 0i64...d.run.libraries.count) { SharedLibrary:y = d.run.libraries[k]; if (y.image == x.image) { y.image = 0i64; d.run.libraries[k] = y; } }
     }
     d.run.linker = NO_IMAGE;
-    // Now they stand as in the linker's list, where the linker itself comes last
-    for (int64:i in 1i64...d.run.libraries.count) {
-        SharedLibrary:x = d.run.libraries[i];
-        int64:k = i;
-        while (k > 0i64) decreases k { if (d.run.libraries[k - 1i64].order <= x.order) { break; } SharedLibrary:y = d.run.libraries[k - 1i64]; d.run.libraries[k] = y; k = k - 1i64; }
-        d.run.libraries[k] = x;
-    }
+    drop sort_libraries(d);
     drop forget_frames(d);
     drop renew_stops(d);
     pass NIL;

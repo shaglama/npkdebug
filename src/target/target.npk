@@ -74,8 +74,15 @@ pub func:t_go = int64(Session->:s, Target->:g, ThreadId:t, Going:how, int64:sign
     int64:request = PTRACE_CONT;
     if (how == Going.Step) { request = PTRACE_SINGLESTEP; }
     if (how == Going.ToCall) { request = PTRACE_SYSCALL; }
-    r = raw k_ptrace(request, task, 0i64, signal);
     Thread:row = s.threads[t.i];
+    int64:given = signal;
+    // Only a thread that a signal has stopped takes another one instead. All others have to be sent it
+    if (signal != 0i64 && !(raw stands_at_signal(@g.live, task))) {
+        discard(raw k_tgkill(raw process_of(s, t), task, signal));
+        row.sent = signal;
+        given = 0i64;
+    }
+    r = raw k_ptrace(request, task, 0i64, given);
     if (r >= 0i64) { row.state = RunState.Running; row.status = 0i64 - 1i64; row.signal = 0i64; } else { row.state = RunState.Leaving; }
     s.threads[t.i] = row;
     pass r;
@@ -88,14 +95,15 @@ pub func:t_news_now = News(Target->:g, int64:task) never fails { pass raw news_n
 
 // A row for a process that begins, and one for its first thread.
 pub func:add_process = ProcId(Session->:s, int64:id, ImageId:program, bool:ours) never fails {
-    Process:p = Process{ number: s.processes.count, id: id, program: program, ours: ours, exit_code: 0i64 - 1i64, exit_signal: 0i64 };
+    Process:p = Process{ number: 1i64, id: id, program: program, ours: ours, exit_code: 0i64 - 1i64, exit_signal: 0i64, last_thread: 0i64, resting: false };
     drop list_push(@s.processes, p);
     pass ProcId{ i: s.processes.count - 1i64 };
 };
 pub func:add_thread = ThreadId(Session->:s, ProcId:p, int64:task) never fails {
     s.last_thread_number = s.last_thread_number + 1i64;
-    drop list_push(@s.threads, Thread{ number: s.last_thread_number, task: task, process: p, state: RunState.Stopped, status: 0i64 - 1i64,
-                                       signal: 0i64, in_call: false, asked_to_stop: false });
+    s.processes[p.i].last_thread = s.processes[p.i].last_thread + 1i64;
+    drop list_push(@s.threads, Thread{ number: s.processes[p.i].last_thread, overall: s.last_thread_number, task: task, process: p, state: RunState.Stopped, status: 0i64 - 1i64,
+                                       signal: 0i64, sent: 0i64, trap_code: 0i64 - 1i64, trap_slots: 0u64, set_back: false, in_call: false, asked_to_stop: false });
     pass ThreadId{ i: s.threads.count - 1i64 };
 };
 

@@ -125,6 +125,16 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:a_step_goes_on_where_a_handler_says` | A | A step that meets a signal waits until the handler comes back to the same place. If the handler goes on elsewhere, as one for `SIGILL` does, gdb loses the step and the program runs to its end. `npkdebug` waits until the handler is done, wherever it goes on. |
 | `case:a_value_at_the_entry_is_kept_in_front_of_a_jump` | C | If a function ends with a jump into a library, gdb gives up on the values that its parameters had at the entry. `npkdebug` has them from the caller. |
 | `case:nitpick_names_are_whole` | C | gdb shows `npk.traps.third` as `npk.traps[third]`. It takes the names of all symbols for Ada's, so `main.cold` is `main[cold]` and `foo__bar` is `foo.bar` in C too. `npkdebug` shows each name as it's in the file. |
+| `case:a_goal_is_reached_in_the_child` | A | `advance` or `until`, and the program forks on the way: with `follow-fork-mode child`, gdb forgets where it was to stop, and the child runs on. `npkdebug` stops there. |
+| `case:nobody_can_go_on_after_vfork` | A | gdb's advice names `set set detach-on-fork`, which isn't a command. |
+| `case:a_copy_is_nobodys_child` | A | gdb's checkpoint is a child of the program. So a program that waits for its children waits for ever, or gets a number that it never saw. `npkdebug`'s is a child of whoever started the program. |
+| `case:a_copy_has_its_own_watched_values` | A | After `restart`, gdb compares a watched value with the one that the other copy had last. |
+| `case:a_copy_is_named_by_its_number` | A | `restart x` takes gdb to checkpoint 0, whatever `x` is. |
+| `case:copies_can_be_left_and_made_again` | B | `detach` with checkpoints, and then the program ends: gdb stops with an internal error. |
+| `case:numbers_of_a_process_by_their_names` | A | `info proc stat` calls the priority "jiffies remaining in current time slice" and the number of threads "jiffies until next timeout", as Linux did long ago. Without a terminal, its group is shown as 18446744073709551615 instead of -1. |
+| `case:all_programs_at_once` | A | With `schedule-multiple`, one program ends while another stops: gdb says that it can't take its breakpoints out any more, and that nothing can go on. |
+| `case:info_program_has_the_whole_address` | A | `info program` leaves out the upper half of the address when gdb was attached to the process. |
+| `case:attach_says_why_it_was_refused` | A | gdb says "Inappropriate ioctl for device" instead of "Operation not permitted". |
 
 **Small ones** that no case asks for are named in `ALLOWED` of `tests/talks.py`, each with its reason: gdb loses the sign of a `_Float16`, or a character in front of an incomplete one.
 

@@ -28,16 +28,41 @@ use "./files.npk".*;
 use "./typed.npk".*;
 use "../run/run_store.npk".*;
 use "../run/stops.npk".*;
+use "../run/spaces.npk".*;
+use "../run/forks.npk".*;
+use "../run/going.npk".*;
+use "../run/watched.npk".*;
+use "../run/checkpoints.npk".*;
 
 pub func:runs = bool(Desk->:d) never fails { pass d.s.here_process.i != 0i64; };
 
-// The environment for programs that are started: ours, with the size of a terminal as gdb gives it.
-pub func:environment_begin = NIL(Desk->:d) never fails {
+// The environment for programs that are started: ours, with the size of the terminal, or of a common one if there's none.
+pub func:environment_begin = NIL(Desk->:d) never fails { drop fresh_environment(@d.environment); pass NIL; };
+pub func:fresh_environment = NIL(List<string>->:to) never fails {
     cstring[]:mine = environ();
     for (int64:i in 0i64...mine.len) {
         string:e = raw copy_of(string_from_bytes(mine[i].ptr, mine[i].len));
-        drop list_push(@d.environment, move(e));
+        drop list_push(to, move(e));
     }
+    Block:b = raw block_new(16i64);
+    int64:lines = 24i64;
+    int64:columns = 80i64;
+    if ((raw k_ioctl(0i64, 21523i64, b.at)) >= 0i64) {          // TIOCGWINSZ
+        if ((raw get16(b, 0i64)) > 0u16) { lines = (raw get16(b, 0i64)) =>! int64; }
+        if ((raw get16(b, 2i64)) > 0u16) { columns = (raw get16(b, 2i64)) =>! int64; }
+    }
+    drop block_free(@b);
+    drop put_in_environment(to, raw numbered("LINES=", lines));
+    drop put_in_environment(to, raw numbered("COLUMNS=", columns));
+    pass NIL;
+};
+// NAME=value, in the place of another value or behind all.
+func:put_in_environment = NIL(List<string>->:to, string:e) never fails {
+    int64:n = raw find_byte(e, 61u8, 0i64);
+    for (int64:i in 0i64...(<-to).count) {
+        if (raw begins(string_from_bytes((<-to)[i].ptr, (<-to)[i].len), raw part(e, 0i64, n + 1i64))) { (<-to)[i] = raw copy_of(e); pass NIL; }
+    }
+    drop list_push(to, raw copy_of(e));
     pass NIL;
 };
 // The value of NAME there, or an empty text.
@@ -74,11 +99,12 @@ pub func:put_place = NIL(Desk->:d, uint64:at) never fails {
 pub func:memory = int64(Desk->:d, uint64:from_, Block:to, int64:at, int64:given) never fails {
     int64:n = raw allowed(d, from_, given, false);
     if (n <= 0i64) { pass 0i64; }
-    if (raw runs(d)) {
+    // The files of another program are looked at for a moment: then they're all that's there
+    if ((raw runs(d)) && d.run.here_space == d.run.inferiors[raw inferior_here(d)].space) {
         int64:got = raw t_read(@d.s, @d.g, d.s.here_process, from_, to, at, n);
         // Nobody sees a trap of ours, also while the program runs
         for (int64:i in 1i64...d.s.locations.count) {
-            if (d.s.locations[i].inserted) { uint64:o = d.s.locations[i].address -% from_; if (o < ((is (got < 0i64) : 0i64 : got) =>! uint64)) { drop put8(to, at + (o =>! int64), d.s.locations[i].covered); } }
+            if (d.s.locations[i].inserted && d.s.locations[i].inferior == raw inferior_number(d)) { uint64:o = d.s.locations[i].address -% from_; if (o < ((is (got < 0i64) : 0i64 : got) =>! uint64)) { drop put8(to, at + (o =>! int64), d.s.locations[i].covered); } }
         }
         pass got;
     }
@@ -94,12 +120,36 @@ func:register = uint64(Desk->:d, int64:reg) never fails { pass (raw t_register(@
 
 pub func:nobody_here = NIL(Desk->:d) never fails { drop forget_frames(d); d.s.here_process = NO_PROC; d.s.here_thread = NO_THREAD; pass NIL; };
 
+// Ends the chosen process, and with it one that it has just made.
 pub func:kill_it = NIL(Desk->:d) never fails {
     if (!(raw runs(d))) { pass NIL; }
-    drop t_kill(@d.s, @d.g, d.s.here_process);
+    ProcId:p = d.s.here_process;
+    if (d.run.made.id != 0i64 && d.s.threads[d.run.made.by.i].process.i == p.i) {
+        discard(raw k_kill(d.run.made.id, SIGKILL));
+        discard(raw t_news(@d.g, d.run.made.id));
+        d.run.made = NOBODY_MADE;
+    }
+    drop end_copies(d, raw inferior_number(d));
+    drop t_kill(@d.s, @d.g, p);
     drop traps_are_gone(d);
     drop watches_end(d);
+    drop forget_calls(d, p);
+    drop note_gone(d, p);
     drop nobody_here(d);
+    pass NIL;
+};
+// At the end what we started is killed, and what we came to later goes on without us.
+pub func:leave_all = NIL(Desk->:d) never fails {
+    discard(raw inferior_here(d));
+    for (int64:i in 0i64...d.run.inferiors.count) {
+        if (!(raw is_live(d, i))) { continue; }
+        drop choose_original(d, i);
+        ProcId:p = d.run.inferiors[i].process;
+        drop end_copies(d, d.run.inferiors[i].number);
+        if (d.s.processes[p.i].ours) { drop enter_inferior(d, i); drop kill_it(d); continue; }
+        drop detach_from(d, p);
+    }
+    drop drop_stops_of_threads(d);
     pass NIL;
 };
 
@@ -107,9 +157,8 @@ func:kill = NIL(Desk->:d) never fails {
     if (!(raw yes_to(d, "Kill the program being debugged? "))) { pass NIL; }
     int64:id = d.s.processes[d.s.here_process.i].id;
     drop kill_it(d);
-    drop say(d, "[Inferior 1 (process ");
-    drop say_number(d, id);
-    drop say(d, ") killed]\n");
+    drop drop_stops_of_threads(d);
+    drop say_gone(d, raw inferior_number(d), id, "killed");
     pass NIL;
 };
 
@@ -123,7 +172,10 @@ pub func:needs_process = bool(Desk->:d) never fails {
 
 pub func:running_command = bool(Desk->:d, int64:id, string:words) never fails {
     pick (id) {
-        (C_KILL) { if (raw needs_process(d)) { drop kill(d); } },
+        (C_KILL) {
+            if (words.len > 0i64) { drop wrong_name(d, Code.CliWords, "Undefined kill command: \"", words, "\".  Try \"help kill\"."); pass true; }
+            if (raw needs_process(d)) { drop kill(d); }
+        },
         (*) { pass false; }
     }
     pass true;

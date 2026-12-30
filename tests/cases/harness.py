@@ -87,6 +87,11 @@ PROGRAMS = {
     "plugin.so": ("plugin.c", CC + " -g -shared -fPIC {src} -o {out}"),
     "plain.so": ("plugin.c", CC + " -shared -fPIC {src} -o {out}"),
     "dirt.so": ("dirt.c", CC + " -shared -fPIC {src} -o {out}"),
+    "family": ("family.c", C),
+    "lends": ("lends.c", C),
+    "reads": ("reads.c", C),
+    "busy": ("busy.c", C),
+    "stays": ("stays.c", C),
     "cancelled": ("cancelled.c", C),
     "pointed": ("pointed.c", C),
     "tails": ("tails.c", CC + " -g -O2 -no-pie -Wl,-z,lazy {src} -o {out}"),
@@ -147,6 +152,8 @@ class Case:
     program: str = ""
     args: list = dataclasses.field(default_factory=list)
     differs: str = ""       # letter and reason, if gdb does something else
+    beside: str = ""        # a program that runs already. `{pid}` in a command is its number
+    stays: bool = True      # and it has to be there afterwards, unless `ends` stands behind its name
     steps: list = dataclasses.field(default_factory=list)
 
 
@@ -169,6 +176,8 @@ def parse(path):
             key, _, value = line.partition(": ")
             if key == "program" and value.split()[0] in PROGRAMS:
                 case.program, *case.args = value.split()
+            elif key == "beside" and value.split()[0] in PROGRAMS:
+                case.beside, case.stays = value.split()[0], value.split()[1:] != ["ends"]
             elif key == "differs" and re.match(r"[A-E] \S", value):
                 case.differs = value
             elif line:
@@ -216,11 +225,37 @@ OF_ITSELF = re.compile(r"\[Thread debugging using libthread_db enabled\]|Using h
 
 def talk(tool, case, folder, limit):
     """What the debugger says to each command: a list of (output, errors), and how it ended."""
+    beside = subprocess.Popen([str(BUILT / case.beside)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True) if case.beside else None
+    if beside:
+        beside.stdout.readline()                               # it says when it's ready
+    try:
+        said, ended = talk_with(tool, case, folder, limit, str(beside.pid) if beside else "")
+        if beside and case.stays:
+            ended = left_behind(beside) or ended
+        return said, ended
+    finally:
+        if beside:
+            beside.kill()
+            beside.wait()
+            beside.stdout.close()
+
+
+def left_behind(process):
+    """What's wrong with a program that somebody was attached to: it has to go on as if nothing had been."""
+    if process.poll() is not None:
+        return f"the program beside has ended with {process.returncode}"
+    said = dict(line.split(":", 1) for line in pathlib.Path(f"/proc/{process.pid}/status").read_text().splitlines())
+    if said["TracerPid"].strip() != "0" or said["State"].split()[0] not in "SR":
+        return f"the program beside is left with state {said['State'].strip()} and tracer {said['TracerPid'].strip()}"
+    return ""
+
+
+def talk_with(tool, case, folder, limit, number):
     words = [*tool, "-q", "-nx", "-batch"]
     for command in SETTINGS:
         words += ["-ex", command]
     for i, step in enumerate(case.steps):
-        words += ["-ex", f"echo {MARK.format(i)}\\n", "-ex", f"shell echo {MARK.format(i)} >&2", "-ex", step.command.replace("{built}", str(BUILT)).replace("{dir}", str(SOURCES)).replace("{script}", f"{folder}/{i}.gdb")]
+        words += ["-ex", f"echo {MARK.format(i)}\\n", "-ex", f"shell echo {MARK.format(i)} >&2", "-ex", step.command.replace("{pid}", number).replace("{built}", str(BUILT)).replace("{dir}", str(SOURCES)).replace("{script}", f"{folder}/{i}.gdb")]
         if step.script:
             pathlib.Path(f"{folder}/{i}.gdb").write_text(step.script)
     words += ["-ex", f"echo {MARK.format('end')}\\n", "-ex", f"shell echo {MARK.format('end')} >&2"]

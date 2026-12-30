@@ -1,0 +1,367 @@
+// Copies of the program to come back to: checkpoint, restart, info checkpoints (plan doc 03 §8, WP-30).
+//
+// A copy is made by the program itself, with a system call that we have it do. It's a child of whoever started the program, and not
+// of the program: so the program doesn't notice, not even when it waits for its children. All copies stand still but the one that's
+// chosen, which is what the program's row in the list of inferiors has as its process.
+
+mod:checkpoints;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../live/memory.npk".*;
+use "../live/registers.npk".*;
+use "../live/attach.npk".*;
+use "../target/target.npk".*;
+use "../image/symbols.npk".*;
+use "../source/spots.npk".*;
+use "../stack/frames.npk".*;
+use "../value/value.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/typed.npk".*;
+use "../cmd/framing.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/proc.npk".*;
+use "./run_store.npk".*;
+use "./going.npk".*;
+use "./forks.npk".*;
+use "./spaces.npk".*;
+use "../io/names.npk".*;
+use "../expr/eval.npk".*;
+
+// --- a system call of ours in the program --------------------------------------------------------------------------------------------------
+
+fixed int64:NR_LSEEK_ = 8i64;
+fixed int64:NR_CLONE_ = 56i64;
+fixed int64:COPY_OF_US = 32785i64;                             // CLONE_PARENT | SIGCHLD
+
+func:keep_all = List<RegBytes>(Desk->:d, ThreadId:t) never fails {
+    List<RegBytes>:kept = raw list_init::<RegBytes>(REG_COUNT);
+    for (int64:i in 0i64...REG_COUNT) { drop list_push(@kept, raw t_register(@d.s, @d.g, t, i)); }
+    pass kept;
+};
+func:put_back = NIL(Desk->:d, ThreadId:t, List<RegBytes>->:kept) never fails {
+    for (int64:i in 0i64...REG_COUNT) {
+        RegBytes:was = (<-kept)[i];
+        if (was.len == 0i64) { continue; }
+        // Only what's different now: some can't be written at all
+        RegBytes:now = raw t_register(@d.s, @d.g, t, i);
+        if (now.first == was.first && now.second == was.second && now.third == was.third && now.fourth == was.fourth) { continue; }
+        discard(raw t_set_register(@d.s, @d.g, t, i, was));
+    }
+    pass NIL;
+};
+func:put_register = NIL(Desk->:d, ThreadId:t, int64:reg, int64:v) never fails {
+    discard(raw t_set_register(@d.s, @d.g, t, reg, RegBytes{ len: 8i64, first: v =>! uint64, second: 0u64, third: 0u64, fourth: 0u64 }));
+    pass NIL;
+};
+
+struct:Done_ = { bool:good; int64:value; int64:made; };        // `made` is a process that the call has made
+// Has the chosen thread do a system call where it stands, and puts everything back as it was.
+func:call_there = Done_(Desk->:d, int64:number, int64:a, int64:b, int64:c) never fails {
+    Done_:none = Done_{ good: false, value: 0i64, made: 0i64 };
+    ThreadId:t = d.s.here_thread;
+    int64:task = d.s.threads[t.i].task;
+    List<RegBytes>:kept = raw keep_all(d, t);
+    uint64:pc = kept[RIP].first;
+    Block:room = raw block_new(16i64);
+    defer { drop block_free(@room); }
+    if ((raw t_read(@d.s, @d.g, d.s.here_process, pc, room, 0i64, 2i64)) != 2i64) { pass none; }
+    drop put16(room, 8i64, 1295u16);                             // 0f 05
+    if ((raw t_write(@d.s, @d.g, d.s.here_process, pc, room, 8i64, 2i64)) != 2i64) { pass none; }
+    drop put_register(d, t, RAX, number);
+    drop put_register(d, t, ORIG_RAX, 0i64 - 1i64);
+    drop put_register(d, t, RDI, a);
+    drop put_register(d, t, RSI, b);
+    drop put_register(d, t, RDX, c);
+    drop put_register(d, t, R8 + 2i64, 0i64);                    // R10
+    drop put_register(d, t, R8, 0i64);
+    Done_:r = none;
+    int64:signal = d.s.threads[t.i].signal;
+    // Until the instruction is done: an event may come in between, or a signal, which is kept
+    for (int64:round in 0i64...16i64) {
+        if ((raw t_go(@d.s, @d.g, t, Going.Step, 0i64)) < 0i64) { break; }
+        News:n = raw t_news(@d.g, task);
+        if (n.task <= 0i64 || n.status.told == Told.Exited || n.status.told == Told.Killed) { break; }
+        d.s.threads[t.i].state = RunState.Stopped;
+        if (n.status.told == Told.Event && n.status.event != PTRACE_EVENT_STOP) { r.made = n.message; continue; }
+        if (n.status.told == Told.Event) { continue; }
+        if (n.status.code == SIGTRAP) { r.good = true; break; }
+        signal = n.status.code;
+    }
+    r.value = (raw t_register(@d.s, @d.g, t, RAX)).first =>! int64;
+    discard(raw t_write(@d.s, @d.g, d.s.here_process, pc, room, 0i64, 2i64));
+    drop put_back(d, t, @kept);
+    d.s.threads[t.i].signal = signal;
+    if (r.made != 0i64) {
+        // The copy has our instruction too, and the registers of the call
+        if (!(raw take_early(d, r.made))) { discard(raw t_news(@d.g, r.made)); }
+        ProcId:p = raw add_process(@d.s, r.made, d.program, true);
+        d.s.processes[p.i].number = d.s.processes[d.s.here_process.i].number;
+        d.s.processes[p.i].resting = true;
+        // It's the same thread as far as the user is concerned
+        ThreadId:o = raw add_thread(@d.s, p, r.made);
+        d.s.last_thread_number = d.s.last_thread_number - 1i64;
+        d.s.threads[o.i].number = d.s.threads[t.i].number;
+        d.s.threads[o.i].overall = d.s.threads[t.i].overall;
+        d.s.threads[o.i].signal = 0i64;
+        discard(raw t_write(@d.s, @d.g, p, pc, room, 0i64, 2i64));
+        drop put_back(d, o, @kept);
+        drop memory_is_new(@d.g.live);
+        r.made = p.i;
+    }
+    drop forget_frames(d);
+    pass r;
+};
+
+// --- the list ---------------------------------------------------------------------------------------------------------------------------------
+
+pub func:copies_of = int64(Desk->:d, int64:number) never fails { int64:n = 0i64; for (int64:i in 0i64...d.run.copies.count) { if (d.run.copies[i].inferior == number) { n = n + 1i64; } } pass n; };
+func:is_chosen = bool(Desk->:d, int64:i) never fails { int64:k = raw inferior_numbered(d, d.run.copies[i].inferior); if (k < 0i64) { pass false; } pass d.run.inferiors[k].process.i == d.run.copies[i].process.i; };
+func:first_thread_of = ThreadId(Desk->:d, ProcId:p) never fails { for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].process.i == p.i && d.s.threads[i].state != RunState.Gone) { pass ThreadId{ i: i }; } } pass NO_THREAD; };
+func:strike_out = NIL(Desk->:d, int64:i) never fails {
+    for (int64:k in i...(d.run.copies.count - 1i64)) { Copy_:x = d.run.copies[k + 1i64]; d.run.copies[k] = x; }
+    drop list_truncate(@d.run.copies, d.run.copies.count - 1i64);
+    pass NIL;
+};
+// One that's alone is no copy any more.
+func:forget_single = NIL(Desk->:d, int64:number) never fails {
+    if ((raw copies_of(d, number)) != 1i64) { pass NIL; }
+    for (int64:i in 0i64...d.run.copies.count) { if (d.run.copies[i].inferior == number) { drop strike_out(d, i); pass NIL; } }
+    pass NIL;
+};
+
+// Whether the program writes to the same file as we do ourselves. There, nothing is taken back.
+func:is_our_file = bool(int64:id, int64:file) never fails {
+    string:to = raw link_of(string_concat(raw in_proc(id, "/fd/"), raw numbered("", file)));
+    for (int64:i in 0i64...3i64) { if (raw same(to, raw link_of(raw numbered("/proc/self/fd/", i)))) { pass true; } }
+    pass false;
+};
+// Where a process is in each of its files. All copies share these places, so they're set again when one is chosen.
+func:note_files = NIL(Desk->:d, ProcId:p) never fails {
+    int64:kept = 0i64;
+    for (int64:i in 0i64...d.run.files_at.count) { FileAt:x = d.run.files_at[i]; if (x.process.i != p.i) { d.run.files_at[kept] = x; kept = kept + 1i64; } }
+    drop list_truncate(@d.run.files_at, kept);
+    int64:id = d.s.processes[p.i].id;
+    List<int64>:open_ = raw numbers_in_folder(raw in_proc(id, "/fdinfo"));
+    for (int64:i in 0i64...open_.count) {
+        if (raw is_our_file(id, open_[i])) { continue; }
+        string:t = raw whole(string_concat(raw in_proc(id, "/fdinfo/"), raw numbered("", open_[i])));
+        int64:at = 5i64;                                       // `pos:	1234`
+        while (at < t.len) decreases t.len - at { if (raw is_digit(raw byte_at(t, at)) || (raw byte_at(t, at)) == 10u8) { break; } at = at + 1i64; }
+        Number:n = raw digits(t, at, 10u64);
+        if ((raw begins(t, "pos:")) && n.good && n.value < 4611686018427387904u64) { drop list_push(@d.run.files_at, FileAt{ process: p, file: open_[i], place: n.value =>! int64 }); }
+    }
+    pass NIL;
+};
+func:set_files = NIL(Desk->:d, ProcId:p) never fails {
+    int64:id = d.s.processes[p.i].id;
+    int64:n = d.run.files_at.count;
+    for (int64:i in 0i64...n) {
+        FileAt:x = d.run.files_at[i];
+        if (x.process.i != p.i) { continue; }
+        string:t = raw whole(string_concat(raw in_proc(id, "/fdinfo/"), raw numbered("", x.file)));
+        if (raw begins(t, string_concat(raw numbered("pos:\t", x.place), "\n"))) { continue; }
+        discard(raw call_there(d, NR_LSEEK_, x.file, x.place, 0i64));
+    }
+    pass NIL;
+};
+
+// Has another copy take the place of the one that's chosen now. That one may be gone already.
+func:exchange = NIL(Desk->:d, int64:inferior, ProcId:to) never fails {
+    ProcId:from_ = d.run.inferiors[inferior].process;
+    if (from_.i != 0i64 && d.s.processes[from_.i].id != 0i64) { drop note_files(d, from_); d.s.processes[from_.i].resting = true; }
+    d.s.processes[to.i].resting = false;
+    d.run.inferiors[inferior].process = to;
+    d.run.inferiors[inferior].by = NO_THREAD;
+    if (d.run.inferiors[inferior].connection == 0i64) { d.run.inferiors[inferior].connection = d.run.connections; }
+    if (d.run.here_inferior == inferior) {
+        d.s.here_process = to;
+        d.s.here_thread = raw first_thread_of(d, to);
+        drop forget_frames(d);
+        drop memory_is_new(@d.g.live);
+        drop set_files(d, to);
+        for (int64:i in 0i64...d.run.watches.count) { if (d.run.watches[i].inferior == d.run.inferiors[inferior].number) { d.run.watches[i].is_old = true; } }
+    }
+    pass NIL;
+};
+
+// --- when the program ends ---------------------------------------------------------------------------------------------------------------------
+
+func:end_copy = NIL(Desk->:d, ProcId:p) never fails {
+    if (d.s.processes[p.i].id == 0i64) { pass NIL; }
+    drop t_kill(@d.s, @d.g, p);
+    pass NIL;
+};
+// The chosen program has ended, was let go or killed. If there's a copy, that one is the program from now on: the last one, or the first
+// one with `first`. `[Switching to process 1234]`
+pub func:next_copy = NIL(Desk->:d, bool:first) never fails {
+    int64:inferior = raw inferior_here(d);
+    int64:number = d.run.inferiors[inferior].number;
+    if ((raw copies_of(d, number)) == 0i64) { pass NIL; }
+    // Those that are gone have no number any more
+    int64:i = d.run.copies.count - 1i64;
+    while (i >= 0i64) decreases i { if (d.run.copies[i].inferior == number && d.s.processes[d.run.copies[i].process.i].id == 0i64) { drop strike_out(d, i); } i = i - 1i64; }
+    int64:next = 0i64 - 1i64;
+    for (int64:k in 0i64...d.run.copies.count) { if (d.run.copies[k].inferior == number && (next < 0i64 || !first)) { next = k; } }
+    if (next < 0i64) { pass NIL; }
+    ProcId:p = d.run.copies[next].process;
+    drop exchange(d, inferior, p);
+    if (!d.s.options.batch || !first) { drop say(d, "[Switching to process "); drop say_number(d, d.s.processes[p.i].id); drop say(d, "]\n"); }
+    drop forget_single(d, number);
+    pass NIL;
+};
+// Before npkdebug ends: a process that was there before us is the one that goes on, and not a copy of it.
+pub func:choose_original = NIL(Desk->:d, int64:inferior) never fails {
+    for (int64:i in 0i64...d.run.copies.count) {
+        Copy_:x = d.run.copies[i];
+        if (x.inferior == d.run.inferiors[inferior].number && !d.s.processes[x.process.i].ours && !(raw is_chosen(d, i))) { drop enter_inferior(d, inferior); drop exchange(d, inferior, x.process); pass NIL; }
+    }
+    pass NIL;
+};
+// The user kills the program, or npkdebug ends: no copy is left behind.
+pub func:end_copies = NIL(Desk->:d, int64:number) never fails {
+    int64:i = d.run.copies.count - 1i64;
+    while (i >= 0i64) decreases i {
+        if (d.run.copies[i].inferior == number) { if (!(raw is_chosen(d, i))) { drop end_copy(d, d.run.copies[i].process); } drop strike_out(d, i); }
+        i = i - 1i64;
+    }
+    pass NIL;
+};
+
+// --- commands -----------------------------------------------------------------------------------------------------------------------------------
+
+func:checkpoint = NIL(Desk->:d) never fails {
+    if (!(raw needs_process(d))) { pass NIL; }
+    if ((raw threads_alive(d)) > 1i64) { drop wrong(d, Code.RunCall, "checkpoint: can't checkpoint multiple threads."); pass NIL; }
+    int64:number = raw inferior_number(d);
+    Done_:r = raw call_there(d, NR_CLONE_, COPY_OF_US, 0i64, 0i64);
+    if (r.made == 0i64) { drop wrong(d, Code.RunCall, "checkpoint: the program can't make a copy of itself."); pass NIL; }
+    ProcId:p = ProcId{ i: r.made };
+    int64:id = 0i64;
+    for (int64:i in 0i64...d.run.copies.count) { if (d.run.copies[i].inferior == number && d.run.copies[i].id > id) { id = d.run.copies[i].id; } }
+    if ((raw copies_of(d, number)) == 0i64) { drop list_push(@d.run.copies, Copy_{ inferior: number, id: 0i64, process: d.s.here_process }); }
+    drop list_push(@d.run.copies, Copy_{ inferior: number, id: id + 1i64, process: p });
+    drop note_files(d, p);
+    if (!d.s.options.batch) { drop say(d, "Checkpoint "); drop say_number(d, id + 1i64); drop say(d, ": fork returned pid "); drop say_number(d, d.s.processes[p.i].id); drop say(d, ".\n"); }
+    pass NIL;
+};
+
+func:info_checkpoints = NIL(Desk->:d) never fails {
+    if (d.run.copies.count == 0i64) { drop say_line(d, "No checkpoints."); pass NIL; }
+    bool:several = raw has_several(d);
+    int64:widest = 9i64;
+    for (int64:i in 0i64...d.run.copies.count) { string:t = raw numbered("process ", d.s.processes[d.run.copies[i].process.i].id); if (t.len > widest) { widest = t.len; } }
+    drop say(d, is (several) : "   Id Active Target Id" : "  Id Active Target Id");
+    drop put_times(@d.out, 32u8, widest - 9i64);
+    drop say(d, " Frame \n");
+    int64:here_ = raw inferior_here(d);
+    // By program, and then by number
+    for (int64:k in 0i64...d.run.inferiors.count) {
+        for (int64:i in 0i64...d.run.copies.count) {
+            Copy_:x = d.run.copies[i];
+            if (x.inferior != d.run.inferiors[k].number) { continue; }
+            bool:active = raw is_chosen(d, i);
+            drop say(d, is (active && k == here_) : "* " : "  ");
+            Buf:o = raw buf_new();
+            if (several) { drop put_signed(@o, x.inferior); drop put_byte(@o, 46u8); }
+            drop put_signed(@o, x.id);
+            int64:room = is (several) : 3i64 : 2i64;
+            if (o.len < room) { drop put_times(@d.out, 32u8, room - o.len); }
+            drop say(d, raw buf_view(@o));
+            drop buf_free(@o);
+            drop say(d, is (active) : " y      " : " n      ");
+            int64:from_ = d.out.len;
+            drop say(d, raw numbered("process ", d.s.processes[x.process.i].id));
+            drop pad(@d.out, from_, widest);
+            drop say(d, " at ");
+            uint64:pc = raw register_of(d, raw first_thread_of(d, x.process), RIP);
+            drop put_address(@d.out, pc);
+            drop enter_space(d, d.run.inferiors[k].space);
+            Here:h = raw here_at(d, pc);
+            if (h.line.line > 0i64) { drop say(d, ", file "); drop say(d, raw name_text(@d.s, d.src.files[h.line.file].shown)); drop say(d, ", line "); drop say_number(d, h.line.line); }
+            else {
+                Named:n = raw symbol_at(@d.s, @d.f, pc, false);
+                if (n.symbol.i != 0i64) { drop say(d, ", <"); drop say(d, raw symbol_name(@d.s, @d.f, n.image, n.symbol)); drop say(d, ">"); }
+            }
+            drop say(d, "\n");
+        }
+    }
+    drop enter_space(d, d.run.inferiors[here_].space);
+    pass NIL;
+};
+
+// The row of a checkpoint that somebody names, `2` or `1.2`, or -1 with an error.
+func:copy_called = int64(Desk->:d, string:words, string:what) never fails {
+    if (words.len == 0i64) { drop wrong_name(d, Code.CliWords, "Requires argument (checkpoint id to ", what, ")"); pass 0i64 - 1i64; }
+    int64:at = 0i64;
+    string:w = raw copy_of(raw next_word(words, @at));
+    int64:number = raw inferior_number(d);
+    Number:n = raw digits(w, 0i64, 10u64);
+    int64:id = 0i64;
+    if (n.good && (raw byte_at(w, n.len)) == 46u8) {
+        number = (n.value & 1048575u64) =>! int64;
+        if ((raw inferior_numbered(d, number)) < 0i64) { drop wrong(d, Code.CliWords, "No inferior number '"); drop put_signed(@d.said, number); drop put(@d.said, "'"); pass 0i64 - 1i64; }
+        w = raw copy_of(raw from(w, n.len + 1i64));
+    }
+    ValueId:v = raw value_of_words(d, w);
+    if (d.failed) { pass 0i64 - 1i64; }
+    id = (raw number_in(d, v)) =>! int64;
+    if (d.failed) { pass 0i64 - 1i64; }
+    if ((raw copies_of(d, number)) == 0i64) { drop wrong(d, Code.CliWords, "Inferior "); drop put_signed(@d.said, number); drop put(@d.said, " has no checkpoints"); pass 0i64 - 1i64; }
+    for (int64:i in 0i64...d.run.copies.count) { if (d.run.copies[i].inferior == number && d.run.copies[i].id == id) { pass i; } }
+    drop wrong(d, Code.CliWords, "Invalid checkpoint number ");
+    drop put_signed(@d.said, id);
+    drop put(@d.said, " for inferior ");
+    drop put_signed(@d.said, number);
+    pass 0i64 - 1i64;
+};
+func:restart = NIL(Desk->:d, string:words) never fails {
+    int64:i = raw copy_called(d, words, "restart");
+    if (i < 0i64) { pass NIL; }
+    Copy_:x = d.run.copies[i];
+    int64:inferior = raw inferior_numbered(d, x.inferior);
+    bool:other = inferior != raw inferior_here(d);
+    if (other) { drop enter_inferior(d, inferior); }
+    if (!(raw is_chosen(d, i))) {
+        drop exchange(d, inferior, x.process);
+        if (!other) { drop say(d, "Switching to process "); drop say_number(d, d.s.processes[x.process.i].id); drop say(d, "\n"); }
+    }
+    if (other) { drop say(d, "[Switching to inferior "); drop say_number(d, x.inferior); drop say(d, " [process "); drop say_number(d, d.s.processes[x.process.i].id); drop say(d, "] ("); drop say(d, d.program_path); drop say(d, ")]\n"); }
+    drop show_frame(d, raw chosen_frame(d), SAY_LINE | SAY_PLACE);
+    pass NIL;
+};
+func:drop_checkpoint = NIL(Desk->:d, string:words, bool:kills) never fails {
+    int64:i = raw copy_called(d, words, is (kills) : "delete" : "detach");
+    if (i < 0i64) { pass NIL; }
+    Copy_:x = d.run.copies[i];
+    if (raw is_chosen(d, i)) { drop wrong(d, Code.CliWords, is (kills) : "Cannot delete active checkpoint" : "Please switch to another checkpoint before detaching the current one"); pass NIL; }
+    int64:id = d.s.processes[x.process.i].id;
+    if (kills) { drop end_copy(d, x.process); }
+    else { discard(raw t_let_go(@d.s, @d.g, raw first_thread_of(d, x.process), 0i64)); drop let_go_of(@d.s, @d.g, x.process); }
+    drop strike_out(d, i);
+    drop forget_single(d, x.inferior);
+    if (!d.s.options.batch) { drop say(d, is (kills) : "Killed process " : "Detached process "); drop say_number(d, id); drop say(d, "\n"); }
+    pass NIL;
+};
+
+pub func:checkpoint_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_CHECKPOINT) { drop checkpoint(d); },
+        (C_RESTART) { drop restart(d, words); },
+        (C_INFO_CHECKPOINTS) { drop info_checkpoints(d); },
+        (C_DELETE_CHECKPOINT) { drop drop_checkpoint(d, words, true); },
+        (C_DETACH_CHECKPOINT) { drop drop_checkpoint(d, words, false); },
+        (*) { pass false; }
+    }
+    pass true;
+};

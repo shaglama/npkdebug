@@ -1,0 +1,346 @@
+// The programs that are debugged at the same time, which gdb calls inferiors, and what belongs to each of them: its process, its
+// files, and what the dynamic linker has loaded (plan doc 03 §8, WP-30).
+//
+// All questions are about the chosen one. Its files are in the session's tables; those of another program are taken out of sight as
+// long as it's not chosen: their rows stay where they are, but nobody finds anything in them. Processes that a fork has made share
+// their files, until one of them becomes another program.
+
+mod:spaces;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../dwarf/units.npk".*;
+use "../live/memory.npk".*;
+use "../live/libraries.npk".*;
+use "../stack/frames.npk".*;
+use "../target/target.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/files.npk".*;
+use "../cmd/running.npk".*;
+use "./run_store.npk".*;
+use "./stops.npk".*;
+use "./going.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/settings.npk".*;
+
+// --- the files of a program ----------------------------------------------------------------------------------------------------------------
+
+func:copy_rows = NIL(List<uint64>->:from_, List<uint64>->:to) never fails { drop list_clear(to); for (int64:i in 0i64...(<-from_).count) { drop list_push(to, (<-from_)[i]); } pass NIL; };
+
+pub func:new_space = int64(Desk->:d) never fails {
+    if (d.run.kept.count == 0i64) { drop list_push(@d.run.kept, raw no_space()); drop list_push(@d.run.kept, raw no_space()); }
+    drop list_push(@d.run.kept, raw no_space());
+    pass d.run.kept.count - 1i64;
+};
+func:no_space = KeptSpace() never fails {
+    pass KeptSpace{ program: NO_IMAGE, path: "", shown: NOTHING_SHOWN, linker: NO_IMAGE, link_list: 0u64, has_probes: false, lists: 0i64, libraries: raw list_init::<SharedLibrary>(1i64),
+                    resolvers: raw list_init::<uint64>(1i64), chosen: raw list_init::<uint64>(1i64), resolving: raw list_init::<uint64>(1i64), resolved_at: raw list_init::<uint64>(1i64) };
+};
+
+func:put_away = NIL(Desk->:d, int64:space) never fails {
+    KeptSpace->:k = @d.run.kept[space];
+    k.program = d.program;
+    k.path = raw copy_of(string_from_bytes(d.program_path.ptr, d.program_path.len));
+    k.shown = d.shown;
+    k.linker = d.run.linker;
+    k.link_list = d.run.link_list;
+    k.has_probes = d.run.has_probes;
+    k.lists = d.run.spaces;
+    drop list_clear(@k.libraries);
+    for (int64:i in 0i64...d.run.libraries.count) { drop list_push(@k.libraries, d.run.libraries[i]); }
+    drop copy_rows(@d.run.resolvers, @k.resolvers);
+    drop copy_rows(@d.run.chosen, @k.chosen);
+    drop copy_rows(@d.run.resolving, @k.resolving);
+    drop copy_rows(@d.run.resolved_at, @k.resolved_at);
+    pass NIL;
+};
+func:take_out = NIL(Desk->:d, int64:space) never fails {
+    KeptSpace->:n = @d.run.kept[space];
+    d.program = n.program;
+    d.program_path = raw copy_of(string_from_bytes(n.path.ptr, n.path.len));
+    d.shown = n.shown;
+    d.run.linker = n.linker;
+    d.run.link_list = n.link_list;
+    d.run.has_probes = n.has_probes;
+    d.run.spaces = n.lists;
+    drop list_clear(@d.run.libraries);
+    for (int64:i in 0i64...n.libraries.count) { drop list_push(@d.run.libraries, n.libraries[i]); }
+    drop copy_rows(@n.resolvers, @d.run.resolvers);
+    drop copy_rows(@n.chosen, @d.run.chosen);
+    drop copy_rows(@n.resolving, @d.run.resolving);
+    drop copy_rows(@n.resolved_at, @d.run.resolved_at);
+    pass NIL;
+};
+// Puts away what's there now, and takes out what belongs to another program.
+pub func:enter_space = NIL(Desk->:d, int64:to) never fails {
+    int64:from_ = d.run.here_space;
+    if (to == from_ || to <= 0i64) { pass NIL; }
+    if (d.run.kept.count == 0i64) { drop list_push(@d.run.kept, raw no_space()); drop list_push(@d.run.kept, raw no_space()); }
+    drop put_away(d, from_);
+    // The rows of its files stay where they are, but nobody finds anything there
+    for (int64:i in 1i64...d.s.images.count) {
+        Image:m = d.s.images[i];
+        if (m.file < 0i64) { continue; }
+        drop list_push(@d.run.hidden_images, HiddenImage{ space: from_, row: i, image: m });
+        m.file = 0i64 - 1i64;
+        m.low = 0u64;
+        m.high = 0u64;
+        m.symbol_count = 0i64;
+        m.unit_count = 0i64;
+        m.debug = NO_IMAGE;
+        d.s.images[i] = m;
+    }
+    for (int64:i in 1i64...d.dw.files.count) {
+        if (d.dw.files[i].unit_count == 0i64) { continue; }
+        drop list_push(@d.run.hidden_units, HiddenUnits{ space: from_, row: i, count: d.dw.files[i].unit_count });
+        d.dw.files[i].unit_count = 0i64;
+    }
+    // And the other's come back
+    int64:left = 0i64;
+    for (int64:i in 0i64...d.run.hidden_images.count) {
+        HiddenImage:h = d.run.hidden_images[i];
+        if (h.space == to) { d.s.images[h.row] = h.image; } else { d.run.hidden_images[left] = h; left = left + 1i64; }
+    }
+    drop list_truncate(@d.run.hidden_images, left);
+    left = 0i64;
+    for (int64:i in 0i64...d.run.hidden_units.count) {
+        HiddenUnits:h = d.run.hidden_units[i];
+        if (h.space == to) { d.dw.files[h.row].unit_count = h.count; } else { d.run.hidden_units[left] = h; left = left + 1i64; }
+    }
+    drop list_truncate(@d.run.hidden_units, left);
+    drop take_out(d, to);
+    d.run.here_space = to;
+    d.run.reloaded = d.run.reloaded + 1i64;
+    drop forget_frames(d);
+    pass NIL;
+};
+
+// --- the programs ----------------------------------------------------------------------------------------------------------------------------
+
+// The row of the chosen one. The first one is there from the beginning.
+pub func:inferior_here = int64(Desk->:d) never fails {
+    if (d.run.inferiors.count == 0i64) {
+        drop list_push(@d.run.inferiors, raw made(1i64, d.run.here_space));
+        d.run.last_inferior = 1i64;
+        d.run.here_inferior = 0i64;
+    }
+    pass d.run.here_inferior;
+};
+func:made = Inferior(int64:number, int64:space) never fails {
+    pass Inferior{ number: number, process: NO_PROC, by: NO_THREAD, space: space, path: "", connection: 0i64, by_fork: false, arguments: "", folder: "", environment: raw list_init::<string>(1i64) };
+};
+pub func:inferior_number = int64(Desk->:d) never fails { int64:i = raw inferior_here(d); pass d.run.inferiors[i].number; };
+pub func:new_inferior = int64(Desk->:d, int64:space) never fails {
+    discard(raw inferior_here(d));
+    d.run.last_inferior = d.run.last_inferior + 1i64;
+    drop list_push(@d.run.inferiors, raw made(d.run.last_inferior, space));
+    pass d.run.inferiors.count - 1i64;
+};
+// The one that a process belongs to, or -1.
+pub func:inferior_of = int64(Desk->:d, ProcId:p) never fails {
+    if (p.i != 0i64) { for (int64:i in 0i64...d.run.inferiors.count) { if (d.run.inferiors[i].process.i == p.i) { pass i; } } }
+    pass 0i64 - 1i64;
+};
+pub func:inferior_numbered = int64(Desk->:d, int64:n) never fails {
+    discard(raw inferior_here(d));
+    for (int64:i in 0i64...d.run.inferiors.count) { if (d.run.inferiors[i].number == n) { pass i; } }
+    pass 0i64 - 1i64;
+};
+// Whether threads and places say which program they belong to.
+pub func:has_several = bool(Desk->:d) never fails { discard(raw inferior_here(d)); pass d.run.inferiors.count > 1i64 || d.run.inferiors[0i64].number != 1i64; };
+pub func:is_live = bool(Desk->:d, int64:i) never fails { ProcId:p = d.run.inferiors[i].process; if (p.i == 0i64) { pass false; } pass d.s.processes[p.i].id != 0i64; };
+pub func:has_live = bool(Desk->:d) never fails { discard(raw inferior_here(d)); for (int64:i in 0i64...d.run.inferiors.count) { if (raw is_live(d, i)) { pass true; } } pass false; };
+// The process of the program with this number, if it runs now: the chosen one, or any if all go on together.
+pub func:process_that_runs = ProcId(Desk->:d, int64:number) never fails {
+    if (d.run.inferiors.count <= 1i64) { pass d.s.here_process; }
+    if (d.run.inferiors[d.run.here_inferior].number == number) { pass d.s.here_process; }
+    if (!d.run.together) { pass NO_PROC; }
+    int64:i = raw inferior_numbered(d, number);
+    if (i < 0i64) { pass NO_PROC; }
+    // Its memory is another one's now, and it waits for that
+    if (d.run.lender.i != 0i64 && d.run.inferiors[i].process.i == d.run.lender.i) { pass NO_PROC; }
+    pass is (raw is_live(d, i)) : d.run.inferiors[i].process : NO_PROC;
+};
+// What a program is called where it's listed.
+pub func:path_of = string(Desk->:d, int64:i) never fails {
+    int64:s = d.run.inferiors[i].space;
+    if (s == 0i64) { pass raw copy_of(string_from_bytes(d.run.inferiors[i].path.ptr, d.run.inferiors[i].path.len)); }
+    if (s == d.run.here_space) { pass raw copy_of(string_from_bytes(d.program_path.ptr, d.program_path.len)); }
+    pass raw copy_of(string_from_bytes(d.run.kept[s].path.ptr, d.run.kept[s].path.len));
+};
+
+// The chosen one has a process from now on. Those that live side by side share a connection.
+pub func:note_begun = NIL(Desk->:d, ProcId:p) never fails {
+    int64:here_ = raw inferior_here(d);
+    int64:shared = d.run.inferiors[here_].connection;
+    for (int64:i in 0i64...d.run.inferiors.count) { if (raw is_live(d, i)) { shared = d.run.inferiors[i].connection; } }
+    if (shared == 0i64) { d.run.connections = d.run.connections + 1i64; shared = d.run.connections; }
+    d.run.inferiors[here_].process = p;
+    d.run.inferiors[here_].connection = shared;
+    d.s.processes[p.i].number = d.run.inferiors[here_].number;
+    pass NIL;
+};
+pub func:note_gone = NIL(Desk->:d, ProcId:p) never fails {
+    int64:i = raw inferior_of(d, p);
+    if (i >= 0i64) { d.run.inferiors[i].process = NO_PROC; d.run.inferiors[i].by = NO_THREAD; d.run.inferiors[i].connection = 0i64; }
+    pass NIL;
+};
+
+// A thread that lives, with no word of what it's doing.
+pub func:lives = bool(Desk->:d, int64:i) never fails {
+    if (i <= 0i64 || d.s.threads[i].state == RunState.Gone) { pass false; }
+    ProcId:p = d.s.threads[i].process;
+    pass d.s.processes[p.i].id != 0i64 && !d.s.processes[p.i].resting && !(raw has_left(d, i));
+};
+// The thread of a program that was chosen last there, or its first one.
+pub func:thread_in = ThreadId(Desk->:d, int64:i) never fails {
+    ProcId:p = d.run.inferiors[i].process;
+    ThreadId:by = d.run.inferiors[i].by;
+    if (p.i == 0i64) { pass NO_THREAD; }
+    if (raw lives(d, by.i)) { if (d.s.threads[by.i].process.i == p.i) { pass by; } }
+    for (int64:k in 1i64...d.s.threads.count) { if (d.s.threads[k].process.i == p.i && (raw lives(d, k))) { pass ThreadId{ i: k }; } }
+    pass NO_THREAD;
+};
+
+// Each program has its own arguments, folder and environment.
+func:exchange_settings = NIL(Desk->:d, int64:from_, int64:to) never fails {
+    drop keep_settings(d, from_);
+    string:arguments = raw copy_of(string_from_bytes(d.run.inferiors[to].arguments.ptr, d.run.inferiors[to].arguments.len));
+    string:folder = raw copy_of(string_from_bytes(d.run.inferiors[to].folder.ptr, d.run.inferiors[to].folder.len));
+    d.values[S_ARGS] = move(arguments);
+    d.values[S_CWD] = move(folder);
+    drop copy_texts(@d.run.inferiors[to].environment, @d.environment);
+    pass NIL;
+};
+pub func:keep_settings = NIL(Desk->:d, int64:to) never fails {
+    string:arguments = raw copy_of(raw text_value(d, S_ARGS));
+    string:folder = raw copy_of(raw text_value(d, S_CWD));
+    d.run.inferiors[to].arguments = move(arguments);
+    d.run.inferiors[to].folder = move(folder);
+    drop copy_texts(@d.environment, @d.run.inferiors[to].environment);
+    pass NIL;
+};
+pub func:remove = NIL(Desk->:d, int64:i) never fails {
+    int64:number = d.run.inferiors[i].number;
+    int64:space = d.run.inferiors[i].space;
+    drop drop_locations(d, number);
+    int64:w = d.run.watches.count - 1i64;
+    while (w >= 0i64) decreases w { if (w < d.run.watches.count) { if (d.run.watches[w].inferior == number) { drop delete_stop(d, d.run.watches[w].stop); } } w = w - 1i64; }
+    if (space != 0i64 && !(raw shares_space(d, i))) {
+        // Nobody else has its files
+        int64:here_ = d.run.here_space;
+        drop enter_space(d, space);
+        drop forget_libraries(d);
+        drop forget_program(d, d.s.images.count);
+        drop enter_space(d, here_);
+    }
+    for (int64:n in i...(d.run.inferiors.count - 1i64)) {
+        Inferior:next = raw copy_of_inferior(d, n + 1i64);
+        d.run.inferiors[n] = move(next);
+    }
+    drop list_truncate(@d.run.inferiors, d.run.inferiors.count - 1i64);
+    if (d.run.here_inferior > i) { d.run.here_inferior = d.run.here_inferior - 1i64; }
+    pass NIL;
+};
+func:copy_of_inferior = Inferior(Desk->:d, int64:i) never fails {
+    Inferior:x = raw made(d.run.inferiors[i].number, d.run.inferiors[i].space);
+    x.process = d.run.inferiors[i].process;
+    x.by = d.run.inferiors[i].by;
+    x.connection = d.run.inferiors[i].connection;
+    x.by_fork = d.run.inferiors[i].by_fork;
+    x.path = raw copy_of(string_from_bytes(d.run.inferiors[i].path.ptr, d.run.inferiors[i].path.len));
+    x.arguments = raw copy_of(string_from_bytes(d.run.inferiors[i].arguments.ptr, d.run.inferiors[i].arguments.len));
+    x.folder = raw copy_of(string_from_bytes(d.run.inferiors[i].folder.ptr, d.run.inferiors[i].folder.len));
+    drop copy_texts(@d.run.inferiors[i].environment, @x.environment);
+    pass x;
+};
+// A new program that's like another one has its arguments, folder and environment too.
+pub func:clone_settings = NIL(Desk->:d, int64:from_, int64:to) never fails {
+    if (from_ == d.run.here_inferior) { drop keep_settings(d, to); pass NIL; }
+    Inferior:x = raw copy_of_inferior(d, from_);
+    d.run.inferiors[to].arguments = raw copy_of(x.arguments);
+    d.run.inferiors[to].folder = raw copy_of(x.folder);
+    drop copy_texts(@x.environment, @d.run.inferiors[to].environment);
+    pass NIL;
+};
+pub func:copy_texts = NIL(List<string>->:from_, List<string>->:to) never fails {
+    drop list_clear(to);
+    for (int64:i in 0i64...(<-from_).count) { drop list_push(to, raw copy_of(string_from_bytes((<-from_)[i].ptr, (<-from_)[i].len))); }
+    pass NIL;
+};
+// Those that a fork has made and that have ended are nobody's any more.
+pub func:drop_ended = NIL(Desk->:d) never fails {
+    int64:i = d.run.inferiors.count - 1i64;
+    while (i >= 0i64) decreases i { if (d.run.inferiors[i].by_fork && i != d.run.here_inferior && !(raw is_live(d, i))) { drop remove(d, i); } i = i - 1i64; }
+    pass NIL;
+};
+// Has all questions be about a program from now on, and about the thread there that was chosen last.
+pub func:enter_inferior = NIL(Desk->:d, int64:i) never fails {
+    int64:from_ = raw inferior_here(d);
+    if (i == from_) { pass NIL; }
+    d.run.inferiors[from_].by = d.s.here_thread;
+    drop exchange_settings(d, from_, i);
+    drop forget_frames(d);
+    drop memory_is_new(@d.g.live);
+    d.run.here_inferior = i;
+    d.s.here_process = NO_PROC;
+    d.s.here_thread = NO_THREAD;
+    if (d.run.inferiors[i].space == 0i64) { drop own_space(d); } else { drop enter_space(d, d.run.inferiors[i].space); }
+    if (!(raw is_live(d, i))) { pass NIL; }
+    d.s.here_process = d.run.inferiors[i].process;
+    d.s.here_thread = raw thread_in(d, i);
+    // Two that share their files may lie elsewhere, or have loaded other libraries
+    if (!(raw shares_space(d, i)) || d.s.here_thread.i == 0i64) { pass NIL; }
+    if (d.s.threads[d.s.here_thread.i].state != RunState.Stopped) { pass NIL; }
+    drop place_program(d);
+    d.run.nobody_told = true;
+    discard(raw libraries_changed(d));
+    d.run.nobody_told = false;
+    pass NIL;
+};
+pub func:shares_space = bool(Desk->:d, int64:i) never fails {
+    for (int64:k in 0i64...d.run.inferiors.count) { if (k != i && d.run.inferiors[k].space == d.run.inferiors[i].space) { pass true; } }
+    pass false;
+};
+// The same, about one thread and its process.
+pub func:come_to = NIL(Desk->:d, ThreadId:t) never fails {
+    if (t.i != 0i64 && d.s.threads[t.i].process.i != d.s.here_process.i) {
+        int64:i = raw inferior_of(d, d.s.threads[t.i].process);
+        if (i >= 0i64) { drop enter_inferior(d, i); }
+    }
+    d.s.here_thread = t;
+    drop forget_frames(d);
+    pass NIL;
+};
+
+// A program that has given its files to its child gets them back when it's chosen again.
+pub func:own_space = NIL(Desk->:d) never fails {
+    int64:i = raw inferior_here(d);
+    if (d.run.inferiors[i].space != 0i64) { pass NIL; }
+    string:path = raw path_of(d, i);
+    int64:own = raw new_space(d);
+    d.run.inferiors[i].space = own;
+    drop enter_space(d, own);
+    if (path.len > 0i64) { drop exchange_program(d, path); }
+    pass NIL;
+};
+// The same with the files that it has now, for the user is about to change some of them.
+pub func:own_files = NIL(Desk->:d) never fails {
+    if (!(raw shares_space(d, raw inferior_here(d)))) { pass NIL; }
+    string:path = raw path_of(d, raw inferior_here(d));
+    drop leave_shared(d);
+    if (path.len > 0i64) { drop exchange_program(d, path); drop place_program(d); }
+    pass NIL;
+};
+// The program with a space of its own, for it's about to become another one. The files that it shared stay with the others.
+pub func:leave_shared = NIL(Desk->:d) never fails {
+    int64:i = raw inferior_here(d);
+    if (!(raw shares_space(d, i))) { pass NIL; }
+    int64:own = raw new_space(d);
+    d.run.inferiors[i].space = own;
+    drop enter_space(d, own);
+    pass NIL;
+};

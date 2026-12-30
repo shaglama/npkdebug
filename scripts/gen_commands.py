@@ -36,6 +36,8 @@ OWN_VALUE = {
 # The same for sentences
 OWN_SENTENCE = {
     "disable-randomization": f"Disabling randomization of debuggee's virtual address space is {HOLE}.",
+    "cwd": f"Current working directory that will be used when starting the inferior is \"{HOLE}\".\x02\x03You have not set the inferior's current working directory.\n"
+           "The inferior will inherit npkdebug's cwd if native debugging, or the remote\nserver's cwd if remote debugging.",
     "architecture": f"The target architecture is set to \"{HOLE}\".\x02auto\x03The target architecture is set to \"auto\" (currently \"i386:x86-64\").",
 }
 # Names that gdb knows and doesn't list any more. They take part in what a short name could mean.

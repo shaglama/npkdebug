@@ -26,6 +26,7 @@ use "./gdb_names.npk".*;
 use "./table.npk".*;
 use "./settings.npk".*;
 use "./typed.npk".*;
+use "../run/spaces.npk".*;
 
 pub func:has_symbols = bool(Desk->:d) never fails {
     for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].symbol_count > 0i64) { pass true; } }
@@ -146,9 +147,10 @@ pub func:load_program = NIL(Desk->:d, string:given) never fails {
 };
 
 // All images in front of `before` that make up a program go. Files that somebody added stay.
-func:forget_program = NIL(Desk->:d, int64:before) never fails {
+pub func:forget_program = NIL(Desk->:d, int64:before) never fails {
     for (int64:i in 1i64...before) {
-        if (d.s.images[i].kind == ImageKind.Program || d.s.images[i].kind == ImageKind.Debug) { drop forget_image(d, ImageId{ i: i }); }
+        // Another program's are out of sight, and stay
+        if (d.s.images[i].file >= 0i64 && (d.s.images[i].kind == ImageKind.Program || d.s.images[i].kind == ImageKind.Debug)) { drop forget_image(d, ImageId{ i: i }); }
     }
     d.program = NO_IMAGE;
     d.program_path = "";
@@ -306,7 +308,7 @@ func:info_files = NIL(Desk->:d) never fails {
         drop say(d, "\".\n");
     }
     if (d.s.here_process.i != 0i64) {
-        drop say(d, "Native process:\n\tUsing the running image of child process ");
+        drop say(d, is (d.s.processes[d.s.here_process.i].ours) : "Native process:\n\tUsing the running image of child process " : "Native process:\n\tUsing the running image of attached process ");
         drop say_number(d, d.s.processes[d.s.here_process.i].id);
         drop say(d, ".\n\tWhile running this, npkdebug does not access memory from...\n");
     }
@@ -317,9 +319,17 @@ func:info_files = NIL(Desk->:d) never fails {
     drop say_hex(d, (raw entry_point(@d.s, @d.f, d.program)) +% d.s.images[d.program.i].bias);
     drop say(d, "\n");
     drop say_sections(d, d.program, false);
-    for (int64:i in 1i64...d.s.images.count) {
-        if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Library) { drop say_sections(d, ImageId{ i: i }, true); }
+    // The dynamic linker, the library that the kernel gives to every program, and all others
+    ImageId:linker = d.run.linker;
+    if (!d.s.processes[d.s.here_process.i].ours) {
+        // Of a process that ran already, they're known in the linker's order
+        for (int64:i in 0i64...d.run.libraries.count) { if (d.run.libraries[i].image != 0i64) { drop say_sections(d, ImageId{ i: d.run.libraries[i].image }, true); } }
+        for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Kernel) { drop say_sections(d, ImageId{ i: i }, true); } }
+        pass NIL;
     }
+    if (linker.i != 0i64) { drop say_sections(d, linker, true); }
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Kernel) { drop say_sections(d, ImageId{ i: i }, true); } }
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Library && i != linker.i) { drop say_sections(d, ImageId{ i: i }, true); } }
     pass NIL;
 };
 
@@ -356,6 +366,7 @@ func:files_are_new = NIL(Desk->:d) never fails {
 // --- commands -------------------------------------------------------------------------------------------------------------------
 
 pub func:files_command = bool(Desk->:d, int64:id, string:words) never fails {
+    if (id == C_FILE || id == C_EXEC_FILE || id == C_SYMBOL_FILE || id == C_ADD_SYMBOL_FILE || id == C_REMOVE_SYMBOL_FILE) { drop own_files(d); }
     pick (id) {
         (C_FILE) {
             if (words.len == 0i64) { drop forget_program(d, d.s.images.count); }
