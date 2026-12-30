@@ -1,0 +1,108 @@
+// Words at any place of a slice, and copying inside one. From npkld, src/io/region.npk, commit 0a61f24, and `top_bit` from
+// src/io/bit_sink.npk, commit c30f855.
+
+mod:words;
+
+func:check_range = NIL(int64:len, int64:off, int64:n) never fails {
+    if (off < 0i64 || n < 0i64 || n > len || off > (len - n)) { !!! OutOfBounds; }
+    pass NIL;
+};
+
+pub func:load_u16 = uint16(uint8[]:b, int64:off) never fails {
+    drop check_range(b.len, off, 2i64);
+    wild uint16->:p = (@b[off]) =>! wild uint16->;
+    pass <-p;
+};
+
+pub func:load_u32 = uint32(uint8[]:b, int64:off) never fails {
+    drop check_range(b.len, off, 4i64);
+    wild uint32->:p = (@b[off]) =>! wild uint32->;
+    pass <-p;
+};
+
+pub func:load_u64 = uint64(uint8[]:b, int64:off) never fails {
+    drop check_range(b.len, off, 8i64);
+    wild uint64->:p = (@b[off]) =>! wild uint64->;
+    pass <-p;
+};
+
+pub func:store_u16 = NIL(uint8[]:b, int64:off, uint16:v) never fails {
+    drop check_range(b.len, off, 2i64);
+    wild uint16->:p = (@b[off]) =>! wild uint16->;
+    (<-p) = v;
+    pass NIL;
+};
+
+pub func:store_u32 = NIL(uint8[]:b, int64:off, uint32:v) never fails {
+    drop check_range(b.len, off, 4i64);
+    wild uint32->:p = (@b[off]) =>! wild uint32->;
+    (<-p) = v;
+    pass NIL;
+};
+
+pub func:store_u64 = NIL(uint8[]:b, int64:off, uint64:v) never fails {
+    drop check_range(b.len, off, 8i64);
+    wild uint64->:p = (@b[off]) =>! wild uint64->;
+    (<-p) = v;
+    pass NIL;
+};
+
+// Copy `n` bytes inside `b`, beginning with the first. When the two ranges overlap and
+// `to` comes later, bytes that were just written are copied again: a pattern repeats.
+pub func:bytes_copy_in = NIL(uint8[]:b, int64:to, int64:from, int64:n) never fails {
+    drop check_range(b.len, to, n);
+    drop check_range(b.len, from, n);
+    if (n == 0i64) { pass NIL; }
+    wild uint8->:d = (@b[to]) =>! wild uint8->;
+    wild uint8->:p = (@b[from]) =>! wild uint8->;
+    int64:k = 0i64;
+    if (from > to || (to - from) >= 8i64) {
+        wild uint64->:dw = d =>! wild uint64->;
+        wild uint64->:pw = p =>! wild uint64->;
+        int64:words = n / 8i64;
+        while (k < words) decreases words - k {
+            dw[k] = pw[k];
+            k = k + 1i64;
+        }
+        k = words * 8i64;
+    }
+    while (k < n) decreases n - k {
+        d[k] = p[k];
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+
+// The same for many short copies, 16 bytes at a time: up to 15 bytes behind the last one may
+// change, and as many may be read behind the last one to copy. They have to be there.
+pub inline func:bytes_copy_words_in = NIL(uint8[]:b, int64:to, int64:from, int64:n) never fails {
+    if (from <= to && (to - from) < 8i64) { pass raw bytes_copy_in(b, to, from, n); }
+    if (n <= 0i64) { pass NIL; }
+    int64:words = ((n + 15i64) / 16i64) * 2i64;
+    drop check_range(b.len, to, words * 8i64);
+    drop check_range(b.len, from, words * 8i64);
+    wild uint64->:d = (@b[to]) =>! wild uint64->;
+    wild uint64->:p = (@b[from]) =>! wild uint64->;
+    // Most copies end after the first two words, and nothing has to be guessed then.
+    d[0i64] = p[0i64];
+    d[1i64] = p[1i64];
+    int64:k = 2i64;
+    while (k < words) decreases words - k {
+        d[k] = p[k];
+        d[k + 1i64] = p[k + 1i64];
+        k = k + 2i64;
+    }
+    pass NIL;
+};
+
+// The number of the highest bit that's set, 0 also for 0.
+pub func:top_bit = uint64(uint64:v) pure never fails {
+    uint64:n = 0u64;
+    uint64:x = v;
+    if (x >= 0100000000hexu64) { n = 32u64; x = x >> 32u64; }
+    if (x >= 010000hexu64) { n = n + 16u64; x = x >> 16u64; }
+    if (x >= 0100hexu64) { n = n + 8u64; x = x >> 8u64; }
+    if (x >= 010hexu64) { n = n + 4u64; x = x >> 4u64; }
+    if (x >= 4u64) { n = n + 2u64; x = x >> 2u64; }
+    pass n + (x >> 1u64);
+};

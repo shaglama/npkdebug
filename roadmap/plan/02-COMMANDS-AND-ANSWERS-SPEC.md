@@ -118,13 +118,14 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:an_answer_is_whole_or_an_error` | C | gdb writes `$1 = ` and then finds that it can't go on, and the number is used up. `npkdebug` shows `print/a main` as an address, and refuses an unknown format before it answers. |
 | `case:the_kernel_writes_into_watched_memory` | C | gdb doesn't notice that `read` changed a watched buffer. `npkdebug` compares at the end of the system call. |
 | `case:recording_knows_every_instruction` | D | gdb's recorder stops at AES, SHA and many vector instructions. `npkdebug` lets the processor run them. |
-| `case:nitpick_names_are_whole` | C | gdb shows `npk.traps.third` as `npk.traps[third]`. |
+| `case:nitpick_names_are_whole` | C | gdb shows `npk.traps.third` as `npk.traps[third]`. It takes the names of all symbols for Ada's, so `main.cold` is `main[cold]` and `foo__bar` is `foo.bar` in C too. `npkdebug` shows each name as it's in the file. |
 
 **Letter E, without a case**, for the harness leaves these lines out or no case asks:
 
 - `[Thread debugging using libthread_db enabled]` and the line behind it. There's no `libthread_db` here.
 - `help`, `show version`, `show copying`, `show warranty`, `info record`, `maintenance`: words and numbers of our own.
 - Without a program, gdb takes the machine for one of 32 bits. Here a `long` has 64.
+- A comment behind blanks in `-ex '  # x'` is a comment; for gdb it's an empty command. Ctrl-C at the prompt begins a new line.
 - `show python` and what else is `out` in the ledger.
 
 ## 10. Messages

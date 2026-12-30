@@ -126,7 +126,7 @@ def changed(number, path, name, there, instead):
     start = text.index(f"func:{name} = ")
     end = text.index("\n};\n", start)
     if there not in text[start:end]:
-        fail(f"the change {there!r} has no place in {name}")
+        return module, None
     text = text[:start] + text[start:end].replace(there, instead, 1) + text[end:]
     return module, re.sub(r"(?m)^mod:\w+;", f"mod:{module};\npub fixed int64:MARK_{module} = 0i64;", text, count=1)
 
@@ -143,14 +143,17 @@ def main():
         whose = []
         for number, (path, name, there, instead) in enumerate(CHANGES):
             module, text = changed(number, path, name, there, instead)
-            (folder / f"{module}.npk").write_text(text)
-            whose.append(f"{module}.{name}")
-        said = decide(z3, folder, pool, [*DUE, *whose])
+            whose.append(f"{module}.{name}" if text else None)
+            if text:
+                (folder / f"{module}.npk").write_text(text)
+        said = decide(z3, folder, pool, [*DUE, *filter(None, whose)])
     ours = {name: said[name] for name in DUE}
     bad = open_ones(ours, DUE)
     for full, (_, name, there, instead) in zip(whose, CHANGES):
+        if full is None:
+            bad.append(f"{name}: the change {there!r} has no place there")
         # refused by an example, and not for want of time
-        if not any(x.endswith(": sat") for x in open_ones({full: said[full]}, {})):
+        elif not any(x.endswith(": sat") for x in open_ones({full: said[full]}, {})):
             bad.append(f"{name}: {there!r} as {instead!r} is still proved: {said[full]}")
     proved = sum(not assumed for rows in ours.values() for _, _, assumed, _ in rows)
     print("\n".join(bad) or f"{proved} statements about {len(DUE)} functions are proved, and each of {len(CHANGES)} changes is refused")

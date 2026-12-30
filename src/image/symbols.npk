@@ -1,0 +1,319 @@
+// Names without debug information (plan doc 01 §1 and §4, WP-07).
+//
+// The symbols of an image are in Session.symbols one behind the other, sorted by address, and of equal addresses in the
+// order in which they win.
+
+mod:symbols;
+
+use "../contracts/handles.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/region.npk".*;
+use "../io/bytes.npk".*;
+use "../io/text.npk".*;
+use "./image.npk".*;
+
+// Reads .symtab, or .dynsym if there's no other. Files and sections aren't names of anything.
+//
+// The rows are sorted by address and rank. For that, each symbol becomes a word: its key, and below it its number in the
+// file. The words are dealt out by 11 bits of the key at a time, from the lowest up, as often as the highest key needs.
+// If addresses are so far apart that both don't go into a word, as in a kernel, there's a pair of words for each.
+fixed int64:SLOTS = 2048i64;
+fixed int64:ROUNDS = 6i64;                 // of 11 bits: all of 64
+
+func:bits_of = int64(uint64:n) pure never fails {
+    int64:b = 0i64;
+    for (int64:i in 0i64...64i64) { if ((n >> (i =>! uint64)) != 0u64) { b = i + 1i64; } }
+    pass b;
+};
+
+// Sorts `n` rows of `wide` words by the bits of the first word from `first_bit` up to `bits` of them.
+func:sorted_rows = Block(Block:rows, int64:n, int64:wide, int64:first_bit, int64:bits) never fails {
+    Block:from_ = rows;
+    int64:len = wide * 8i64;
+    if (n == 0i64 || bits == 0i64) { pass rows; }
+    Block:to = raw block_new(n * len);
+    Block:starts = raw block_new(ROUNDS * SLOTS * 8i64);
+    int64:rounds = (bits + 10i64) / 11i64;
+    // How many rows go into each slot, for all rounds at once
+    for (int64:i in 0i64...n) {
+        uint64:key = (raw get64(from_, i * len)) >> (first_bit =>! uint64);
+        for (int64:k in 0i64...rounds) {
+            int64:slot = ((k * SLOTS) + ((key & 2047u64) =>! int64)) * 8i64;
+            drop put64(starts, slot, (raw get64(starts, slot)) + 1u64);
+            key = key >> 11u64;
+        }
+    }
+    for (int64:k in 0i64...rounds) {
+        uint64:shift = (first_bit + (k * 11i64)) =>! uint64;
+        uint64:sum = 0u64;
+        for (int64:x in 0i64...SLOTS) {
+            int64:slot = ((k * SLOTS) + x) * 8i64;
+            uint64:c = raw get64(starts, slot);
+            drop put64(starts, slot, sum);
+            sum = sum + c;
+        }
+        for (int64:i in 0i64...n) {
+            uint64:key = raw get64(from_, i * len);
+            int64:slot = ((k * SLOTS) + (((key >> shift) & 2047u64) =>! int64)) * 8i64;
+            uint64:place = raw get64(starts, slot);
+            drop put64(starts, slot, place + 1u64);
+            int64:at = (place =>! int64) * len;
+            drop put64(to, at, key);
+            if (wide == 2i64) { drop put64(to, at + 8i64, raw get64(from_, (i * len) + 8i64)); }
+        }
+        Block:other = from_;
+        from_ = to;
+        to = other;
+    }
+    drop block_free(@starts);
+    drop block_free(@to);
+    pass from_;
+};
+
+func:kind_of = SymbolKind(uint64:kind) pure never fails {
+    if (kind == STT_FUNC) { pass SymbolKind.Function; }
+    if (kind == STT_OBJECT || kind == STT_COMMON) { pass SymbolKind.Object; }
+    if (kind == STT_TLS) { pass SymbolKind.ThreadLocal; }
+    if (kind == STT_GNU_IFUNC) { pass SymbolKind.Resolver; }
+    pass SymbolKind.Other;
+};
+
+func:rank_of = uint64(uint64:info) pure never fails {
+    uint64:bind = info >> 4u64;
+    if (bind == STB_LOCAL) { pass 2u64; }
+    if (bind == STB_WEAK) { pass 1u64; }
+    pass 0u64;
+};
+
+pub func:read_symbols = NIL(Session->:s, Files->:f, ImageId:i) never fails {
+    int64:table = raw section_of_kind(f, i, SHT_SYMTAB);
+    if (table == 0i64) { table = raw section_of_kind(f, i, SHT_DYNSYM); }
+    Image:m = s.images[i.i];
+    m.first_symbol = s.symbols.count;
+    m.symbol_count = 0i64;
+    s.images[i.i] = m;
+    if (table == 0i64) { pass NIL; }
+    Section:t = f.sections[table];
+    Section:texts = f.sections[t.link];
+    int64:n = t.len / SYM_LEN;
+    if (n == 0i64 || t.kind == SHT_NOBITS) { pass NIL; }
+    Block:b = Block{ at: f.maps[m.file].held.at + t.at, len: t.len };
+    // Which of them count, and between which addresses. The first word has the name, the kind and the section
+    uint64:low = ~0u64;
+    uint64:high = 0u64;
+    uint64:names = texts.len =>! uint64;
+    int64:count = 0i64;
+    Block:rows = raw block_new((n * 8i64) + 8i64);
+    for (int64:k in 0i64...n) {
+        uint64:head = raw get64(b, k * SYM_LEN);
+        uint64:kind = (head >> 32u64) & 15u64;
+        uint64:name = head & 4294967295u64;
+        if ((head >> 48u64) == SHN_UNDEF || name == 0u64 || name >= names || kind == STT_SECTION || kind == STT_FILE) { continue; }
+        uint64:address = raw get64(b, (k * SYM_LEN) + 8i64);
+        if (address < low) { low = address; }
+        if (address > high) { high = address; }
+        drop put64(rows, count * 8i64, k =>! uint64);
+        count = count + 1i64;
+    }
+    if (count == 0i64) { drop block_free(@rows); pass NIL; }
+    int64:number_bits = raw bits_of(n =>! uint64);
+    int64:key_bits = (raw bits_of(high - low)) + 2i64;
+    int64:wide = is (number_bits + key_bits <= 64i64) : 1i64 : 2i64;
+    if (wide == 2i64) {
+        Block:pairs = raw block_new((count * 16i64) + 16i64);
+        for (int64:i in 0i64...count) { drop put64(pairs, (i * 16i64) + 8i64, raw get64(rows, i * 8i64)); }
+        drop block_free(@rows);
+        rows = pairs;
+        // Two bits for the rank: addresses that far apart lose their highest two, and none of a kernel's needs them
+        if (key_bits > 64i64) { key_bits = 64i64; }
+    }
+    for (int64:i in 0i64...count) {
+        uint64:number = raw get64(rows, ((i * wide) + (wide - 1i64)) * 8i64);
+        int64:at = (number =>! int64) * SYM_LEN;
+        uint64:key = (((raw get64(b, at + 8i64)) - low) << 2u64) | (raw rank_of(((raw get64(b, at)) >> 32u64) & 255u64));
+        if (wide == 1i64) { drop put64(rows, i * 8i64, (key << (number_bits =>! uint64)) | number); }
+        else { drop put64(rows, i * 16i64, key); }
+    }
+    rows = raw sorted_rows(rows, count, wide, is (wide == 1i64) : number_bits : 0i64, key_bits);
+    uint64:number_mask = is (wide == 1i64) : (1u64 << (number_bits =>! uint64)) - 1u64 : ~0u64;
+    drop list_reserve(@s.symbols, s.symbols.count + count);
+    for (int64:i in 0i64...count) {
+        int64:at = (((raw get64(rows, ((i * wide) + (wide - 1i64)) * 8i64)) & number_mask) =>! int64) * SYM_LEN;
+        uint64:head = raw get64(b, at);
+        drop list_push(@s.symbols, Symbol{ address: raw get64(b, at + 8i64), size: raw get64(b, at + 16i64), name_at: texts.at + ((head & 4294967295u64) =>! int64),
+                                           section: (head >> 48u64) =>! int32, kind: raw kind_of((head >> 32u64) & 15u64),
+                                           rank: (raw rank_of((head >> 32u64) & 255u64)) =>! uint8 });
+    }
+    drop block_free(@rows);
+    m.symbol_count = count;
+    s.images[i.i] = m;
+    pass NIL;
+};
+
+pub func:symbol_name = string(Session->:s, Files->:f, ImageId:i, SymbolId:y) never fails {
+    if (y.i <= 0i64) { pass ""; }
+    pass raw name_at(f, raw image_bytes(s, f, i), s.symbols[y.i].name_at);
+};
+func:name_at = string(Files->:f, uint8[]:b, int64:at) never fails {
+    if (at < 0i64) { pass raw copy_of(string_from_bytes(f.made[(0i64 - 1i64) - at].ptr, f.made[(0i64 - 1i64) - at].len)); }
+    pass raw copy_of(raw view(b, raw text_of(b, at, b.len)));
+};
+
+// Whether a symbol has this name. The bytes are compared where they are.
+func:is_named = bool(Files->:f, uint8[]:b, int64:at, string:name) never fails {
+    if (at < 0i64) { pass raw same(string_from_bytes(f.made[(0i64 - 1i64) - at].ptr, f.made[(0i64 - 1i64) - at].len), name); }
+    if ( name.len >= (b.len - at)) { pass false; }
+    for (int64:k in 0i64...name.len) { if (b[at + k] != name.ptr[k]) { pass false; } }
+    pass b[at + name.len] == 0u8;
+};
+
+// The symbol with a name in one image. A global one goes before a weak, and a weak before a local one.
+pub func:symbol_in = SymbolId(Session->:s, Files->:f, ImageId:i, string:name) never fails {
+    Image:m = s.images[i.i];
+    uint8[]:b = raw image_bytes(s, f, i);
+    SymbolId:best = NO_SYMBOL;
+    for (int64:k in m.first_symbol...(m.first_symbol + m.symbol_count)) {
+        if (raw is_named(f, b, s.symbols[k].name_at, name)) {
+            if (best.i == 0i64) { best = SymbolId{ i: k }; }
+            else if (s.symbols[k].rank < s.symbols[best.i].rank) { best = SymbolId{ i: k }; }
+        }
+    }
+    pass best;
+};
+
+#[derive(Copy)]
+pub struct:Named = { ImageId:image; SymbolId:symbol; uint64:address; uint64:offset; };       // the address in memory, and how far behind it
+
+pub fixed Named:NOT_NAMED = Named{ image: ImageId{ i: 0i64 }, symbol: SymbolId{ i: 0i64 }, address: 0u64, offset: 0u64 };
+
+// The symbol with a name, in the order in which the images were loaded. An image and the file with its debug information
+// are one here: a stripped program keeps some names, and the other file has the rest.
+pub func:symbol_named = Named(Session->:s, Files->:f, string:name) never fails {
+    for (int64:i in 1i64...s.images.count) {
+        Image:m = s.images[i];
+        if (m.kind == ImageKind.Debug || m.file < 0i64) { continue; }
+        ImageId:from_ = ImageId{ i: i };
+        SymbolId:y = raw symbol_in(s, f, from_, name);
+        if (m.debug.i != 0i64) {
+            SymbolId:z = raw symbol_in(s, f, m.debug, name);
+            bool:better = y.i == 0i64;
+            if (!better && z.i != 0i64) { better = s.symbols[z.i].rank < s.symbols[y.i].rank; }
+            if (better) { y = z; from_ = m.debug; }
+        }
+        if (y.i != 0i64) { pass Named{ image: from_, symbol: y, address: s.symbols[y.i].address +% m.bias, offset: 0u64 }; }
+    }
+    pass NOT_NAMED;
+};
+
+// The rows of an image in the order of their addresses, and those at one place in the order of their names: the row in
+// front of row `k`, or 0. Without `k`, the last one that doesn't begin behind `at`. `section` is the only one that counts,
+// or 0, and `code` leaves out what's no function.
+func:row_before = int64(Session->:s, Files->:f, ImageId:i, int64:k, uint64:at, int64:section, bool:code) never fails {
+    Image:m = s.images[i.i];
+    int64:lo = m.first_symbol;
+    int64:hi = m.first_symbol + m.symbol_count;
+    uint64:most = is (k == 0i64) : at : s.symbols[k].address;
+    while (lo < hi) decreases hi - lo {
+        int64:mid = lo + ((hi - lo) / 2i64);
+        if (s.symbols[mid].address <= most) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    uint8[]:b = raw image_bytes(s, f, i);
+    int64:best = 0i64;
+    string:best_name = "";
+    string:limit_ = "";
+    if (k != 0i64) { limit_ = raw name_at(f, b, s.symbols[k].name_at); }
+    int64:x = lo - 1i64;
+    while (x >= m.first_symbol) decreases (x - m.first_symbol) + 1i64 {
+        Symbol:y = s.symbols[x];
+        if (best != 0i64 && y.address != s.symbols[best].address) { break; }
+        bool:counts = y.kind != SymbolKind.ThreadLocal && !(code && y.kind == SymbolKind.Object) && (section == 0i64 || (y.section => int64) == section);
+        if (counts) {
+            string:n = raw name_at(f, b, y.name_at);
+            bool:behind = k != 0i64 && y.address == most && !(raw less(n, limit_));
+            if (!behind && (best == 0i64 || (raw less(best_name, n)))) { best = x; best_name = move(n); }
+        }
+        x = x - 1i64;
+    }
+    pass best;
+};
+
+func:holds = bool(Session->:s, int64:k, uint64:at) never fails {
+    if (k == 0i64) { pass false; }
+    pass at - s.symbols[k].address < s.symbols[k].size;
+};
+
+// In one file: the name that an address belongs to, as gdb has it. One without a size counts only if none with a size
+// has the place, and of those only the nearest one and the one in front of it are looked at.
+func:nearest = SymbolId(Session->:s, Files->:f, ImageId:i, uint64:at, int64:section, bool:code) never fails {
+    int64:k = raw row_before(s, f, i, 0i64, at, section, code);
+    int64:no_size = 0i64;
+    while (k != 0i64) unbounded {                               // each round goes to a row further in front
+        if (s.symbols[k].size != 0u64) { break; }
+        if (no_size == 0i64) { no_size = k; }
+        k = raw row_before(s, f, i, k, at, section, code);
+    }
+    if (raw holds(s, k, at)) { pass SymbolId{ i: k }; }
+    if (k != 0i64) {
+        int64:other = raw row_before(s, f, i, k, at, section, code);
+        if (raw holds(s, other, at)) { pass SymbolId{ i: other }; }
+    }
+    pass SymbolId{ i: no_size };
+};
+
+// The symbol that an address belongs to. `code` leaves out what's no function.
+pub func:symbol_at = Named(Session->:s, Files->:f, uint64:address, bool:code) never fails {
+    // What's in no section has no name
+    int64:c = raw section_at(s, f, address);
+    if (c == 0i64) { pass NOT_NAMED; }
+    pass raw symbol_in_section(s, f, c, address, code);
+};
+pub func:symbol_in_section = Named(Session->:s, Files->:f, int64:c, uint64:address, bool:code) never fails {
+    ImageId:i = f.sections[c].image;
+    Image:m = s.images[i.i];
+    uint64:at = address -% m.bias;
+    int64:first = c;                                            // the image's row for section 0, for symbols count from it
+    while (first > 1i64) decreases first { if (f.sections[first - 1i64].image.i != i.i) { break; } first = first - 1i64; }
+    SymbolId:y = raw nearest(s, f, i, at, c - first, code);
+    if (m.debug.i != 0i64) {
+        SymbolId:z = raw nearest(s, f, m.debug, at, c - first, code);
+        bool:better = y.i == 0i64;
+        if (!better && z.i != 0i64) { better = s.symbols[z.i].address > s.symbols[y.i].address; }
+        if (better && z.i != 0i64) { y = z; i = m.debug; }
+    }
+    if (y.i == 0i64) { pass NOT_NAMED; }
+    uint64:from_ = s.symbols[y.i].address;
+    pass Named{ image: i, symbol: y, address: from_ +% m.bias, offset: at - from_ };
+};
+
+// Puts more rows into an image's, which are the last ones in the table, and keeps the order.
+pub func:add_rows = NIL(Session->:s, ImageId:i, List<Symbol>->:more) never fails {
+    Image:m = s.images[i.i];
+    if (m.symbol_count == 0i64) { m.first_symbol = s.symbols.count; }
+    if (m.first_symbol + m.symbol_count != s.symbols.count) { pass NIL; }
+    int64:n = (<-more).count;
+    int64:old_count = m.symbol_count;
+    for (int64:k in 0i64...n) { drop list_push(@s.symbols, (<-more)[k]); }
+    // From behind, so that each row moves once. There are few new ones, and the old ones are in order
+    for (int64:k in 1i64...n) {
+        Symbol:y = (<-more)[k];
+        int64:x = k;
+        while (x > 0i64) decreases x { if ((<-more)[x - 1i64].address <= y.address) { break; } (<-more)[x] = (<-more)[x - 1i64]; x = x - 1i64; }
+        (<-more)[x] = y;
+    }
+    int64:a = old_count - 1i64;
+    int64:b = n - 1i64;
+    int64:to = (m.first_symbol + old_count + n) - 1i64;
+    while (b >= 0i64) decreases (to - m.first_symbol) + 1i64 {
+        bool:old_one = a >= 0i64;
+        if (old_one) { old_one = s.symbols[m.first_symbol + a].address > (<-more)[b].address; }
+        if (old_one) { s.symbols[to] = s.symbols[m.first_symbol + a]; a = a - 1i64; }
+        else { s.symbols[to] = (<-more)[b]; b = b - 1i64; }
+        to = to - 1i64;
+    }
+    m.symbol_count = old_count + n;
+    s.images[i.i] = m;
+    pass NIL;
+};

@@ -1,0 +1,78 @@
+// Unpacks sections of programs and whole files, and compares (docs/TESTING.md, gate AT-07, WP-07).
+//
+//   unpack DATA GOOD... -- DAMAGED...
+//
+// Each GOOD is an ELF file with DATA in its section .debug_try, packed in some way, or DATA packed by xz. A DAMAGED one may
+// give anything but an end by a trap.
+
+mod:unpack;
+
+use "../../src/contracts/handles.npk".*;
+use "../../src/contracts/rows.npk".*;
+use "../../src/contracts/session.npk".*;
+use "../../src/io/block.npk".*;
+use "../../src/io/region.npk".*;
+use "../../src/io/text.npk".*;
+use "../../src/io/names.npk".*;
+use "../../src/image/image.npk".*;
+use "../../src/image/elf.npk".*;
+use "../../src/image/xz.npk".*;
+use "./check.npk".*;
+
+func:is_data = bool(uint8[]:got, uint8[]:want) never fails {
+    if (got.len != want.len) { pass false; }
+    for (int64:i in 0i64...want.len) { if (got[i] != want[i]) { pass false; } }
+    pass true;
+};
+
+func:main = int32(cstring[]:argv) {
+    Checks:c = raw checks_new();
+    Session:s = raw session_init();
+    NameTable:names = raw name_table();
+    Files:f = raw files_new();
+    FileBytes:data = raw file_bytes(string_from_bytes(argv[1i64].ptr, argv[1i64].len));
+    bool:damaged = false;
+    for (int64:i in 2i64...argv.len) {
+        string:path = raw copy_of(string_from_bytes(argv[i].ptr, argv[i].len));
+        if (raw same(path, "--")) { damaged = true; continue; }
+        bool:right = false;
+        if (raw ends_in(path, ".xz")) {
+            FileBytes:m = raw file_bytes(path);
+            Block:u = raw unxz(m.held, 0i64, m.len);
+            right = u.len > 0i64 && (raw is_data(raw file_view(FileBytes{ fault: 0i64, held: u, len: u.len, mapped: false, changed: 0i64 }), raw file_view(data)));
+            drop block_free(@u);
+            drop file_free(@m);
+        } else {
+            Loaded:l = raw load_image(@s, @names, @f, path, ImageKind.Program, 0u64);
+            int64:n = raw section_named(@s, @f, l.image, ".debug_try");
+            if (n == 0i64) { n = raw section_named(@s, @f, l.image, ".zdebug_try"); }
+            if (n != 0i64) { right = raw is_data(raw section_bytes(@s, @f, n), raw file_view(data)); }
+        }
+        // Of a damaged one it only counts that we get here
+        drop ok(@c, path, damaged || right);
+    }
+    drop file_free(@data);
+    exit raw checks_end(@c, "unpack");
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (RequiresViolated)  { exit 81i32; },
+        (EnsuresViolated)   { exit 82i32; },
+        (IntOverflow)       { exit 83i32; },
+        (OutOfBounds)       { exit 84i32; },
+        (LimitViolated)     { exit 85i32; },
+        (DecreasesViolated) { exit 86i32; },
+        (ShiftRange)        { exit 87i32; },
+        (DivByZero)         { exit 88i32; },
+        (DivOverflow)       { exit 89i32; },
+        (HeapOom)           { exit 90i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (Unreachable)       { exit 92i32; },
+        (WildLeak)          { exit 93i32; },
+        (StackExhausted)    { exit 94i32; },
+        (MachineFault)      { exit 95i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 99i32;
+};

@@ -1,0 +1,106 @@
+// Names for the entries of the procedure linkage table and for their addresses (plan doc 01 §1, WP-07).
+//
+// A call of a library's function goes to an entry of .plt, which jumps to the address that the loader has put into the
+// table of addresses. No symbol says whose entry it is, but the relocation of that address does: `puts@plt` jumps
+// through `puts@got.plt`.
+
+mod:jumps;
+
+use "../contracts/handles.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/region.npk".*;
+use "../io/bytes.npk".*;
+use "../io/text.npk".*;
+use "./image.npk".*;
+use "./symbols.npk".*;
+
+struct:Slot = { uint64:address; string:name; };                // an address of the table, and whose it is
+
+func:make_symbol = NIL(Session->:s, Files->:f, List<Symbol>->:rows, string:name, uint64:address, uint64:size, int64:section, SymbolKind:kind) never fails {
+    drop list_push(@f.made, raw copy_of(name));
+    drop list_push(rows, Symbol{ address: address, size: size, name_at: 0i64 - f.made.count, section: section =>! int32, kind: kind, rank: 2u8 });
+    pass NIL;
+};
+
+func:slots_of = List<Slot>(Session->:s, Files->:f, ImageId:i, string:section) never fails {
+    List<Slot>:out = raw list_init::<Slot>(16i64);
+    int64:c = raw section_named(s, f, i, section);
+    if (c == 0i64) { pass out; }
+    uint8[]:b = raw image_bytes(s, f, i);
+    Section:r = f.sections[c];
+    Section:names = f.sections[r.link];
+    Section:texts = f.sections[names.link];
+    Cur:at = raw cur_of(b, r.at, r.at + r.len);
+    for (int64:k in 0i64...(r.len / 24i64)) {
+        uint64:where_ = raw r64(b, @at);
+        uint64:info = raw r64(b, @at);
+        uint64:more = raw r64(b, @at);
+        int64:symbol = (info >> 32u64) =>! int64;
+        uint64:kind = info & 4294967295u64;
+        if (at.bad || (kind != 7u64 && kind != 6u64 && kind != 37u64)) { continue; }           // JUMP_SLOT, GLOB_DAT, IRELATIVE
+        Buf:n = raw buf_new();
+        if (symbol > 0i64 && symbol < names.len / SYM_LEN) {
+            int64:text = (raw u32_at(b, names.at + (symbol * SYM_LEN))) => int64;
+            drop put(@n, raw view(b, raw text_of(b, texts.at + text, texts.at + texts.len)));
+        } else { drop put(@n, "*ABS*+"); drop put_hex(@n, more); }                               // chosen by the function there
+        drop list_push(@out, Slot{ address: where_, name: raw buf_take(@n) });
+    }
+    pass out;
+};
+
+pub func:name_jumps = NIL(Session->:s, Files->:f, ImageId:i) never fails {
+    Image:m = s.images[i.i];
+    if ((raw section_of_kind(f, i, SHT_DYNSYM)) == 0i64) { pass NIL; }
+    List<Slot>:lazy = raw slots_of(s, f, i, ".rela.plt");
+    List<Slot>:early = raw slots_of(s, f, i, ".rela.dyn");
+    List<Symbol>:rows = raw list_init::<Symbol>(16i64);
+    uint8[]:b = raw image_bytes(s, f, i);
+    int64:first = 0i64;
+    for (int64:c in 1i64...f.sections.count) { if (f.sections[c].image.i == i.i) { first = c; break; } }
+    if (first == 0i64) { pass NIL; }
+    // The addresses that calls go through
+    for (int64:k in 0i64...lazy.count) {
+        int64:c = raw section_at(s, f, lazy[k].address +% m.bias);
+        if (c == 0i64) { continue; }
+        if (f.sections[c].image.i != i.i) { continue; }
+        string:whose = raw copy_of(string_from_bytes(lazy[k].name.ptr, lazy[k].name.len));
+        if (raw begins(whose, "*ABS*")) { whose = "*ABS*"; }
+        drop make_symbol(s, f, @rows, string_concat(whose, "@got.plt"), lazy[k].address, 8u64, c - first, SymbolKind.Object);
+    }
+    // The entries
+    for (int64:c in first...f.sections.count) {
+        Section:x = f.sections[c];
+        if (x.image.i != i.i) { break; }
+        string:n = raw section_name(s, f, c);
+        if (!(raw begins(n, ".plt"))) { continue; }
+        int64:at = 0i64;
+        while (at + 6i64 <= x.len) decreases x.len - at {
+            // endbr64 or not, bnd or not, then jmp *DISTANCE(%rip)
+            int64:p = x.at + at;
+            if ((raw u32_at(b, p)) == 0FA1E0FF3hexu32) { p = p + 4i64; }
+            if (((raw u16_at(b, p)) & 255u16) == 242u16) { p = p + 1i64; }
+            bool:is_one = (raw u16_at(b, p)) == 9727u16 && p + 6i64 <= x.at + x.len;
+            uint64:slot = 0u64;
+            if (is_one) {
+                Cur:r = raw cur_of(b, p + 2i64, x.at + x.len);
+                slot = ((x.address +% ((p - x.at) =>! uint64)) +% 6u64) +% ((raw r_signed(b, @r, 4i64)) =>! uint64);
+            }
+            // An entry is as long as from here to the next one
+            int64:len = is (p + 8i64 == x.at + at + 8i64 && (raw u16_at(b, p + 6i64)) == 37008u16) : 8i64 : 16i64;
+            string:whose = "";
+            if (is_one) {
+                for (int64:k in 0i64...lazy.count) { if (lazy[k].address == slot) { whose = raw copy_of(string_from_bytes(lazy[k].name.ptr, lazy[k].name.len)); break; } }
+                if (whose.len == 0i64) { for (int64:k in 0i64...early.count) { if (early[k].address == slot) { whose = raw copy_of(string_from_bytes(early[k].name.ptr, early[k].name.len)); break; } } }
+            }
+            if (whose.len > 0i64) {
+                drop make_symbol(s, f, @rows, string_concat(whose, "@plt"), x.address +% (at =>! uint64), len =>! uint64, c - first, SymbolKind.Function);
+            }
+            at = at + len;
+        }
+    }
+    drop add_rows(s, i, @rows);
+    pass NIL;
+};

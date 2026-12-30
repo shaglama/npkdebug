@@ -1,0 +1,119 @@
+// Writes down every entry of a program's debug information, for tests/units/run.py to compare with llvm-dwarfdump (docs/
+// TESTING.md, gate AT-07, WP-08).
+//
+//   entries PROGRAM
+//
+// A line is: place, depth, tag, name, lowest address, highest address, line, place of the type, and the ranges
+// of one that has several. What isn't said is a dash.
+
+mod:entries;
+
+use "../../src/contracts/handles.npk".*;
+use "../../src/contracts/dwarf_spec.npk".*;
+use "../../src/contracts/rows.npk".*;
+use "../../src/contracts/session.npk".*;
+use "../../src/io/block.npk".*;
+use "../../src/io/text.npk".*;
+use "../../src/io/names.npk".*;
+use "../../src/image/image.npk".*;
+use "../../src/image/elf.npk".*;
+use "../../src/dwarf/forms.npk".*;
+use "../../src/dwarf/units.npk".*;
+use "../../src/dwarf/entries.npk".*;
+use "../../src/dwarf/ranges.npk".*;
+
+func:put_said = NIL(Buf->:o, Saying:v) never fails {
+    drop put_byte(o, 9u8);
+    if (v.what == Said.Nothing) { drop put_byte(o, 45u8); }
+    else if (v.what == Said.Text) { drop put(o, raw said_text(v)); }
+    else { drop put_base(o, v.number, 16u64, 1i64); }
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    Session:s = raw session_init();
+    NameTable:names = raw name_table();
+    Files:f = raw files_new();
+    DebugInfo:g = raw debug_new();
+    Buf:o = raw buf_new();
+    Loaded:l = raw load_image(@s, @names, @f, string_from_bytes(argv[1i64].ptr, argv[1i64].len), ImageKind.Program, 0u64);
+    int64:file = raw open_debug(@s, @f, @g, l.image, l.image);
+    if (file == 0i64) { exit 2i32; }
+    Dwarf:d = g.files[file];
+    int64:wrong = 0i64;
+    List<int64>:ends = raw list_init::<int64>(16i64);             // where `sibling` says that the open entries end
+    for (int64:u in d.first_unit...(d.first_unit + d.unit_count)) {
+        Walk:w = raw walk_of(@s, @g, UnitId{ i: u });
+        Unit:x = w.head;
+        int64:at = x.first_entry;
+        int64:depth = 0i64;
+        drop list_clear(@ends);
+        while (at < x.ends) decreases x.ends - at {
+            Entry:e = raw entry_at(@g.abbrevs, @w, at);
+            if (e.tag == 0u64) { 
+                depth = depth - 1i64;
+                at = e.says_at;
+                if (at <= e.at || depth < 0i64) { exit 3i32; }
+                if ((raw list_pop(@ends)) != at) { wrong = wrong + 1i64; }
+                if (depth == 0i64) { break; }
+                continue;
+            }
+            drop put_base(@o, e.at =>! uint64, 16u64, 1i64);
+            drop put_byte(@o, 9u8);
+            drop put_signed(@o, depth);
+            drop put_byte(@o, 9u8);
+            drop put_base(@o, e.tag, 16u64, 1i64);
+            drop put_said(@o, raw said_by(@g.abbrevs, @w, e, AT_NAME));
+            Saying:low = raw said_by(@g.abbrevs, @w, e, AT_LOW_PC);
+            Saying:high = raw said_by(@g.abbrevs, @w, e, AT_HIGH_PC);
+            if (high.what != Said.Nothing && high.what != Said.Address) { high.number = high.number +% low.number; }
+            drop put_said(@o, low);
+            drop put_said(@o, high);
+            drop put_said(@o, raw said_by(@g.abbrevs, @w, e, AT_DECL_LINE));
+            DieRef:to = raw led_to(@s, @g, @w, raw said_by(@g.abbrevs, @w, e, AT_TYPE));
+            drop put_byte(@o, 9u8);
+            if (to.of.i == 0i64) { drop put_byte(@o, 45u8); } else { drop put_base(@o, to.at =>! uint64, 16u64, 1i64); }
+            drop put_byte(@o, 9u8);
+            if (raw says(@g.abbrevs, @w, e, AT_RANGES)) {
+                List<Range>:ranges = raw list_init::<Range>(8i64);
+                drop ranges_of(@g.abbrevs, @w, e, @ranges);
+                for (int64:k in 0i64...ranges.count) { drop put_base(@o, ranges[k].low, 16u64, 1i64); drop put_byte(@o, 32u8); drop put_base(@o, ranges[k].high, 16u64, 1i64); drop put_byte(@o, 44u8); }
+            } else { drop put_byte(@o, 45u8); }
+            drop put_byte(@o, 10u8);
+            // Two ways to the next sibling have to lead to the same place
+            if (e.children) {
+                drop list_push(@ends, raw sibling(@g.abbrevs, @w, e));
+                depth = depth + 1i64;
+            }
+            int64:n = raw behind(@g.abbrevs, @w, e);
+            if (n <= at) { exit 4i32; }
+            at = n;
+            if (depth == 0i64) { break; }
+        }
+    }
+    bool:written = raw flush_to(@o, 1i64);
+    drop buf_free(@o);
+    exit is (written && wrong == 0i64) : 0i32 : 5i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (RequiresViolated)  { exit 81i32; },
+        (EnsuresViolated)   { exit 82i32; },
+        (IntOverflow)       { exit 83i32; },
+        (OutOfBounds)       { exit 84i32; },
+        (LimitViolated)     { exit 85i32; },
+        (DecreasesViolated) { exit 86i32; },
+        (ShiftRange)        { exit 87i32; },
+        (DivByZero)         { exit 88i32; },
+        (DivOverflow)       { exit 89i32; },
+        (HeapOom)           { exit 90i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (Unreachable)       { exit 92i32; },
+        (WildLeak)          { exit 93i32; },
+        (StackExhausted)    { exit 94i32; },
+        (MachineFault)      { exit 95i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 99i32;
+};

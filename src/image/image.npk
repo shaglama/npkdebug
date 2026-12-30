@@ -1,0 +1,174 @@
+// Programs, libraries and files with debug information (PORT-05, plan doc 01 §1, WP-07).
+//
+// `Files` has what belongs to rows of Session.images: the bytes of each file, and a row for each of its sections. An
+// address in the program's memory is the one in its file plus the image's `bias`.
+
+mod:image;
+
+use "../contracts/handles.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/region.npk".*;
+use "../io/bytes.npk".*;
+use "../io/text.npk".*;
+use "../io/words.npk".*;
+use "../io/inflate.npk".*;
+use "../io/zstd.npk".*;
+
+#[derive(Copy)]
+pub struct:Section = {
+    ImageId:image;
+    TextAt:name;                 // in the file
+    uint64:address;
+    uint64:kind;                 // SHT_
+    uint64:flags;                // SHF_
+    int64:at;                    // in the file
+    int64:len;
+    int64:link;                  // the section that it goes with, as a row here
+    Block:unpacked;              // its contents, if they're compressed in the file and somebody has asked
+};
+
+pub struct:Files = {
+    List<FileBytes>:maps;        // row 0 is nobody's
+    List<Section>:sections;      // and so is this one
+    List<string>:made;           // names that stand in no file: a symbol has them with name_at = -1 - its place here
+};
+
+func:no_section = Section() pure never fails {
+    pass Section{ image: NO_IMAGE, name: TextAt{ at: 0i64, len: 0i64 }, address: 0u64, kind: 0u64, flags: 0u64, at: 0i64, len: 0i64,
+                  link: 0i64, unpacked: Block{ at: 0i64, len: 0i64 } };
+};
+
+pub func:files_new = Files() never fails {
+    Files:f = Files{ maps: raw list_init::<FileBytes>(16i64), sections: raw list_init::<Section>(256i64), made: raw list_init::<string>(16i64) };
+    drop list_push(@f.maps, FileBytes{ fault: 0i64, held: NO_BLOCK, len: 0i64, mapped: false, changed: 0i64 });
+    drop list_push(@f.sections, raw no_section());
+    pass f;
+};
+
+// The bytes of an image's file.
+pub func:image_bytes = uint8[](Session->:s, Files->:f, ImageId:i) never fails {
+    int64:n = s.images[i.i].file;
+    pass raw file_view(f.maps[is (n < 0i64) : 0i64 : n]);
+};
+
+pub func:section_name = string(Session->:s, Files->:f, int64:n) never fails {
+    uint8[]:b = raw image_bytes(s, f, f.sections[n].image);
+    pass raw copy_of(raw view(b, f.sections[n].name));
+};
+
+// The first section with this name, or 0.
+pub func:section_named = int64(Session->:s, Files->:f, ImageId:i, string:name) never fails {
+    uint8[]:b = raw image_bytes(s, f, i);
+    for (int64:n in 1i64...f.sections.count) {
+        if (f.sections[n].image.i == i.i && f.sections[n].name.len == name.len && (raw same(raw view(b, f.sections[n].name), name))) { pass n; }
+    }
+    pass 0i64;
+};
+pub func:section_of_kind = int64(Files->:f, ImageId:i, uint64:kind) never fails {
+    for (int64:n in 1i64...f.sections.count) { if (f.sections[n].image.i == i.i && f.sections[n].kind == kind) { pass n; } }
+    pass 0i64;
+};
+// Whether a section takes up an address in the program's memory.
+pub func:section_has = bool(Session->:s, Files->:f, int64:n, uint64:address) never fails {
+    Section:c = f.sections[n];
+    if ((c.flags & SHF_ALLOC) == 0u64 || c.len <= 0i64 || s.images[c.image.i].kind == ImageKind.Debug) { pass false; }
+    uint64:from_ = c.address +% s.images[c.image.i].bias;
+    pass address >= from_ && (address - from_) < (c.len =>! uint64);
+};
+// The section that has an address, or 0. Thread-local data isn't at its section's address, so it doesn't count.
+pub func:section_at = int64(Session->:s, Files->:f, uint64:address) never fails {
+    for (int64:n in 1i64...f.sections.count) { if ((f.sections[n].flags & SHF_TLS) == 0u64 && (raw section_has(s, f, n, address))) { pass n; } }
+    pass 0i64;
+};
+
+// Whether there's debug information. Without it an expression can't name anything, and gdb says that no symbols are loaded.
+pub func:has_debug = bool(Session->:s, Files->:f) never fails {
+    for (int64:i in 1i64...s.images.count) {
+        if (s.images[i].file >= 0i64 && (raw section_named(s, f, ImageId{ i: i }, ".debug_info")) != 0i64) { pass true; }
+    }
+    pass false;
+};
+
+// Unpacks a section that's compressed in its file. False if it's damaged.
+func:unpack = bool(uint8[]:b, Section->:c) never fails {
+    int64:head = 24i64;
+    uint64:way = (raw u32_at(b, c.at)) => uint64;
+    uint64:size = raw u64_at(b, c.at + 8i64);
+    if ((c.flags & SHF_COMPRESSED) == 0u64) {                        // the older way: "ZLIB" and the size, its highest byte first
+        head = 12i64;
+        way = ELFCOMPRESS_ZLIB;
+        size = 0u64;
+        for (int64:i in 4i64...12i64) { size = (size << 8u64) | ((raw u16_at(b, c.at + i) & 255u16) => uint64); }
+    }
+    int64:n = c.len - head;
+    if (n <= 0i64 || size > 4294967296u64) { pass false; }
+    int64:len = size =>! int64;
+    Block:room = raw block_new(n + len + ZSTD_ROOM + 64i64);
+    Block:file = Block{ at: 0i64, len: 0i64 };
+    uint8[]:w = raw block_bytes(room);
+    for (int64:i in 0i64...n) { w[i] = b[c.at + head + i]; }
+    int64:to = n + 32i64;
+    bool:good = false;
+    if (way == ELFCOMPRESS_ZLIB) { good = raw inflate(w, 0i64, n, to, len); }
+    else if (way == ELFCOMPRESS_ZSTD) { good = raw unzstd(w, 0i64, n, to, len); }
+    if (!good) { drop block_free(@room); pass false; }
+    file = raw block_new(len + 8i64);
+    drop block_copy(file, 0i64, room, to, len);
+    drop block_free(@room);
+    c.unpacked = Block{ at: file.at, len: len };
+    pass true;
+};
+
+// What a section holds, unpacked if need be. Empty if it's damaged or takes no room in the file.
+pub func:section_block = Block(Session->:s, Files->:f, int64:n) never fails {
+    Section:c = f.sections[n];
+    if (n == 0i64 || c.kind == SHT_NOBITS) { pass NO_BLOCK; }
+    uint8[]:b = raw image_bytes(s, f, c.image);
+    if (c.unpacked.len == 0i64) {
+        if ((c.flags & SHF_COMPRESSED) == 0u64 && !(raw begins(raw view(b, c.name), ".zdebug"))) {
+            FileBytes:m = f.maps[s.images[c.image.i].file];
+            pass Block{ at: m.held.at + c.at, len: c.len };
+        }
+        if (!(raw unpack(b, @c))) { c.kind = SHT_NOBITS; }
+        f.sections[n] = c;
+    }
+    pass c.unpacked;
+};
+pub func:section_bytes = uint8[](Session->:s, Files->:f, int64:n) never fails {
+    Block:b = raw section_block(s, f, n);
+    pass #wild_slice<uint8>(#wild_ptr<uint8>(b.at), b.len);
+};
+
+// The image that has an address in the program's memory.
+pub func:image_at = ImageId(Session->:s, uint64:address) never fails {
+    for (int64:i in 1i64...s.images.count) {
+        Image:m = s.images[i];
+        if (m.kind == ImageKind.Debug) { continue; }
+        if (address >= m.low +% m.bias && address < m.high +% m.bias) { pass ImageId{ i: i }; }
+    }
+    pass NO_IMAGE;
+};
+
+// Memory as the files have it, for a program that doesn't run. The answer is how many bytes there are from the first on.
+pub func:read_still = int64(Session->:s, Files->:f, uint64:from_, Block:to, int64:at, int64:n) never fails {
+    int64:done = 0i64;
+    while (done < n) decreases n - done {
+        uint64:here = from_ +% (done =>! uint64);
+        int64:c = raw section_at(s, f, here);
+        if (c == 0i64) { break; }
+        Section:x = f.sections[c];
+        int64:inside = (here - (x.address +% s.images[x.image.i].bias)) =>! int64;
+        int64:take = x.len - inside;
+        if (take > n - done) { take = n - done; }
+        if (x.kind == SHT_NOBITS) { drop block_clear(to, at + done, take); }
+        else {
+            uint8[]:b = raw image_bytes(s, f, x.image);
+            for (int64:i in 0i64...take) { drop put8(to, at + done + i, b[x.at + inside + i]); }
+        }
+        done = done + take;
+    }
+    pass done;
+};

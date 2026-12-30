@@ -10,6 +10,7 @@
 - Doc 02 §9 lists just the cases that gdb does otherwise. A case that a document names is there.
 - The codes in doc 02 §10 are numbered without a gap, are those of the program with the same severity, and each
   that the documents name is one of them.
+- Each command that npkdebug has or gets has a help text, and no other.
 - Links and paths in all documents lead somewhere, or a package is going to make them.
 
 With --self-test it then plants a fault for each of these in a copy, and has to find it there. The first half is npkar's, commit f6a4779.
@@ -203,6 +204,13 @@ for name in re.findall(r"--skip (\S+)", workflow):
     if not re.search(rf"^#\s+{re.escape(name)}\b", workflow, re.M):
         fault(".github/workflows/ci.yml", f"its head doesn't say why {name} is left out")
 
+# --- the help ---
+
+helped = {re.split(r"\\x01", m)[0] for m in re.findall(r'^    "((?:[^"\\]|\\.)*)",?$', read("src/cmd/help_texts.npk"), re.M)}
+named = {m[0]: m[1] for m in re.findall(r'^    "([^,|"]+)[^|"]*\|{1,2}(WP-\d+|out[^"]*)"', read("src/cmd/gdb_names.npk").split("]:SETTINGS")[0], re.M)}
+for name in sorted({n for n, why in named.items() if why.startswith("WP")} ^ helped):
+    fault("src/cmd/help_texts.npk", f"{name} has no help" if name in named else f"there's help for {name}, which is no command of npkdebug's")
+
 # --- the ledger ------------------------------------------------------------------------------
 
 LEDGER = "roadmap/plan/commands.tsv"
@@ -345,6 +353,7 @@ PLANTED = [
     (LEDGER, "rbreak\tWP-24\n", "rbreak\tWP-24\nrbreek\tWP-24\n", "gdb has no such command"),
     (LEDGER, "guile\tout\tpython\n", "guile\tout\n", "guile has neither"),
     (LEDGER, "\nstop\tWP-37\n", "\nstop\tout\told\n", "are left out"),
+    ("src/cmd/help_texts.npk", '    "until\\x01', '    "untill\\x01', "until has no help"),
     ("tests/cases/nitpick.talk", "differs: C it takes the last part of a Nitpick name for an index\n", "", "gdb doesn't differ there"),
     ("scripts/verify_all.sh", "|AT-01: ", "|AT-02: ", "seed is AT-01"),
     (".github/workflows/ci.yml", "--skip nikos", "--skip nikos --skip seed", "why seed is left out"),
@@ -377,6 +386,12 @@ print("\n".join(faults) or f"{len(packages)} packages, {len(gates)} gates, {len(
 if faults:
     sys.exit(1)
 if "--self-test" in sys.argv:
+    # These take a while and ask gdb a lot, so they're done once, and not in each copy
+    for words in (["scripts/gen_commands.py", "--check"], ["tests/views.py", "--self-test"]):
+        r = subprocess.run([sys.executable, *words], cwd=ROOT, capture_output=True, text=True)
+        if r.returncode:
+            print(r.stdout + r.stderr)
+            sys.exit(1)
     with concurrent.futures.ThreadPoolExecutor(min(8, len(os.sched_getaffinity(0)))) as pool:
         missed = [m for m in pool.map(plant, PLANTED) if m]
     print("\n".join(missed) or f"each of {len(PLANTED)} planted faults is found")

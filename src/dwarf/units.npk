@@ -1,0 +1,310 @@
+// Units of debug information: their heads, their abbreviations, and what their first entry says of all others (plan doc 01
+// §2, WP-08).
+
+mod:units;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../image/image.npk".*;
+use "./forms.npk".*;
+
+// How a kind of entry is stored: number `code` of a table.
+#[derive(Copy)]
+pub struct:Abbrev = {
+    uint64:code;
+    int32:tag;
+    int32:first;                 // its attributes, as rows of Abbrevs.parts
+    int32:count;
+    int32:len;                   // of all of them together, or -1 if that's different each time
+    int32:sibling_at;            // how far behind its first attribute the place of the next sibling stands, or -1
+    bool:children;
+};
+#[derive(Copy)]
+pub struct:AbbrevPart = { int32:attribute; int32:form; int32:len; int64:constant; };      // `len` as form_len says it
+#[derive(Copy)]
+pub struct:AbbrevTable = { int64:at; int64:first; int64:count; bool:damaged; };      // where in .debug_abbrev, and its rows
+
+pub struct:Abbrevs = { List<Abbrev>:rows; List<AbbrevPart>:parts; };
+pub func:abbrevs_new = Abbrevs() never fails { pass Abbrevs{ rows: raw list_init::<Abbrev>(256i64), parts: raw list_init::<AbbrevPart>(1024i64) }; };
+
+// Which entries have a name: see index.npk.
+#[derive(Copy)]
+pub struct:NameIndex = {
+    bool:ready;
+    Block:rows;
+    int64:count;
+    Block:starts;                // where each bucket begins, 4 bytes each, and one more
+    uint64:shift;                // the bucket of a hash is what's left of it behind so many bits
+};
+
+pub fixed NameIndex:NO_INDEX = NameIndex{ ready: false, rows: Block{ at: 0i64, len: 0i64 }, count: 0i64, starts: Block{ at: 0i64, len: 0i64 }, shift: 0u64 };
+
+// What's known of the debug information of all files.
+pub struct:DebugInfo = {
+    List<Dwarf>:files;           // row 0 is nobody's
+    Abbrevs:abbrevs;
+    List<AbbrevTable>:tables;    // each table is read once, when somebody asks for one of its units
+    List<int64>:table_of;        // of each unit, by its number, or -1
+    List<UnitName>:names;        // and what each is called
+    List<NameIndex>:indexes;     // a row for each file
+    List<Cover>:covers;          // which addresses belong to which unit: for each file sorted, and named there
+};
+#[derive(Copy)]
+pub struct:UnitName = { Saying:name; Saying:folder; Saying:maker; Saying:split; };
+#[derive(Copy)]
+pub struct:Cover = { uint64:low; uint64:high; UnitId:of; };
+pub func:debug_new = DebugInfo() never fails {
+    DebugInfo:g = DebugInfo{ files: raw list_init::<Dwarf>(8i64), abbrevs: raw abbrevs_new(), tables: raw list_init::<AbbrevTable>(64i64), table_of: raw list_init::<int64>(64i64),
+                            names: raw list_init::<UnitName>(64i64), covers: raw list_init::<Cover>(64i64), indexes: raw list_init::<NameIndex>(8i64) };
+    drop list_push(@g.files, raw no_dwarf());
+    drop list_push(@g.indexes, NO_INDEX);
+    drop list_push(@g.table_of, 0i64 - 1i64);
+    drop list_push(@g.names, UnitName{ name: NOT_SAID, folder: NOT_SAID, maker: NOT_SAID, split: NOT_SAID });
+    pass g;
+};
+func:no_dwarf = Dwarf() pure never fails {
+    Block:n = NO_BLOCK;
+    pass Dwarf{ image: NO_IMAGE, about: NO_IMAGE, info: n, types: n, abbrevs: n, texts: n, lines: n, line_texts: n, text_offsets: n, addresses: n, ranges: n,
+                range_lists: n, places: n, place_lists: n, macros: n, old_macros: n, names: n, unit_index: n, shared: 0i64, first_unit: 0i64, unit_count: 0i64, first_cover: 0i64, cover_count: 0i64 - 1i64 };
+};
+
+// --- abbreviations ----------------------------------------------------------------------------------------------------------------
+
+// Reads the table at `at`. The rows go behind those that are there. With `only`, the table ends with that code.
+pub func:read_abbrevs = AbbrevTable(Abbrevs->:a, Block:section, int64:at, int64:offset_len, int64:version, uint64:only) never fails {
+    uint8[]:b = raw bytes_in(section);
+    Cur:r = raw cur_of(b, at, section.len);
+    AbbrevTable:t = AbbrevTable{ at: at, first: a.rows.count, count: 0i64, damaged: false };
+    // ends with the code 0, or with the section
+    while (true) unbounded {
+        uint64:code = raw r_uleb(b, @r);
+        if (r.bad) { t.damaged = true; break; }
+        if (code == 0u64) { break; }
+        uint64:tag = raw r_uleb(b, @r);
+        bool:children = (raw r8(b, @r)) != 0u8;
+        int64:first = a.parts.count;
+        int64:len = 0i64;
+        int64:sibling = 0i64 - 1i64;
+        // ends with a pair of zeros
+        while (true) unbounded {
+            uint64:attribute = raw r_uleb(b, @r);
+            uint64:form = raw r_uleb(b, @r);
+            int64:constant = is (form == FORM_IMPLICIT_CONST) : (raw r_sleb(b, @r)) : 0i64;
+            if (r.bad) { t.damaged = true; break; }
+            if (attribute == 0u64 && form == 0u64) { break; }
+            if (attribute == AT_SIBLING && form == FORM_REF4) { sibling = len; }
+            int64:n = raw form_len(form, offset_len, version);
+            len = is (len < 0i64 || n < 0i64) : 0i64 - 1i64 : len + n;
+            drop list_push(@a.parts, AbbrevPart{ attribute: (attribute & 1048575u64) =>! int32, form: (form & 1048575u64) =>! int32, len: n =>! int32, constant: constant });
+        }
+        drop list_push(@a.rows, Abbrev{ code: code, tag: (tag & 1048575u64) =>! int32, first: first =>! int32, count: (a.parts.count - first) =>! int32, len: len =>! int32,
+                                        sibling_at: sibling =>! int32, children: children });
+        t.count = t.count + 1i64;
+        if (t.damaged || code == only) { break; }
+    }
+    pass t;
+};
+
+// The row of a code, or -1. Compilers number them from 1 on without a gap, as a rule.
+pub func:abbrev_row = int64(Abbrevs->:a, AbbrevTable:t, uint64:code) never fails {
+    if (code > 0u64 && code <= (t.count =>! uint64)) {
+        int64:i = t.first + ((code =>! int64) - 1i64);
+        if (a.rows[i].code == code) { pass i; }
+    }
+    for (int64:i in t.first...(t.first + t.count)) { if (a.rows[i].code == code) { pass i; } }
+    pass 0i64 - 1i64;
+};
+
+// The table of a unit, read now if nobody has asked before.
+pub func:table_of = AbbrevTable(Session->:s, DebugInfo->:g, UnitId:u) never fails {
+    int64:k = g.table_of[u.i];
+    if (k >= 0i64) { pass g.tables[k]; }
+    Unit:x = s.units[u.i];
+    Dwarf:d = g.files[raw file_of(s, g, u)];
+    for (int64:i in 0i64...g.tables.count) {
+        // Units that share a table are neighbours
+        if (g.tables[i].at == x.abbrevs_at && i >= g.tables.count - 4i64 && u.i > 1i64) {
+            if (g.table_of[u.i - 1i64] == i && s.units[u.i - 1i64].image.i == x.image.i) { g.table_of[u.i] = i; pass g.tables[i]; }
+        }
+    }
+    AbbrevTable:t = raw read_abbrevs(@g.abbrevs, d.abbrevs, x.abbrevs_at, x.offset_len => int64, x.version => int64, 0u64);
+    drop list_push(@g.tables, t);
+    g.table_of[u.i] = g.tables.count - 1i64;
+    pass t;
+};
+
+// The row in `files` that a unit belongs to.
+pub func:file_of = int64(Session->:s, DebugInfo->:g, UnitId:u) never fails {
+    for (int64:i in 1i64...g.files.count) {
+        if (u.i >= g.files[i].first_unit && u.i < g.files[i].first_unit + g.files[i].unit_count) { pass i; }
+    }
+    pass 0i64;
+};
+
+// --- heads -------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:Head = { bool:good; Unit:row; int64:next; uint64:signature; int64:type_at; };      // `next` is where the next one begins
+
+// Reads the head of the unit at `at` of a section.
+pub func:read_head = Head(Block:section, int64:at, bool:in_types) never fails {
+    uint8[]:b = raw bytes_in(section);
+    Cur:r = raw cur_of(b, at, section.len);
+    Unit:u = Unit{ image: NO_IMAGE, at: at, ends: section.len, first_entry: 0i64, version: 0u8, offset_len: 4u8, kind: UT_COMPILE =>! uint8, in_types: in_types,
+                   language: 0u64, abbrevs_at: 0i64, lines_at: 0i64 - 1i64, str_offsets_at: 0i64, addresses_at: 0i64, ranges_at: 0i64, places_at: 0i64, low: 0u64,
+                   split_id: 0u64, other: NO_UNIT };
+    Head:h = Head{ good: false, row: u, next: section.len, signature: 0u64, type_at: 0i64 };
+    uint64:len = (raw r32(b, @r)) => uint64;
+    if (len == 4294967295u64) { u.offset_len = 8u8; len = raw r64(b, @r); }
+    if (r.bad || len > ((r.ends - r.at) =>! uint64) || len == 0u64) { pass h; }
+    u.ends = r.at + (len =>! int64);
+    h.next = u.ends;
+    int64:version = (raw r16(b, @r)) => int64;
+    if (version < 2i64 || version > 5i64) { pass h; }
+    u.version = version =>! uint8;
+    int64:o = u.offset_len => int64;
+    uint64:kind = is (in_types) : UT_TYPE : UT_COMPILE;
+    uint8:address_len = 0u8;
+    if (version >= 5i64) {
+        kind = (raw r8(b, @r)) => uint64;
+        address_len = raw r8(b, @r);
+        u.abbrevs_at = (raw r_sized(b, @r, o)) =>! int64;
+    } else {
+        u.abbrevs_at = (raw r_sized(b, @r, o)) =>! int64;
+        address_len = raw r8(b, @r);
+    }
+    u.kind = (kind & 255u64) =>! uint8;
+    if (kind == UT_SKELETON || kind == UT_SPLIT_COMPILE) { u.split_id = raw r64(b, @r); }
+    if (kind == UT_TYPE || kind == UT_SPLIT_TYPE) { h.signature = raw r64(b, @r); h.type_at = at +% ((raw r_sized(b, @r, o)) =>! int64); }
+    u.first_entry = r.at;
+    h.row = u;
+    h.good = !r.bad && address_len == 8u8 && r.at <= u.ends;
+    pass h;
+};
+
+// What the first entry says that all others need. `split` is one of a .dwo file, whose tables have a head and no base.
+pub func:read_bases = UnitName(Dwarf->:d, Unit->:u, Abbrevs->:a, AbbrevTable:t, bool:split) never fails {
+    UnitName:said = UnitName{ name: NOT_SAID, folder: NOT_SAID, maker: NOT_SAID, split: NOT_SAID };
+    Block:section = is (u.in_types) : d.types : d.info;
+    uint8[]:b = raw bytes_in(section);
+    Cur:start = raw cur_of(b, u.first_entry, u.ends);
+    if (split && u.version >= 5u8) {
+        u.str_offsets_at = is (u.offset_len == 8u8) : 16i64 : 8i64;
+        u.ranges_at = is (u.offset_len == 8u8) : 20i64 : 12i64;
+        u.places_at = u.ranges_at;
+    }
+    uint64:code = raw r_uleb(b, @start);
+    int64:row = raw abbrev_row(a, t, code);
+    if (start.bad || row < 0i64) { pass said; }
+    int64:first = a.rows[row].first => int64;
+    int64:count = a.rows[row].count => int64;
+    // The bases first: what's stored as a number of a row needs them
+    for (int64:round in 0i64...2i64) {
+        Cur:r = start;
+        for (int64:i in first...(first + count)) {
+            AbbrevPart:p = a.parts[i];
+            uint64:n = (p.attribute => int64) =>! uint64;
+            uint64:form = (p.form => int64) =>! uint64;
+            if (round == 0i64 && n != AT_STR_OFFSETS_BASE && n != AT_ADDR_BASE && n != AT_GNU_ADDR_BASE && n != AT_RNGLISTS_BASE && n != AT_LOCLISTS_BASE && n != AT_GNU_RANGES_BASE) {
+                drop skip_form(b, @r, form, u.offset_len => int64, u.version => int64);
+                continue;
+            }
+            Saying:v = raw say(d, u, b, section, @r, form, p.constant);
+            if (round == 0i64) {
+                int64:at = (v.number & 9223372036854775807u64) =>! int64;
+                if (n == AT_STR_OFFSETS_BASE) { u.str_offsets_at = at; }
+                else if (n == AT_RNGLISTS_BASE || n == AT_GNU_RANGES_BASE) { u.ranges_at = at; }
+                else if (n == AT_LOCLISTS_BASE) { u.places_at = at; }
+                else { u.addresses_at = at; }
+            }
+            else if (n == AT_LOW_PC) { u.low = v.number; }
+            else if (n == AT_LANGUAGE) { u.language = v.number; }
+            else if (n == AT_STMT_LIST) { u.lines_at = (v.number & 9223372036854775807u64) =>! int64; }
+            else if (n == AT_GNU_DWO_ID) { u.split_id = v.number; }
+            else if (n == AT_NAME) { said.name = v; }
+            else if (n == AT_COMP_DIR) { said.folder = v; }
+            else if (n == AT_PRODUCER) { said.maker = v; }
+            else if (n == AT_DWO_NAME || n == AT_GNU_DWO_NAME) { said.split = v; }
+        }
+    }
+    pass said;
+};
+
+// --- a file ---------------------------------------------------------------------------------------------------------------------------
+
+func:block_named = Block(Session->:s, Files->:f, ImageId:i, string:name, string:old_name) never fails {
+    int64:n = raw section_named(s, f, i, name);
+    if (n == 0i64 && old_name.len > 0i64) { n = raw section_named(s, f, i, old_name); }
+    if (n == 0i64) { pass NO_BLOCK; }
+    pass raw section_block(s, f, n);
+};
+
+// The sections of a file with debug information. `about` is the image that they're about, and `dwo` whether it's a split
+// file, where all names end so.
+pub func:sections_of = Dwarf(Session->:s, Files->:f, ImageId:i, ImageId:about, bool:dwo) never fails {
+    Dwarf:d = raw no_dwarf();
+    d.image = i;
+    d.about = about;
+    string:e = is (dwo) : ".dwo" : "";
+    d.info = raw block_named(s, f, i, string_concat(".debug_info", e), ".zdebug_info");
+    d.types = raw block_named(s, f, i, string_concat(".debug_types", e), ".zdebug_types");
+    d.abbrevs = raw block_named(s, f, i, string_concat(".debug_abbrev", e), ".zdebug_abbrev");
+    d.texts = raw block_named(s, f, i, string_concat(".debug_str", e), ".zdebug_str");
+    d.lines = raw block_named(s, f, i, string_concat(".debug_line", e), ".zdebug_line");
+    d.line_texts = raw block_named(s, f, i, ".debug_line_str", "");
+    d.text_offsets = raw block_named(s, f, i, string_concat(".debug_str_offsets", e), "");
+    d.addresses = raw block_named(s, f, i, ".debug_addr", "");
+    d.ranges = raw block_named(s, f, i, ".debug_ranges", ".zdebug_ranges");
+    d.range_lists = raw block_named(s, f, i, string_concat(".debug_rnglists", e), "");
+    d.places = raw block_named(s, f, i, string_concat(".debug_loc", e), ".zdebug_loc");
+    d.place_lists = raw block_named(s, f, i, string_concat(".debug_loclists", e), "");
+    d.macros = raw block_named(s, f, i, string_concat(".debug_macro", e), ".zdebug_macro");
+    d.old_macros = raw block_named(s, f, i, string_concat(".debug_macinfo", e), ".zdebug_macinfo");
+    d.names = raw block_named(s, f, i, ".debug_names", "");
+    pass d;
+};
+
+// Reads the heads of all units of a file and puts them into Session.units. The answer is the file's row, or 0 if it has
+// no debug information.
+pub func:open_debug = int64(Session->:s, Files->:f, DebugInfo->:g, ImageId:i, ImageId:about) never fails {
+    Dwarf:d = raw sections_of(s, f, i, about, false);
+    if (d.info.len == 0i64 || d.abbrevs.len == 0i64) { pass 0i64; }
+    d.first_unit = s.units.count;
+    Abbrevs:one = raw abbrevs_new();
+    for (int64:part in 0i64...2i64) {
+        Block:section = is (part == 0i64) : d.info : d.types;
+        int64:at = 0i64;
+        while (at < section.len) decreases section.len - at {
+            Head:h = raw read_head(section, at, part == 1i64);
+            if (h.next <= at) { break; }
+            at = h.next;
+            if (!h.good) { continue; }
+            Unit:u = h.row;
+            u.image = i;
+            // Its first entry is enough for now, and that's the first kind of its table, as a rule
+            uint8[]:b = raw bytes_in(section);
+            Cur:r = raw cur_of(b, u.first_entry, u.ends);
+            uint64:code = raw r_uleb(b, @r);
+            drop list_clear(@one.rows);
+            drop list_clear(@one.parts);
+            AbbrevTable:t = raw read_abbrevs(@one, d.abbrevs, u.abbrevs_at, u.offset_len => int64, u.version => int64, code);
+            UnitName:n = raw read_bases(@d, @u, @one, t, false);
+            drop list_push(@s.units, u);
+            drop list_push(@g.table_of, 0i64 - 1i64);
+            drop list_push(@g.names, n);
+        }
+    }
+    d.unit_count = s.units.count - d.first_unit;
+    drop list_push(@g.files, d);
+    drop list_push(@g.indexes, NO_INDEX);
+    Image:m = s.images[i.i];
+    m.first_unit = d.first_unit;
+    m.unit_count = d.unit_count;
+    s.images[i.i] = m;
+    pass g.files.count - 1i64;
+};

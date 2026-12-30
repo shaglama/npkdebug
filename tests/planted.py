@@ -27,6 +27,11 @@ GATES = {
     "plan": "python3 tests/check_plan.py",
     "io": "tests/units/run.py io",
     "live": "tests/units/run.py live",
+    "entries": "tests/units/run.py entries",
+    "unpack": "tests/units/run.py unpack",
+    "terminal": OURS + "tests/terminal.py",
+    "symbols": OURS + "tests/symbols.py",
+    "commands": OURS + "tests/commands.py",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
 }
 FEW = True
@@ -61,11 +66,42 @@ PLANTED = [
     ("src/live/traps.npk", "if (!(raw write_byte(l, process, at, 204u8)))", "if (!(raw write_byte(l, process, at, 144u8)))", "live", FEW),
     ("src/target/target.npk", "row.exit_code = status.code; }", "row.exit_code = 0i64; }", "live"),
     # WP-04
-    ("src/npkdebug.npk", "pass at + skipped + 4u64;", "pass at + skipped + 3u64;", "thin", FEW),
-    ("src/npkdebug.npk", "how.code =>! uint64, 8u64, 2i64)", "how.code =>! uint64, 8u64, 1i64)", "thin"),
-    ("src/npkdebug.npk", "                drop set_traps(t, false);\n", "", "thin"),
-    ("src/npkdebug.npk", "t.s.stops[l.stop.i].number == (n.value =>! int64)", "n.value > 0u64", "thin"),
+    ("src/cmd/running.npk", "== 0E5894855hexu32) { p = p + 4i64; }", "== 0E5894855hexu32) { p = p + 3i64; }", "thin", FEW),
+    ("src/cmd/running.npk", "how.code =>! uint64, 8u64, 2i64)", "how.code =>! uint64, 8u64, 1i64)", "thin"),
+    ("src/cmd/running.npk", "                drop set_traps(d, false);\n", "", "thin"),
+    ("src/cmd/running.npk", "t.number != (n.value =>! int64)", "n.value == 0u64", "thin"),
     ("src/driver/cli.npk", "early: raw begins(key, \"i\"), text: move(value) });\n        } else if", "early: true, text: \"\" });\n        } else if", "thin"),
+    # WP-06
+    ("src/cmd/table.npk", "if (last.len == word.len) { pass id; }", "", "commands"),
+    ("src/cmd/table.npk", "MOST_CHOICES = 95i64", "MOST_CHOICES = 40i64", "commands"),
+    ("src/cmd/interp.npk", "if (bad) {\n            if (l.kind == LineKind.EndOfFile) { drop in_file(d, l.file, l.number); }\n            continue;", "if (bad) {\n            continue;", "commands", FEW),
+    ("src/cmd/settings.npk", "if (how == 2i64) { drop keep(d, id, \"unlimited\", NO_LIMIT); pass NIL; }", "", "commands"),
+    ("src/cmd/plain.npk", "pass v & 255i64;", "pass v & 63i64;", "commands"),
+    ("src/cmd/complete.npk", "if (raw less(x, word)) { lo = mid + 1i64; } else { hi = mid; }", "lo = mid + 1i64;", "commands"),
+    ("src/cmd/line_editor.npk", "if (all > 0i64 && (all % e.columns) == 0i64) { drop put(@e.out, \"\\r\\n\"); }", "", "terminal", FEW),
+    ("src/cmd/line_editor.npk", "else if (to <= e.at && from_ < e.at) { e.killed = string_concat(gone, e.killed); }", "", "terminal"),
+    ("src/cmd/line_editor.npk", "is (p == place) : at : s.len)", "s.len)", "terminal"),
+    ("src/cmd/terminal.npk", "if (c == 68i64) { pass is (with_other) : KEY_WORD_LEFT : KEY_LEFT; }", "if (c == 68i64) { pass KEY_LEFT; }", "terminal"),
+    ("src/cmd/help_texts.npk", "    \"kill\\x01", "    \"kil\\x01", "plan"),
+    # WP-07
+    ("src/image/symbols.npk", "pass at - s.symbols[k].address < s.symbols[k].size;", "pass at - s.symbols[k].address <= s.symbols[k].size;", "symbols", FEW),
+    ("src/image/symbols.npk", "if (raw holds(s, other, at)) { pass SymbolId{ i: other }; }", "", "symbols"),
+    ("src/image/symbols.npk", "(raw less(best_name, n))", "(raw less(n, best_name))", "symbols"),
+    ("src/image/symbols.npk", "shift = (first_bit + (k * 11i64))", "shift = (first_bit + (k * 10i64))", "symbols"),
+    ("src/image/jumps.npk", "+% 6u64)", "+% 5u64)", "symbols"),
+    ("src/image/separate.npk", "0EDB88320hexu32", "0EDB88321hexu32", "symbols"),
+    ("src/image/xz.npk", "z.state = is (z.state < 7i64) : 9i64 : 11i64;", "z.state = 9i64;", "unpack", FEW),
+    ("src/image/xz.npk", "if (z.rep0 < 0i64 || z.rep0 >= at - first || len > ends - at) { pass false; }", "", "unpack"),
+    ("src/image/image.npk", "n + len + ZSTD_ROOM + 64i64", "n + len + 64i64", "unpack"),
+    ("src/image/image.npk", "        head = 12i64;\n", "", "unpack"),
+    # WP-08
+    ("src/dwarf/forms.npk", "raw table_entry(d.addresses, u.addresses_at, i, 8i64)", "raw table_entry(d.addresses, u.addresses_at, i, 4i64)", "entries", FEW),
+    ("src/dwarf/forms.npk", "form == FORM_REF_SIG8 || form == FORM_REF_SUP8) { pass 8i64; }", "form == FORM_REF_SUP8) { pass 8i64; }", "entries"),
+    ("src/dwarf/units.npk", "if (attribute == AT_SIBLING && form == FORM_REF4) { sibling = len; }", "if (attribute == AT_SIBLING) { sibling = 0i64; }", "entries"),
+    ("src/dwarf/units.npk", "else if (n == AT_LOW_PC) { u.low = v.number; }", "", "entries"),
+    ("src/dwarf/entries.npk", "if (x.tag == 0u64) { depth = depth - 1i64; }", "if (x.tag == 0u64) { depth = 0i64; }", "entries"),
+    ("src/dwarf/ranges.npk", "drop add(out, base +% low, base +% high);", "drop add(out, low, high);", "entries"),
+    ("src/dwarf/ranges.npk", "if (low == ~0u64) { base = high; continue; }", "", "entries"),
 ]
 
 

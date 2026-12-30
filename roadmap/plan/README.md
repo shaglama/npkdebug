@@ -25,7 +25,7 @@
 
 **The plan is ready, and the program has begun**: it goes the thin path (CP-1). Doc 06 §2 has the state of each checkpoint.
 
-What these documents say of gdb was tried, not remembered. `tests/cases` has it as 199 small talks, and CI has them with gdb on every change. A text such as `case:finish_shows_what_a_function_returns` names the talk that shows what's said there. What no small talk can show, such as times, is in [research/](../../research/2026-12-30-gdb-and-the-machine.md). What nobody has tried yet is listed in doc 06 §7.
+What these documents say of gdb was tried, not remembered. `tests/cases` has it as 203 small talks, and CI has them with gdb on every change. A text such as `case:finish_shows_what_a_function_returns` names the talk that shows what's said there. What no small talk can show, such as times, is in [research/](../../research/2026-12-30-gdb-and-the-machine.md). What nobody has tried yet is listed in doc 06 §7.
 
 ## 3. Clean room
 

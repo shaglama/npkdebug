@@ -1,0 +1,354 @@
+// Settings: `set`, `show` and `with` (plan doc 02 §2, WP-06).
+//
+// Their names, kinds, first values and sentences are in gdb_names.npk. Here they get values. Who needs one asks for it by
+// its number there: `raw number_of(d, S_PRINT_ELEMENTS)`.
+
+mod:settings;
+
+use "../contracts/diag_catalog.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+
+pub fixed int64:NO_LIMIT = 0i64 - 1i64;
+
+func:row = string(int64:id) never fails { pass string_concat(string_from_bytes(SETTINGS[id].ptr, SETTINGS[id].len), ""); };
+pub func:setting_name = string(int64:id) never fails {
+    string:r = string_from_bytes(SETTINGS[id].ptr, SETTINGS[id].len);
+    pass raw copy_of(raw part(r, 0i64, raw find_byte(r, BAR, 0i64)));
+};
+func:is_kind = bool(int64:id, string:kind) never fails { string:r = raw row(id); pass raw same(raw between_bars(r, 1i64), kind); };
+
+pub func:number_of = int64(Desk->:d, int64:id) never fails { pass d.numbers[id]; };
+pub func:is_on = bool(Desk->:d, int64:id) never fails { pass d.numbers[id] == 1i64; };
+pub func:text_value = string(Desk->:d, int64:id) never fails { pass string_from_bytes(d.values[id].ptr, d.values[id].len); };
+
+// The place of a value among those that a setting takes. A beginning counts if only one has it. NOT_THERE or NOT_CLEAR.
+func:choice_of = int64(string:choices, string:value) never fails {
+    int64:found = NOT_THERE;
+    int64:at = 0i64;
+    int64:n = 0i64;
+    while (at < choices.len) decreases choices.len - at {
+        string:w = raw next_word(choices, @at);
+        if (raw same(w, value)) { pass n; }
+        if (raw begins(w, value)) { found = is (found == NOT_THERE) : n : NOT_CLEAR; }
+        n = n + 1i64;
+    }
+    pass found;
+};
+func:choice_named = string(string:choices, int64:n) never fails {
+    int64:at = 0i64;
+    for (int64:i in 0i64...n) { discard(raw next_word(choices, @at)); }
+    pass raw copy_of(raw next_word(choices, @at));
+};
+
+func:keep = NIL(Desk->:d, int64:id, string:value, int64:number) never fails {
+    d.values[id] = raw copy_of(value);
+    d.numbers[id] = number;
+    pass NIL;
+};
+
+// Whether gdb takes this number for the setting, by the last part of its row: 1 if so, 2 if it means that there's no limit.
+func:is_taken = int64(string:which, string:number) never fails {
+    int64:at = 0i64;
+    while (at < which.len) decreases which.len - at {
+        string:w = raw next_word(which, @at);
+        if (raw same(w, number)) { pass 1i64; }
+        if ((raw begins(w, "=")) && (raw same(raw from(w, 1i64), number))) { pass 2i64; }
+    }
+    pass 0i64;
+};
+
+func:set_number = NIL(Desk->:d, int64:id, string:v, bool:has_limit, string:which, string:word) never fails {
+    if (v.len == 0i64) {
+        if (word.len > 0i64) { drop wrong_name(d, Code.CliWords, "Argument required (integer to set it to, or one of: \"", word, "\", \"unlimited\")."); pass NIL; }
+        drop wrong(d, Code.CliWords, is (has_limit) : "Argument required (integer to set it to, or \"unlimited\")." : "Argument required (integer to set it to).");
+        pass NIL;
+    }
+    if (word.len > 0i64 && (raw begins(word, v))) { drop keep(d, id, word, 0i64 - 2i64); pass NIL; }
+    if (has_limit && (raw begins("unlimited", v))) { drop keep(d, id, "unlimited", NO_LIMIT); pass NIL; }
+    bool:minus = (raw byte_at(v, 0i64)) == 45u8;
+    bool:hex = raw begins(v, "0x");
+    Number:n = raw digits(v, is (hex) : 2i64 : is (minus) : 1i64 : 0i64, is (hex) : 16u64 : 10u64);
+    int64:taken = n.len + (is (hex) : 2i64 : is (minus) : 1i64 : 0i64);
+    if (!n.good || taken != v.len || n.value > 1000000000000u64) {
+        // gdb takes an expression here, so a name is one that isn't there
+        if (raw has_debug(@d.s, @d.f)) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", v, "\" in current context."); }
+        else { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); }
+        pass NIL;
+    }
+    int64:value = is (minus) : 0i64 - (n.value =>! int64) : n.value =>! int64;
+    Buf:b = raw buf_new();
+    defer { drop buf_free(@b); }
+    drop put_signed(@b, value);
+    string:shown = raw buf_copy(@b);
+    // 0 and the numbers below it mean something else for each setting. All below -1 are like -5
+    if (value <= 0i64) {
+        int64:how = raw is_taken(which, raw either(value < 0i64 - 1i64, "-5", shown));
+        if (how == 2i64) { drop keep(d, id, "unlimited", NO_LIMIT); pass NIL; }
+        if (how == 0i64) { drop wrong_name(d, Code.CliWords, "integer ", shown, " out of range"); pass NIL; }
+    }
+    // Those where 0 means that there's no limit take 32 bits, and the others 31
+    if (value > (is ((raw is_taken(which, "0")) == 2i64 && (raw is_taken(which, "-1")) == 0i64) : 4294967295i64 : 2147483647i64)) { drop wrong_name(d, Code.CliWords, "integer ", shown, " out of range"); pass NIL; }
+    drop keep(d, id, shown, value);
+    pass NIL;
+};
+
+func:list_words = NIL(Buf->:o, string:words, string:mark) never fails {
+    int64:at = 0i64;
+    while (at < words.len) decreases words.len - at {
+        drop put(o, mark);
+        drop put(o, raw next_word(words, @at));
+        drop put(o, mark);
+        if (at < words.len) { drop put(o, ", "); }
+    }
+    pass NIL;
+};
+
+// A colour: a name, a number of the terminal's table, or #RRGGBB.
+func:set_colour = NIL(Desk->:d, int64:id, string:v, string:names) never fails {
+    if (v.len == 0i64) {
+        drop wrong(d, Code.CliWords, "Requires an argument. Valid arguments are ");
+        drop list_words(@d.said, names, "\"");
+        drop put(@d.said, ", integer from -1 to 255 or an RGB hex triplet in a format #RRGGBB");
+        pass NIL;
+    }
+    if ((raw byte_at(v, 0i64)) == 35u8) {
+        Number:h = raw digits(v, 1i64, 16u64);
+        if (v.len != 7i64 || h.len != 6i64) { drop wrong(d, Code.CliWords, "Argument required (invalid RGB hex triplet format)."); pass NIL; }
+        drop keep(d, id, v, 16777216i64 + (h.value =>! int64));
+        pass NIL;
+    }
+    if ((raw begins(v, "-")) && (raw is_digit(raw byte_at(v, 1i64)))) {
+        // gdb takes it for a number without a sign
+        Number:m = raw digits(v, 1i64, 10u64);
+        drop wrong(d, Code.CliWords, "integer ");
+        drop put_unsigned(@d.said, 0u64 -% m.value);
+        drop put(@d.said, " out of range");
+        pass NIL;
+    }
+    if (raw is_digit(raw byte_at(v, 0i64))) {
+        Number:n = raw digits(v, 0i64, 10u64);
+        if (n.len != v.len) { drop wrong_name(d, Code.CliWords, "Expected integer at: ", v, ""); pass NIL; }
+        if (!n.good || n.value > 255u64) { drop wrong_name(d, Code.CliWords, "integer ", v, " out of range"); pass NIL; }
+        drop keep(d, id, v, n.value =>! int64);
+        pass NIL;
+    }
+    int64:c = raw choice_of(names, v);
+    if (c == NOT_THERE) { drop wrong_name(d, Code.CliWords, "Expected integer at: ", v, ""); pass NIL; }
+    if (c == NOT_CLEAR) { drop wrong_name(d, Code.CliWords, "Ambiguous item \"", v, "\"."); pass NIL; }
+    drop keep(d, id, raw choice_named(names, c), c - 1i64);
+    pass NIL;
+};
+
+// Gives a setting a value, or says what's wrong with it.
+pub func:set_value = NIL(Desk->:d, int64:id, string:given) never fails {
+    string:r = raw row(id);
+    string:kind = raw between_bars(r, 1i64);
+    string:choices = raw between_bars(r, 3i64);
+    string:v = raw copy_of(raw trim(given));
+    if (raw same(kind, "Text")) {
+        string:needs = raw between_bars(r, 5i64);
+        if (v.len == 0i64 && needs.len > 0i64) { drop wrong(d, Code.CliWords, needs); pass NIL; }
+        drop keep(d, id, given, 0i64);
+        pass NIL;
+    }
+    bool:three = raw same(kind, "Tri");
+    if (three && v.len == 0i64) { drop wrong(d, Code.CliWords, "\"on\", \"off\" or \"auto\" expected."); pass NIL; }
+    if (three || (raw same(kind, "Switch"))) {
+        if (v.len == 0i64 || (raw same(v, "1")) || (raw begins("yes", v)) || (raw same(v, "on")) || (raw begins("enable", v))) { drop keep(d, id, "on", 1i64); pass NIL; }
+        if ((raw same(v, "0")) || (raw begins("no", v)) || (raw same(v, "off")) || (raw same(v, "of")) || (raw begins("disable", v))) { drop keep(d, id, "off", 0i64); pass NIL; }
+        if (three && ((raw same(v, "-1")) || (raw begins("auto", v)))) { drop keep(d, id, "auto", 0i64 - 1i64); pass NIL; }
+        drop wrong(d, Code.CliWords, is (three) : "\"on\", \"off\" or \"auto\" expected." : "\"on\" or \"off\" expected.");
+        pass NIL;
+    }
+    if ((raw same(kind, "Count")) || (raw same(kind, "Number"))) { drop set_number(d, id, v, raw same(kind, "Count"), raw between_bars(r, 5i64), choices); pass NIL; }
+    if (raw same(kind, "Colour")) { drop set_colour(d, id, v, choices); pass NIL; }
+    if (v.len == 0i64) {
+        drop wrong(d, Code.CliWords, "Requires an argument. Valid arguments are ");
+        drop list_words(@d.said, choices, "");
+        drop put_byte(@d.said, 46u8);
+        pass NIL;
+    }
+    int64:c = raw choice_of(choices, v);
+    if (c == NOT_THERE) { drop wrong_name(d, Code.CliWords, "Undefined item: \"", v, "\"."); pass NIL; }
+    if (c == NOT_CLEAR) { drop wrong_name(d, Code.CliWords, "Ambiguous item \"", v, "\"."); pass NIL; }
+    drop keep(d, id, raw choice_named(choices, c), c);
+    pass NIL;
+};
+
+pub func:settings_begin = NIL(Desk->:d) never fails {
+    for (int64:id in 0i64...SETTING_COUNT) {
+        drop list_push(@d.values, "");
+        drop list_push(@d.numbers, 0i64);
+        string:r = raw row(id);
+        string:start = raw between_bars(r, 2i64);
+        if (start.len > 0i64) { drop set_value(d, id, start); }
+    }
+    d.failed = false;
+    pass NIL;
+};
+
+// --- names --------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:SettingAt = { int64:id; int64:taken; };        // `taken` is how much of the words the name took
+
+// Adds the next word of a name to `so_far`. NOT_THERE if no setting's name goes on like that.
+func:grow_name = int64(Buf->:so_far, string:word) never fails {
+    int64:from_ = so_far.len;
+    int64:matches = 0i64;
+    string:only = "";
+    for (int64:i in 0i64...(SETTING_COUNT + SETTINGS_SHORT_COUNT + SETTINGS_OUT_COUNT)) {
+        string:name = "";
+        string:stands_for = "";
+        if (i < SETTING_COUNT) { name = raw copy_of(raw setting_name(i)); }
+        else if (i < SETTING_COUNT + SETTINGS_SHORT_COUNT) {
+            int64:k = i - SETTING_COUNT;
+            string:r = string_from_bytes(SETTINGS_SHORT[k].ptr, SETTINGS_SHORT[k].len);
+            name = raw copy_of(raw between_bars(r, 0i64));
+            stands_for = raw copy_of(raw between_bars(r, 1i64));
+        } else {
+            int64:k = (i - SETTING_COUNT) - SETTINGS_SHORT_COUNT;
+            string:r = string_from_bytes(SETTINGS_OUT[k].ptr, SETTINGS_OUT[k].len);
+            name = raw copy_of(raw between_bars(r, 0i64));
+        }
+        if (!(raw begins(name, raw buf_view(so_far)))) { continue; }
+        string:rest = raw from(name, from_);
+        int64:blank = raw find_byte(rest, 32u8, 0i64);
+        string:next = raw copy_of(raw part(rest, 0i64, is (blank < 0i64) : rest.len : blank));
+        if (!(raw begins(next, word))) { continue; }
+        if (raw same(next, word)) {
+            if (stands_for.len > 0i64) { drop buf_clear(so_far); drop put(so_far, stands_for); drop put_byte(so_far, 32u8); pass 1i64; }
+            drop put(so_far, next);
+            drop put_byte(so_far, 32u8);
+            pass 1i64;
+        }
+        if (matches > 0i64 && (raw same(only, next))) { continue; }
+        matches = matches + 1i64;
+        only = move(next);
+    }
+    if (matches == 0i64) { pass NOT_THERE; }
+    if (matches > 1i64) { pass NOT_CLEAR; }
+    drop put(so_far, only);
+    drop put_byte(so_far, 32u8);
+    pass 1i64;
+};
+
+func:setting_with = int64(string:name) never fails {
+    for (int64:i in 0i64...SETTING_COUNT) { if (raw same(raw setting_name(i), name)) { pass i; } }
+    pass NOT_THERE;
+};
+
+// The setting that the words begin with. With NOT_THERE or NOT_CLEAR, `so_far` has what was understood, with a blank behind.
+pub func:find_setting = SettingAt(string:words, Buf->:so_far) never fails {
+    int64:at = 0i64;
+    int64:good = 0i64;
+    SettingAt:best = SettingAt{ id: NOT_THERE, taken: 0i64 };
+    while (at < words.len) decreases words.len - at {
+        string:word = raw next_word(words, @at);
+        int64:r = raw grow_name(so_far, word);
+        if (r == NOT_CLEAR && best.id < 0i64) { pass SettingAt{ id: NOT_CLEAR, taken: good }; }
+        if (r != 1i64) { break; }
+        good = at;
+        int64:id = raw setting_with(raw part(raw buf_view(so_far), 0i64, so_far.len - 1i64));
+        if (id >= 0i64) { best = SettingAt{ id: id, taken: at }; }
+    }
+    if (best.id < 0i64) { best.taken = good; }
+    pass best;
+};
+
+func:why_left_out = bool(Desk->:d, string:name) never fails {
+    for (int64:i in 0i64...SETTINGS_OUT_COUNT) {
+        string:r = string_from_bytes(SETTINGS_OUT[i].ptr, SETTINGS_OUT[i].len);
+        if (raw same(raw between_bars(r, 0i64), name)) { drop wrong_name(d, Code.CliLeftOut, "npkdebug doesn't have the setting '", name, "'"); pass true; }
+    }
+    pass false;
+};
+
+// --- show ------------------------------------------------------------------------------------------------------------------------------
+
+pub func:say_sentence = NIL(Desk->:d, int64:id) never fails {
+    string:s = string_from_bytes(SENTENCES[id].ptr, SENTENCES[id].len);
+    string:value = raw copy_of(raw text_value(d, id));
+    int64:at = raw find_byte(s, 2u8, 0i64);
+    int64:ends = is (at < 0i64) : s.len : at;
+    // Some values have a sentence of their own
+    while (at >= 0i64) decreases s.len - at {
+        int64:sign = raw find_byte(s, 3u8, at);
+        int64:next = raw find_byte(s, 2u8, at + 1i64);
+        if (raw same(raw part(s, at + 1i64, sign), value)) { drop say_line(d, raw part(s, sign + 1i64, is (next < 0i64) : s.len : next)); pass NIL; }
+        at = next;
+    }
+    int64:hole = raw find_byte(s, 1u8, 0i64);
+    drop say(d, raw part(s, 0i64, hole));
+    drop say(d, value);
+    drop say_line(d, raw part(s, hole + 1i64, ends));
+    pass NIL;
+};
+
+// `show WORDS`. False if there's no such setting: then it may be another kind of `show`.
+pub func:show_setting = bool(Desk->:d, string:words) never fails {
+    Buf:name = raw buf_new();
+    defer { drop buf_free(@name); }
+    SettingAt:s = raw find_setting(words, @name);
+    if (s.id >= 0i64) { drop say_sentence(d, s.id); pass true; }
+    if (name.len == 0i64 || s.taken < words.len) { pass false; }
+    if (raw why_left_out(d, raw part(raw buf_view(@name), 0i64, name.len - 1i64))) { pass true; }
+    // A group: all that's in it, each behind its name
+    for (int64:i in 0i64...SETTING_COUNT) {
+        string:n = raw setting_name(i);
+        if (raw begins(n, raw buf_view(@name))) { drop say(d, n); drop say(d, ":  "); drop say_sentence(d, i); }
+    }
+    pass true;
+};
+
+// `set WORDS`. False if there's no such setting: then it's an expression.
+pub func:change_setting = bool(Desk->:d, string:words) never fails {
+    Buf:name = raw buf_new();
+    defer { drop buf_free(@name); }
+    SettingAt:s = raw find_setting(words, @name);
+    if (s.id < 0i64) {
+        if (name.len == 0i64) { pass false; }
+        if (raw why_left_out(d, raw part(raw buf_view(@name), 0i64, name.len - 1i64))) { pass true; }
+        string:group = raw copy_of(raw part(raw buf_view(@name), 0i64, name.len - 1i64));
+        int64:at = s.taken;
+        if (at >= words.len) { drop wrong_name(d, Code.CliWords, "\"set ", group, "\" must be followed by the name of a subcommand."); pass true; }
+        drop wrong(d, Code.CliCommand, "Undefined set ");
+        drop put(@d.said, group);
+        drop put(@d.said, " command: \"");
+        drop put(@d.said, raw from(words, at));
+        drop put(@d.said, "\".  Try \"help set ");
+        drop put(@d.said, group);
+        drop put(@d.said, "\".");
+        pass true;
+    }
+    drop set_value(d, s.id, raw from(words, s.taken));
+    pass true;
+};
+
+// `with SETTING VALUE -- COMMAND`: the setting has the value for this one command.
+pub func:cmd_with = NIL(Desk->:d, string:words) never fails {
+    int64:cut = raw find(words, "--", 0i64);
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Missing arguments."); pass NIL; }
+    string:setting = raw trim(raw part(words, 0i64, is (cut < 0i64) : words.len : cut));
+    string:command = raw copy_of(raw trim(raw from(words, is (cut < 0i64) : words.len : cut + 2i64)));
+    // Without a command, it's the one before that's done again
+    if (command.len == 0i64) { command = raw copy_of(string_from_bytes(d.before.ptr, d.before.len)); }
+    if (command.len == 0i64) { drop wrong(d, Code.CliWords, "No previous command to relaunch"); pass NIL; }
+    Buf:name = raw buf_new();
+    defer { drop buf_free(@name); }
+    SettingAt:s = raw find_setting(setting, @name);
+    if (s.id < 0i64) {
+        int64:first = 0i64;
+        drop wrong_name(d, Code.CliCommand, "Undefined set command: \"", raw next_word(setting, @first), "\".  Try \"help set\".");
+        pass NIL;
+    }
+    string:before = raw copy_of(raw text_value(d, s.id));
+    drop set_value(d, s.id, raw from(setting, s.taken));
+    if (d.failed) { pass NIL; }
+    drop do_next(d, LineKind.Restore, before, "", s.id);
+    drop do_next(d, LineKind.Command, command, "", 0i64);
+    pass NIL;
+};

@@ -1,0 +1,121 @@
+// Finding the file that has the debug information of another one (plan doc 01 §1, WP-07).
+//
+// By the build number first, for that can't be wrong, and else by the name in .gnu_debuglink, whose file has to have the
+// sum that stands there.
+
+mod:separate;
+
+use "../contracts/handles.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/region.npk".*;
+use "../io/bytes.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../io/paths.npk".*;
+use "./image.npk".*;
+
+// The number that the linker gave a file, in hexadecimal, or an empty text.
+pub func:build_number = string(Session->:s, Files->:f, ImageId:i) never fails {
+    int64:c = raw section_named(s, f, i, ".note.gnu.build-id");
+    if (c == 0i64) { pass ""; }
+    uint8[]:b = raw section_bytes(s, f, c);
+    int64:name = (raw u32_at(b, 0i64)) => int64;
+    int64:len = (raw u32_at(b, 4i64)) => int64;
+    int64:at = 12i64 + (((name + 3i64) / 4i64) * 4i64);
+    if (len <= 0i64 || len > 64i64 || at > b.len || len > (b.len - at)) { pass ""; }
+    Buf:o = raw buf_new();
+    for (int64:k in 0i64...len) { drop put_base(@o, b[at + k] => uint64, 16u64, 2i64); }
+    pass raw buf_take(@o);
+};
+
+// The sum that .gnu_debuglink has: CRC-32, eight bytes at a time.
+func:sum_of = uint32(Block:w) never fails {
+    Block:t = raw block_new(8192i64);
+    for (int64:i in 0i64...256i64) {
+        uint32:c = i =>! uint32;
+        for (int64:k in 0i64...8i64) { c = is ((c & 1u32) == 1u32) : (c >> 1u32) ^ 0EDB88320hexu32 : c >> 1u32; }
+        drop put32(t, i * 4i64, c);
+    }
+    for (int64:i in 256i64...2048i64) {
+        uint32:c = raw get32(t, (i - 256i64) * 4i64);
+        drop put32(t, i * 4i64, (raw get32(t, ((c & 255u32) => int64) * 4i64)) ^ (c >> 8u32));
+    }
+    uint32:sum = ~0u32;
+    int64:whole = w.len / 8i64;
+    for (int64:i in 0i64...whole) {
+        uint64:v = (raw get64(w, i * 8i64)) ^ (sum => uint64);
+        sum = 0u32;
+        for (int64:k in 0i64...8i64) {
+            int64:byte = ((v >> ((k * 8i64) =>! uint64)) & 255u64) =>! int64;
+            sum = sum ^ (raw get32(t, (((7i64 - k) * 256i64) + byte) * 4i64));
+        }
+    }
+    for (int64:i in (whole * 8i64)...w.len) { sum = (raw get32(t, (((sum ^ ((raw get8(w, i)) => uint32)) & 255u32) => int64) * 4i64)) ^ (sum >> 8u32); }
+    drop block_free(@t);
+    pass ~sum;
+};
+
+func:has_sum = bool(string:path, uint32:sum) never fails {
+    FileBytes:m = raw file_bytes(path);
+    if (m.fault != 0i64) { pass false; }
+    bool:r = (raw sum_of(Block{ at: m.held.at, len: m.len })) == sum;
+    drop file_free(@m);
+    pass r;
+};
+
+func:is_there = bool(string:path) never fails { pass (raw k_access(path, 4i64)) >= 0i64; };
+
+pub struct:DebugFile = { string:path; string:wrong; };         // `wrong` has the right name, and is for another program
+
+// The file with the debug information of an image, or an empty text. `folders` are those of `debug-file-directory`, with
+// colons between them.
+pub func:debug_file_of = DebugFile(Session->:s, Files->:f, ImageId:i, string:folders) never fails {
+    string:number = raw build_number(s, f, i);
+    string:own = raw name_text(s, s.images[i.i].path);
+    string:name = "";
+    uint32:sum = 0u32;
+    int64:c = raw section_named(s, f, i, ".gnu_debuglink");
+    if (c != 0i64) {
+        uint8[]:b = raw section_bytes(s, f, c);
+        TextAt:t = raw text_of(b, 0i64, b.len);
+        name = raw copy_of(raw view(b, t));
+        sum = raw u32_at(b, ((t.len + 4i64) / 4i64) * 4i64);
+    }
+    int64:at = 0i64;
+    while (at < folders.len && number.len > 2i64) decreases folders.len - at {
+        int64:ends = raw find_byte(folders, 58u8, at);
+        if (ends < 0i64) { ends = folders.len; }
+        string:p = string_concat(raw part(folders, at, ends), "/.build-id/");
+        p = string_concat(string_concat(p, raw part(number, 0i64, 2i64)), "/");
+        p = string_concat(string_concat(p, raw from(number, 2i64)), ".debug");
+        if (raw is_there(p)) { pass DebugFile{ path: move(p), wrong: "" }; }
+        at = ends + 1i64;
+    }
+    if (name.len == 0i64) { pass DebugFile{ path: "", wrong: "" }; }
+    string:wrong_one = "";
+    string:real = raw real_path(own);
+    string:folder = raw copy_of(raw folder_of(real));
+    string:beside = raw joined(folder, name);
+    if (!(raw same(beside, real)) && (raw is_there(beside))) {
+        if (raw has_sum(beside, sum)) { pass DebugFile{ path: move(beside), wrong: "" }; }
+        wrong_one = move(beside);
+    }
+    string:below = raw joined(raw joined(folder, ".debug"), name);
+    if (raw is_there(below)) {
+        if (raw has_sum(below, sum)) { pass DebugFile{ path: move(below), wrong: "" }; }
+        wrong_one = move(below);
+    }
+    at = 0i64;
+    while (at < folders.len) decreases folders.len - at {
+        int64:ends = raw find_byte(folders, 58u8, at);
+        if (ends < 0i64) { ends = folders.len; }
+        string:p = raw joined(string_concat(raw part(folders, at, ends), folder), name);
+        if ((raw is_there(p)) && (raw has_sum(p, sum))) { pass DebugFile{ path: move(p), wrong: "" }; }
+        at = ends + 1i64;
+    }
+    pass DebugFile{ path: "", wrong: move(wrong_one) };
+};

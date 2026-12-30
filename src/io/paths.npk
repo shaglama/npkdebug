@@ -91,3 +91,20 @@ pub func:followed = string(string:p) never fails {
     }
     pass move(now);
 };
+
+// Where a file really is, with no link in any part of its path. The kernel knows it once the file is open. If it can't
+// be opened, the path as it was.
+pub func:real_path = string(string:p) never fails {
+    int64:file = raw k_open(p, OPEN_READ);
+    if (file < 0i64) { pass raw copy_of(p); }
+    Buf:n = raw buf_new();
+    drop put(@n, "/proc/self/fd/");
+    drop put_signed(@n, file);
+    string:link = raw buf_take(@n);
+    Block:b = raw block_new(4096i64);
+    int64:len = raw k_readlink(link, b);
+    string:r = raw either(len > 0i64 && len < 4096i64, raw text_at(b, 0i64, is (len > 0i64) : len : 0i64), p);
+    drop block_free(@b);
+    drop k_close(file);
+    pass r;
+};

@@ -109,20 +109,24 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Read.** Doc 02 §2, §10, §11. `commands.tsv`.
 
 **Do.**
-1. `scripts/gen_commands.py` makes `gdb_names.npk` from the ledger, so that each name is known, with its package or its reason. `tests/check_plan.py` checks that the file is the script's.
-2. `table.npk` (`PORT-13`): commands with short names, options, and what they take; the rows and events that they make. `text.npk`: how these look as text.
+1. `scripts/gen_commands.py` makes `gdb_names.npk` from the ledger and from what gdb says of itself, so that each name is known, with its package or its reason. `tests/check_plan.py` checks that the file is the script's.
+2. `table.npk` (`PORT-13`): the desk that commands work at, and their names. `interp.npk` takes one line after the other.
 3. `settings.npk`: kinds of settings, `show` sentences, `with`. `help.npk`: a line and a paragraph for each command, in our own words.
 4. `complete.npk`, and `line_editor.npk` with keys, history and search, on a terminal that's put back in any case.
 
 **Done when** the cases of `commands.talk` pass that need no program, every command of the ledger answers, and the editor passes a talk through a pseudo terminal.
 
+**As built.** A module for a group of commands has one function, `X_command(d, id, words)`, which says whether the command is its own; `interp.npk` asks one after the other. So a new package adds a module and one line there. There's no `text.npk`: MI and DAP will read the session's rows, not the text. gdb names the kind of each setting itself, by what it says to a wrong value, to none, to 0 and to -1, and `gen_commands.py` asks it for the sentence of every value. `tests/commands.py` compares over six thousand answers word for word, for the cases only ask that there's an error, in words of one's own. The editor is compared with gdb's by typing the same keys at two terminals and looking at both screens (`tests/terminal.py`), which found in a minute what no table of keys would have. A view of a text (`part`, `trim`, `folder_of`) that a call had only just made showed freed memory; `tests/views.py` finds such statements, and `plan` runs it.
+
 ### WP-07 — Programs and symbols
 
 **Read.** Doc 01 §1. `../npkld/src/input/elf_reader.npk`, `../npkld/src/io/inflate.npk`, `zstd.npk`.
 
-**Do.** `image.npk` (`PORT-05`), `elf.npk`, `symbols.npk` with both ways of looking, `separate.npk`, `unpack.npk`, `xz.npk` for `.gnu_debugdata`. `file`, `symbol-file`, `add-symbol-file`, `info files`, `info symbol`.
+**Do.** `image.npk` (`PORT-05`), `elf.npk`, `symbols.npk` with both ways of looking, `separate.npk`, unpacking, `xz.npk` for `.gnu_debugdata`. `file`, `symbol-file`, `add-symbol-file`, `info files`, `info symbol`.
 
-**Done when** a table of 2 million symbols is ready in 0.2 s, and `case:debug_information_in_a_file_of_its_own` finds its file.
+**Done when** a table of 2 million symbols is ready in 0.2 s, and the file of `case:debug_information_in_a_file_of_its_own` is found. (The case itself also asks for lines, `WP-10`.)
+
+**As built.** Symbols are dealt out by 11 bits at a time, each as one word of address, rank and number: 2 million in the order of a linker take 0.21 s of a processor, and gdb 4.4 s. Asked about ten thousand addresses in 23 programs (`tests/symbols.py`), gdb showed rules that no document has: a name ends where its size says; without a size it counts only if no other one has the place; one step back is looked at and no more; of two at one place the last in the alphabet wins. The entries of `.plt` and `.got` get names from their relocations (`jumps.npk`). gdb also takes every name for Ada's (`main.cold` becomes `main[cold]`, `foo__bar` becomes `foo.bar`); npkdebug doesn't (doc 02 §9). An image and the file with its debug information are looked up together, for a stripped program keeps names that the packed table of Fedora leaves out. For later: looking for a name goes over all symbols, 0.3 s for 2 million; `WP-52` can do better.
 
 ### WP-08 — Units and entries
 
@@ -131,6 +135,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Do.** `forms.npk` for all forms; `units.npk` with heads and abbreviations; `entries.npk` with a walk that knows children, siblings and what to skip; `ranges.npk`. Every walk has a measure that ends it.
 
 **Done when** the unit test walks all entries of the values programs and counts what `llvm-dwarfdump` counts.
+
+**As built.** `tests/units/run.py entries` compares more than the count: place, depth, tag, name, addresses, line, type and ranges of every entry in 17 programs, from DWARF 2 to 5, and where each sibling begins. `Walk` has all that's needed to read a unit; `say` reads any attribute into a `Saying`, whose texts and bytes are addresses in the mapped file. A first planted fault showed that `objcopy` doesn't pack a section that it adds in the same run, so that a test of `WP-07` had tested nothing: look at what a tool made before you test with it.
 
 ### WP-09 — The index
 

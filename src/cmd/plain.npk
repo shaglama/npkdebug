@@ -1,0 +1,248 @@
+// Commands that need no program: echo, shell, cd, pwd, quit, source, the environment, and what `show` knows beside the
+// settings (plan doc 02 §2, WP-06).
+
+mod:plain;
+
+use "../contracts/linux_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/errors.npk".*;
+use "../io/region.npk".*;
+use "../io/text.npk".*;
+use "../io/paths.npk".*;
+use "../live/wait.npk".*;
+use "../live/start.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./typed.npk".*;
+use "./running.npk".*;
+
+// What stands behind a backslash, as in C. `at` is behind it, and moves on.
+pub func:escaped = int64(string:s, int64->:at) never fails {
+    uint8:c = raw byte_at(s, <-at);
+    (<-at) = (<-at) + 1i64;
+    if (c >= 48u8 && c <= 55u8) {
+        int64:v = (c - 48u8) => int64;
+        for (int64:i in 0i64...2i64) {
+            uint8:e = raw byte_at(s, <-at);
+            if (e < 48u8 || e > 55u8) { break; }
+            v = (v * 8i64) + ((e - 48u8) => int64);
+            (<-at) = (<-at) + 1i64;
+        }
+        pass v & 255i64;
+    }
+    if (c == 110u8) { pass 10i64; }
+    if (c == 116u8) { pass 9i64; }
+    if (c == 114u8) { pass 13i64; }
+    if (c == 97u8) { pass 7i64; }
+    if (c == 98u8) { pass 8i64; }
+    if (c == 102u8) { pass 12i64; }
+    if (c == 118u8) { pass 11i64; }
+    pass c => int64;
+};
+
+func:echo = NIL(Desk->:d, string:words) never fails {
+    int64:i = 0i64;
+    while (i < words.len) unbounded {                          // each round goes on by a byte or more
+        uint8:c = raw byte_at(words, i);
+        i = i + 1i64;
+        if (c != 92u8) { drop put_byte(@d.out, c); continue; }
+        if (i >= words.len) { break; }                         // a backslash at the end holds back the end of the line
+        int64:e = raw escaped(words, @i);
+        if (e != 0i64) { drop put_byte(@d.out, e =>! uint8); }
+    }
+    pass NIL;
+};
+
+pub func:shell = NIL(Desk->:d, string:words) never fails {
+    drop write_out(d);
+    Status:r = raw run_command(@d.g.live, raw shell_path(d), words, @d.environment);
+    d.shell_result = is (r.told == Told.Exited) : r.code : 0i64 - 1i64;
+    pass NIL;
+};
+
+func:say_folder = NIL(Desk->:d) never fails { drop say(d, "Working directory "); drop say(d, raw here()); drop say(d, ".\n"); pass NIL; };
+
+func:change_folder = NIL(Desk->:d, string:words) never fails {
+    string:to = raw either(words.len == 0i64, "~", words);
+    if ((raw same(to, "~")) || (raw begins(to, "~/"))) { to = string_concat(raw from_environment(d, "HOME"), raw from(to, 1i64)); }
+    int64:r = raw k_chdir(to);
+    if (r < 0i64) {
+        drop wrong(d, Code.FileAccess, to);
+        drop put(@d.said, ": ");
+        drop put(@d.said, raw errno_words(0i64 - r));
+        drop put_byte(@d.said, 46u8);
+    }
+    else if (!d.s.options.batch) { drop say_folder(d); }
+    pass NIL;
+};
+
+func:quit = NIL(Desk->:d, string:words) never fails {
+    if (words.len > 0i64) {
+        Number:n = raw digits(words, 0i64, 10u64);
+        if (!n.good || n.len != words.len) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass NIL; }
+        d.s.last_result = (n.value & 255u64) =>! int32;
+    }
+    if (raw runs(d)) {
+        Buf:q = raw buf_new();
+        defer { drop buf_free(@q); }
+        drop put(@q, "A debugging session is active.\n\n\tInferior 1 [process ");
+        drop put_signed(@q, d.s.processes[d.s.here_process.i].id);
+        drop put(@q, "] will be killed.\n\nQuit anyway? ");
+        string:question = raw buf_copy(@q);
+        if (!(raw yes_to(d, question))) { pass NIL; }
+    }
+    d.quit = true;
+    pass NIL;
+};
+
+// Puts the lines of a file on the list. One with a backslash at its end goes on in the next.
+pub func:source = NIL(Desk->:d, string:given, string:from_file, int64:from_line) never fails {
+    string:path = raw copy_of(given);
+    if (raw begins(path, "~/")) { path = string_concat(raw from_environment(d, "HOME"), raw from(path, 1i64)); }
+    FileBytes:m = raw file_bytes(path);
+    if (m.fault != 0i64) {
+        drop write_out(d);
+        drop warn(d, string_concat(string_concat(path, ": "), raw errno_words(0i64 - m.fault)));
+        pass NIL;
+    }
+    string:all = raw text_at(m.held, 0i64, m.len);
+    List<Line>:rows = raw list_init::<Line>(64i64);
+    int64:at = 0i64;
+    int64:number = 0i64;
+    while (at < all.len) decreases all.len - at {
+        number = number + 1i64;
+        int64:first = number;
+        string:line = "";
+        while (at < all.len) decreases all.len - at {
+            int64:ends = raw find_byte(all, 10u8, at);
+            if (ends < 0i64) { ends = all.len; }
+            string:piece = raw part(all, at, ends);
+            at = ends + 1i64;
+            if (!(raw ends_in(piece, "\\"))) { line = string_concat(line, piece); break; }
+            line = string_concat(line, raw part(piece, 0i64, piece.len - 1i64));
+            number = number + 1i64;
+        }
+        drop list_push(@rows, Line{ kind: LineKind.Command, text: move(line), file: raw copy_of(path), number: first });
+    }
+    drop file_free(@m);
+    drop do_next(d, LineKind.EndOfFile, path, from_file, from_line);
+    int64:k = rows.count;
+    while (k > 0i64) decreases k {
+        k = k - 1i64;
+        drop do_next(d, LineKind.Command, string_from_bytes(rows[k].text.ptr, rows[k].text.len), path, rows[k].number);
+    }
+    pass NIL;
+};
+
+func:source_command = NIL(Desk->:d, string:words, string:file, int64:number) never fails {
+    string:w = raw copy_of(words);
+    if ((raw begins(w, "-v ")) || (raw begins(w, "-s "))) { w = raw copy_of(raw trim(raw from(w, 2i64))); }
+    if (w.len == 0i64) { drop wrong(d, Code.CliWords, "source command requires file name of file to source."); pass NIL; }
+    drop source(d, w, file, number);
+    pass NIL;
+};
+
+// --- the environment ------------------------------------------------------------------------------------------------------------
+
+func:place_in_environment = int64(Desk->:d, string:name) never fails {
+    for (int64:i in 0i64...d.environment.count) {
+        string:e = string_from_bytes(d.environment[i].ptr, d.environment[i].len);
+        if ((raw begins(e, name)) && (raw byte_at(e, name.len)) == 61u8) { pass i; }
+    }
+    pass 0i64 - 1i64;
+};
+
+pub func:set_environment = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (environment variable and value)."); pass NIL; }
+    int64:sign = raw find_byte(words, 61u8, 0i64);
+    int64:blank = raw find_byte(words, 32u8, 0i64);
+    int64:ends = sign;
+    if (ends < 0i64 || (blank >= 0i64 && blank < ends && (raw trim(raw part(words, blank, ends))).len > 0i64)) { ends = blank; }
+    if (sign == 0i64) { drop wrong(d, Code.CliWords, "Argument required (environment variable to set)."); pass NIL; }
+    string:name = raw copy_of(raw trim(raw part(words, 0i64, is (ends < 0i64) : words.len : ends)));
+    string:value = raw either(ends < 0i64, "", raw trim(raw from(words, is (ends < 0i64) : words.len : ends + 1i64)));
+    if (value.len == 0i64) {
+        drop say(d, "Setting environment variable \"");
+        drop say(d, name);
+        drop say(d, "\" to null value.\n");
+    }
+    string:row = string_concat(string_concat(name, "="), value);
+    int64:i = raw place_in_environment(d, name);
+    if (i >= 0i64) { d.environment[i] = move(row); } else { drop list_push(@d.environment, move(row)); }
+    pass NIL;
+};
+
+func:unset_environment = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { d.environment = raw list_init::<string>(16i64); pass NIL; }
+    int64:i = raw place_in_environment(d, words);
+    if (i < 0i64) { pass NIL; }
+    List<string>:rest = raw list_init::<string>(d.environment.count);
+    for (int64:k in 0i64...d.environment.count) {
+        if (k == i) { continue; }
+        string:e = raw copy_of(string_from_bytes(d.environment[k].ptr, d.environment[k].len));
+        drop list_push(@rest, move(e));
+    }
+    d.environment = move(rest);
+    pass NIL;
+};
+
+func:show_environment = NIL(Desk->:d, string:name) never fails {
+    if (name.len == 0i64) {
+        for (int64:i in 0i64...d.environment.count) { drop say_line(d, string_from_bytes(d.environment[i].ptr, d.environment[i].len)); }
+        pass NIL;
+    }
+    int64:i = raw place_in_environment(d, name);
+    if (i < 0i64) { drop say(d, "Environment variable \""); drop say(d, name); drop say(d, "\" not defined.\n"); pass NIL; }
+    string:e = raw copy_of(string_from_bytes(d.environment[i].ptr, d.environment[i].len));
+    drop say(d, name);
+    drop say(d, " = ");
+    drop say_line(d, raw from(e, name.len + 1i64));
+    pass NIL;
+};
+
+// --- show ------------------------------------------------------------------------------------------------------------------------
+
+pub fixed string:VERSION = "npkdebug 0.0.1";
+
+func:show = NIL(Desk->:d, string:words) never fails {
+    int64:at = 0i64;
+    string:word = raw copy_of(raw next_word(words, @at));
+    string:rest = raw copy_of(raw from(words, at));
+    if (raw same(word, "version")) {
+        drop say(d, VERSION);
+        drop say(d, "\nA debugger for Linux programs on x86-64, written in Nitpick. License: Apache 2.0.\n");
+        pass NIL;
+    }
+    if ((raw begins("environment", word)) && word.len >= 3i64) { drop show_environment(d, rest); pass NIL; }
+    if ((raw begins("commands", word)) && word.len >= 3i64) { drop show_commands(d, rest); pass NIL; }
+    if (raw show_setting(d, words)) { pass NIL; }
+    drop wrong_name(d, Code.CliCommand, "Undefined show command: \"", words, "\".  Try \"help show\".");
+    pass NIL;
+};
+
+// --- commands --------------------------------------------------------------------------------------------------------------------
+
+pub func:plain_command = bool(Desk->:d, int64:id, string:words, string:file, int64:number) never fails {
+    pick (id) {
+        (C_ECHO) { drop echo(d, words); },
+        (C_SHELL) { drop shell(d, words); },
+        (C_MAKE) { drop shell(d, string_concat("make ", words)); },
+        (C_CD) { drop change_folder(d, words); },
+        (C_PWD) {
+            if (words.len > 0i64) { drop wrong_name(d, Code.CliWords, "The \"pwd\" command does not take an argument: ", words, ""); }
+            else { drop say_folder(d); }
+        },
+        (C_QUIT) { drop quit(d, words); },
+        (C_SOURCE) { drop source_command(d, words, file, number); },
+        (C_WITH) { drop cmd_with(d, words); },
+        (C_SHOW) { drop show(d, words); },
+        (C_UNSET_ENVIRONMENT) { drop unset_environment(d, words); },
+        (C_UNSET_EXEC_WRAPPER) { drop set_value(d, S_EXEC_WRAPPER, ""); },
+        (*) { pass false; }
+    }
+    pass true;
+};

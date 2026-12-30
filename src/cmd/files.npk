@@ -1,0 +1,340 @@
+// Which program is debugged, and where its symbols come from: file, symbol-file, info files, info symbol (WP-07).
+
+mod:files;
+
+use "../contracts/handles.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/region.npk".*;
+use "../io/bytes.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../io/paths.npk".*;
+use "../image/image.npk".*;
+use "../image/elf.npk".*;
+use "../image/symbols.npk".*;
+use "../image/separate.npk".*;
+use "../image/xz.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./typed.npk".*;
+
+pub func:has_symbols = bool(Desk->:d) never fails {
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].symbol_count > 0i64) { pass true; } }
+    pass false;
+};
+
+// Nobody finds anything in this image any more. Its row stays, for a row's number is never used twice.
+func:forget_image = NIL(Desk->:d, ImageId:i) never fails {
+    if (i.i == 0i64) { pass NIL; }
+    Image:m = d.s.images[i.i];
+    if (m.file >= 0i64) {
+        FileBytes:b = d.f.maps[m.file];
+        drop file_free(@b);
+        d.f.maps[m.file] = b;
+    }
+    for (int64:k in 1i64...d.f.sections.count) {
+        if (d.f.sections[k].image.i == i.i) { Section:c = d.f.sections[k]; c.len = 0i64; c.flags = 0u64; c.kind = SHT_NOBITS; c.name = TextAt{ at: 0i64, len: 0i64 }; d.f.sections[k] = c; }
+    }
+    m.file = 0i64 - 1i64;
+    m.low = 0u64;
+    m.high = 0u64;
+    m.symbol_count = 0i64;
+    m.unit_count = 0i64;
+    m.debug = NO_IMAGE;
+    d.s.images[i.i] = m;
+    pass NIL;
+};
+
+// Looks for the file with the debug information, if the image has none itself.
+pub func:find_debug = NIL(Desk->:d, ImageId:i) never fails {
+    if ((raw section_named(@d.s, @d.f, i, ".debug_info")) != 0i64) { pass NIL; }
+    DebugFile:found = raw debug_file_of(@d.s, @d.f, i, raw text_value(d, S_DEBUG_FILE_DIRECTORY));
+    string:p = raw copy_of(found.path);
+    if (found.wrong.len > 0i64) {
+        drop write_out(d);
+        drop buf_clear(@d.said);
+        drop put(@d.said, "\nwarning: the debug information found in \"");
+        drop put(@d.said, found.wrong);
+        drop put(@d.said, "\" does not match \"");
+        drop put(@d.said, raw name_text(@d.s, d.s.images[i.i].path));
+        drop put(@d.said, "\" (CRC mismatch).\n");
+        discard(raw flush_to(@d.said, 2i64));
+    }
+    Loaded:l = Loaded{ image: NO_IMAGE, fault: "" };
+    if (p.len > 0i64) {
+        l = raw load_image(@d.s, @d.names, @d.f, p, ImageKind.Debug, d.s.images[i.i].bias);
+        if (l.image.i == 0i64) { drop warn(d, l.fault); }
+    }
+    if (l.image.i == 0i64) {
+        // A packed ELF file inside of this one, with the names of functions only
+        int64:c = raw section_named(@d.s, @d.f, i, ".gnu_debugdata");
+        if (c == 0i64) { pass NIL; }
+        Section:x = d.f.sections[c];
+        Block:u = raw unxz(d.f.maps[d.s.images[i.i].file].held, x.at, x.len);
+        if (u.len == 0i64) { pass NIL; }
+        FileBytes:m = FileBytes{ fault: 0i64, held: u, len: u.len, mapped: false, changed: 0i64 };
+        l = raw load_bytes(@d.s, @d.names, @d.f, m, string_concat(".gnu_debugdata for ", raw name_text(@d.s, d.s.images[i.i].path)), ImageKind.Debug, d.s.images[i.i].bias);
+        if (l.image.i == 0i64) { pass NIL; }
+    }
+    Image:m = d.s.images[i.i];
+    m.debug = l.image;
+    d.s.images[i.i] = m;
+    pass NIL;
+};
+
+// Says what's read, where somebody waits for it.
+func:say_reading = NIL(Desk->:d, string:given) never fails {
+    if (d.s.options.batch) { pass NIL; }
+    drop say(d, "Reading symbols from ");
+    drop say(d, given);
+    drop say(d, "...\n");
+    drop write_out(d);
+    pass NIL;
+};
+
+// Why a file can't be loaded. It's named as it was given; and a folder that's named from here counts as not there.
+func:say_fault = NIL(Desk->:d, string:given, string:path, string:fault) never fails {
+    if (!(raw begins(fault, path))) { drop wrong(d, Code.FileKind, fault); pass NIL; }
+    string:why = raw copy_of(raw from(fault, path.len));
+    if (!(raw is_absolute(given)) && (raw same(why, ": Is a directory."))) { why = ": No such file or directory."; }
+    drop wrong_name(d, Code.FileAccess, given, why, "");
+    pass NIL;
+};
+
+pub func:load_program = NIL(Desk->:d, string:given) never fails {
+    if (d.s.here_process.i != 0i64 && !(raw yes_if_typed(d, "A program is being debugged already.\nAre you sure you want to change the file? "))) { pass NIL; }
+    string:path = raw absolute(given);
+    // What's shown is where a link leads to, and what's run is the link: a program may go by its name
+    Loaded:l = raw load_image(@d.s, @d.names, @d.f, raw real_path(path), ImageKind.Program, 0u64);
+    if (l.image.i == 0i64) { drop say_fault(d, given, path, l.fault); pass NIL; }
+    drop say_reading(d, given);
+    drop forget_program(d, l.image.i);
+    d.program = l.image;
+    d.program_path = move(path);
+    drop find_debug(d, l.image);
+    if (!d.s.options.batch && !(raw has_debug(@d.s, @d.f))) { drop say(d, "(No debugging symbols found in "); drop say(d, given); drop say(d, ")\n"); }
+    pass NIL;
+};
+
+// All images in front of `before` that make up a program go. Files that somebody added stay.
+func:forget_program = NIL(Desk->:d, int64:before) never fails {
+    for (int64:i in 1i64...before) {
+        if (d.s.images[i].kind == ImageKind.Program || d.s.images[i].kind == ImageKind.Debug) { drop forget_image(d, ImageId{ i: i }); }
+    }
+    d.program = NO_IMAGE;
+    d.program_path = "";
+    pass NIL;
+};
+
+// Takes the symbols away, and leaves the program itself.
+func:forget_symbols = NIL(Desk->:d) never fails {
+    for (int64:i in 1i64...d.s.images.count) {
+        Image:m = d.s.images[i];
+        if (m.file < 0i64 || (m.kind != ImageKind.Program && m.kind != ImageKind.Debug)) { continue; }
+        if (i != d.program.i) { drop forget_image(d, ImageId{ i: i }); continue; }
+        m.debug = NO_IMAGE;
+        m.symbol_count = 0i64;
+        m.unit_count = 0i64;
+        d.s.images[i] = m;
+    }
+    pass NIL;
+};
+
+func:symbol_file = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop forget_symbols(d); pass NIL; }
+    string:path = raw absolute(words);
+    // Beside a program it's the file that goes with it
+    ImageKind:kind = is (d.program.i != 0i64) : ImageKind.Debug : ImageKind.Program;
+    Loaded:l = raw load_image(@d.s, @d.names, @d.f, path, kind, d.s.images[d.program.i].bias);
+    if (l.image.i == 0i64) {
+        if ((raw find(l.fault, "not in executable format", 0i64)) >= 0i64) {
+            drop wrong_name(d, Code.FileKind, "`", path, "': can't read symbols: file format not recognized.");
+        } else { drop say_fault(d, words, path, l.fault); }
+        pass NIL;
+    }
+    // What was there before goes, but not what has just come
+    for (int64:i in 1i64...l.image.i) {
+        Image:m = d.s.images[i];
+        if (m.file < 0i64 || (m.kind != ImageKind.Program && m.kind != ImageKind.Debug)) { continue; }
+        if (i != d.program.i) { drop forget_image(d, ImageId{ i: i }); continue; }
+        // Its own names go too: only those of the file count now
+        m.symbol_count = 0i64;
+        m.unit_count = 0i64;
+        m.debug = l.image;
+        d.s.images[i] = m;
+    }
+    pass NIL;
+};
+
+func:add_symbol_file = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "add-symbol-file takes a file name and an address"); pass NIL; }
+    int64:at = 0i64;
+    string:path = "";
+    string:given = "";
+    bool:has_start = false;
+    uint64:start = 0u64;
+    uint64:moved = 0u64;
+    Buf:said_ = raw buf_new();
+    defer { drop buf_free(@said_); }
+    while (at < words.len) decreases words.len - at {
+        int64:before = at;
+        string:w = raw copy_of(raw next_word(words, @at));
+        if (raw same(w, "-readnow")) { continue; }
+        if (raw same(w, "-o")) {
+            string:v = raw copy_of(raw next_word(words, @at));
+            moved = (raw digits(v, is (raw begins(v, "0x")) : 2i64 : 0i64, is (raw begins(v, "0x")) : 16u64 : 10u64)).value;
+            continue;
+        }
+        if (raw same(w, "-s")) {
+            string:name = raw copy_of(raw next_word(words, @at));
+            string:v = raw copy_of(raw next_word(words, @at));
+            drop put(@said_, "\t");
+            drop put(@said_, name);
+            drop put(@said_, "_addr = ");
+            drop put(@said_, v);
+            drop put_byte(@said_, 10u8);
+            continue;
+        }
+        if (path.len == 0i64) { path = raw absolute(w); given = move(w); continue; }
+        Number:n = raw digits(w, is (raw begins(w, "0x")) : 2i64 : 0i64, is (raw begins(w, "0x")) : 16u64 : 10u64);
+        if (!n.good) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", w, "\" in current context."); pass NIL; }
+        start = n.value;
+        has_start = true;
+        if (at == before) { break; }
+    }
+    if (path.len == 0i64) { drop wrong(d, Code.CliWords, "You must provide a filename to be loaded."); pass NIL; }
+    Loaded:l = raw load_image(@d.s, @d.names, @d.f, path, ImageKind.Library, moved);
+    if (l.image.i == 0i64) { drop say_fault(d, given, path, l.fault); pass NIL; }
+    if (has_start) {
+        int64:c = raw section_named(@d.s, @d.f, l.image, ".text");
+        Image:m = d.s.images[l.image.i];
+        m.bias = start -% d.f.sections[c].address;
+        d.s.images[l.image.i] = m;
+    }
+    drop find_debug(d, l.image);
+    drop say(d, "add symbol table from file \"");
+    drop say(d, given);
+    drop say_line(d, is (has_start || said_.len > 0i64) : "\" at" : "\"");
+    if (has_start) { drop say(d, "\t.text_addr = "); drop say_hex(d, start); drop say(d, "\n"); }
+    drop say(d, raw buf_view(@said_));
+    pass NIL;
+};
+
+func:remove_symbol_file = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "remove-symbol-file: no symbol file provided"); pass NIL; }
+    if (raw begins(words, "-a")) {
+        string:v = raw trim(raw from(words, 2i64));
+        uint64:at = (raw digits(v, is (raw begins(v, "0x")) : 2i64 : 0i64, is (raw begins(v, "0x")) : 16u64 : 10u64)).value;
+        ImageId:i = raw image_at(@d.s, at);
+        if (d.s.images[i.i].kind != ImageKind.Library) { drop wrong(d, Code.NameUnknown, "No symbol file found"); pass NIL; }
+        drop forget_image(d, i);
+        pass NIL;
+    }
+    string:path = raw absolute(words);
+    for (int64:i in 1i64...d.s.images.count) {
+        if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Library && (raw same(raw name_text(@d.s, d.s.images[i].path), path))) {
+            drop forget_image(d, ImageId{ i: i });
+            pass NIL;
+        }
+    }
+    drop wrong(d, Code.NameUnknown, "No symbol file found");
+    pass NIL;
+};
+
+// --- telling ------------------------------------------------------------------------------------------------------------------
+
+func:say_sections = NIL(Desk->:d, ImageId:i, bool:with_name) never fails {
+    for (int64:k in 1i64...d.f.sections.count) {
+        Section:c = d.f.sections[k];
+        if (c.image.i != i.i || (c.flags & SHF_ALLOC) == 0u64) { continue; }
+        uint64:at = c.address +% d.s.images[i.i].bias;
+        drop put_byte(@d.out, 9u8);
+        drop put_address(@d.out, at);
+        drop say(d, " - ");
+        drop put_address(@d.out, at +% (c.len =>! uint64));
+        drop say(d, " is ");
+        drop say(d, raw section_name(@d.s, @d.f, k));
+        if (with_name) { drop say(d, " in "); drop say(d, raw name_text(@d.s, d.s.images[i.i].path)); }
+        drop say(d, "\n");
+    }
+    pass NIL;
+};
+
+func:info_files = NIL(Desk->:d) never fails {
+    ImageId:with_symbols = d.program;
+    if (d.s.images[d.program.i].symbol_count == 0i64) { with_symbols = d.s.images[d.program.i].debug; }
+    if (d.program.i == 0i64) {
+        for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Program) { with_symbols = ImageId{ i: i }; } }
+    }
+    if (d.s.images[with_symbols.i].symbol_count > 0i64) {
+        drop say(d, "Symbols from \"");
+        drop say(d, raw name_text(@d.s, d.s.images[with_symbols.i].path));
+        drop say(d, "\".\n");
+    }
+    if (d.s.here_process.i != 0i64) {
+        drop say(d, "Native process:\n\tUsing the running image of child process ");
+        drop say_number(d, d.s.processes[d.s.here_process.i].id);
+        drop say(d, ".\n\tWhile running this, npkdebug does not access memory from...\n");
+    }
+    if (d.program.i == 0i64) { pass NIL; }
+    drop say(d, "Local exec file:\n\t`");
+    drop say(d, raw name_text(@d.s, d.s.images[d.program.i].path));
+    drop say(d, "', file type elf64-x86-64.\n\tEntry point: ");
+    drop say_hex(d, (raw entry_point(@d.s, @d.f, d.program)) +% d.s.images[d.program.i].bias);
+    drop say(d, "\n");
+    drop say_sections(d, d.program, false);
+    for (int64:i in 1i64...d.s.images.count) {
+        if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Library) { drop say_sections(d, ImageId{ i: i }, true); }
+    }
+    pass NIL;
+};
+
+// `at` was worked out by the caller, and `words` is how it was written. Sections of thread-local data have addresses that
+// others have too, so there may be more than one answer.
+pub func:say_symbol_at = NIL(Desk->:d, uint64:at, string:words) never fails {
+    int64:files = 0i64;
+    for (int64:k in 1i64...d.s.images.count) { if (d.s.images[k].symbol_count > 0i64) { files = files + 1i64; } }
+    bool:some = false;
+    for (int64:c in 1i64...d.f.sections.count) {
+        if (!(raw section_has(@d.s, @d.f, c, at))) { continue; }
+        Named:n = raw symbol_in_section(@d.s, @d.f, c, at, false);
+        if (n.symbol.i == 0i64) { continue; }
+        some = true;
+        drop say(d, raw symbol_name(@d.s, @d.f, n.image, n.symbol));
+        if (n.offset != 0u64) { drop say(d, " + "); drop put_unsigned(@d.out, n.offset); }
+        drop say(d, " in section ");
+        drop say(d, raw section_name(@d.s, @d.f, c));
+        if (files > 1i64) { drop say(d, " of "); drop say(d, raw name_text(@d.s, d.s.images[d.f.sections[c].image.i].path)); }
+        drop say(d, "\n");
+    }
+    if (!some) { drop say(d, "No symbol matches "); drop say(d, words); drop say(d, ".\n"); }
+    pass NIL;
+};
+
+// --- commands -------------------------------------------------------------------------------------------------------------------
+
+pub func:files_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_FILE) {
+            if (words.len == 0i64) { drop forget_program(d, d.s.images.count); }
+            else { drop load_program(d, words); }
+        },
+        (C_EXEC_FILE) {
+            // The symbols stay, for they were read
+            if (words.len == 0i64) { d.program = NO_IMAGE; d.program_path = ""; }
+            else { drop load_program(d, words); }
+        },
+        (C_SYMBOL_FILE) { drop symbol_file(d, words); },
+        (C_ADD_SYMBOL_FILE) { drop add_symbol_file(d, words); },
+        (C_REMOVE_SYMBOL_FILE) { drop remove_symbol_file(d, words); },
+        (C_INFO_FILES) { drop info_files(d); },
+        (C_INFO_TARGET) { drop info_files(d); },
+        (*) { pass false; }
+    }
+    pass true;
+};

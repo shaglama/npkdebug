@@ -1,0 +1,175 @@
+// Entries of debug information: what they say, what's below them, and what they point to (plan doc 01 §2, WP-08).
+
+mod:entries;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "./forms.npk".*;
+use "./units.npk".*;
+
+// What's needed to read the entries of one unit.
+#[derive(Copy)]
+pub struct:Walk = {
+    UnitId:of;
+    Unit:head;
+    Dwarf:dwarf;
+    AbbrevTable:table;
+    Block:section;
+};
+#[derive(Copy)]
+pub struct:Entry = {
+    int64:at;
+    int64:row;                   // of its abbreviation, or -1
+    uint64:tag;                  // 0 behind the last child
+    bool:children;
+    int64:says_at;               // where its attributes begin
+};
+pub fixed Entry:NO_ENTRY = Entry{ at: 0i64, row: 0i64 - 1i64, tag: 0u64, children: false, says_at: 0i64 };
+
+pub func:walk_of = Walk(Session->:s, DebugInfo->:g, UnitId:u) never fails {
+    Unit:x = s.units[u.i];
+    Dwarf:d = g.files[raw file_of(s, g, u)];
+    pass Walk{ of: u, head: x, dwarf: d, table: raw table_of(s, g, u), section: is (x.in_types) : d.types : d.info };
+};
+
+// The entry at a place, or one without a tag if there's none.
+pub func:entry_at = Entry(Abbrevs->:m, Walk->:w, int64:at) never fails {
+    if (at < w.head.first_entry || at >= w.head.ends) { pass NO_ENTRY; }
+    uint8[]:b = raw bytes_in(w.section);
+    Cur:r = raw cur_of(b, at, w.head.ends);
+    uint64:code = raw r_uleb(b, @r);
+    if (code == 0u64 || r.bad) { pass Entry{ at: at, row: 0i64 - 1i64, tag: 0u64, children: false, says_at: r.at }; }
+    int64:row = raw abbrev_row(m, w.table, code);
+    if (row < 0i64) { pass NO_ENTRY; }
+    pass Entry{ at: at, row: row, tag: (m.rows[row].tag => int64) =>! uint64, children: m.rows[row].children, says_at: r.at };
+};
+pub func:first_entry = Entry(Abbrevs->:m, Walk->:w) never fails { pass raw entry_at(m, w, w.head.first_entry); };
+
+// What an attribute says, or NOT_SAID.
+pub func:said_by = Saying(Abbrevs->:m, Walk->:w, Entry:e, uint64:attribute) never fails {
+    if (e.row < 0i64) { pass NOT_SAID; }
+    Abbrev:a = m.rows[e.row];
+    int64:first = a.first => int64;
+    int64:want = attribute =>! int64;
+    int64:n = 0i64 - 1i64;
+    for (int64:i in 0i64...(a.count => int64)) { if ((m.parts[first + i].attribute => int64) == want) { n = i; break; } }
+    if (n < 0i64) { pass NOT_SAID; }
+    uint8[]:b = raw bytes_in(w.section);
+    Cur:r = raw cur_of(b, e.says_at, w.head.ends);
+    int64:o = w.head.offset_len => int64;
+    int64:v = w.head.version => int64;
+    for (int64:i in 0i64...n) { drop skip_form(b, @r, (m.parts[first + i].form => int64) =>! uint64, o, v); }
+    AbbrevPart:p = m.parts[first + n];
+    Saying:said = raw say(@w.dwarf, @w.head, b, w.section, @r, (p.form => int64) =>! uint64, p.constant);
+    if (r.bad) { pass NOT_SAID; }
+    pass said;
+};
+pub func:says = bool(Abbrevs->:m, Walk->:w, Entry:e, uint64:attribute) never fails { pass (raw said_by(m, w, e, attribute)).what != Said.Nothing; };
+// Whether a flag is set.
+pub func:is_so = bool(Abbrevs->:m, Walk->:w, Entry:e, uint64:attribute) never fails { pass (raw said_by(m, w, e, attribute)).number != 0u64; };
+
+// Where the entry behind this one begins: its first child, or its sibling if it has none.
+pub func:behind = int64(Abbrevs->:m, Walk->:w, Entry:e) never fails {
+    if (e.row < 0i64) { pass e.says_at; }
+    Abbrev:a = m.rows[e.row];
+    if (a.len >= 0i32) { pass e.says_at + (a.len => int64); }
+    uint8[]:b = raw bytes_in(w.section);
+    Cur:r = raw cur_of(b, e.says_at, w.head.ends);
+    int64:o = w.head.offset_len => int64;
+    int64:v = w.head.version => int64;
+    int64:first = a.first => int64;
+    for (int64:i in 0i64...(a.count => int64)) { drop skip_form(b, @r, (m.parts[first + i].form => int64) =>! uint64, o, v); }
+    pass is (r.bad) : w.head.ends : r.at;
+};
+
+// Where its next sibling begins, behind everything that's below it.
+pub func:sibling = int64(Abbrevs->:m, Walk->:w, Entry:e) never fails {
+    if (!e.children) { pass raw behind(m, w, e); }
+    int64:at = (m.rows[e.row].sibling_at) => int64;
+    if (at >= 0i64) {
+        uint8[]:b = raw bytes_in(w.section);
+        Cur:r = raw cur_of(b, e.says_at + at, w.head.ends);
+        int64:next = w.head.at + ((raw r32(b, @r)) => int64);
+        // It has to lead on, or a damaged one would lead round in a circle
+        if (!r.bad && next > e.at && next <= w.head.ends) { pass next; }
+    }
+    int64:depth = 1i64;
+    int64:here_ = raw behind(m, w, e);
+    while (depth > 0i64 && here_ < w.head.ends) decreases w.head.ends - here_ {
+        Entry:x = raw entry_at(m, w, here_);
+        int64:next = raw behind(m, w, x);
+        if (next <= here_) { pass w.head.ends; }
+        if (x.tag == 0u64) { depth = depth - 1i64; }
+        else if (x.children) { depth = depth + 1i64; }
+        here_ = next;
+    }
+    pass here_;
+};
+
+// The first entry below this one. It has no tag if there's none.
+pub func:first_child = Entry(Abbrevs->:m, Walk->:w, Entry:e) never fails {
+    if (!e.children) { pass NO_ENTRY; }
+    pass raw entry_at(m, w, raw behind(m, w, e));
+};
+pub func:next_sibling = Entry(Abbrevs->:m, Walk->:w, Entry:e) never fails {
+    int64:at = raw sibling(m, w, e);
+    if (at <= e.at) { pass NO_ENTRY; }
+    pass raw entry_at(m, w, at);
+};
+
+// --- references ------------------------------------------------------------------------------------------------------------------
+
+pub fixed DieRef:NOWHERE = DieRef{ of: UnitId{ i: 0i64 }, at: 0i64 };
+
+// The unit of a file that has a place of .debug_info.
+pub func:unit_with = UnitId(Session->:s, Dwarf->:d, int64:at) never fails {
+    int64:lo = d.first_unit;
+    int64:hi = d.first_unit + d.unit_count;
+    // Units of .debug_types stand behind the others
+    while (lo < hi) decreases hi - lo {
+        int64:mid = lo + ((hi - lo) / 2i64);
+        if (s.units[mid].in_types || s.units[mid].at > at) { hi = mid; } else { lo = mid + 1i64; }
+    }
+    if (lo == d.first_unit) { pass NO_UNIT; }
+    if (at >= s.units[lo - 1i64].ends) { pass NO_UNIT; }
+    pass UnitId{ i: lo - 1i64 };
+};
+
+// The entry that an attribute points to.
+pub func:led_to = DieRef(Session->:s, DebugInfo->:g, Walk->:w, Saying:v) never fails {
+    if (v.what == Said.Entry) {
+        if (v.number > 9223372036854775807u64) { pass NOWHERE; }
+        int64:at = v.number =>! int64;
+        if (at >= w.head.at && at < w.head.ends) { pass DieRef{ of: w.of, at: at }; }
+        Dwarf:d = w.dwarf;
+        UnitId:u = raw unit_with(s, @d, at);
+        pass is (u.i == 0i64) : NOWHERE : DieRef{ of: u, at: at };
+    }
+    if (v.what == Said.SharedEntry && w.dwarf.shared != 0i64) {
+        Dwarf:d = g.files[w.dwarf.shared];
+        int64:at = (v.number & 9223372036854775807u64) =>! int64;
+        UnitId:u = raw unit_with(s, @d, at);
+        pass is (u.i == 0i64) : NOWHERE : DieRef{ of: u, at: at };
+    }
+    if (v.what == Said.Signature) {
+        // Type units say in their heads which one they are
+        for (int64:i in w.dwarf.first_unit...(w.dwarf.first_unit + w.dwarf.unit_count)) {
+            Unit:u = s.units[i];
+            if (u.kind != (UT_TYPE =>! uint8) && u.kind != (UT_SPLIT_TYPE =>! uint8)) { continue; }
+            Head:h = raw read_head(is (u.in_types) : w.dwarf.types : w.dwarf.info, u.at, u.in_types);
+            if (h.signature == v.number) { pass DieRef{ of: UnitId{ i: i }, at: h.type_at }; }
+        }
+    }
+    pass NOWHERE;
+};
+
+pub struct:Place = { Walk:walk; Entry:entry; };        // an entry with what's needed to read on from it
+
+pub func:place_of = Place(Session->:s, DebugInfo->:g, DieRef:e) never fails {
+    Walk:w = raw walk_of(s, g, e.of);
+    pass Place{ walk: w, entry: raw entry_at(@g.abbrevs, @w, e.at) };
+};

@@ -1,0 +1,331 @@
+// The desk that all commands work at, and the names of commands (PORT-13, plan doc 02 §2 and §10, WP-06).
+//
+// A command gets the desk and the words behind its name. It says what it has to say with `say`, or that something is
+// wrong with `wrong`, and never writes to a file by itself. What it wants to be done next, such as the lines of a
+// script, it puts on the desk's list, and the interpreter (interp.npk) takes one line after the other from there.
+
+mod:table;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../image/image.npk".*;
+use "../target/target.npk".*;
+use "./gdb_names.npk".*;
+use "./input.npk".*;
+
+#[derive(Copy)]
+pub enum:LineKind = {
+    Command;
+    EndOfFile;                   // the end of a file with commands
+    Restore;                     // a setting gets its old value back, also after an error: `file` names it
+    EndOfCall;                   // the end of a command that the user defined
+};
+
+// A line that's still to be done.
+pub struct:Line = { LineKind:kind; string:text; string:file; int64:number; };
+
+// A command that the user made: another name for something.
+pub struct:Own = {
+    string:name;                 // also of several words, such as "info zz"
+    string:text;                 // what it stands for, with its first arguments
+    int64:target;                // the command in there, or NOT_THERE if it's a setting
+    bool:unlisted;                 // not offered, and not listed
+};
+
+pub struct:Desk = {
+    Session:s;
+    Files:f;
+    Target:g;
+    NameTable:names;
+    Block:b;                     // room for whatever is read next
+    Buf:out;                     // what's said, until it's written
+    Buf:said;                    // what's wrong, in words
+    bool:failed;
+    Code:code;
+    List<string>:values;         // of the settings, as text
+    List<int64>:numbers;         // the same as a number: 0 and 1, a count with -1 for no limit, or the place among the choices
+    List<Line>:lines;            // to be done, the next one last
+    bool:quit;
+    ImageId:program;             // what's debugged, or NO_IMAGE
+    string:program_path;         // where it is, or empty
+    List<string>:environment;    // NAME=value, for programs that are started
+    Input:input;
+    List<Own>:own;               // the user's commands. Number i there is command COMMAND_COUNT + i
+    string:before;               // the command in front of the one that's done now
+    string:again;                // the command that an empty line repeats
+    List<string>:history;        // lines that were typed
+    int64:shown_history;         // up to where `show commands` came
+    int64:page;                  // so many lines fill the screen, or 0 if output doesn't stop there
+    int64:page_width;
+    int64:page_used;             // lines since the last key
+    string:unfinished;           // the last output, if its line has no end yet
+    bool:page_left;              // somebody has seen enough of this command
+    int64:shell_result;          // what the last command of a shell ended with, or -1
+};
+
+// --- saying ----------------------------------------------------------------------------------------------------------------
+
+pub func:say = NIL(Desk->:d, string:text) never fails { drop put(@d.out, text); pass NIL; };
+pub func:say_number = NIL(Desk->:d, int64:n) never fails { drop put_signed(@d.out, n); pass NIL; };
+pub func:say_hex = NIL(Desk->:d, uint64:n) never fails { drop put_hex(@d.out, n); pass NIL; };
+pub func:say_line = NIL(Desk->:d, string:text) never fails { drop put(@d.out, text); drop put_byte(@d.out, 10u8); pass NIL; };
+
+// Stops at each screenful until somebody presses Return. `q` leaves out the rest.
+func:write_pages = NIL(Desk->:d) never fails {
+    string:all = raw buf_copy(@d.out);
+    drop buf_clear(@d.out);
+    int64:at = 0i64;
+    Buf:answer = raw buf_new();
+    defer { drop buf_free(@answer); }
+    while (at < all.len && !d.page_left) decreases all.len - at {
+        int64:ends = raw find_byte(all, 10u8, at);
+        bool:whole = ends >= 0i64;
+        if (!whole) { ends = all.len; }
+        int64:rows = is (ends - at <= d.page_width) : 1i64 : ((ends - at) + d.page_width - 1i64) / d.page_width;
+        if (d.page > 0i64 && d.page_used + rows >= d.page) {
+            drop put(@d.out, "--Type <RET> for more, q to quit, c to continue without paging--");
+            discard(raw flush_to(@d.out, 1i64));
+            d.page_used = 0i64;
+            if (!(raw read_line(@d.input, @answer))) { d.page = 0i64; }
+            uint8:c = raw byte_at(raw buf_view(@answer), 0i64);
+            if (c == 113u8) { d.page_left = true; break; }
+            if (c == 99u8) { d.page = 0i64; }
+        }
+        drop put(@d.out, raw part(all, at, ends));
+        if (whole) { drop put_byte(@d.out, 10u8); d.page_used = d.page_used + rows; }
+        at = ends + 1i64;
+    }
+    pass NIL;
+};
+
+// Writes what was said. The program that we debug writes to the same place, so this comes before it goes on.
+pub func:write_out = NIL(Desk->:d) never fails {
+    if (d.page_left) { drop buf_clear(@d.out); pass NIL; }
+    if (d.page > 0i64) { drop write_pages(d); }
+    // What's behind the last end of a line
+    int64:i = d.out.len;
+    while (i > 0i64) decreases i { if (d.out.ptr[i - 1i64] == 10i8) { break; } i = i - 1i64; }
+    string:tail = raw copy_of(raw from(raw buf_view(@d.out), i));
+    d.unfinished = is (i > 0i64) : string_concat(tail, "") : string_concat(d.unfinished, tail);
+    if (!(raw flush_to(@d.out, 1i64))) { d.quit = true; }
+    pass NIL;
+};
+
+// Something is wrong: the command ends, and what's said is an error.
+pub func:wrong = NIL(Desk->:d, Code:code, string:text) never fails {
+    d.failed = true;
+    d.code = code;
+    drop buf_clear(@d.said);
+    drop put(@d.said, text);
+    pass NIL;
+};
+// With a name in the middle of the words.
+pub func:wrong_name = NIL(Desk->:d, Code:code, string:before, string:name, string:behind) never fails {
+    drop wrong(d, code, before);
+    drop put(@d.said, name);
+    drop put(@d.said, behind);
+    pass NIL;
+};
+// A warning doesn't end anything. It's written at once.
+pub func:warn = NIL(Desk->:d, string:text) never fails {
+    drop write_out(d);
+    Buf:w = raw buf_new();
+    drop put(@w, "warning: ");
+    drop put(@w, text);
+    drop put_byte(@w, 10u8);
+    discard(raw flush_to(@w, 2i64));
+    drop buf_free(@w);
+    pass NIL;
+};
+
+// --- words --------------------------------------------------------------------------------------------------------------------
+
+pub fixed uint8:BAR = 124u8;
+
+// Part `n` of a text that has bars between its parts, as a view.
+pub func:between_bars = string(string:s, int64:n) never fails {
+    int64:from_ = 0i64;
+    for (int64:i in 0i64...n) {
+        int64:bar = raw find_byte(s, BAR, from_);
+        if (bar < 0i64) { pass ""; }
+        from_ = bar + 1i64;
+    }
+    int64:ends = raw find_byte(s, BAR, from_);
+    pass raw part(s, from_, is (ends < 0i64) : s.len : ends);
+};
+
+// The next word of a line from `at` on, cut at blanks, as a view. `at` moves behind it and the blanks that follow.
+pub func:next_word = string(string:line, int64->:at) never fails {
+    int64:i = <-at;
+    while (i < line.len) decreases line.len - i { if (!(raw is_blank(raw byte_at(line, i)))) { break; } i = i + 1i64; }
+    int64:from_ = i;
+    while (i < line.len) decreases line.len - i { if (raw is_blank(raw byte_at(line, i))) { break; } i = i + 1i64; }
+    int64:ends = i;
+    while (i < line.len) decreases line.len - i { if (!(raw is_blank(raw byte_at(line, i)))) { break; } i = i + 1i64; }
+    (<-at) = i;
+    pass raw part(line, from_, ends);
+};
+
+// --- names of commands ---------------------------------------------------------------------------------------------------------
+
+pub fixed int64:NOT_THERE = 0i64 - 1i64;
+pub fixed int64:NOT_CLEAR = 0i64 - 2i64;
+fixed int64:MOST_CHOICES = 95i64;             // bytes
+
+pub func:command_row = string(int64:id) never fails { pass string_concat(string_from_bytes(COMMANDS[id].ptr, COMMANDS[id].len), ""); };
+// Its name in full.
+pub func:command_name = string(int64:id) never fails {
+    string:names = string_from_bytes(COMMANDS[id].ptr, COMMANDS[id].len);
+    int64:ends = raw find_byte(names, 44u8, 0i64);
+    int64:bar = raw find_byte(names, BAR, 0i64);
+    if (bar == 0i64) { bar = 1i64; }
+    if (ends < 0i64 || ends > bar) { ends = bar; }
+    pass raw copy_of(raw part(names, 0i64, ends));
+};
+
+// What a command's name is made of.
+pub func:of_a_name = bool(uint8:c) pure never fails { pass (raw is_word(c)) || c == 45u8 || c == 46u8; };
+
+// Goes over the names of a command: name `n`, or an empty one, as a view.
+func:other_name = string(string:names, int64:n) never fails {
+    int64:from_ = 0i64;
+    for (int64:i in 0i64...n) {
+        int64:comma = raw find_byte(names, 44u8, from_);
+        if (comma < 0i64) { pass ""; }
+        from_ = comma + 1i64;
+    }
+    if (n > 0i64 && (raw byte_at(names, from_)) == 126u8) { from_ = from_ + 1i64; }
+    int64:ends = raw find_byte(names, 44u8, from_);
+    pass raw part(names, from_, is (ends < 0i64) : names.len : ends);
+};
+pub func:name_of = string(int64:id, int64:n) never fails {
+    string:row = string_from_bytes(COMMANDS[id].ptr, COMMANDS[id].len);
+    pass raw copy_of(raw other_name(raw part(row, 0i64, raw find_byte(row, BAR, 1i64)), n));
+};
+// Whether a name is offered when a word is completed.
+pub func:is_offered = bool(int64:id, int64:n) never fails {
+    string:row = string_from_bytes(COMMANDS[id].ptr, COMMANDS[id].len);
+    int64:from_ = 0i64;
+    for (int64:i in 0i64...n) { from_ = (raw find_byte(row, 44u8, from_)) + 1i64; }
+    pass (raw byte_at(row, from_)) != 126u8 || n == 0i64;
+};
+pub func:left_out = bool(int64:id) never fails {
+    string:row = string_from_bytes(COMMANDS[id].ptr, COMMANDS[id].len);
+    pass raw begins(raw from(row, (raw find_byte(row, BAR, 1i64)) + 1i64), "out");
+};
+
+// The names of gdb's classes of commands. They're no commands, but stand in the list when a word isn't clear.
+pub fixed string[13]:CLASSES = ["aliases", "breakpoints", "data", "files", "internals", "obscure", "running", "stack", "status", "support",
+                                "text-user-interface", "tracepoints", "user-defined"];
+
+// The command that `word` means behind `prefix`, which is empty or ends in a blank. A name in full goes before all others,
+// and a beginning counts if only one name has it. With NOT_CLEAR, `list` gets the names that begin so.
+pub func:find_command = int64(Desk->:d, string:prefix, string:word, Buf->:list) never fails {
+    int64:found = NOT_THERE;
+    int64:count = 0i64;
+    drop buf_clear(list);
+    List<string>:all = raw list_init::<string>(8i64);
+    for (int64:id in 0i64...COMMAND_COUNT) {
+        string:row = string_from_bytes(COMMANDS[id].ptr, COMMANDS[id].len);
+        int64:bar = raw find_byte(row, BAR, 1i64);
+        string:names = raw part(row, 0i64, bar);
+        for (int64:n in 0i64...16i64) {
+            string:name = raw other_name(names, n);
+            if (name.len == 0i64) { break; }
+            if (!(raw begins(name, prefix))) { continue; }
+            string:last = raw from(name, prefix.len);
+            if ((raw find_byte(last, 32u8, 0i64)) >= 0i64 || !(raw begins(last, word))) { continue; }
+            if (last.len == word.len) { pass id; }
+            count = count + 1i64;
+            found = id;
+            string:own = raw copy_of(last);
+            drop list_push(@all, move(own));
+        }
+    }
+    for (int64:i in 0i64...d.own.count) {
+        string:name = string_from_bytes(d.own[i].name.ptr, d.own[i].name.len);
+        if (!(raw begins(name, prefix))) { continue; }
+        string:last = raw from(name, prefix.len);
+        if ((raw find_byte(last, 32u8, 0i64)) >= 0i64 || !(raw begins(last, word))) { continue; }
+        if (last.len == word.len) { pass COMMAND_COUNT + i; }
+        count = count + 1i64;
+        found = COMMAND_COUNT + i;
+        string:o = raw copy_of(last);
+        drop list_push(@all, move(o));
+    }
+    if (count == 1i64) { pass found; }
+    if (count == 0i64) { pass NOT_THERE; }
+    if (prefix.len == 0i64) {
+        for (int64:i in 0i64...13i64) { if (raw begins(string_from_bytes(CLASSES[i].ptr, CLASSES[i].len), word)) { string:own = raw copy_of(string_from_bytes(CLASSES[i].ptr, CLASSES[i].len)); drop list_push(@all, move(own)); } }
+    }
+    // In the order of the alphabet, one after the other
+    string:before = "";
+    for (int64:i in 0i64...all.count) {
+        int64:least = 0i64 - 1i64;
+        for (int64:k in 0i64...all.count) {
+            string:x = string_from_bytes(all[k].ptr, all[k].len);
+            if (i > 0i64 && !(raw less(before, x))) { continue; }
+            if (least < 0i64) { least = k; }
+            else if (raw less(x, string_from_bytes(all[least].ptr, all[least].len))) { least = k; }
+        }
+        if (least < 0i64) { break; }
+        // As gdb does it, a long list ends in dots
+        if (i > 0i64 && list.len + 2i64 + all[least].len > MOST_CHOICES) { drop put(list, ".."); break; }
+        if (i > 0i64) { drop put(list, ", "); }
+        drop put(list, string_from_bytes(all[least].ptr, all[least].len));
+        before = raw copy_of(string_from_bytes(all[least].ptr, all[least].len));
+    }
+    pass NOT_CLEAR;
+};
+
+// Whether there are commands whose names begin with this one's and a blank.
+pub func:has_parts = bool(int64:id) never fails {
+    string:name = raw command_name(id);
+    for (int64:i in 0i64...COMMAND_COUNT) {
+        string:n = raw command_name(i);
+        if (n.len > name.len && (raw begins(n, name)) && (raw byte_at(n, name.len)) == 32u8) { pass true; }
+    }
+    pass false;
+};
+
+// Says why a command can't be done: it's left out, or its package isn't done.
+pub func:refuse_command = NIL(Desk->:d, int64:id) never fails {
+    string:row = raw command_row(id);
+    string:why = raw from(row, (raw find_byte(row, BAR, 1i64)) + 1i64);
+    drop wrong(d, Code.CliNotYet, "npkdebug doesn't have '");
+    drop put(@d.said, raw command_name(id));
+    if (!(raw begins(why, "out"))) { drop put(@d.said, "' yet"); pass NIL; }
+    d.code = Code.CliLeftOut;
+    drop put(@d.said, "'");
+    if (raw ends_in(why, "python")) { drop put(@d.said, ": there is no Python here. A view says how a type is shown, and other programs use -i=mi, -i=dap or --report"); }
+    else if (raw ends_in(why, "inside")) { drop put(@d.said, ": it's about the insides of gdb"); }
+    else if (raw ends_in(why, "other")) { drop put(@d.said, ": it's for other processors, systems or languages"); }
+    else { drop put(@d.said, ": gdb itself has something better"); }
+    pass NIL;
+};
+
+// --- lines to be done ------------------------------------------------------------------------------------------------------------
+
+pub func:desk_new = Desk() never fails {
+    pass Desk{ s: raw session_init(), f: raw files_new(), g: raw target_new(), names: raw name_table(), b: raw block_new(65536i64), out: raw buf_new(),
+               said: raw buf_new(), failed: false, code: Code.CliCommand, values: raw list_init::<string>(SETTING_COUNT),
+               numbers: raw list_init::<int64>(SETTING_COUNT), lines: raw list_init::<Line>(16i64), quit: false, program: NO_IMAGE, program_path: "",
+               environment: raw list_init::<string>(64i64), input: raw input_new(), own: raw list_init::<Own>(8i64), before: "", again: "", history: raw list_init::<string>(64i64), shown_history: 0i64, page: 0i64,
+               page_width: 80i64, page_used: 0i64, unfinished: "", page_left: false, shell_result: 0i64 - 1i64 };
+};
+pub func:desk_free = NIL(Desk->:d) never fails {
+    drop buf_free(@d.out);
+    drop buf_free(@d.said);
+    drop input_free(@d.input);
+    pass NIL;
+};
+
+pub func:do_next = NIL(Desk->:d, LineKind:kind, string:text, string:file, int64:number) never fails {
+    drop list_push(@d.lines, Line{ kind: kind, text: raw copy_of(text), file: raw copy_of(file), number: number });
+    pass NIL;
+};

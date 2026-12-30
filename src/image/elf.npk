@@ -1,0 +1,103 @@
+// Reading an ELF file's heads and sections (plan doc 01 §1, WP-07).
+
+mod:elf;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/errors.npk".*;
+use "../io/region.npk".*;
+use "../io/bytes.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "./image.npk".*;
+use "./symbols.npk".*;
+use "./jumps.npk".*;
+
+pub struct:Loaded = { ImageId:image; string:fault; };
+
+func:refused = Loaded(string:path, string:why) never fails {
+    pass Loaded{ image: NO_IMAGE, fault: string_concat(raw copy_of(path), why) };
+};
+
+func:read_sections = NIL(Files->:f, ImageId:i, uint8[]:b) never fails {
+    int64:at = (raw u64_at(b, 40i64)) =>! int64;
+    int64:count = (raw u16_at(b, 60i64)) => int64;
+    int64:names = (raw u16_at(b, 62i64)) => int64;
+    if (at <= 0i64 || at >= b.len || (raw u16_at(b, 58i64)) != 64u16) { pass NIL; }
+    // More than there's room for in the head: the first section says how many
+    if (count == 0i64) { count = (raw u64_at(b, at + 32i64)) =>! int64; }
+    if ((names =>! uint64) == SHN_XINDEX) { names = (raw u32_at(b, at + 40i64)) => int64; }
+    if (count <= 0i64 || count > (b.len - at) / SHDR_LEN) { pass NIL; }
+    int64:texts = (raw u64_at(b, at + (names * SHDR_LEN) + 24i64)) =>! int64;
+    int64:texts_len = (raw u64_at(b, at + (names * SHDR_LEN) + 32i64)) =>! int64;
+    if (names >= count || texts < 0i64 || texts_len < 0i64 || texts > b.len || texts_len > (b.len - texts)) { texts = 0i64; texts_len = 0i64; }
+    int64:first = f.sections.count;
+    for (int64:k in 0i64...count) {
+        Cur:r = raw cur_of(b, at + (k * SHDR_LEN), b.len);
+        int64:name = (raw r32(b, @r)) => int64;
+        uint64:kind = (raw r32(b, @r)) => uint64;
+        uint64:flags = raw r64(b, @r);
+        uint64:address = raw r64(b, @r);
+        int64:off = (raw r64(b, @r)) =>! int64;
+        int64:len = (raw r64(b, @r)) =>! int64;
+        int64:link = (raw r32(b, @r)) => int64;
+        // What reaches outside the file isn't there
+        if (r.bad || off < 0i64 || len < 0i64 || (kind != SHT_NOBITS && (off > b.len || len > (b.len - off)))) { kind = SHT_NOBITS; len = 0i64; off = 0i64; flags = 0u64; }
+        TextAt:n = raw text_of(b, texts + name, texts + texts_len);
+        drop list_push(@f.sections, Section{ image: i, name: n, address: address, kind: kind, flags: flags, at: off, len: len,
+                                             link: is (link > 0i64 && link < count) : first + link : 0i64, unpacked: Block{ at: 0i64, len: 0i64 } });
+    }
+    pass NIL;
+};
+
+// Loads a file. `bias` is what its addresses are moved by.
+pub func:load_image = Loaded(Session->:s, NameTable->:t, Files->:f, string:path, ImageKind:kind, uint64:bias) never fails {
+    FileBytes:m = raw file_bytes(path);
+    if (m.fault != 0i64) { pass raw refused(path, string_concat(": ", string_concat(raw errno_words(0i64 - m.fault), "."))); }
+    pass raw load_bytes(s, t, f, m, path, kind, bias);
+};
+
+// The same for one whose bytes are there already.
+pub func:load_bytes = Loaded(Session->:s, NameTable->:t, Files->:f, FileBytes:given, string:path, ImageKind:kind, uint64:bias) never fails {
+    FileBytes:m = given;
+    uint8[]:b = raw file_view(m);
+    if (((raw u32_at(b, 0i64)) => uint64) != ELF_MAGIC) {
+        drop file_free(@m);
+        pass Loaded{ image: NO_IMAGE, fault: string_concat(string_concat("\"", path), "\": not in executable format: file format not recognized") };
+    }
+    uint64:machine = (raw u16_at(b, 18i64)) => uint64;
+    if (((raw u16_at(b, 4i64)) & 255u16) => uint64 != ELFCLASS64 || machine != EM_X86_64) {
+        drop file_free(@m);
+        pass raw refused(path, is (machine == EM_386) : ": it's a program of 32 bits, and npkdebug debugs those of 64" : ": it's not for x86-64");
+    }
+    drop list_push(@f.maps, m);
+    uint64:low = ~0u64;
+    uint64:high = 0u64;
+    int64:heads = (raw u64_at(b, 32i64)) =>! int64;
+    for (int64:k in 0i64...((raw u16_at(b, 56i64)) => int64)) {
+        int64:h = heads + (k * PHDR_LEN);
+        if (((raw u32_at(b, h)) => uint64) != PT_LOAD) { continue; }
+        uint64:from_ = raw u64_at(b, h + 16i64);
+        uint64:len = raw u64_at(b, h + 40i64);
+        if (from_ < low) { low = from_; }
+        if (from_ +% len > high) { high = from_ +% len; }
+    }
+    if (low == ~0u64) { low = 0u64; }
+    drop list_push(@s.images, Image{ kind: kind, path: raw name_id(s, t, path), bias: bias, low: low, high: high, debug: NO_IMAGE, file: f.maps.count - 1i64,
+                                     first_symbol: 0i64, symbol_count: 0i64, first_unit: 0i64, unit_count: 0i64, nitpick: false });
+    ImageId:i = ImageId{ i: s.images.count - 1i64 };
+    drop read_sections(f, i, b);
+    drop read_symbols(s, f, i);
+    if (kind != ImageKind.Debug) { drop name_jumps(s, f, i); }
+    Image:m2 = s.images[i.i];
+    m2.nitpick = (raw symbol_in(s, f, i, "npk_trap")).i != 0i64;
+    s.images[i.i] = m2;
+    pass Loaded{ image: i, fault: "" };
+};
+
+pub func:entry_point = uint64(Session->:s, Files->:f, ImageId:i) never fails { uint8[]:b = raw image_bytes(s, f, i); pass raw u64_at(b, 24i64); };
+pub func:moves = bool(Session->:s, Files->:f, ImageId:i) never fails { uint8[]:b = raw image_bytes(s, f, i); pass ((raw u16_at(b, 16i64)) => uint64) == ET_DYN; };
