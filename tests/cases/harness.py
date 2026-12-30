@@ -87,6 +87,7 @@ PROGRAMS = {
     "plugin.so": ("plugin.c", CC + " -g -shared -fPIC {src} -o {out}"),
     "plain.so": ("plugin.c", CC + " -shared -fPIC {src} -o {out}"),
     "dirt.so": ("dirt.c", CC + " -shared -fPIC {src} -o {out}"),
+    "handled": ("handled.c", CC + " -g -O0 -no-pie {src} -o {out}"),
     "traps": ("traps.npk", "scripts/build.sh -O0 {src} {out}"),
 }
 

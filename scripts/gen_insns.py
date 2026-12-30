@@ -62,10 +62,10 @@ def in_rm(r):
     return next((o for o, a in zip(r.ops, r.places) if a == AT_RM), None)
 
 
-def encoded(r, memory, w=None, l=None, b=0, imm=None, mask=0, short=False):
-    """A sample's bytes, or None if there's none of this kind."""
+def encoded(r, memory, w=None, l=None, b=0, imm=None, mask=0, short=False, wrong=False):
+    """A sample's bytes, or None if there's none of this kind. `wrong` has it with memory where a register belongs, or the reverse."""
     rm = in_rm(r)
-    if memory and (rm is None or rm in ONLY_REGISTERS) or not memory and rm in ONLY_MEMORY:
+    if (memory and (rm is None or rm in ONLY_REGISTERS) or not memory and rm in ONLY_MEMORY) and not wrong:
         return None
     w, l = r.w if w is None else w, r.l if l is None else l
     # Whoever gathers from the places of a vector needs a mask
@@ -172,6 +172,8 @@ def understood(text, r, memory, att):
     """(place, what, more) of one operand, or None. `more` is a value, or how far a byte's displacement counts."""
     bare = re.sub(r"\{(1to\d+|%?k1)\}$", "", text)
     star = bare.lstrip("*")
+    if text == "(bad)" or re.fullmatch(r"\[..\]", text):
+        return ("fixed", text.replace("[", "$0x" if att else "0x").replace("]", ""), 0)
     if text.startswith("{"):
         return ("round" if "-sae" in text else "sae" if text == "{sae}" else "flags", 0, 0)
     name = star[1:] if att and star.startswith("%") and ":" not in star else star if not att else ""
@@ -234,6 +236,7 @@ def shape(r, memory, text, att):
 
 # --- the forms ----------------------------------------------------------------------------------------------------------------------------
 ANY = 4
+NOT_TAKEN = 9                   # in the place of a displacement's size: only the first byte of the opcode is counted, or one more
 Form = collections.namedtuple("Form", "group opcode low modrm second tail memory pp wait size w l b last address32 att intel operands turned imms shift times evex vex masks tells")
 
 
@@ -250,6 +253,10 @@ def main():
     table += [r._replace(modrm=n) for r in table if r.name == "prefetch" and r.modrm == 2 for n in range(5, 10)]
     # `sete` doesn't look at the field that says nothing
     table = [r._replace(modrm=1) if r.enc == LEGACY and r.map == 1 and r.opcode >> 4 == 9 else r for r in table]
+    # What VIA's processors had for ciphers and hashes, with each repeat
+    via = next(r for r in table if r.enc == LEGACY and r.map == 1 and r.opcode == 0xA7)
+    table = [r for r in table if not (r.enc == LEGACY and r.map == 1 and r.opcode in (0xA6, 0xA7))]
+    table += [via._replace(name="via", opcode=code, modrm=10, spare=spare, pp=pp, l=0) for code in (0xA6, 0xA7) for spare in range(0xC0, 0x100, 8) for pp in (0, 2, 3)]
     lost = collections.Counter()
 
     def forms_of(samples, short=False):
@@ -263,7 +270,7 @@ def main():
                 lost["gdb takes another number of bytes"] += 1
                 yield None
                 continue
-            if "(bad)" in a or not name:
+            if "(bad)" in a or "-bad}" in a or not name:
                 lost["(bad)"] += 1
                 yield None
                 continue
@@ -280,6 +287,23 @@ def main():
             if x is None or y is None:
                 raise SystemExit(f"{r.name} {s.hex()}: {a!r} {i!r} isn't understood")
             yield r, memory, w, l, b, imm, front, name, taken_apart(i)[1], x, y, s, a, i
+
+    def misplaced(samples):
+        """`lea (bad),%eax`: memory where only a register can be, or the reverse. gdb counts one byte behind the prefixes,
+        and takes the next one for an immediate."""
+        code = [encoded(r, m, wrong=True) for r, m in samples]
+        lengths = []
+        att, intel = ask(code, "att", lengths), ask(code, "intel")
+        for (r, m), s, a, i, n in zip(samples, code, att, intel, lengths):
+            front, name, parts = taken_apart(a)
+            before = len(re.match(rb"[\x66\x67\xf2\xf3]*[\x40-\x4f]?", s, re.S)[0])
+            if "(bad)" not in parts or n != before + 1 + len(r.imms) or r.imms and (len(r.imms) > 1 or f"$0x{r.opcode:x}" not in parts) or "data16" in front or any(x.startswith("rex") for x in front):
+                continue
+            if r.imms:
+                a, i = (re.sub(rf"\$?0x{r.opcode:x}\b", f"[{r.opcode:x}]", t) for t in (a, i))
+            x, y = shape(r, m, a, True), shape(r, m, i, False)
+            if x is not None and y is not None:
+                yield r, m, r.w, r.l, 0, None, front, name, taken_apart(i)[1], x, y, s, a, i
 
     def minus_of(samples):
         code = [encoded(r, m, w, l, b, i) for r, m, w, l, b, i in samples]
@@ -329,11 +353,25 @@ def main():
         if o and (o[6], o[7], o[8], o[9], o[10]) == (t[6], t[7], t[8], t[9], t[10]):
             free[k].add(what)
     def masked(ts):
-        """Whether gdb takes a mask: more often than the processor does."""
+        """Whether gdb takes a mask: more often than the processor does. 2 if it says that it's bad."""
         said = ask([encoded(t[0], t[1], t[2], t[3], t[4], t[5], mask=2) if t[0].enc == EVEX and t[0].map != 4 else b"\x90" for t in ts], "att")
-        return ["{%k2}" in a for a in said]
+        return [0 if a.startswith("(bad)") or "{%k2}" not in a else 2 if "/(bad)" in a else 1 for a in said]
 
     forms = [form(t, "w" in free[k], "l" in free[k])._replace(masks=m) for (k, t), m in zip(first.items(), masked(first.values()))] + list(extra.values())
+    # What gdb calls bad in one place only
+    forms += [form(t)._replace(shift=1 << NOT_TAKEN + len(t[0].imms), imms=()) for t in misplaced([(r, m) for r in table if in_rm(r) is not None and r.enc == LEGACY for m in (False, True) if encoded(r, m) is None])]
+    others = [(code, field) for code in (0xA6, 0xA7) for field in range(8)]
+    forms += [Form(1, code, False, 2 + field, -1, -1, 0, 0, 0, 0, ANY, ANY, 0, -1, False, a.split()[0], a.split()[0], (((PLACES.index("fixed"), "(bad)"),),) * 2, True, (), 1 << NOT_TAKEN, 0, False, False, False, False)
+              for (code, field), a in zip(others, ask([bytes([0x0F, code, 0xC1 | field << 3]) for code, field in others], "att")) if a.endswith(" (bad)")]
+    # `inc` and `dec` were REX prefixes for so long that only REX2 finds them again
+    forms += [Form(0, code, True, 0, -1, -1, 0, 0, 0, size, ANY, ANY, 0, -1, False, name, name, (((PLACES.index("low"), CLASSES.index(kind)),),) * 2, True, (), 1, 0, False, False, False, False)
+              for name, code in (("inc", 0x40), ("dec", 0x48)) for size, kind in ((1, "w"), (2, "d"), (3, "q"))]
+    # The one jump to an address of eight bytes, which REX2 made of a `movabs`
+    forms.append(Form(0, 0xA1, False, 0, -1, -1, 0, 0, 0, 0, ANY, ANY, 0, -1, False, "jmpabs", "jmpabs", (((PLACES.index("immediate"), 0),),) * 2, True, (8,), 1, 0, False, False, False, False))
+    # Fields of the old floating point that nobody has taken, for which gdb shows the address
+    fields = [(code, field) for code in range(0xD8, 0xE0) for field in range(8)]
+    forms += [Form(0, code, False, 2 + field, -1, -1, 1, 0, 0, 0, ANY, ANY, 0, -1, False, "(bad)", "(bad)", (((PLACES.index("memory"), 0),),) * 2, True, (), 1, 0, False, False, False, False)
+              for (code, field), a in zip(fields, ask([bytes([code, 0x47 | field << 3, 0x10]) for code, field in fields], "att")) if a == "(bad) 0x10(%rdi)"]
     # EVEX with b: the element of an address counts for all, or the rounding is said, or that exceptions are silent
     bs = [(r, m, r.w, r.l, 1, None) for r in {t[0]: 0 for t in first.values()} if r.enc == EVEX and r.map != 4 for m in (False, True) if encoded(r, m) is not None and (r.bcst if m else r.marks & 12)]
     told_b = [t for t in forms_of(bs) if t]
@@ -385,21 +423,27 @@ def main():
 
 
 def spoilt():
-    """Where a 66, F3 or F2 makes nothing of an instruction: (map, opcode, prefix, memory or a register, the field)."""
-    asked = [(m, code, pp, mod, field) for m in (1, 2, 3) for code in range(256) if m > 1 or code not in (0x01, 0x0F, 0x38, 0x3A) for pp in (1, 2, 3) for mod in (0x40, 0xC0) for field in range(8)]
-    front = lambda m, code, pp: b" \x66\xf3\xf2"[pp:pp + 1] + (b"", b"\x0f", b"\x0f\x38", b"\x0f\x3a")[m] + bytes([code])
+    """Where a 66, F3 or F2, or that there's none of them, makes nothing of an instruction: (map, opcode, prefix, memory or a
+    register, the field, whether a REX is told). gdb doesn't tell the prefixes of these, and a REX shows whether that's so."""
+    asked = [(m, code, pp, mod, field) for m in (1, 2, 3) for code in range(256) if m > 1 or code not in (0x01, 0x0F, 0x38, 0x3A) for pp in range(4) for mod in (0x40, 0xC0) for field in range(8)]
+    front = lambda m, code, pp: b"\x48\x66\xf3\xf2"[pp:pp + 1] + (b"", b"\x0f", b"\x0f\x38", b"\x0f\x3a")[m] + bytes([code])
     lengths, bad = [], collections.defaultdict(set)
     for (m, code, pp, mod, field), a, n in zip(asked, ask([front(m, code, pp) + bytes([mod | field << 3 | RM, 0x10]) for m, code, pp, mod, field in asked], "att", lengths), lengths):
         if a == "(bad)" and n == len(front(m, code, pp)):
             bad[m, code, pp].add((mod, field))
-    for (m, code, pp), those in bad.items():
-        by_mod = {mod: {f for x, f in those if x == mod} for mod in (0x40, 0xC0)}
-        if len(those) == 16:
-            yield m, code, pp, 0, 0
-            continue
-        for mod, fields in by_mod.items():
-            for modrm in [0] if len(fields) == 8 else [2 + f for f in sorted(fields)]:
-                yield m, code, pp, 1 if mod == 0x40 else 2, modrm
+    # A few tell their REX all the same
+    keys = [(*k, mod, field) for k, those in bad.items() if k[2] for mod, field in those]
+    told = {k for k, a in zip(keys, ask([front(*k[:3])[:1] + b"\x48" + front(*k[:3])[1:] + bytes([k[3] | k[4] << 3 | RM, 0x10]) for k in keys], "att")) if a == "rex.W (bad)"}
+    for k, those in bad.items():
+        for tells in (False, True):
+            some = {(mod, f) for mod, f in those if ((*k, mod, f) in told) == tells}
+            if len(some) == 16:
+                yield *k, 0, 0, tells
+                continue
+            for mod in (0x40, 0xC0):
+                fields = sorted(f for x, f in some if x == mod)
+                for modrm in [0] if len(fields) == 8 else [2 + f for f in fields]:
+                    yield *k, 1 if mod == 0x40 else 2, modrm, tells
 
 
 # --- the table ----------------------------------------------------------------------------------------------------------------------------------
@@ -439,7 +483,7 @@ def written(forms, special, lists, widths):
         # The bytes of each immediate, and how many are shown
         imms = [*(1 + log2(n) + 5 * log2(w) for n, w in zip(f.imms, (8 if f.imms != (2,) else 2,) if any(PLACES[o[0]] == "target" for o in f.operands[0]) else widths.get(f[:15], f.imms))), 0, 0][:2]
         cells = [f.memory + 3 * (0 if f.group < 9 or f.group == 12 else 1 + f.b), f.modrm, *two(f.second), *two(f.tail), f.pp | f.wait << 2, f.size, f.w * 5 + f.l, *two(f.last),
-                 f.address32 | f.low << 1 | same << 2 | f.evex << 3 | f.vex << 4 | swapped << 5, sum(1 for o in ops if o[0]), *(x for o in ops for x in o), *imms, log2(f.shift), log2(f.times or 1) | (not f.masks) << 3 | f.tells << 4,
+                 (f.att == "jmpabs") << 6 | f.address32 | f.low << 1 | same << 2 | f.evex << 3 | f.vex << 4 | swapped << 5, sum(1 for o in ops if o[0]), *(x for o in ops for x in o), *imms, log2(f.shift), log2(f.times or 1) | (not f.masks) << 3 | f.tells << 4 | (f.masks == 2) << 5,
                  *divmod(names[f.att], 90), *divmod(names[f.intel], 90), number, cut]
         assert len(cells) == ROW and all(0 <= c < 90 for c in cells), (f, cells)
         # The most particular ones are tried first
@@ -447,9 +491,9 @@ def written(forms, special, lists, widths):
         for low in range(8 if f.low else 1):
             buckets[f.group * 256 + f.opcode + low].append((rank, "".join(chr(BASE + c) for c in cells)))
     # These have no name of their own, and stand behind the forms that have such a prefix
-    for m, code, pp, memory, modrm in spoilt():
-        cells = [memory, modrm, 16, 0, 16, 0, pp, 0, 5 * ANY + ANY, 16, 0] + [0] * (ROW - 11)
-        buckets[m * 256 + code].append(((True, False, True, True, 4, True), "".join(chr(BASE + c) for c in cells)))
+    for m, code, pp, memory, modrm, told in spoilt():
+        cells = [memory, modrm, 16, 0, 16, 0, pp, 0, 5 * ANY + ANY, 16, 0] + [0] * 15 + [int(told)] + [0] * (ROW - 27)
+        buckets[m * 256 + code].append(((True, pp == 0, True, True, 4, True), "".join(chr(BASE + c) for c in cells)))
     text = lambda t: '"' + t.replace("\\", "\\\\").replace('"', '\\"') + '"'
     commit = subprocess.run(["git", "-C", FROM, "log", "-1", "--format=%h"], capture_output=True, text=True).stdout.strip()
     out = ["// What each sequence of bytes is: the forms of all instructions that 64-bit code has.", "//",

@@ -178,7 +178,7 @@ pub func:set_locations = NIL(Desk->:d, int64:row, List<Spot>->:places) never fai
         Spot:x = (<-places)[i];
         bool:on_ = is (i < off.count) : !off[i] : true;
         NameId:file = is (x.file > 0i64) : d.src.files[x.file].shown : NO_NAME;
-        drop list_push(@d.s.locations, Location{ stop: StopId{ i: row }, address: x.address, enabled: on_, inserted: false, covered: 0u8, slot: 0i8 - 1i8, process: d.s.here_process,
+        drop list_push(@d.s.locations, Location{ stop: StopId{ i: row }, address: x.address, enabled: on_, inserted: false, fits: false, covered: 0u8, slot: 0i8 - 1i8, process: d.s.here_process,
                                                  line: x.line, file: file, function: x.entry, resolver: x.resolver });
     }
     t.waits = t.location_count == 0i64;
@@ -333,6 +333,33 @@ pub func:put_traps = NIL(Desk->:d, bool:in_, uint64:but) never fails {
     }
     pass NIL;
 };
+// Whether a trap can be put wherever one belongs. If not, the program mustn't go on, for it would run past that place. The error
+// names them all.
+pub func:traps_fit = bool(Desk->:d) never fails {
+    Buf:o = raw buf_new();
+    for (int64:i in 1i64...d.s.locations.count) {
+        Location:l = d.s.locations[i];
+        if (l.fits || l.inserted || !(raw counts(d, l))) { continue; }
+        if (raw has_memory_at(d, l.address)) { l.fits = true; d.s.locations[i] = l; continue; }
+        drop put_no_trap(@o, is (d.s.stops[l.stop.i].number > 0i64) : d.s.stops[l.stop.i].number : 0i64, l.address);
+    }
+    for (int64:i in 0i64...d.run.goals.count) { if (!(raw has_memory_at(d, d.run.goals[i].address))) { drop put_no_trap(@o, 0i64, d.run.goals[i].address); } }
+    if (o.len == 0i64) { drop buf_free(@o); pass true; }
+    drop wrong(d, Code.RunMemory, "Warning:\n");
+    drop put(@d.said, raw buf_view(@o));
+    if (!d.run.beginning) { drop put(@d.said, "\nCommand aborted."); }
+    drop buf_free(@o);
+    pass false;
+};
+func:has_memory_at = bool(Desk->:d, uint64:at) never fails { pass (raw memory(d, at, Block{ at: d.b.at + 64784i64, len: 8i64 }, 0i64, 1i64)) == 1i64; };
+func:put_no_trap = NIL(Buf->:o, int64:number, uint64:at) never fails {
+    drop put(o, "Cannot insert breakpoint ");
+    drop put_signed(o, number);
+    drop put(o, ".\nCannot access memory at address ");
+    drop put_hex(o, at);
+    drop put_byte(o, 10u8);
+    pass NIL;
+};
 pub func:trap_there = bool(Desk->:d, uint64:at) never fails {
     for (int64:i in 1i64...d.s.locations.count) { if (d.s.locations[i].inserted && d.s.locations[i].address == at) { pass true; } }
     for (int64:i in 0i64...d.run.goals.count) { if (d.run.goals[i].inserted && d.run.goals[i].address == at) { pass true; } }
@@ -346,7 +373,7 @@ pub func:wants_trap = bool(Desk->:d, uint64:at) never fails {
 };
 // The program and its memory are gone, and the traps with them.
 pub func:traps_are_gone = NIL(Desk->:d) never fails {
-    for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted) { l.inserted = false; d.s.locations[i] = l; } }
+    for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted || l.fits) { l.inserted = false; l.fits = false; d.s.locations[i] = l; } }
     drop list_clear(@d.run.goals);
     pass NIL;
 };
@@ -393,7 +420,7 @@ func:resolver_begins = NIL(Desk->:d, uint64:address) never fails {
     drop list_push(@d.run.resolved_at, back);
     drop list_push(@d.s.stops, Stop{ number: RESOLVED, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64,
                                      ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 1i64 });
-    drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: back, enabled: true, inserted: false, covered: 0u8, slot: 0i8 - 1i8,
+    drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: back, enabled: true, inserted: false, fits: false, covered: 0u8, slot: 0i8 - 1i8,
                                              process: d.s.here_process, line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
     pass NIL;
 };

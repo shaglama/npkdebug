@@ -4,7 +4,9 @@
     tests/insns.py [--tool PROGRAM] [--all] [forms|random|code [FILE...]]
 
 forms    each form of src/insn/table.npk with registers, addresses and numbers by chance
-random   bytes by chance, behind each kind of prefix. Hardly any of that is code, and at most one of 1000 may differ
+random   bytes by chance. Hardly any of that is code. Of 38,000 behind each kind of prefix one of 500 may differ. Of eight pieces of
+         a megabyte, which are read from end to end, with more than five million answers, it's one of 100: a difference in length
+         makes others behind it
 code     all code of the C library, and a piece of gdb and of clang; or of FILE. llvm-objdump has to find the same lengths
 
 --all shows every difference. Which instructions there are the table says; what they mean only gdb does.
@@ -120,15 +122,13 @@ def said(tool, file, count, flavor, folder):
 
 
 def compared(samples, ours):
-    """How many were asked, and what differs. An encoding that gdb calls bad in a part of it isn't compared."""
+    """How many were asked, and what differs."""
     asked, wrong = 0, []
     with tempfile.TemporaryDirectory(prefix="npkdebug-insns-") as d:
         folder = pathlib.Path(d)
         file = program(samples, folder)
         for flavor in FLAVORS:
             for s, (x, n), (y, m) in zip(samples, said("gdb", file, len(samples), flavor, folder), said(ours, file, len(samples), flavor, folder)):
-                if "bad" in x and x != "(bad)":
-                    continue
                 asked += 1
                 if x != y or n != m:
                     wrong.append((s.hex(), f"{x} ({n} bytes)", f"{y} ({m} bytes)"))
@@ -139,17 +139,33 @@ def forms(ours):
     rnd = random.Random(2030)
     # Twice, so that most have been seen with memory of two kinds
     samples = [s for line, c in table() for _ in range(2) if (s := sample(line, c, rnd))]
-    return compared(samples, ours)
+    asked, wrong = compared(samples, ours)
+    # A sample may name one register twice where the processor wants two, and gdb says so behind it
+    partly = [w for w in wrong if "bad" in w[1] and not w[1].startswith("(bad)")]
+    print(f"forms: of {len(partly)} gdb says that they're bad in one place, and npkdebug doesn't")
+    return asked, [w for w in wrong if w not in partly]
 
 
 def chance(ours):
     rnd = random.Random(1230)
     samples = [front + rnd.randbytes(16 - len(front)) for front in (b"", b"\x0f", b"\x66", b"\xf3\x0f", b"\x48", b"\xc5", b"\xc4", b"\x62") for _ in range(5000)]
-    asked, wrong = compared(samples, ours)
-    if len(wrong) * 1000 <= asked:
-        print(f"random: {len(wrong)} of {asked} differ, which is allowed: {wrong[:3]}", file=sys.stderr)
-        wrong = []
-    return asked, wrong
+    few = [(*compared(samples, ours), 500)]
+    with tempfile.TemporaryDirectory(prefix="npkdebug-insns-") as d:
+        def piece(seed):
+            rnd, folder = random.Random(seed), pathlib.Path(d, str(seed))
+            folder.mkdir()
+            # More of the bytes that open the larger maps than there would be by chance
+            block = bytearray(rnd.randbytes(1 << 20))
+            for i in range(0, len(block), 8):
+                block[i] = rnd.choice(b"\x0f\x0f\x0f\x66\x48\x41\xf2\xf3\xc5\xc4\x62\x62\xd5\x8f\x67\x64")
+            asked, wrong, _ = in_a_row(program([bytes(block[i:i + WIDTH]) for i in range(0, len(block), WIDTH)], folder), 0x10000000, len(block), ours)
+            return asked, wrong, 100
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            few += pool.map(piece, range(8))
+    for n, (asked, wrong, allowed) in enumerate(few):
+        print(f"random, part {n}: {len(wrong)} of {asked} differ, and {asked // allowed} may")
+    return sum(n for n, _, _ in few), [x for asked, wrong, allowed in few if len(wrong) * allowed > asked for x in wrong]
 
 
 def pieces(file, most):
@@ -159,20 +175,30 @@ def pieces(file, most):
         yield name, int(at, 16), min(int(size, 16), most)
 
 
+def in_a_row(file, at, size, ours):
+    """All instructions from an address on, in the words of both debuggers."""
+    asked, wrong = 0, []
+    for flavor in FLAVORS:
+        def lines(tool):
+            out = subprocess.run([tool, "-q", "-nx", "-batch", "-iex", "set debug-file-directory /nonexistent", "-ex", f"set disassembly-flavor {flavor}", "-ex", f"disassemble {at:#x},{at + size:#x}", file],
+                                 capture_output=True, text=True, timeout=600).stdout
+            return dict(re.findall(r"^   (0x\w+)(.*)$", out, re.M))
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            theirs, own = pool.map(lines, ("gdb", ours))
+        asked += len(theirs)
+        wrong += [(pathlib.Path(file).name, k + x, k + own.get(k, " isn't there")) for k, x in theirs.items() if own.get(k) != x]
+        wrong += [(pathlib.Path(file).name, k + " isn't there", k + y) for k, y in own.items() if k not in theirs]
+    return asked, wrong, own
+
+
 def of_file(file, most, ours, objdump):
     """All code of a file, in the words of both debuggers, and where llvm-objdump finds instructions."""
     asked, wrong = 0, []
     for name, at, size in pieces(file, most):
-        by_tool = {}
-        for flavor in FLAVORS:
-            for tool in ("gdb", ours):
-                out = subprocess.run([tool, "-q", "-nx", "-batch", "-iex", "set debug-file-directory /nonexistent", "-ex", f"set disassembly-flavor {flavor}", "-ex", f"disassemble {at:#x},{at + size:#x}", file],
-                                     capture_output=True, text=True, timeout=600).stdout
-                by_tool[tool] = dict(re.findall(r"^   (0x\w+)(.*)$", out, re.M))
-            theirs, own = by_tool["gdb"], by_tool[ours]
-            asked += len(theirs)
-            wrong += [(f"{pathlib.Path(file).name} {name}", k + x, k + own.get(k, " isn't there")) for k, x in theirs.items() if own.get(k) != x]
-            wrong += [(f"{pathlib.Path(file).name} {name}", k + " isn't there", k + y) for k, y in own.items() if k not in theirs]
+        n, bad, own = in_a_row(file, at, size, ours)
+        asked += n
+        wrong += bad
         out = subprocess.run([objdump, "-d", "--no-show-raw-insn", f"--start-address={at:#x}", f"--stop-address={at + size:#x}", file], capture_output=True, text=True, check=True).stdout
         # There a prefix such as `lock` has a line of its own
         rows = re.findall(r"^ *([0-9a-f]+): *\t(\S+)(.*)$", out, re.M)

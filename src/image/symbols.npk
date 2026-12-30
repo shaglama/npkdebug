@@ -197,9 +197,10 @@ pub struct:Named = { ImageId:image; SymbolId:symbol; uint64:address; uint64:offs
 
 pub fixed Named:NOT_NAMED = Named{ image: ImageId{ i: 0i64 }, symbol: SymbolId{ i: 0i64 }, address: 0u64, offset: 0u64 };
 
-// The symbol with a name, in the order in which the images were loaded. An image and the file with its debug information
+// The symbol with a name, in the order in which the images were loaded, but one that belongs to a single file only if there's no other. An image and the file with its debug information
 // are one here: a stripped program keeps some names, and the other file has the rest.
 pub func:symbol_named = Named(Session->:s, Files->:f, string:name) never fails {
+    Named:own = NOT_NAMED;
     for (int64:i in 1i64...s.images.count) {
         Image:m = s.images[i];
         if (m.kind == ImageKind.Debug || m.file < 0i64) { continue; }
@@ -211,9 +212,12 @@ pub func:symbol_named = Named(Session->:s, Files->:f, string:name) never fails {
             if (!better && z.i != 0i64) { better = s.symbols[z.i].rank < s.symbols[y.i].rank; }
             if (better) { y = z; from_ = m.debug; }
         }
-        if (y.i != 0i64) { pass Named{ image: from_, symbol: y, address: s.symbols[y.i].address +% m.bias, offset: 0u64 }; }
+        if (y.i == 0i64) { continue; }
+        Named:n = Named{ image: from_, symbol: y, address: s.symbols[y.i].address +% m.bias, offset: 0u64 };
+        if (s.symbols[y.i].rank < 2u8) { pass n; }
+        if (own.symbol.i == 0i64) { own = n; }
     }
-    pass NOT_NAMED;
+    pass own;
 };
 // The same for a name that somebody gives. As long as a function's library isn't there, the program's own stub stands for it.
 pub func:symbol_known_as = Named(Session->:s, Files->:f, string:name) never fails {

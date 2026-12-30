@@ -111,7 +111,8 @@ pub func:show_insns = uint64(Desk->:d, uint64:begins_, int64:given, uint64->:las
 
 // --- disassemble -----------------------------------------------------------------------------------------------------------------------------------
 
-struct:Ways = { bool:bytes; bool:by_lines; bool:source; bool:function; };          // `function`: only distances from its beginning are shown
+// `function`: only distances from its beginning are shown, and behind its end none
+struct:Ways = { bool:bytes; bool:by_lines; bool:source; bool:function; uint64:ends; };
 fixed int64:BYTES_WIDTH = 19i64;
 
 func:put_bytes = NIL(Desk->:d, Buf->:o, uint64:at, int64:n) never fails {
@@ -127,7 +128,8 @@ func:put_bytes = NIL(Desk->:d, Buf->:o, uint64:at, int64:n) never fails {
 func:one_line = int64(Desk->:d, uint64:at, uint64:start, Ways->:how, uint64:pc) never fails {
     drop say(d, is (at == pc && (raw runs(d))) : "=> " : "   ");
     drop put_address(@d.out, at);
-    if (how.function) {
+    if (how.function && at >= how.ends) { }
+    else if (how.function) {
         drop say(d, " <");
         if (at >= start) { drop say(d, "+"); drop put_unsigned(@d.out, at -% start); } else { drop say(d, "-"); drop put_unsigned(@d.out, start -% at); }
         drop say(d, ">");
@@ -159,19 +161,18 @@ func:plain_lines = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:h
 
 // A stretch of code that comes from one line.
 #[derive(Copy)]
-struct:Stretch = { uint64:low; uint64:high; int64:file; int64:line; uint64:whole; };        // `whole`: where the line's code ends, also behind what was asked for
+struct:Stretch = { uint64:low; uint64:high; int64:file; int64:line; };
 func:stretches_of = List<Stretch>(Desk->:d, uint64:low, uint64:high) never fails {
     List<Stretch>:out = raw list_init::<Stretch>(16i64);
     uint64:at = low;
     while (at < high) unbounded {                              // each round goes to the end of a row
         Here:h = raw here_at(d, at);
         uint64:ends = high;
-        uint64:whole = high;
         int64:file = 0i64;
         int64:line = 0i64;
         if (h.line.good) {
             uint64:far = h.line.high +% (at -% h.address);
-            if (far > at) { whole = far; if (far < ends) { ends = far; } }
+            if (far > at && far < ends) { ends = far; }
             file = h.line.file;
             line = h.line.line;
         }
@@ -182,8 +183,8 @@ func:stretches_of = List<Stretch>(Desk->:d, uint64:low, uint64:high) never fails
         }
         bool:goes_on = out.count > 0i64;
         if (goes_on) { goes_on = out[out.count - 1i64].file == file && out[out.count - 1i64].line == line; }
-        if (goes_on) { Stretch:s = out[out.count - 1i64]; s.high = ends; s.whole = whole; out[out.count - 1i64] = s; }
-        else { drop list_push(@out, Stretch{ low: at, high: ends, file: file, line: line, whole: whole }); }
+        if (goes_on) { Stretch:s = out[out.count - 1i64]; s.high = ends; out[out.count - 1i64] = s; }
+        else { drop list_push(@out, Stretch{ low: at, high: ends, file: file, line: line }); }
         at = ends;
     }
     pass out;
@@ -217,22 +218,39 @@ func:with_source = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:h
     }
     pass NIL;
 };
+// The rows of a line table that begin in a stretch of code, as far as they're from the file where that begins. A row goes up to the
+// next one, also behind the stretch, and one with another right behind it has no code. Of a file that's left again at once, no
+// row is left there.
+func:rows_of_file = List<Stretch>(Desk->:d, Here:h, uint64:low, uint64:high) never fails {
+    List<Stretch>:all = raw list_init::<Stretch>(32i64);
+    uint64:bias = low -% h.address;
+    UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, h.in_unit);
+    for (int64:k in l.first...(l.first + l.count)) {
+        LineRow:o = d.src.rows[k];
+        if (o.joined) { continue; }
+        uint64:at = o.address +% bias;
+        if (at < low) { continue; }
+        bool:elsewhere = o.ends || (o.file => int64) != h.line.file;
+        while (elsewhere && all.count > 0i64) decreases all.count { if (all[all.count - 1i64].low != at) { break; } drop list_truncate(@all, all.count - 1i64); }
+        if (all.count > 0i64) { Stretch:s = all[all.count - 1i64]; if (s.high < s.low) { s.high = at; all[all.count - 1i64] = s; } }
+        if (at >= high) { break; }
+        if (!elsewhere) { drop list_push(@all, Stretch{ low: at, high: 0u64, file: h.line.file, line: o.line => int64 }); }
+    }
+    pass all;
+};
 // /m: the lines in their order, each with all of its code.
-func:by_lines = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:how) never fails {
-    List<Stretch>:all = raw stretches_of(d, low, high);
-    if (d.failed) { pass NIL; }
-    int64:before = 0i64 - 1i64;
+func:by_lines = NIL(Desk->:d, Here:h, uint64:low, uint64:high, uint64:start, Ways->:how) never fails {
+    List<Stretch>:all = raw rows_of_file(d, h, low, high);
+    int64:before = 0i64;
     while (true) unbounded {                                   // each round takes the next line
         int64:next = 9223372036854775807i64;
         for (int64:i in 0i64...all.count) { if (all[i].line > before && all[i].line < next) { next = all[i].line; } }
         if (next == 9223372036854775807i64) { break; }
-        bool:first = true;
+        // With all lines since the one before
+        for (int64:n in (is (before > 0i64) : before + 1i64 : next)...(next + 1i64)) { drop say_source_line(d, h.line.file, n); }
         for (int64:i in 0i64...all.count) {
-            if (all[i].line != next) { continue; }
-            // With all lines since the one before
-            if (first && next > 0i64) { for (int64:n in (is (before > 0i64) : before + 1i64 : next)...(next + 1i64)) { drop say_source_line(d, all[i].file, n); } }
-            first = false;
-            drop plain_lines(d, all[i].low, all[i].whole, start, how);
+            if (all[i].line != next || all[i].high <= all[i].low) { continue; }
+            drop plain_lines(d, all[i].low, all[i].high, start, how);
             if (d.failed) { pass NIL; }
         }
         drop say(d, "\n");
@@ -243,13 +261,13 @@ func:by_lines = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:how)
 func:show_range = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:how) never fails {
     Here:h = raw here_at(d, low);
     if (how.source && h.line.good) { drop with_source(d, low, high, start, how); }
-    else if (how.by_lines && h.line.good) { drop by_lines(d, low, high, start, how); }
+    else if (how.by_lines && h.line.good) { drop by_lines(d, h, low, high, start, how); }
     else { drop plain_lines(d, low, high, start, how); }
     pass NIL;
 };
 
 pub func:disassemble = NIL(Desk->:d, string:given) never fails {
-    Ways:how = Ways{ bytes: false, by_lines: false, source: false, function: false };
+    Ways:how = Ways{ bytes: false, by_lines: false, source: false, function: false, ends: 0u64 };
     string:words = raw copy_of(given);
     bool:one_way = false;
     bool:other_way = false;
@@ -303,6 +321,7 @@ pub func:disassemble = NIL(Desk->:d, string:given) never fails {
         drop ranges_of(@d.dw.abbrevs, @w, p.entry, @pieces);
         for (int64:i in 0i64...pieces.count) {
             if (pieces.count > 1i64) { drop say(d, "Address range "); drop say_hex(d, pieces[i].low +% bias); drop say(d, " to "); drop say_hex(d, pieces[i].high +% bias); drop say(d, ":\n"); }
+            how.ends = pieces[i].high +% bias;
             drop show_range(d, pieces[i].low +% bias, pieces[i].high +% bias, f.start +% bias, @how);
             if (d.failed) { pass NIL; }
         }
@@ -317,7 +336,8 @@ pub func:disassemble = NIL(Desk->:d, string:given) never fails {
     drop say(d, "Dump of assembler code for function ");
     drop say(d, raw symbol_name(@d.s, @d.f, n.image, n.symbol));
     drop say(d, ":\n");
-    drop plain_lines(d, start, high, start, @how);
+    how.ends = high;
+    drop show_range(d, start, high, start, @how);
     if (!d.failed) { drop say(d, "End of assembler dump.\n"); }
     pass NIL;
 };
@@ -377,11 +397,11 @@ pub func:show_line_code = NIL(Desk->:d, FrameId:f, int64:file, int64:line) never
         Here:h = raw here_at(d, at);
         if (h.line.good) { low = h.line.low +% (at -% h.address); high = h.line.high +% (at -% h.address); }
     }
-    Ways:how = Ways{ bytes: true, by_lines: false, source: false, function: false };
+    Ways:how = Ways{ bytes: true, by_lines: false, source: false, function: false, ends: 0u64 };
     uint64:here_ = low;
     while (here_ < high) unbounded {                           // each round takes an instruction
         int64:n = raw one_line(d, here_, low, @how, pc);
-        if (n == 0i64) { d.failed = false; break; }
+        if (n == 0i64) { break; }
         here_ = here_ +% (n =>! uint64);
     }
     pass NIL;

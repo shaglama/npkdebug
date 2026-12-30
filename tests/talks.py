@@ -426,6 +426,58 @@ def lists(program):
     return talk
 
 
+def disassembled(program):
+    """The code of each function in every way, and the line of each instruction that's stepped over."""
+    def talk():
+        out = subprocess.run(["readelf", "-sW", harness.build(program)], capture_output=True, text=True, check=True).stdout
+        # A name that several files have, or a part of a function, gdb finds in its own order
+        names = [m[1] for m in re.finditer(r" FUNC +\w+ +\w+ +\d+ ([A-Za-z_]\w*)$", out, re.M)]
+        for f in sorted(n for n in set(names) if names.count(n) == 1):
+            yield from (f"disassemble {how}{f}" for how in ("", "/r ", "/b ", "/m ", "/s ", "/rs "))
+        yield from ["set disassembly-flavor intel", *(f"disassemble /s {f}" for f in sorted(set(names) & {"main", "again", "_start", "last"})), "set disassembly-flavor att", "break main", "run", "disassemble", "disassemble /s", "set disassemble-next-line on"]
+        yield from ["step", "stepi", "next", "stepi", "stepi", "up", "down", "finish"] * 5
+    return talk
+
+
+def instructions():
+    """Every way to ask for code, with ranges that begin or end elsewhere, and what comes next."""
+    yield from ("disassemble ;; disassemble main ;; disassemble /r leaf ;; disassemble /b leaf ;; disassemble /m two ;; disassemble /s two ;; disassemble /ms two ;; disassemble /rb two ;; disassemble leaf,+8 ;; disassemble leaf,main"
+                " ;; disassemble /r leaf,+8 ;; disassemble /s leaf,+20 ;; disassemble /m leaf,+20 ;; disassemble 0 ;; disassemble 0x401181 ;; disassemble /x leaf ;; disassemble / ;; disassemble leaf, ;; disassemble ,leaf ;; disassemble nosuch"
+                " ;; disassemble leaf+4,leaf ;; disassemble _start ;; disassemble printf ;; disassemble /rs down ;; disassemble /rm down ;; disassemble/s down ;; disassemble /r/s down ;; disassemble leaf main ;; disassemble 0x401186,0x401189"
+                " ;; disassemble 0x401187 ;; disassemble 5 ;; disassemble 0,4 ;; disassemble main+1000 ;; disassemble sum ;; disassemble \"x\" ;; disassemble total ;; disassemble &total,+4 ;; x/3i leaf ;; x/-3i leaf+20 ;; x/2i ;; x/-2i main"
+                " ;; break leaf ;; run ;; disassemble ;; up ;; disassemble $pc,+12 ;; disassemble /s $pc,+12 ;; x/2i $pc ;; x/i ;; x/-2i $pc ;; x/3i leaf ;; x/-3i ;; print $_ ;; print $__ ;; x/i $rip ;; display/2i $pc ;; info display ;; x/0i $pc"
+                " ;; x/i 0 ;; x/2xb $pc ;; x ;; x/i $pc ;; x ;; set disassembly-flavor intel ;; x/3i $pc ;; disassemble down ;; set disassembly-flavor att ;; set print symbol off ;; x/3i $pc ;; set print symbol on"
+                " ;; set print max-symbolic-offset 3 ;; x/5i $pc ;; disassemble leaf,+10 ;; set print max-symbolic-offset unlimited ;; set disassemble-next-line on ;; next ;; stepi ;; stepi ;; nexti ;; finish ;; set disassemble-next-line auto"
+                " ;; stepi ;; info line ;; x/i ;; info line leaf ;; x/i ;; x/3iw leaf ;; x/3ib leaf ;; output/i $pc ;; print/i 5 ;; set print asm-demangle on ;; stepi ;; set disassemble-next-line on ;; frame 0 ;; break printf ;; next ;; delete 1"
+                " ;; continue ;; stepi ;; bt ;; set print address off ;; stepi ;; frame function main ;; set print address on ;; set disassembly-flavor intel ;; finish ;; set disassemble-next-line auto ;; stepi ;; nexti ;; frame function main"
+                " ;; info line 9 ;; x ;; x/i ;; x/2i ;; x/3xb ;; info line 33 ;; info line ;; x ;; info line 5 ;; info line 8 ;; info line 9 ;; info line 13 ;; info line 14 ;; info line 36 ;; info line 37 ;; info line 38 ;; info line 39").split(" ;; ")
+
+
+def handlers():
+    """Steps into the handler of a signal, out of it, and over it; and a signal amid a single step."""
+    for way in ("next", "step", "until"):
+        yield from ["break 18", "run", "delete", *[way] * 6, "bt", *[way] * 14, "kill"]
+    yield from ["handle SIGILL nostop noprint", "handle SIGUSR1 nostop noprint"]
+    for way in ("finish", "next", "until", "stepi", "nexti"):
+        yield from ["break inner", "run", "bt", *[way, "bt"] * 8, "delete", "advance 18", "kill"]
+    # Behind a handler that says where to go on, gdb loses the step
+    yield from ["break handled.c:29", "run", "stepi", "stepi", "advance outer", "info frame", "finish", "info frame", "frame", "up", "down", "info symbol $pc", "x/2i $pc", "stepi", "frame 0", "stepi", "kill"]
+
+
+def by_signal():
+    """The same where a handler comes back to code without lines, and steps through the stubs of functions."""
+    yield from ["break send", "run", "info breakpoints", "delete", "stepi", "stepi", "step", "stepi", "next", "stepi", "bt", "step", "bt", "finish", "stepi", "stepi", "stepi", "bt", "step", "step", "bt", "step", "info program", "kill"]
+    yield from ["handle SIGUSR1 nostop", "handle SIGUSR2 nostop noprint", "break 14", "run", *["next"] * 3, "info program", "kill", "run", *["step"] * 9, "bt", "kill", "delete"]
+    yield from ["handle SIGUSR1 stop print", "run", "break *$pc", "continue", "continue", "delete", "run", "signal 0", "run", "signal SIGUSR1", "run", "nexti", "nexti", "until", "until", "advance send"]
+
+
+def no_memory():
+    """Breakpoints where there's no memory: the program isn't let run past them."""
+    yield from ("break *5 ;; info breakpoints ;; run ;; next ;; info breakpoints ;; delete ;; break leaf ;; run ;; break *5 ;; break *6 ;; info breakpoints ;; continue ;; bt ;; info program ;; stepi ;; next ;; step ;; finish ;; tbreak *7 ;; until"
+                " ;; advance down ;; print leaf(3) ;; disable 2 ;; continue ;; disable ;; enable 2 ;; continue ;; enable 1 ;; enable 2 ;; disable 1 ;; condition 2 1 == 0 ;; continue ;; info breakpoints ;; kill ;; starti ;; continue ;; stepi"
+                " ;; info program ;; delete ;; dprintf *9,\"x\" ;; continue ;; delete").split(" ;; ")
+
+
 def script(name):
     """The parts of tests/scripts/NAME.gdb, each read from a file of its own, so that an error ends only one of them."""
     def talk():
@@ -509,6 +561,8 @@ TALKS = {
     **{f"script {n}": ("resting" if n == "threads" else "calls", script(n)) for n in ("own", "loops", "hooks", "stops", "pipes", "frames", "threads")},
     "stubs": ("calls", stubs), "chosen": ("chosen", chosen), "spaces": ("spaces", spaces), "probes": ("calls", probes), "patterns": ("calls", patterns), "logging": ("calls", logging), "odd signs": ("calls", odd_signs),
     **{f"lists {p}": (p, lists(p)) for p in ("calls", "values", "values-clang", "kinds", "scopes", "scopes-fast", "scopes-clang", "fast", "pieces", "pieces-clang", "parts", "folded-2", "folded-clang", "threads", "values-dwarf4", "values-dwarf3", "calls-symbols", "registers")},
+    "instructions": ("calls", instructions), **{f"disassembled {p}": (p, disassembled(p)) for p in ("calls", "values-clang", "fast", "folded-2", "folded-clang", "pieces", "pieces-clang", "scopes-fast", "parts", "bare", "beginnings")},
+    "handlers": ("handled", handlers), "by signal": ("signals", by_signal), "no memory": ("calls", no_memory),
     "files": ("calls", files), "broken calls": ("signals", broken_calls),
     "names parts": ("parts", names), "libraries": ("loads", libraries), "red zone": ("calls", red_zone), "layouts": ("layouts", layouts), "texts": ("values", texts), "regions": ("values", regions), "files of memory": ("values", files_of_memory), "displays": ("calls", displays), "elsewhere": ("calls", elsewhere), "next folded": ("folded", by_lines("again", 14, "next")), "next folded-2": ("folded-2", by_lines("again", 14, "next")),
     "insns beginnings": ("beginnings", by_instructions("*main", 75, "info frame", "up", "info frame")),

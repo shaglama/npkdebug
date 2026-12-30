@@ -54,8 +54,8 @@ pub func:put_register = NIL(Buf->:o, int64:class_, int64:n, bool:rex, bool:att) 
 func:number_there = int64(Insn->:x, int64:place, int64:class_) never fails {
     int64:n = is (place == IN_REG) : x.reg : is (place == IN_RM) : x.rm : is (place == IN_LOW) : x.low : is (place == IN_VVVV) : x.vvvv : x.last;
     if (class_ == CLASS_MM || class_ == CLASS_MASK || class_ == CLASS_FLOAT || class_ == CLASS_TILE) { pass n & 7i64; }
-    // An xmm of the old instructions has four bits, whatever REX2 says
-    if (class_ == CLASS_XMM && x.line < MAPS_VEX * 256i64) { pass n & 15i64; }
+    // An xmm of the old instructions has four bits, as those of the processor itself have, whatever REX2 says
+    if ((class_ == CLASS_XMM || class_ == CLASS_CONTROL || class_ == CLASS_DEBUG) && x.line < MAPS_VEX * 256i64) { pass n & 15i64; }
     if (place == IN_RM && class_ >= CLASS_XMM && class_ <= CLASS_ZMM && x.line >= MAPS_EVEX * 256i64) { pass (n & 15i64) + (x.scale * 2i64); }
     pass n;
 };
@@ -112,7 +112,7 @@ func:put_memory = NIL(Buf->:o, Insn->:x, int64:what, bool:att) never fails {
         drop put_byte(o, 93u8);
     }
     int64:times = (raw cell(x, F_TIMES)) & 7i64;
-    if (times > 0i64 && (att || (raw cell(x, F_TIMES)) >= 16i64)) { drop put(o, "{1to"); drop put_signed(o, 1i64 << times); drop put_byte(o, 125u8); }
+    if (times > 0i64 && (att || ((raw cell(x, F_TIMES)) & 16i64) != 0i64)) { drop put(o, "{1to"); drop put_signed(o, 1i64 << times); drop put_byte(o, 125u8); }
     pass NIL;
 };
 
@@ -178,6 +178,8 @@ func:is_jump = bool(Insn->:x) never fails {
     pass (l >= 70hexi64 && l <= 7Fhexi64) || (l >= 180hexi64 && l <= 18Fhexi64) || l == 0C2hexi64 || l == 0C3hexi64 || l == 0E8hexi64 || l == 0E9hexi64 || l == 0EBhexi64
         || (l == 255i64 && (raw goes_there(x)));
 };
+// A0 to A3 with an address of four bytes, for which gdb has other words than for one of eight.
+func:is_near = bool(Insn->:x) never fails { pass x.address32 && x.line >= 0A0hexi64 && x.line <= 0A3hexi64; };
 func:is_condition = bool(int64:l) pure never fails { pass (l >= 70hexi64 && l <= 7Fhexi64) || (l >= 180hexi64 && l <= 18Fhexi64) || (l >= 0E0hexi64 && l <= 0E3hexi64); };
 func:has_memory = bool(Insn->:x) never fails {
     if (x.memory) { pass true; }
@@ -202,29 +204,56 @@ func:has_segment = bool(Insn->:x) never fails {
     }
     pass false;
 };
+// Whether an instruction can be locked, and with that begin or end a part that runs without its lock.
+func:can_be_locked = bool(int64:line, int64:field) pure never fails {
+    if (line < 38hexi64) { pass (line & 7i64) <= 1i64; }
+    if (line == 80hexi64 || line == 81hexi64 || line == 83hexi64) { pass field != 7i64; }
+    if (line == 0F6hexi64 || line == 0F7hexi64) { pass field == 2i64 || field == 3i64; }
+    if (line == 0FEhexi64 || line == 0FFhexi64) { pass field <= 1i64; }
+    if (line == 1BAhexi64) { pass field >= 5i64; }
+    if (line == 1C7hexi64) { pass field == 1i64; }
+    pass line == 1ABhexi64 || line == 1B0hexi64 || line == 1B1hexi64 || line == 1B3hexi64 || line == 1BBhexi64 || line == 1C0hexi64 || line == 1C1hexi64;
+};
+// F2 and F3 have such a meaning (XACQUIRE and XRELEASE) with a lock, with an exchange that needs none, and F3 with a store.
+func:elides_lock = bool(Insn->:x, bool:releases) never fails {
+    if (!x.memory) { pass false; }
+    int64:l = x.line;
+    if (l == 86hexi64 || l == 87hexi64) { pass true; }
+    if (releases && (l == 88hexi64 || l == 89hexi64 || ((l == 0C6hexi64 || l == 0C7hexi64) && (x.reg & 7i64) == 0i64))) { pass true; }
+    bool:locked = false;
+    for (int64:i in 0i64...x.front_count) { if (x.fronts[i] == 0F0hexu8) { locked = true; } }
+    pass locked && (raw can_be_locked(l, x.reg & 7i64));
+};
 // The prefixes that aren't a part of the instruction, each with a blank behind it.
 func:put_fronts = NIL(Buf->:o, Insn->:x, bool:att) never fails {
     int64:pp = (raw cell(x, F_PP)) & 3i64;
     bool:legacy = x.line < MAPS_VEX * 256i64;
-    bool:used_66 = legacy && (pp == 1i64 || (raw cell(x, F_SIZE)) == 1i64);
+    // Of all segments the last one goes with the address, though 64-bit code has only two of them
+    int64:segment_at = NO_REGISTER;
+    if (x.segment >= 0i64 && (raw has_segment(x))) {
+        for (int64:i in 0i64...x.front_count) { uint8:c = x.fronts[i]; if (c == 26hexu8 || c == 2Ehexu8 || c == 36hexu8 || c == 3Ehexu8 || c == 64hexu8 || c == 65hexu8) { segment_at = i; } }
+    }
+    bool:used_66 = legacy && (pp == 1i64 || (raw cell(x, F_SIZE)) == 1i64 || (x.line == 90hexi64 && x.wide));
     for (int64:i in 0i64...x.front_count) {
         uint8:c = x.fronts[i];
         // Of several of a kind, the last one counts
         bool:last = true;
         for (int64:k in (i + 1i64)...x.front_count) { if (x.fronts[k] == c || (c >= 0F2hexu8 && x.fronts[k] >= 0F2hexu8 && c != 0F0hexu8)) { last = false; } }
+        if (i == segment_at) { continue; }
         if (c == 66hexu8) { if (!(used_66 && last)) { drop put(o, "data16 "); } }
         else if (c == 67hexu8) { // Intel has no name of its own for a loop that counts in ecx
             bool:named = (raw is_there(x, FLAG_ADDRESS32)) && (att || x.line < 0E0hexi64 || x.line > 0E2hexi64);
             if (!att && (raw cell(x, F_COUNT)) > 0i64 && (raw cell(x, F_OPERANDS)) == IN_FIXED) { if (FIXED_INTEL[raw cell(x, F_OPERANDS + 1i64)].len == 0i64) { named = false; } }
-            if (!last || !(raw has_memory(x)) && !named) { drop put(o, "addr32 "); } }
+            if (!last || (raw is_near(x)) || !(raw has_memory(x)) && !named) { drop put(o, "addr32 "); } }
         else if (c == 0F0hexu8) { drop put(o, "lock "); }
         else if (c == 0F2hexu8 || c == 0F3hexu8) {
             if (last && legacy && pp >= 2i64) { continue; }
             if (c == 0F2hexu8 && (raw is_jump(x))) { drop put(o, "bnd "); continue; }
+            if (last && (raw elides_lock(x, c == 0F3hexu8))) { drop put(o, is (c == 0F2hexu8) : "xacquire " : "xrelease "); continue; }
             if (legacy && (raw is_string(x.line)) && c == 0F3hexu8 && (x.line & 0FEhexi64) != 0A6hexi64 && (x.line & 0FEhexi64) != 0AEhexi64) { drop put(o, "rep "); continue; }
             drop put(o, is (c == 0F2hexu8) : "repnz " : "repz ");
         }
-        else if (c == 64hexu8 || c == 65hexu8) { if (!last || !(raw has_segment(x))) { drop put(o, is (c == 64hexu8) : "fs " : "gs "); } }
+        else if (c == 64hexu8 || c == 65hexu8) { drop put(o, is (c == 64hexu8) : "fs " : "gs "); }
         else if (c == 2Ehexu8) { if (!att || !(raw is_condition(x.line)) || !legacy) { drop put(o, "cs "); } }
         else if (c == 3Ehexu8) {
             if (att && legacy && (raw is_condition(x.line))) { continue; }
@@ -232,23 +261,31 @@ func:put_fronts = NIL(Buf->:o, Insn->:x, bool:att) never fails {
         }
         else { drop put(o, is (c == 36hexu8) : "ss " : "es "); }
     }
-    if (x.rex >= 0i64 || x.rex2 >= 0i64) {
+    if ((x.rex >= 0i64 || x.rex2 >= 0i64) && !(raw is_pushp(x)) && !(raw is_there(x, FLAG_REX2))) {
         // What REX says and nobody asks for. If there's anything of that, all of it is told
         bool:two = x.rex2 >= 0i64;
         int64:given = is (two) : x.rex2 & 127i64 : x.rex & 15i64;
         int64:unused = is (x.wide && (raw cell(x, F_SIZE)) != 3i64 && !(raw is_pushp(x))) : 8i64 : 0i64;
+        // REX2 is there for its upper three bits
+        if (two && (given & 70hexi64) == 0i64) { unused = 1i64; }
         int64:kind = raw cell(x, F_MODRM);
-        if (kind == 0i64 || kind == 10i64) { unused = unused | (given & 66hexi64); if (!(raw is_there(x, FLAG_LOW))) { unused = unused | (given & 11hexi64); } }
+        if (kind == 0i64 || kind == 10i64) { unused = unused | (given & 66hexi64); if (!(raw is_there(x, FLAG_LOW)) && (x.line | 1i64) != 1A7hexi64) { unused = unused | (given & 11hexi64); } }
         else {
             bool:has_reg = false;
             for (int64:k in 0i64...(raw cell(x, F_COUNT))) { if ((raw cell(x, F_OPERANDS + (k * 2i64))) == IN_REG && (raw cell(x, F_OPERANDS + (k * 2i64) + 1i64)) != CLASS_SEGMENT) { has_reg = true; } }
             if (!has_reg) { unused = unused | (given & 44hexi64); }
+            if (x.line >= 120hexi64 && x.line <= 123hexi64) { unused = unused | (given & 40hexi64); }
             if (!x.has_sib) { unused = unused | (given & 22hexi64); }
+            if ((raw cell(x, F_SHIFT)) >= 9i64) { unused = unused | (given & 33hexi64); }
         }
+        // An empty one makes `spl` of `ah`, and the like
         bool:bytes = false;
-        for (int64:k in 0i64...(raw cell(x, F_COUNT))) { if ((raw cell(x, F_OPERANDS + (k * 2i64))) <= IN_LAST && (raw cell(x, F_OPERANDS + (k * 2i64) + 1i64)) == CLASS_BYTE && ((raw cell(x, F_OPERANDS + (k * 2i64))) != IN_LOW || (x.low & 4i64) != 0i64)) { bytes = true; } }
+        for (int64:k in 0i64...(raw cell(x, F_COUNT))) {
+            int64:place = raw cell(x, F_OPERANDS + (k * 2i64));
+            if (place >= IN_REG && place <= IN_LAST && (raw cell(x, F_OPERANDS + (k * 2i64) + 1i64)) == CLASS_BYTE) { if (((raw number_there(x, place, CLASS_BYTE)) & 4i64) != 0i64) { bytes = true; } }
+        }
         if (unused != 0i64 || !legacy || (given == 0i64 && !bytes)) {
-            if (two) { drop put(o, "{rex2 "); drop put_hex(o, x.rex2 =>! uint64); drop put(o, "} "); } else { drop put_rex(o, given); }
+            if (two) { drop put_rex2(o, x.rex2); } else { drop put_rex(o, given); }
         }
     }
     // The longest vectors tell as well that it's EVEX, also where the length says nothing
@@ -266,8 +303,10 @@ func:put_all_fronts = NIL(Buf->:o, Insn->:x) never fails {
                    : is (c == 2Ehexu8) : "cs " : is (c == 36hexu8) : "ss " : is (c == 3Ehexu8) : "ds " : "es ");
     }
     if (x.rex >= 0i64) { drop put_rex(o, x.rex & 15i64); }
+    if (x.rex2 >= 0i64) { drop put_rex2(o, x.rex2); }
     pass NIL;
 };
+func:put_rex2 = NIL(Buf->:o, int64:bits) never fails { drop put(o, "{rex2 "); drop put_hex(o, bits =>! uint64); drop put(o, "} "); pass NIL; };
 func:put_rex = NIL(Buf->:o, int64:bits) never fails {
     drop put(o, "rex");
     if (bits != 0i64) { drop put_byte(o, 46u8); }
@@ -295,6 +334,7 @@ func:put_name = NIL(Buf->:o, Insn->:x, bool:att) never fails {
         drop put(o, raw from(name, cut));
         pass NIL;
     }
+    if (raw is_near(x)) { drop put(o, "mov"); pass NIL; }
     drop put(o, name);
     if (raw is_pushp(x)) { drop put_byte(o, 112u8); }
     pass NIL;
@@ -315,6 +355,19 @@ func:comparison = string(Insn->:x) never fails {
     int64:ends = raw find_byte(all, 124u8, at);
     pass raw copy_of(raw part(all, at, is (ends < 0i64) : all.len : ends));
 };
+// What the prefix of an unknown instruction says of masks and roundings.
+func:put_unknown = NIL(Buf->:o, Insn->:x, bool:att) never fails {
+    if (!x.unknown || (!x.b && !x.zero && x.mask == 0i64)) { pass NIL; }
+    drop put_byte(o, 32u8);
+    if (x.b) {
+        drop put(o, raw part(string_from_bytes(ROUNDINGS[x.length].ptr, ROUNDINGS[x.length].len), 0i64, 4i64));
+        drop put(o, "bad}");
+        if (x.zero || x.mask != 0i64) { drop put_byte(o, 44u8); }
+    }
+    if (x.mask != 0i64) { drop put(o, "{"); drop put_register(o, CLASS_MASK, x.mask, true, att); drop put(o, "}"); }
+    if (x.zero) { drop put(o, is (x.mask != 0i64) : "{z}" : "{bad}"); }
+    pass NIL;
+};
 fixed string[4]:DEFAULTS = ["of", "sf", "zf", "cf"];
 
 // The text of an instruction that was read from `address`.
@@ -323,7 +376,7 @@ pub func:text_of_insn = InsnText(Insn->:x, uint64:address, bool:att) never fails
     Buf:o = raw buf_new();
     if (!x.good) {
         drop put_all_fronts(@o, x);
-        if (!x.lonely) { drop put(@o, "(bad)"); }
+        if (!x.lonely) { drop put(@o, "(bad)"); drop put_unknown(@o, x, att); }
         t.text = is (x.lonely) : raw copy_of(raw trim(raw buf_view(@o))) : raw buf_copy(@o);
         drop buf_free(@o);
         pass t;
@@ -356,7 +409,7 @@ pub func:text_of_insn = InsnText(Insn->:x, uint64:address, bool:att) never fails
                 for (int64:i in 0i64...4i64) { if (((x.vvvv >> (3i64 - i)) & 1i64) == 0i64) { if (some) { drop put(@o, ", "); } drop put(@o, string_from_bytes(DEFAULTS[i].ptr, DEFAULTS[i].len)); some = true; } }
                 drop put_byte(@o, 125u8);
             }
-            drop put_times(@o, 32u8, 6i64 - o.len);
+            if ((raw cell(x, F_ATT)) != 0i64 || (raw cell(x, F_ATT + 1i64)) != 0i64) { drop put_times(@o, 32u8, 6i64 - o.len); }
             drop put_byte(@o, 32u8);
         }
         else if (att || (place != IN_ROUND && place != IN_SAE)) { drop put_byte(@o, 44u8); }
@@ -366,6 +419,7 @@ pub func:text_of_insn = InsnText(Insn->:x, uint64:address, bool:att) never fails
         if (k == first && x.line >= MAPS_EVEX * 256i64 && x.line / 256i64 != MAP_APX) {
             if (x.mask != 0i64) { drop put(@o, "{"); drop put_register(@o, CLASS_MASK, x.mask, true, att); drop put(@o, "}"); }
             if (x.zero) { drop put(@o, "{z}"); }
+            if (x.mask != 0i64 && ((raw cell(x, F_TIMES)) & 32i64) != 0i64) { drop put(@o, "/(bad)"); }
         }
     }
     t.text = raw buf_take(@o);

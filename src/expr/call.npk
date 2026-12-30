@@ -266,7 +266,14 @@ func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<
     d.run.why = how;
     if (d.run.why == Why.Ended || !(raw runs(d))) { drop wrong(d, Code.RunCall, "The program being debugged exited while in a function called from GDB.\nEvaluation of the expression containing the function\n("); drop put(@d.said, name); drop put(@d.said, ") will be abandoned."); pass NO_VALUE; }
     if (d.run.why != Why.Trap || (raw t_register(@d.s, @d.g, d.s.here_thread, RIP)).first != home) {
-        if (d.failed) { pass NO_VALUE; }
+        if (d.failed) {
+            if (d.run.why != Why.Nothing) { pass NO_VALUE; }
+            // It couldn't go on, and stays where the function would begin
+            drop put(@d.said, "\nAn error occurred while in a function called from GDB.\nEvaluation of the expression containing the function\n(");
+            drop put(@d.said, name);
+            drop put(@d.said, ") will be abandoned.\nWhen the function is done executing, GDB will silently stop.");
+            pass NO_VALUE;
+        }
         bool:by_signal = d.run.why == Why.Signal;
         if (by_signal && (raw is_on(d, S_UNWIND_ON_SIGNAL))) {
             int64:row = raw signal_row(d.run.signal);
