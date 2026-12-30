@@ -282,6 +282,43 @@ def patterns(program, folder):
     return wrong[:12] + ([f"{len(wrong)} of {len(tried)} are wrong"] if wrong else [])
 
 
+def floats(program, folder):
+    """Numbers and operations by chance, and what the processor and the C library make of them."""
+    chance = random.Random(3)
+    subprocess.run(["gcc", "-O0", "-ffp-contract=off", "-o", f"{folder}/c", ROOT / "tests/units/floats.c", "-lm"], check=True)
+    rows = []
+    for _ in range(4000):
+        kind = chance.choice("sdx")
+        reach = {"s": 44, "d": 320, "x": 600}[kind]
+
+        def number():
+            roll = chance.random()
+            if roll < 0.1:
+                return chance.choice(["0", "1", "-1", "0.5", "2", "3", "10", "100000", "1e5", "0.1", "-0.3", "123456789", "0.0001", "0.00001", "9.5", "99999.5", "inf"])
+            sign = "-" if chance.random() < 0.4 else ""
+            if roll < 0.55:
+                return sign + f"{chance.randrange(10 ** chance.randrange(1, 9))}.{chance.randrange(10 ** chance.randrange(1, 9))}"
+            return sign + f"{chance.randrange(1, 10)}.{chance.randrange(10 ** chance.randrange(1, 25))}e{chance.randrange(-reach, reach)}"
+
+        rows.append(f"{kind} {number()} {number()} {chance.choice('+-*/')}")
+    # Neighbours that round just at half, the smallest numbers there are, and those between
+    rows += [f"d {a} {b} {op}" for a in ("4.9406564584124654e-324", "2.2250738585072014e-308", "1.7976931348623157e308", "9007199254740993", "0.5000000000000001") for b in ("0.5", "2", "3", "1e-10") for op in "+-*/"]
+    rows += [f"s {a} {b} {op}" for a in ("1.40129846e-45", "1.17549435e-38", "3.40282347e38", "16777217", "8388609.5") for b in ("0.5", "2", "3", "1e-10") for op in "+-*/"]
+    pathlib.Path(folder, "rows").write_text("\n".join(rows) + "\n")
+    want = subprocess.run(["./c", "rows"], cwd=folder, capture_output=True, text=True, check=True).stdout.splitlines()
+    said = subprocess.run([program, "rows"], cwd=folder, capture_output=True, text=True, timeout=60)
+    if said.returncode:
+        return [f"exit code {said.returncode}"]
+    got = said.stdout.splitlines()
+
+    def plain(line):
+        # C says nan without what's in it, and the processor sets its sign as it likes
+        return re.sub(r"-?nan(\(0x[0-9a-f]+\))?", "nan", line)
+    wrong = [f"{r}\n  {g}\n  {w}" for r, g, w in zip(rows, got, want) if plain(g) != plain(w)]
+    pathlib.Path(folder, "said").write_text(f"floats: {len(rows)} of {len(rows)} checks hold\n")
+    return wrong[:6] + ([f"{len(wrong)} of {len(rows)} are wrong"] if wrong else []) + ([] if len(got) == len(want) == len(rows) else ["not all lines are there"])
+
+
 def entries(program, folder):
     """Every entry of some programs, with what llvm-dwarfdump says of it."""
     dump = pathlib.Path(os.environ.get("LLVM_BIN", "/usr/lib/llvm-20/bin"), "llvm-dwarfdump")
@@ -325,7 +362,7 @@ def entries(program, folder):
 ENTRIES_OF = ("values", "values-dwarf3", "values-dwarf4", "values-types", "values-clang", "values-zstd", "values-packed", "classes", "calls", "threads", "macros", "fast", "pieces", "pieces-clang", "pieces-clang4", "parts", "plugin.so", "bare")
 LINES_OF = [n for n in ENTRIES_OF if n != "bare"]
 INDEX_OF = [n for n in ENTRIES_OF if n != "values-types"]
-RUNS = {"io": io, "live": live, "unpack": unpack, "entries": entries, "index": index, "lines": lines, "patterns": patterns}
+RUNS = {"io": io, "live": live, "unpack": unpack, "entries": entries, "index": index, "lines": lines, "patterns": patterns, "floats": floats}
 
 
 def one(job):

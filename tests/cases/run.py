@@ -28,7 +28,7 @@ import harness
 # Each gdb would start a thread for every processor, and many of them run side by side here. And what it knows of the
 # C library's insides depends on the packages of a machine, so it's told not to look.
 GDB = ["gdb", "-iex", "maint set worker-threads 0", "-iex", "set debug-file-directory /nonexistent"]
-OURS = [str(harness.ROOT / "build/npkdebug")]
+OURS = [str(harness.ROOT / "build/npkdebug"), "-iex", "set debug-file-directory /nonexistent"]
 
 
 def holes(line):
@@ -86,7 +86,7 @@ def main():
     if not cases:
         print("no case has such a name")
         return 2
-    tool = {"gdb": GDB, "npkdebug": OURS}.get(want.tool) or [os.path.abspath(want.tool) if "/" in want.tool else want.tool]       # each talk has a folder of its own
+    tool = {"gdb": GDB, "npkdebug": OURS}.get(want.tool) or [os.path.abspath(want.tool) if "/" in want.tool else want.tool, *(OURS[1:] if "npkdebug" in want.tool.rsplit("/", 1)[-1] else [])]       # each talk has a folder of its own
     if not shutil.which(tool[0]):
         print(f"there's no {tool[0]}")
         return 2

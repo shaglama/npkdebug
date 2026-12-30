@@ -34,7 +34,12 @@ GATES = {
     "unpack": "tests/units/run.py unpack",
     "terminal": OURS + "tests/terminal.py",
     "symbols": OURS + "tests/symbols.py",
-    "commands": OURS + "tests/commands.py",
+    "commands": OURS + "tests/commands.py names settings lines",
+    "talks": OURS + "tests/commands.py talks",
+    "calls": OURS + "tests/commands.py calls",
+    "threads": OURS + "tests/commands.py threads",
+    "cases": OURS + "tests/cases/run.py --pending tests/cases/pending.txt",
+    "floats": "tests/units/run.py floats",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
 }
 FEW = True
@@ -69,10 +74,7 @@ PLANTED = [
     ("src/live/traps.npk", "if (!(raw write_byte(l, process, at, 204u8)))", "if (!(raw write_byte(l, process, at, 144u8)))", "live", FEW),
     ("src/target/target.npk", "row.exit_code = status.code; }", "row.exit_code = 0i64; }", "live"),
     # WP-04
-    ("src/cmd/running.npk", "== 0E5894855hexu32) { p = p + 4i64; }", "== 0E5894855hexu32) { p = p + 3i64; }", "thin", FEW),
-    ("src/cmd/running.npk", "how.code =>! uint64, 8u64, 2i64)", "how.code =>! uint64, 8u64, 1i64)", "thin"),
-    ("src/cmd/running.npk", "                drop set_traps(d, false);\n", "", "thin"),
-    ("src/cmd/running.npk", "t.number != (n.value =>! int64)", "n.value == 0u64", "thin"),
+    ("src/run/going.npk", "how.code =>! uint64, 8u64, 1i64)", "how.code =>! uint64, 10u64, 1i64)", "cases"),
     ("src/driver/cli.npk", "early: raw begins(key, \"i\"), text: move(value) });\n        } else if", "early: true, text: \"\" });\n        } else if", "thin"),
     # WP-06
     ("src/cmd/table.npk", "if (last.len == word.len) { pass id; }", "", "commands"),
@@ -123,6 +125,106 @@ PLANTED = [
     ("src/source/spots.npk", "if (o.line == r.line && o.file == r.file && !o.ends && o.statement) { continue; }", "", "commands"),
     ("src/source/spots.npk", "if (next == 0i64 || here_line < next) { next = here_line; }", "next = here_line;", "commands"),
     ("src/source/list.npk", "int64:first = line - (n / 2i64);", "int64:first = line - 5i64;", "commands"),
+    # WP-11
+    ("src/value/print_type.npk", "carried = carried | (raw quality_bits(d, x));                    // a constant", "                    // a constant", "talks"),
+    ("src/value/print_type.npk", "else if (n == 0i64 && !m.no_words) { drop put(@o, \"void\"); }", "else if (n == 0i64) { drop put(@o, \"void\"); }", "talks"),
+    ("src/value/print_type.npk", "        due = due +% 1i64;\n", "", "talks"),
+    ("src/value/floats.npk", "first_bit: true, digits: 21i64", "first_bit: true, digits: 20i64", "floats", FEW),
+    ("src/value/floats.npk", "scale = scale - 4i64; }", "scale = scale - 1i64; }", "talks"),
+    ("src/value/layout.npk", "if (ends > 0i64 && ends < at) { drop put_hole(o, at - ends, \"hole\"); }", "", "talks layouts", FEW),
+    ("src/value/layout.npk", "base + (is (union_) : 0i64 : at), hex); }", "base, hex); }", "talks"),
+    # WP-12
+    ("src/dwarf/places.npk", "pc >= low && pc < high) { pass e; }", "pc >= low && pc <= high) { pass e; }", "talks"),
+    ("src/expr/scene.npk", "        i = i - 1i64;\n        Meaning:m = raw look_up_in", "        i = i - 1i64;\n        if (i > 0i64) { continue; }\n        Meaning:m = raw look_up_in", "talks"),
+    ("src/expr/scene.npk", "is (x.entry.of.i == s.in_unit.i) : 0i64 : ", "", "talks"),
+    ("src/expr/scene.npk", "((n.value =>! int64) -% p.at) +% 1i64;", "(n.value =>! int64) -% p.at;", "talks"),
+    ("src/expr/scene.npk", "if (rank < best_rank)", "if (rank <= best_rank)", "talks"),
+    # WP-15
+    ("src/value/print_value.npk", "if (same_ > turn && s.how == Decoded.Good", "if (same_ >= turn && s.how == Decoded.Good", "talks values", FEW),
+    ("src/value/print_value.npk", "if (behind_hex && (raw is_hex_digit(c)))", "if (false)", "talks"),
+    ("src/value/print_value.npk", "left_ = left_ & ~p.at;", "", "talks"),
+    ("src/value/print_value.npk", "if (name.len == 0i64 && most >= 0i64) { l.max_depth = most + 1i64; }", "", "talks"),
+    ("src/value/print_value.npk", "shown = shown + turn;\n        } else", "shown = shown + 1i64;\n        } else", "talks"),
+    ("src/value/value.npk", "{ if (((v >> ((n - 1i64) =>! uint128)) & 1u128) == 1u128) { v = v | ~mask; } }", "{ }", "talks"),
+    ("src/value/value.npk", "if (!fits) { drop cut_warning(d, n); }", "", "talks"),
+    ("src/value/register_value.npk", "{ pass raw face(i, 1i64, 1i64, FaceType.Whole8); }", "{ pass raw face(i, 0i64, 1i64, FaceType.Whole8); }", "talks"),
+    # WP-16 and WP-17
+    ("src/expr/parser.npk", "int64:y = raw infix(d, r, k.n + 1i64);", "int64:y = raw infix(d, r, k.n);", "talks expressions", FEW),
+    ("src/expr/parser.npk", "if (c == 64u8) { pass Rank{ n: 10i64,", "if (c == 64u8) { pass Rank{ n: 13i64,", "talks"),
+    ("src/expr/parser.npk", "else if (longs == 0i64 && v <= 4294967295u128 && (unsigned_ || !decimal))", "else if (longs == 0i64 && v <= 4294967295u128)", "talks"),
+    ("src/value/arith.npk", "if (la < 4i64) { la = 4i64; ua = false; }", "if (la < 4i64) { la = 4i64; }", "talks"),
+    ("src/value/arith.npk", "pass raw value_of_int(d, T_LONG, by / (step =>! int64));", "pass raw value_of_int(d, T_LONG, by);", "talks"),
+    ("src/expr/eval.npk", "if (yes == (x.op == Op.Either)) {", "if (false) {", "talks"),
+    # WP-18
+    ("src/cmd/examine.npk", "is (words.len == 0i64) : d.vals.last_count : 1i64", "1i64", "talks"),
+    ("src/cmd/examine.npk", "own.format = is (format == 120u8) : 122u8 : format;", "own.format = format;", "talks memory", FEW),
+    ("src/cmd/display.npk", "if (!(raw is_inside(d, x.block))) { pass NIL; }", "", "talks displays", FEW),
+    ("src/cmd/find.npk", "drop block_copy(b, 0i64, b, PIECE, kept);", "", "talks"),
+    ("src/cmd/find.npk", "int64:done = ((x.at -% here_) =>! int64) + 1i64;", "int64:done = ((x.at -% here_) =>! int64) + len;", "talks"),
+    ("src/cmd/dump.npk", "if (low + (now =>! uint64) > 65535u64) { now = (65536u64 - low) =>! int64; }", "", "talks"),
+    ("src/cmd/dump.npk", "if (!some) { continue; }", "", "talks"),
+    ("src/cmd/regions.npk", "if (r.way == (is (to_write) : Way_.ReadOnly : Way_.WriteOnly)) { pass done; }", "", "talks"),
+    ("src/value/value.npk", "    if (!(raw change_memory(d, at, d.vals.room, d.s.values[v.i].bytes_at, n))) { pass NO_VALUE; }\n", "", "talks"),
+    ("src/expr/call.npk", "target = raw chosen_function(d, target);", "", "talks"),
+    ("src/cmd/printing.npk", "if (x.precision > ds.len)", "if (x.precision >= 99i64)", "talks"),
+    # WP-22 and WP-23
+    ("src/stack/rules.npk", "if (here_ > address) { break; } continue; }", "if (here_ >= address) { break; } continue; }", "talks insns calls", FEW),
+    ("src/stack/rules.npk", "if (kept.count == 0i64) { break; } <-x = raw list_pop(@kept);", "if (kept.count == 0i64) { break; }", "talks"),
+    ("src/stack/frames.npk", "uint64:look = pc.value -% (is (f.interrupted) : 0u64 : 1u64);", "uint64:look = pc.value;", "talks"),
+    ("src/stack/frames.npk", "        if (!framed) { x.base = x.base +% 8u64; }\n", "", "talks"),
+    ("src/stack/frames.npk", "is (raw at_return(d, pc.value)) : raw no_steps(sp.value) :", "is (false) : raw no_steps(sp.value) :", "talks"),
+    ("src/stack/frames.npk", "if (before.cfa < d.frames[inner].cfa || same_) {", "if (same_) {", "talks"),
+    ("src/dwarf/places.npk", "if (goal != callee.start +% c.bias) { pass none; }", "", "talks"),
+    ("src/cmd/framing.npk", "exact: h.address == h.line.low && h.line.statement && ", "exact: h.address == h.line.low && ", "talks"),
+    # WP-24
+    ("src/run/prologue.npk", "{ pass at.line.high +% bias; }", "{ pass p; }", "talks step calls", FEW),
+    ("src/run/stops.npk", "if (seen) { continue; }", "", "talks"),
+    ("src/run/stops.npk", "t.hits = t.hits + 1i64;\n        if (t.ignore > 0i64) {", "if (t.ignore > 0i64) {", "cases"),
+    ("src/run/stops.npk", "if (t.enable_count == 0i64) { t.enabled = false; }", "if (t.enable_count <= 1i64) { t.enabled = false; }", "cases"),
+    ("src/source/spots.npk", "if (raw goes_elsewhere(d, l, i)) { continue; }", "", "talks"),
+    ("src/run/going.npk", "        if (one || ((raw wants_trap(d, pc)) && d.s.threads[t.i].signal == 0i64)) {", "        if (one) {", "cases"),
+    ("src/run/going.npk", "is (w.passed) : s.code : 0i64", "s.code", "cases"),
+    # WP-19
+    ("src/value/abi.npk", "if (((at + q.at) % own) != 0i64) { c.first = Class.Memory; pass NIL; }", "", "calls"),
+    ("src/value/abi.npk", "if (a == Class.Whole || b == Class.Whole) { pass Class.Whole; }", "if (a == Class.Whole && b == Class.Whole) { pass Class.Whole; }", "calls", FEW),
+    ("src/expr/call.npk", "sp = (sp -% 128u64) & ~15u64;", "sp = sp & ~15u64;", "talks"),
+    ("src/expr/call.npk", "    drop set_reg(d, RBP, sp);", "", "talks"),
+    ("src/value/abi.npk", "if (q.bit_len == 0i32 && (q.at % o) != 0i64) { pass 1i64; }\n            if (o > most) { most = o; }\n        }\n        pass is ((x.size % most) != 0i64) : 1i64 : most;", "if (o > most) { most = o; }\n        }\n        pass most;", "calls"),
+    ("src/expr/call.npk", "d.s.values[v.i].len < 8i64) { pass raw cast_to(d, raw known_type(d, T_DOUBLE), v); }", "d.s.values[v.i].len < 4i64) { pass raw cast_to(d, raw known_type(d, T_DOUBLE), v); }", "calls"),
+    ("src/expr/call.npk", "whole + need_whole > 6i64 || real + need_real > 8i64;", "whole + need_whole > 7i64 || real + need_real > 8i64;", "calls"),
+    # WP-25
+    ("src/run/steps.npk", "if ((raw rsp(d)) >= above) { d.run.why = Why.Step; pass true; }", "d.run.why = Why.Step; pass true;", "talks next folded", FEW),
+    ("src/run/steps.npk", "if ((raw called_at(d, e)) != b.line) { pass true; }", "", "talks"),
+    ("src/run/steps.npk", "if (until_ && b.function != 0u64) { b.low = b.function; }", "", "talks"),
+    ("src/run/steps.npk", "if (raw has_called(d, pc, sp)) {", "if (false && (raw has_called(d, pc, sp))) {", "talks"),
+    ("src/dwarf/lines.npk", "bool:joined = !ends && (", "bool:joined = false && (", "talks"),
+    ("src/stack/jumped.npk", "if (ways != 1i64) {", "if (true) {", "talks"),
+    ("src/run/steps.npk", "if (at_row && within.at == b.within.at && within.of.i == b.within.of.i) { continue; }", "", "talks"),
+    ("src/run/steps.npk", "b.line = is (at_row) : 0i64 : h.line.line;\n            b.within", "b.line = h.line.line;\n            b.within", "talks"),
+    ("src/dwarf/scopes.npk", "{ if (named >= pieces[i].low && named < pieces[i].high) { pass named; } }", "{ pass named; }", "talks"),
+    ("src/source/spots.npk", "bool:empty = start == 0u64 || pieces.count == 0i64;", "bool:empty = start == 0u64;", "talks"),
+    ("src/dwarf/describe.npk", "drop put_operations(d, o, w, bias, b, at, at, ends, 0i64);", "drop put_operations(d, o, w, bias, b, 0i64, at, ends, 0i64);", "talks"),
+    ("src/cmd/names.npk", "if (l.global_[a] != l.global_[b]) {", "if (false) {", "talks lists", FEW),
+    ("src/cmd/names.npk", "if (places[n - 1i64] == at) { if (!(raw less(name, names[n - 1i64]))) { break; } }", "", "talks"),
+    ("src/image/symbols.npk", "if (!known) { drop list_push(@more, y); }", "", "talks"),
+    ("src/run/prologue.npk", "if (next == 0EC8348hexu32) { p = p + 4i64; }", "", "talks"),
+    ("src/run/going.npk", "{ d.run.goal_function = g.function; pass true; }", "{ pass true; }", "talks"),
+    # WP-28
+    ("src/live/libraries.npk", "if (n == 1i64) { continue; }", "", "cases"),
+    ("src/live/libraries.npk", "if (raw caught(d, @went, false)) { stays = true; }", "", "cases"),
+    ("src/live/libraries.npk", "        drop forget_with_debug(d, ImageId{ i: row });\n", "", "talks"),
+    ("src/live/libraries.npk", "    drop renew_stops(d);\n", "", "cases", FEW),
+    ("src/run/stops.npk", "if (gone) { List<Spot>:nowhere", "if (false) { List<Spot>:nowhere", "cases"),
+    ("src/image/probes.npk", "at = (ends + 3i64) & ~3i64;", "at = ends;", "talks"),
+    ("src/live/libraries.npk", "    if (!some) { pass NIL; }", "    pass NIL;", "talks"),
+    ("src/run/stops.npk", "            t.enabled = false;\n            d.s.stops[i] = t;\n            lost = true;", "            lost = true;", "talks"),
+    # WP-20 and WP-29
+    ("src/live/registers.npk", "tag = is (power == 32767u64) : 2u64", "tag = is (power == 32767u64) : 1u64", "talks registers", FEW),
+    ("src/cmd/registers.npk", "if (group == 2i64) { pass r == ORIG_RAX || r == PL3_SSP; }", "", "talks"),
+    ("src/value/signal_value.npk", "drop part_at(d, @p, \"si_utime\", clock, 12i64);", "drop part_at(d, @p, \"si_utime\", clock, 16i64);", "talks"),
+    ("src/run/going.npk", "            drop let_go(d, t, how);", "            drop let_go(d, t, Going.On);", "threads", FEW),
+    ("src/run/going.npk", "if (raw has_ended(d, process)) { pass raw t_news_now(@d.g, process); }", "if (false) { pass raw t_news_now(@d.g, process); }", "threads"),
+    ("src/live/memory.npk", "    if (got == n) { pass got; }\n", "    if (got == n || got == 0i64 - ESRCH) { pass got; }\n", "threads"),
 ]
 
 
@@ -150,7 +252,9 @@ def plant(fault):
         if text.count(there) < 1:
             return f"{path}: there's no {there!r} any more", 0
         (folder / path).write_text(text.replace(there, instead, 1))
-        r = subprocess.run(["bash", "-c", GATES[gate]], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ})
+        # "talks folded,step" has only the talks with these words, for all of them take a minute
+        name, _, only = gate.partition(" ")
+        r = subprocess.run(["bash", "-c", GATES[name] + (f" --only '{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ})
     said = r.stdout + r.stderr
     took = time.monotonic() - began
     if r.returncode == 0:
@@ -162,7 +266,7 @@ def plant(fault):
 
 def main():
     few, words = "--few" in sys.argv, [w for w in sys.argv[1:] if not w.startswith("--")]
-    faults = [f for f in PLANTED if (not few or f[4:]) and (not words or any(w in f[0] or w == f[3] for w in words))]
+    faults = [f for f in PLANTED if (not few or f[4:]) and (not words or any(w in f[0] or w == f[3].split(" ")[0] for w in words))]
     harness.build_all()
     # Each has several processes of its own
     with concurrent.futures.ThreadPoolExecutor(max(2, len(os.sched_getaffinity(0)) // 3)) as pool:
