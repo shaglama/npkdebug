@@ -1,0 +1,517 @@
+// list, info line, info source, info sources, search, directory and the rules for paths (plan doc 02 §8, WP-10).
+
+mod:list;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../base/pattern.npk".*;
+use "../io/calls.npk".*;
+use "../io/errors.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../io/paths.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/lines.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/typed.npk".*;
+use "./files.npk".*;
+use "./spots.npk".*;
+
+// --- list ----------------------------------------------------------------------------------------------------------------------------------
+
+func:page = int64(Desk->:d) never fails { int64:n = raw number_of(d, S_LISTSIZE); pass is (n < 0i64) : 1000000i64 : n; };
+
+// Shows the lines from `first` up to and with `last`, as far as there are any.
+pub func:show_lines = NIL(Desk->:d, int64:file, int64:first, int64:last) never fails {
+    int64:o = raw open_source(d, file);
+    int64:from_ = is (first < 1i64) : 1i64 : first;
+    if (!(raw is_open(d, o))) {
+        // Only the first of them, for there's nothing to see
+        drop say_source_line(d, file, from_);
+        d.shown = Shown{ file: file, first: from_, last: last, at_end: true, line: from_, told: from_ };
+        pass NIL;
+    }
+    int64:count = raw line_count(d, o);
+    if (from_ > count) {
+        drop wrong(d, Code.NamePlace, "Line number ");
+        drop put_signed(@d.said, from_);
+        drop put(@d.said, " out of range; ");
+        drop put(@d.said, raw shown_name(d, file));
+        drop put(@d.said, " has ");
+        drop put_signed(@d.said, count);
+        drop put(@d.said, " lines.");
+        pass NIL;
+    }
+    int64:to = is (last > count) : count : last;
+    for (int64:i in from_...(to + 1i64)) { drop say_source_line(d, file, i); }
+    if (to >= from_) { d.shown = Shown{ file: file, first: from_, last: to, at_end: to == count, line: to + 1i64, told: to }; }
+    pass NIL;
+};
+
+func:around = NIL(Desk->:d, int64:file, int64:line) never fails {
+    int64:n = raw page(d);
+    int64:first = line - (n / 2i64);
+    if (first < 1i64) { first = 1i64; }
+    drop show_lines(d, file, first, (first + n) - 1i64);
+    pass NIL;
+};
+
+// Of several places with one name each is said with where it is, and shown.
+func:show_each = NIL(Desk->:d, List<Spot>->:l, string:name) never fails {
+    for (int64:i in 0i64...(<-l).count) {
+        Spot:x = (<-l)[i];
+        if (x.file == 0i64) { continue; }
+        drop say_spot(d, x, name);
+        drop around(d, x.file, x.line);
+    }
+    pass NIL;
+};
+
+func:nothing_shown = bool(Desk->:d) never fails { pass d.shown.file == 0i64 || d.shown.last == 0i64; };
+
+func:list_ = NIL(Desk->:d, string:words) never fails {
+    if (!(raw has_lines(d))) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass NIL; }
+    int64:n = raw page(d);
+    bool:back = raw same(words, "-");
+    if (words.len == 0i64 || back || (raw same(words, "+"))) {
+        if (raw nothing_shown(d)) {
+            // The first time it's where the program stands, or around `main`
+            if (d.shown.file == 0i64) { drop begin_shown(d); }
+            if (d.shown.file == 0i64) { drop wrong(d, Code.NamePlace, "No default source file."); pass NIL; }
+            drop around(d, d.shown.file, d.shown.line);
+            pass NIL;
+        }
+        if (back) {
+            if (d.shown.first <= 1i64) { drop wrong(d, Code.NamePlace, "Already at the start of "); drop put(@d.said, raw shown_name(d, d.shown.file)); drop put_byte(@d.said, 46u8); pass NIL; }
+            int64:first = d.shown.first - n;
+            drop show_lines(d, d.shown.file, first, d.shown.first - 1i64);
+            pass NIL;
+        }
+        if (d.shown.at_end) { drop wrong(d, Code.NamePlace, "End of the file was already reached, use \"list .\" to list the current location again"); pass NIL; }
+        drop show_lines(d, d.shown.file, d.shown.line, (d.shown.line + n) - 1i64);
+        pass NIL;
+    }
+    if (raw same(words, ".")) {
+        Spot:x = NO_SPOT;
+        if (raw runs(d)) { Here:h = raw here_at(d, raw program_place(d)); x.file = h.line.file; x.line = h.line.line; }
+        if (x.file == 0i64) { d.shown.file = 0i64; drop begin_shown(d); x.file = d.shown.file; x.line = d.shown.line; }
+        if (x.file != 0i64) { drop around(d, x.file, x.line); }
+        pass NIL;
+    }
+    bool:from_nothing = (raw byte_at(words, 0i64)) == 44u8;
+    int64:at = 0i64;
+    Spot:first = NO_SPOT;
+    if (!from_nothing) {
+        Where:w = raw read_where(d, words, 0i64, true);
+        if (!w.good) { pass NIL; }
+        at = w.next;
+        int64:comma = raw find_byte(words, 44u8, at);
+        if (!(raw ends_well(d, words, at, comma))) { pass NIL; }
+        drop one_of_each(@w.spots);
+        if (w.spots.count > 1i64 && comma < 0i64) { string:name = raw copy_of(w.name); drop show_each(d, @w.spots, name); pass NIL; }
+        if (w.spots.count == 0i64) { drop wrong(d, Code.NamePlace, "No line number known for "); drop put(@d.said, words); drop put_byte(@d.said, 46u8); pass NIL; }
+        if (w.spots.count > 1i64) { string:name = raw copy_of(w.name); drop say_spots(d, @w.spots, "first", name); pass NIL; }
+        first = w.spots[0i64];
+        if (first.by_address && first.file != 0i64) {
+            // An address is told first
+            drop say_address(d, first.address);
+            drop say(d, " is in ");
+            Here:h = raw here_at(d, first.address);
+            FunctionRow:f = raw function_here(d, h);
+            if (f.entry.of.i != 0i64) { drop say(d, raw function_name(d, f)); drop say(d, " "); }
+            drop say(d, "(");
+            drop say(d, raw shown_name(d, first.file));
+            drop say(d, ":");
+            drop say_number(d, first.line);
+            drop say(d, ").\n");
+        }
+        if (first.file == 0i64) {
+            if (!first.by_address) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); }
+            pass NIL;
+        }
+        if (comma < 0i64) { drop around(d, first.file, first.line); pass NIL; }
+        at = comma;
+    }
+    // FIRST,LAST with either of them missing
+    at = at + 1i64;
+    while (at < words.len) decreases words.len - at { if (!(raw is_blank(raw byte_at(words, at)))) { break; } at = at + 1i64; }
+    if (at >= words.len) {
+        if (from_nothing) { drop wrong(d, Code.CliWords, "Two empty args do not say what lines to list."); pass NIL; }
+        drop show_lines(d, first.file, first.line, (first.line + n) - 1i64);
+        pass NIL;
+    }
+    // +3 counts from the first line
+    if (!from_nothing) { d.shown.file = first.file; d.shown.line = first.line; }
+    Where:w = raw read_where(d, words, at, true);
+    if (!w.good || w.spots.count == 0i64) { pass NIL; }
+    if ((raw find_byte(words, 44u8, w.next)) >= 0i64) { drop wrong(d, Code.CliWords, "Junk at end of line specification."); pass NIL; }
+    if (!(raw ends_well(d, words, w.next, 0i64 - 1i64))) { pass NIL; }
+    drop one_of_each(@w.spots);
+    if (w.spots.count > 1i64) { string:name = raw copy_of(w.name); drop say_spots(d, @w.spots, "last", name); pass NIL; }
+    Spot:last = w.spots[0i64];
+    if (from_nothing) { drop show_lines(d, last.file, (last.line - n) + 1i64, last.line); pass NIL; }
+    if (last.file != first.file) { drop wrong(d, Code.NamePlace, "Specified first and last lines are in different files."); pass NIL; }
+    drop show_lines(d, first.file, first.line, last.line);
+    pass NIL;
+};
+
+// Says that several lines are meant, where only one can be.
+func:say_spots = NIL(Desk->:d, List<Spot>->:l, string:which, string:name) never fails {
+    drop say(d, "Specified ");
+    drop say(d, which);
+    drop say(d, " line '");
+    drop say(d, name);
+    drop say(d, "' is ambiguous:\n");
+    for (int64:i in 0i64...(<-l).count) { drop say_spot(d, (<-l)[i], name); }
+    pass NIL;
+};
+func:say_spot = NIL(Desk->:d, Spot:x, string:name) never fails {
+    drop say(d, "file: \"");
+    drop say(d, raw shown_name(d, x.file));
+    drop say(d, "\", line number: ");
+    drop say_number(d, x.line);
+    drop say(d, ", symbol: \"");
+    drop say(d, raw either(name.len > 0i64, name, "???"));
+    drop say(d, "\"\n");
+    pass NIL;
+};
+
+// Each line once, however many places have its code.
+func:one_of_each = NIL(List<Spot>->:l) never fails {
+    int64:n = 0i64;
+    for (int64:i in 0i64...(<-l).count) {
+        Spot:x = (<-l)[i];
+        bool:there = false;
+        for (int64:k in 0i64...n) { if ((<-l)[k].file == x.file && (<-l)[k].line == x.line && x.file != 0i64) { there = true; } }
+        if (!there) { (<-l)[n] = x; n = n + 1i64; }
+    }
+    drop list_truncate(l, n);
+    pass NIL;
+};
+
+// Whether nothing but blanks follows a place, up to `ends` or the end.
+func:ends_well = bool(Desk->:d, string:words, int64:at, int64:ends) never fails {
+    int64:i = at;
+    string:more = raw copy_of(raw trim(raw part(words, at, is (ends < 0i64) : words.len : ends)));
+    if (more.len == 0i64) { pass true; }
+    drop place_junk(d, more);
+    pass false;
+};
+
+func:say_address = NIL(Desk->:d, uint64:at) never fails { drop put_hex(@d.out, at); pass NIL; };
+
+// --- info line --------------------------------------------------------------------------------------------------------------------------------
+
+func:line_told = NIL(Desk->:d, Spot:x) never fails {
+    if (x.by_address && x.file == 0i64) {
+        drop say(d, "No line number information available for address ");
+        drop put_place(d, x.address);
+        drop say(d, "\n");
+        pass NIL;
+    }
+    if (x.file == 0i64 || x.address == 0u64) {
+        if (x.file != 0i64) { drop say(d, "Line number "); drop say_number(d, x.line); drop say(d, " is out of range for \""); drop say(d, raw shown_name(d, x.file)); drop say(d, "\".\n"); }
+        else { drop say(d, "No line number information available"); if (x.address != 0u64) { drop say(d, " for address "); drop put_place(d, x.address); } else { drop say(d, "."); } drop say(d, "\n"); }
+        pass NIL;
+    }
+    Here:h = raw here_at(d, x.address);
+    uint64:bias = raw bias_of(d, h.debug);
+    uint64:low = h.line.low +% bias;
+    uint64:high = h.line.high +% bias;
+    int64:line = x.line;
+    drop say(d, "Line ");
+    drop say_number(d, line);
+    drop say(d, " of \"");
+    drop say(d, raw shown_name(d, x.file));
+    if (x.line < h.line.line && !x.by_address) {
+        drop say(d, "\" is at address ");
+        drop put_place(d, low);
+        drop say(d, " but contains no code.\n");
+    } else {
+        drop say(d, "\" starts at address ");
+        drop put_place(d, low);
+        drop say(d, " and ends at ");
+        drop put_place(d, high);
+        drop say(d, ".\n");
+    }
+    if (d.shown.file == 0i64) { d.shown.file = x.file; d.shown.line = line; }
+    d.shown.told = line + 1i64;
+    pass NIL;
+};
+
+func:info_line = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) {
+        if (d.shown.file == 0i64 || d.shown.told == 0i64) { drop say(d, "No line number information available.\n"); pass NIL; }
+        List<int64>:files = raw list_init::<int64>(1i64);
+        drop list_push(@files, d.shown.file);
+        List<Spot>:l = raw list_init::<Spot>(2i64);
+        int64:line = d.shown.told;
+        drop places_of_line(d, @files, line, @l);
+        for (int64:i in 0i64...l.count) { Spot:x = l[i]; x.line = line; drop line_told(d, x); }
+        pass NIL;
+    }
+    Where:w = raw read_where(d, words, 0i64, false);
+    if (!w.good) { pass NIL; }
+    if (!(raw ends_well(d, words, w.next, 0i64 - 1i64))) { pass NIL; }
+    Number:asked = raw digits(raw from(words, (raw find_byte(words, 58u8, 0i64)) + 1i64), 0i64, 10u64);
+    for (int64:i in 0i64...w.spots.count) {
+        // Of several functions the last one comes first
+        Spot:x = w.spots[is (w.name.len > 0i64) : (w.spots.count - 1i64) - i : i];
+        // The line that was asked for, and not the next one with code
+        if (x.by_line && asked.good && (raw byte_at(words, 0i64)) != 43u8 && (raw byte_at(words, 0i64)) != 45u8) { x.line = asked.value =>! int64; }
+        drop line_told(d, x);
+    }
+    pass NIL;
+};
+
+// --- info source and info sources --------------------------------------------------------------------------------------------------------------
+
+func:language_name = string(uint64:n) pure never fails {
+    if (n == LANG_C || n == LANG_C89 || n == LANG_C99 || n == LANG_C11 || n == LANG_C17) { pass "c"; }
+    if (n == LANG_C_PLUS_PLUS || n == LANG_C_PLUS_PLUS_03 || n == LANG_C_PLUS_PLUS_11 || n == LANG_C_PLUS_PLUS_14 || n == LANG_C_PLUS_PLUS_17 || n == LANG_C_PLUS_PLUS_20) { pass "c++"; }
+    if (n == LANG_RUST) { pass "rust"; }
+    if (n == LANG_MIPS_ASSEMBLER || n == LANG_ASSEMBLY) { pass "asm"; }
+    pass "minimal";
+};
+
+func:info_source = NIL(Desk->:d) never fails {
+    if (d.shown.file == 0i64) { drop say(d, "No current source file.\n"); pass NIL; }
+    int64:file = d.shown.file;
+    SourceFile:f = d.src.files[file];
+    drop say(d, "Current source file is ");
+    drop say_line(d, raw shown_name(d, file));
+    string:folder = raw copy_of(raw name_text(@d.s, f.folder));
+    if (folder.len > 0i64) { drop say(d, "Compilation directory is "); drop say_line(d, folder); }
+    int64:o = raw open_source(d, file);
+    if (raw is_open(d, o)) {
+        drop say(d, "Located in ");
+        drop say_line(d, string_from_bytes(d.opened[o].path.ptr, d.opened[o].path.len));
+        drop say(d, "Contains ");
+        int64:n = raw line_count(d, o);
+        drop say_number(d, n);
+        drop say(d, is (n == 1i64) : " line.\n" : " lines.\n");
+    }
+    Unit:u = d.s.units[f.unit_.i];
+    drop say(d, "Source language is ");
+    drop say(d, raw language_name(u.language));
+    drop say(d, ".\nProducer is ");
+    string:maker = raw copy_of(raw said_text(d.dw.names[f.unit_.i].maker));
+    drop say(d, raw either(maker.len > 0i64, maker, "unknown"));
+    drop say(d, ".\nCompiled with DWARF ");
+    drop say_number(d, u.version => int64);
+    drop say(d, " debugging format.\n");
+    Dwarf:x = d.dw.files[raw file_of(@d.s, @d.dw, f.unit_)];
+    drop say(d, is (x.macros.len > 0i64 || x.old_macros.len > 0i64) : "Includes preprocessor macro info.\n" : "Does not include preprocessor macro info.\n");
+    pass NIL;
+};
+
+// `info sources [-dirname|-basename] [PATTERN]`
+func:info_sources = NIL(Desk->:d, string:words) never fails {
+    if (!(raw has_lines(d))) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass NIL; }
+    int64:at = 0i64;
+    int64:which = 0i64;                                       // 1: the folder has to fit, 2: the name
+    while (at < words.len) decreases words.len - at {
+        int64:next = at;
+        string:w = raw next_word(words, @next);
+        if (w.len > 1i64 && (raw begins("-dirname", w))) { which = 1i64; } else if (w.len > 1i64 && (raw begins("-basename", w))) { which = 2i64; }
+        else { if (raw same(w, "--")) { at = next; } break; }
+        at = next;
+    }
+    string:wanted = raw copy_of(raw from(words, at));
+    Pattern:p = raw pattern_of(wanted, false);
+    if (p.fault.len > 0i64) { drop wrong(d, Code.CliWords, "Invalid regexp: "); drop put(@d.said, p.fault); pass NIL; }
+    for (int64:k in 1i64...d.dw.files.count) {
+        Dwarf:x = d.dw.files[k];
+        if (x.unit_count == 0i64) { continue; }
+        drop say(d, raw name_text(@d.s, d.s.images[x.about.i].path));
+        drop say(d, ":\n\n");
+        bool:some = false;
+        List<bool>:told = raw list_init::<bool>(d.src.files.count + 1i64);
+        for (int64:u in x.first_unit...(x.first_unit + x.unit_count)) {
+            UnitLines:l = raw files_of(@d.s, @d.names, @d.dw, @d.src, UnitId{ i: u });
+            while (told.count < d.src.files.count) decreases d.src.files.count - told.count { drop list_push(@told, false); }
+            for (int64:i in 0i64...l.file_count) {
+                int64:f = raw file_number(@d.src, l, i);
+                if (f == 0i64) { continue; }
+                if (told[f]) { continue; }
+                told[f] = true;
+                string:full = raw full_name(d, f);
+                string:part_ = raw either(which == 2i64, raw last_part(full), full);
+                if (which == 1i64) { part_ = raw copy_of(raw folder_of(full)); }
+                if (wanted.len > 0i64 && !(raw fits(@p, part_))) { continue; }
+                if (some) { drop say(d, ", "); }
+                some = true;
+                drop say(d, full);
+            }
+        }
+        drop say(d, "\n\n");
+    }
+    pass NIL;
+};
+
+// --- search -----------------------------------------------------------------------------------------------------------------------------------------
+
+func:search = NIL(Desk->:d, string:words, bool:back) never fails {
+    if (d.shown.file == 0i64) { drop begin_shown(d); }
+    if (d.shown.file == 0i64) { drop wrong(d, Code.NameUnknown, "Can't find a default source file"); pass NIL; }
+    // Without a pattern it's the last one again
+    if (words.len > 0i64) { d.searched = raw copy_of(words); }
+    Pattern:p = raw pattern_of(string_from_bytes(d.searched.ptr, d.searched.len), false);
+    if (p.fault.len > 0i64) { drop wrong(d, Code.CliWords, p.fault); pass NIL; }
+    int64:o = raw open_source(d, d.shown.file);
+    if (!(raw is_open(d, o))) { drop wrong(d, Code.FileAccess, raw shown_name(d, d.shown.file)); drop put(@d.said, ": No such file or directory."); pass NIL; }
+    int64:line = is (back) : d.shown.last - 1i64 : d.shown.last + 1i64;
+    int64:count = raw line_count(d, o);
+    if (line < 1i64 || line > count) { drop wrong(d, Code.CliWords, "Expression not found"); pass NIL; }
+    while (line >= 1i64 && line <= count) decreases is (back) : line : (count - line) + 1i64 {
+        string:t = string_concat(raw source_line(d, o, line), "\n");
+        if (raw fits(@p, t)) {
+            drop say_source_line(d, d.shown.file, line);
+            // Another search goes on from here, and `list` shows what's around it
+            d.shown.first = line;
+            d.shown.last = line;
+            d.shown.line = is (line > (raw page(d)) / 2i64) : line - ((raw page(d)) / 2i64) : 1i64;
+            d.shown.at_end = false;
+            d.shown.told = line;
+            pass NIL;
+        }
+        line = is (back) : line - 1i64 : line + 1i64;
+    }
+    drop say(d, "Expression not found\n");
+    pass NIL;
+};
+
+// --- folders and rules -----------------------------------------------------------------------------------------------------------------------------
+
+func:show_folders = NIL(Desk->:d) never fails { drop say(d, "Source directories searched: "); drop say_line(d, raw source_path(d)); pass NIL; };
+
+// Puts folders in front of the others. Colons and blanks divide them.
+func:add_folders = NIL(Desk->:d, string:words, bool:alone) never fails {
+    drop forget_sources(d);
+    if (words.len == 0i64) { drop set_value(d, S_DIRECTORIES, "$cdir:$cwd"); pass NIL; }
+    Buf:o = raw buf_new();
+    defer { drop buf_free(@o); }
+    int64:at = 0i64;
+    while (at < words.len) decreases words.len - at {
+        int64:ends = at;
+        while (ends < words.len) decreases words.len - ends { uint8:c = raw byte_at(words, ends); if (c == 58u8 || (raw is_blank(c))) { break; } ends = ends + 1i64; }
+        string:p = raw copy_of(raw part(words, at, ends));
+        at = ends + 1i64;
+        if (p.len == 0i64) { continue; }
+        if (raw begins(p, "~/")) { p = string_concat(raw from_environment(d, "HOME"), raw from(p, 1i64)); }
+        if ((raw byte_at(p, 0i64)) != 36u8) {
+            p = raw absolute(p);
+            FileFacts:f = raw k_facts(p, d.b);
+            if (f.fault != 0i64) { drop warn(d, string_concat(string_concat(p, ": "), raw errno_words(0i64 - f.fault))); }
+            else if (!(raw is_folder(f))) { drop warn(d, string_concat(p, " is not a directory.")); }
+        }
+        if (o.len > 0i64) { drop put_byte(@o, 58u8); }
+        drop put(@o, p);
+    }
+    string:old_path = raw source_path(d);
+    if (alone) { old_path = "$cdir:$cwd"; }
+    int64:k = 0i64;
+    // What was there before, but for those that are in front now
+    string:front = raw buf_copy(@o);
+    while (k < old_path.len) decreases old_path.len - k {
+        int64:ends = raw find_byte(old_path, 58u8, k);
+        if (ends < 0i64) { ends = old_path.len; }
+        string:p = raw copy_of(raw part(old_path, k, ends));
+        k = ends + 1i64;
+        if ((raw find(string_concat(string_concat(":", front), ":"), string_concat(string_concat(":", p), ":"), 0i64)) >= 0i64) { continue; }
+        drop put_byte(@o, 58u8);
+        drop put(@o, p);
+    }
+    string:all = raw buf_copy(@o);
+    drop set_value(d, S_DIRECTORIES, all);
+    pass NIL;
+};
+
+pub func:set_folders = NIL(Desk->:d, string:words) never fails { drop add_folders(d, words, true); pass NIL; };
+
+// `set substitute-path FROM TO`
+pub func:set_substitute = NIL(Desk->:d, string:words) never fails {
+    int64:at = 0i64;
+    string:from_ = raw copy_of(raw next_word(words, @at));
+    string:to = raw copy_of(raw next_word(words, @at));
+    if (to.len == 0i64) { drop wrong(d, Code.CliWords, "Incorrect usage, too few arguments in command"); pass NIL; }
+    if (at < words.len) { drop wrong(d, Code.CliWords, "Incorrect usage, too many arguments in command"); pass NIL; }
+    while (from_.len > 1i64 && (raw ends_in(from_, "/"))) decreases from_.len { from_ = raw copy_of(raw part(from_, 0i64, from_.len - 1i64)); }
+    while (to.len > 1i64 && (raw ends_in(to, "/"))) decreases to.len { to = raw copy_of(raw part(to, 0i64, to.len - 1i64)); }
+    discard(raw take_substitute(d, from_));
+    drop list_push(@d.substitutes, move(from_));
+    drop list_push(@d.substitutes, move(to));
+    drop forget_sources(d);
+    pass NIL;
+};
+// Takes a rule away. False if there's none.
+func:take_substitute = bool(Desk->:d, string:from_) never fails {
+    for (int64:i in 0i64...(d.substitutes.count / 2i64)) {
+        if (raw same(string_from_bytes(d.substitutes[i * 2i64].ptr, d.substitutes[i * 2i64].len), from_)) {
+            discard(raw list_remove(@d.substitutes, i * 2i64));
+            discard(raw list_remove(@d.substitutes, i * 2i64));
+            pass true;
+        }
+    }
+    pass false;
+};
+func:unset_substitute = NIL(Desk->:d, string:words) never fails {
+    int64:at = 0i64;
+    string:from_ = raw copy_of(raw next_word(words, @at));
+    if (at < words.len) { drop wrong(d, Code.CliWords, "Incorrect usage, too many arguments in command"); pass NIL; }
+    if (from_.len == 0i64) {
+        if (d.substitutes.count > 0i64 && !(raw yes_to(d, "Delete all source path substitution rules? "))) { pass NIL; }
+        drop list_clear(@d.substitutes);
+    }
+    else if (!(raw take_substitute(d, from_))) { drop wrong_name(d, Code.CliWords, "No substitution rule defined for `", from_, "'"); pass NIL; }
+    drop forget_sources(d);
+    pass NIL;
+};
+pub func:show_substitutes = NIL(Desk->:d, string:words) never fails {
+    if (words.len > 0i64) { drop say(d, "Source path substitution rule matching `"); drop say(d, words); drop say(d, "':\n"); }
+    else { drop say(d, "List of all source path substitution rules:\n"); }
+    for (int64:i in 0i64...(d.substitutes.count / 2i64)) {
+        string:from_ = raw copy_of(string_from_bytes(d.substitutes[i * 2i64].ptr, d.substitutes[i * 2i64].len));
+        if (words.len > 0i64 && !(raw begins(words, from_))) { continue; }
+        drop say(d, "  `");
+        drop say(d, from_);
+        drop say(d, "' -> `");
+        drop say(d, string_from_bytes(d.substitutes[(i * 2i64) + 1i64].ptr, d.substitutes[(i * 2i64) + 1i64].len));
+        drop say(d, "'.\n");
+    }
+    pass NIL;
+};
+
+// `show directories` and `show substitute-path`. False if it's another setting.
+pub func:show_paths = bool(Desk->:d, string:words) never fails {
+    int64:at = 0i64;
+    string:w = raw copy_of(raw next_word(words, @at));
+    if (w.len >= 3i64 && (raw begins("directories", w))) { drop show_folders(d); pass true; }
+    if (w.len >= 2i64 && (raw begins("substitute-path", w))) { drop show_substitutes(d, raw from(words, at)); pass true; }
+    pass false;
+};
+
+// --- commands ---------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:source_command_of = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_LIST) { drop list_(d, words); },
+        (C_INFO_LINE) { drop info_line(d, words); },
+        (C_INFO_SOURCE) { drop info_source(d); },
+        (C_INFO_SOURCES) { drop info_sources(d, words); },
+        (C_FORWARD_SEARCH) { drop search(d, words, false); },
+        (C_REVERSE_SEARCH) { drop search(d, words, true); },
+        (C_DIRECTORY) { drop add_folders(d, words, false); },
+        (C_UNSET_SUBSTITUTE_PATH) { drop unset_substitute(d, words); },
+        (*) { pass false; }
+    }
+    pass true;
+};

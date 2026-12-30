@@ -146,6 +146,27 @@ pub func:file_of = int64(Session->:s, DebugInfo->:g, UnitId:u) never fails {
     pass 0i64;
 };
 
+// Nobody finds the debug information about an image any more.
+pub func:forget_units = NIL(DebugInfo->:g, ImageId:i) never fails {
+    for (int64:k in 1i64...g.files.count) {
+        if (g.files[k].about.i != i.i && g.files[k].image.i != i.i) { continue; }
+        Dwarf:d = raw no_dwarf();
+        Block:rows = g.indexes[k].rows;
+        Block:starts = g.indexes[k].starts;
+        drop block_free(@rows);
+        drop block_free(@starts);
+        g.files[k] = d;
+        g.indexes[k] = NO_INDEX;
+    }
+    pass NIL;
+};
+
+// The row in `files` with the debug information about an image, or 0.
+pub func:file_about = int64(DebugInfo->:g, ImageId:i) never fails {
+    for (int64:k in 1i64...g.files.count) { if (g.files[k].about.i == i.i && g.files[k].unit_count > 0i64) { pass k; } }
+    pass 0i64;
+};
+
 // --- heads -------------------------------------------------------------------------------------------------------------------------
 
 #[derive(Copy)]
@@ -214,7 +235,7 @@ pub func:read_bases = UnitName(Dwarf->:d, Unit->:u, Abbrevs->:a, AbbrevTable:t, 
                 drop skip_form(b, @r, form, u.offset_len => int64, u.version => int64);
                 continue;
             }
-            Saying:v = raw say(d, u, b, section, @r, form, p.constant);
+            Saying:v = raw read_said(d, u, b, section, @r, form, p.constant);
             if (round == 0i64) {
                 int64:at = (v.number & 9223372036854775807u64) =>! int64;
                 if (n == AT_STR_OFFSETS_BASE) { u.str_offsets_at = at; }

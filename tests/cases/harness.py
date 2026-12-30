@@ -59,6 +59,7 @@ PROGRAMS = {
     "values-types": ("values.c", CC + " -g -fdebug-types-section -O0 -no-pie {src} -o {out}"),
     "values-clang": ("values.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O0 -no-pie -w {src} -o {out}"),
     "fast": ("fast.c", CC + " -g -O2 -no-pie {src} -o {out}"),
+    "parts": ("parts.c", CC + " -g -O0 -no-pie {src} parts_one.c parts_two.c -o {out}"),
     "pieces": ("pieces.c", CC + " -g -O2 -no-pie {src} -o {out}"),
     "pieces-clang": ("pieces.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O2 -no-pie -w {src} -o {out}"),
     "pieces-clang4": ("pieces.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -gdwarf-4 -O2 -ffunction-sections -fdebug-ranges-base-address -no-pie -w {src} -o {out}"),
@@ -79,7 +80,8 @@ def build(name):
     out = BUILT / name
     path = SOURCES / source
     nitpick = path.suffix == ".npk"
-    text = path.read_bytes() + command.encode() + ((ROOT / "tests/tools.toml").read_bytes() if nitpick else b"")
+    more = b"".join(p.read_bytes() for p in sorted(SOURCES.glob(path.stem + "[_.]*")) if p != path)
+    text = path.read_bytes() + more + command.encode() + ((ROOT / "tests/tools.toml").read_bytes() if nitpick else b"")
     stamp, mark = BUILT / f".{name}.made", hashlib.sha256(text).hexdigest()
     BUILT.mkdir(parents=True, exist_ok=True)
     # Several gates run side by side and want the same programs. The first one makes it, and the others wait.

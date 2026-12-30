@@ -1,0 +1,90 @@
+// Writes down every row of a program's index of names, for tests/units/run.py to compare, and finds each one again by its
+// name (docs/TESTING.md, gate AT-07, WP-09).
+//
+//   index PROGRAM THREADS
+//
+// With 0 threads the index is made as for a small program. A line is: the entry's place, its kind, and its whole name.
+
+mod:index;
+
+use "../../src/contracts/handles.npk".*;
+use "../../src/contracts/rows.npk".*;
+use "../../src/contracts/session.npk".*;
+use "../../src/io/block.npk".*;
+use "../../src/io/text.npk".*;
+use "../../src/io/names.npk".*;
+use "../../src/image/image.npk".*;
+use "../../src/image/elf.npk".*;
+use "../../src/dwarf/forms.npk".*;
+use "../../src/dwarf/units.npk".*;
+use "../../src/dwarf/entries.npk".*;
+use "../../src/dwarf/index.npk".*;
+use "../../src/dwarf/index_threads.npk".*;
+
+func:letter = uint8(NameKind:k) pure never fails {
+    pass is (k == NameKind.Function) : 102u8 : is (k == NameKind.Variable) : 118u8 : is (k == NameKind.Type) : 116u8 : is (k == NameKind.Tag) : 115u8
+        : is (k == NameKind.Constant) : 99u8 : 110u8;
+};
+
+async func:main = int32(cstring[]:argv) {
+    Session:s = raw session_init();
+    NameTable:names = raw name_table();
+    Files:f = raw files_new();
+    DebugInfo:g = raw debug_new();
+    Buf:o = raw buf_new();
+    Loaded:l = raw load_image(@s, @names, @f, string_from_bytes(argv[1i64].ptr, argv[1i64].len), ImageKind.Program, 0u64);
+    int64:file = raw open_debug(@s, @f, @g, l.image, l.image);
+    int64:threads = (raw digits(string_from_bytes(argv[2i64].ptr, argv[2i64].len), 0i64, 10u64)).value =>! int64;
+    if (threads > 0i64) { (await make_index(@s, @g, file, threads)) ?! MachineFault; }
+    NameIndex:x = raw index_of(@s, @g, file);
+    int64:lost = 0i64;
+    for (int64:i in 0i64...x.count) {
+        NameRow:row = raw name_row(x, i);
+        drop put_base(@o, row.entry.at =>! uint64, 16u64, 1i64);
+        drop put_byte(@o, 9u8);
+        drop put_byte(@o, raw letter(row.kind));
+        drop put_byte(@o, 9u8);
+        int64:from_ = o.len;
+        drop put_whole_name(@s, @g, x, i, @o);
+        string:name = raw copy_of(raw from(raw buf_view(@o), from_));
+        drop put_byte(@o, 10u8);
+        // Asked for by its whole name, and by its last part alone, it has to be among those that are found
+        List<NamePart>:parts = raw name_parts(name);
+        for (int64:way in 0i64...2i64) {
+            List<Found>:found = raw list_init::<Found>(4i64);
+            string:asked = raw copy_of(raw from(name, is (way == 0i64) : 0i64 : parts[parts.count - 1i64].from_));
+            drop find_names(@s, @g, file, asked, @found);
+            bool:there = false;
+            for (int64:k in 0i64...found.count) { if (found[k].row == i) { there = true; } }
+            if (!there) { lost = lost + 1i64; }
+        }
+    }
+    List<Found>:none = raw list_init::<Found>(4i64);
+    drop find_names(@s, @g, file, "no_such_name_anywhere", @none);
+    bool:written = raw flush_to(@o, 1i64);
+    drop buf_free(@o);
+    exit is (written && lost == 0i64 && none.count == 0i64) : 0i32 : is (lost > 0i64) : 5i32 : 6i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (RequiresViolated)  { exit 81i32; },
+        (EnsuresViolated)   { exit 82i32; },
+        (IntOverflow)       { exit 83i32; },
+        (OutOfBounds)       { exit 84i32; },
+        (LimitViolated)     { exit 85i32; },
+        (DecreasesViolated) { exit 86i32; },
+        (ShiftRange)        { exit 87i32; },
+        (DivByZero)         { exit 88i32; },
+        (DivOverflow)       { exit 89i32; },
+        (HeapOom)           { exit 90i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (Unreachable)       { exit 92i32; },
+        (WildLeak)          { exit 93i32; },
+        (StackExhausted)    { exit 94i32; },
+        (MachineFault)      { exit 95i32; },
+        (DeadlineExceeded)  { exit 97i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 99i32;
+};

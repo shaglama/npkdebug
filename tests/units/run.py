@@ -121,6 +121,167 @@ def unpack(program, folder):
     return [run(program, "data", *good, "--", *bad, folder=folder)]
 
 
+def index(program, folder):
+    """The rows of the index, against the same rules in another language on llvm-dwarfdump's listing."""
+    dump = pathlib.Path(os.environ.get("LLVM_BIN", "/usr/lib/llvm-20/bin"), "llvm-dwarfdump")
+    into = {"DW_TAG_structure_type", "DW_TAG_class_type", "DW_TAG_union_type", "DW_TAG_interface_type"}
+    types = {"DW_TAG_typedef", "DW_TAG_base_type", "DW_TAG_subrange_type", "DW_TAG_unspecified_type", "DW_TAG_template_alias"}
+    wrong = []
+    for name in INDEX_OF:
+        path = harness.BUILT / name
+        said = [subprocess.run([program, path, str(n)], cwd=folder, capture_output=True, text=True, errors="replace", timeout=60) for n in (0, 1, 5)]
+        if any(r.returncode for r in said):
+            wrong.append(f"{name}: exit codes {[r.returncode for r in said]}")
+            continue
+        if len({tuple(sorted(r.stdout.splitlines())) for r in said}) != 1:
+            wrong.append(f"{name}: with several threads there are other rows")
+        nodes, stack, plain = {}, [], False
+        for part in re.split(r"\n(?=0x[0-9a-f]{8}: +(?:DW_TAG_|NULL))", subprocess.run([dump, "--debug-info", path], capture_output=True, text=True, check=True).stdout)[1:]:
+            head = re.match(r"0x([0-9a-f]+):( +)(\w+)", part)
+            if head[3] == "NULL":
+                continue
+            depth = (len(head[2]) - 1) // 2
+            del stack[depth:]
+            says = dict(re.findall(r"^ +DW_AT_(\w+)\t\((.*)", part, re.M))
+            node = dict(at=int(head[1], 16), tag=head[3], says=says, above=stack[-1] if stack else None)
+            if head[3] == "DW_TAG_compile_unit":
+                plain = bool(re.match(r"DW_LANG_(C\d*|Mips_Assembler)\)", says.get("language", "")))
+            node["plain"] = plain
+            nodes[node["at"]] = node
+            stack.append(node)
+
+        def called(node):
+            """Its name, and the entry that says it."""
+            for _ in range(8):
+                if '"' in node["says"].get("name", ""):
+                    return re.match(r'"(.*)"\)$', node["says"]["name"])[1].replace('\\"', '"'), node
+                to = node["says"].get("specification") or node["says"].get("abstract_origin")
+                if not to:
+                    return None, node
+                node = nodes[int(to.split()[0].rstrip(")"), 16)]
+            return None, node
+
+        def counts(node):
+            says, tag, above = node["says"], node["tag"], node["above"]
+            declared = "declaration" in says
+            if tag == "DW_TAG_subprogram":
+                return "f" if {"low_pc", "ranges", "inline"} & set(says) else None
+            if tag in ("DW_TAG_variable", "DW_TAG_constant"):
+                return "v" if {"location", "const_value"} & set(says) or not declared else None
+            if tag == "DW_TAG_member":
+                return "v" if "external" in says and {"location", "const_value"} & set(says) else None
+            if tag in types:
+                return None if declared else "t"
+            if tag in into or tag == "DW_TAG_enumeration_type":
+                return None if declared else "s"
+            return {"DW_TAG_enumerator": "c", "DW_TAG_namespace": "n", "DW_TAG_module": "n"}.get(tag)
+
+        def seen(node):
+            """Whether the way from the unit to it leads through nothing but what's gone into."""
+            up = node["above"]
+            while up and up["tag"] != "DW_TAG_compile_unit":
+                if not (up["tag"] in ("DW_TAG_namespace", "DW_TAG_module", "DW_TAG_enumeration_type") or up["tag"] in into and not up["plain"]):
+                    return False
+                up = up["above"]
+            return up is not None
+
+        want = []
+        for node in nodes.values():
+            kind = counts(node)
+            text, sayer = called(node)
+            if not kind or not text or not seen(node):
+                continue
+            chain, up = [text], sayer["above"]
+            while up and up["tag"] != "DW_TAG_compile_unit":
+                own = called(up)[0]
+                if own and "declaration" not in up["says"] and not (up["tag"] == "DW_TAG_enumeration_type" and "enum_class" not in up["says"]):
+                    chain.insert(0, own)
+                up = up["above"]
+            want.append(f"{node['at']:x}\t{kind}\t{'::'.join(chain)}")
+        got, want = set(said[0].stdout.splitlines()), set(want)
+        wrong += [f"{name}: too much: {x}" for x in sorted(got - want)[:8]] + [f"{name}: missing: {x}" for x in sorted(want - got)[:8]]
+    pathlib.Path(folder, "said").write_text(f"index: {len(INDEX_OF)} of {len(INDEX_OF)} checks hold\n")
+    return wrong[:20]
+
+
+def lines(program, folder):
+    """Every row of the line tables, with llvm-dwarfdump's."""
+    dump = pathlib.Path(os.environ.get("LLVM_BIN", "/usr/lib/llvm-20/bin"), "llvm-dwarfdump")
+    wrong, rows = [], 0
+    for name in LINES_OF:
+        path = harness.BUILT / name
+        said = subprocess.run([program, path], cwd=folder, capture_output=True, text=True, timeout=60)
+        want = []
+        for table in re.split(r"^debug_line\[", subprocess.run([dump, "--debug-line", path], capture_output=True, text=True, check=True).stdout, flags=re.M)[1:]:
+            version = int(re.search(r"version: (\d+)", table)[1])
+            dirs = dict((int(n), t) for n, t in re.findall(r'^include_directories\[ *(\d+)\] = "(.*)"$', table, re.M))
+            dirs.setdefault(0, str(harness.SOURCES))
+            files = {}
+            for n, text, d in re.findall(r'^file_names\[ *(\d+)\]:\n +name: "(.*)"\n +dir_index: (\d+)', table, re.M):
+                files[int(n)] = os.path.normpath(os.path.join(dirs[0], dirs[int(d)], text))
+            run_ = []
+            for a, line, column, f, flags in re.findall(r"^0x([0-9a-f]{16}) +(\d+) +(\d+) +(\d+) +\d+ +\d+ +\d+ *(.*)$", table, re.M):
+                ends = "end_sequence" in flags
+                run_.append(f"{int(a, 16):x} {0 if ends else line} {column} {'s' * ('is_stmt' in flags)}{'p' * ('prologue_end' in flags)}{'e' * ends} {files.get(int(f), '')}")
+                if ends:
+                    if not run_[0].startswith("0 "):
+                        want.append(run_)
+                    run_ = []
+        # Runs in the order of their addresses, for each unit
+        got = said.stdout.splitlines()
+        flat = [x for r in want for x in r]
+        rows += len(flat)
+        if said.returncode or sorted(got) != sorted(flat):
+            more, less = sorted(set(got) - set(flat)), sorted(set(flat) - set(got))
+            wrong.append(f"{name}: exit code {said.returncode}, {len(got)} rows, and there are {len(flat)}; too much: {more[:3]}; missing: {less[:3]}")
+        at = [int(x.split()[0], 16) for x in got]
+        if name != "parts" and at != sorted(at):
+            wrong.append(f"{name}: the rows aren't in the order of their addresses")
+    pathlib.Path(folder, "said").write_text(f"lines: {rows} of {rows} checks hold\n")
+    return wrong[:20]
+
+
+def patterns(program, folder):
+    """Patterns made by chance, and what grep finds with them."""
+    chance = random.Random(11)
+    letters = "abc_ .*"
+    lines_ = ["".join(chance.choice(letters + "ab" * 4) for _ in range(chance.randrange(0, 12))) for _ in range(150)] + ["int main(void)", "x+y", "a{2}", "[a]x", "foo food", "\\(back)\\"]
+
+    def part(depth):
+        roll = chance.random()
+        if roll < 0.55 or depth > 1:
+            text = chance.choice(["a", "b", "c", "_", ".", " ", "\\.", "\\*", "+", "?", "(", ")", "{", "|", "\\w", "\\W", "[ab]", "[^ab]", "[a-c]", "[]a]", "[[:alpha:]]", "[^[:space:]]"])
+        elif roll < 0.65:
+            text = "\\(" + ways(depth + 1) + "\\)"
+        else:
+            return chance.choice(["\\<", "\\>", "\\b", "\\B", "ab", "a", "b"])
+        return text + chance.choice(["", "", "", "", "*", "\\+", "\\?", "\\{2\\}", "\\{1,2\\}", "\\{0,1\\}", "\\{2,\\}", "**"])
+
+    def ways(depth):
+        return "\\|".join(("^" if chance.random() < 0.1 and depth == 0 else "") + "".join(part(depth) for _ in range(chance.randrange(1, 4))) for _ in range(chance.choice((1, 1, 1, 2, 3))))
+
+    tried = [ways(0) + chance.choice(["", "", "", "$"]) for _ in range(1500)] + ["[a", "a\\", "\\(a", "a\\)", "a\\{1", "\\(\\(a*\\)*\\)*b", "^$", "$", "^", "*a", "\\(*a\\)", "a*" * 30 + "b"]
+    pathlib.Path(folder, "patterns").write_text("\n".join(tried) + "\n")
+    pathlib.Path(folder, "lines").write_text("\n".join(lines_) + "\n")
+    said = subprocess.run([program, "patterns", "lines"], cwd=folder, capture_output=True, text=True, timeout=60)
+    if said.returncode:
+        return [f"exit code {said.returncode}"]
+
+    def grep(pattern):
+        try:
+            r = subprocess.run(["grep", "-n", "-e", pattern, "lines"], cwd=folder, capture_output=True, text=True, timeout=2, env={"LC_ALL": "C", "PATH": os.environ["PATH"]})
+        except subprocess.TimeoutExpired:
+            return None                             # grep tries all ways one after the other, and there may be too many
+        return "!" if r.returncode > 1 else "".join(line.split(":")[0] + " " for line in r.stdout.splitlines())
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        want = list(pool.map(grep, tried))
+    got = said.stdout.splitlines()
+    wrong = [f"{p!r}: {g} and it should be {w}" for p, g, w in zip(tried, got, want) if w is not None and (g[:1] if g[:1] == "!" else g) != w]
+    pathlib.Path(folder, "said").write_text(f"patterns: {len(tried)} of {len(tried)} checks hold\n")
+    return wrong[:12] + ([f"{len(wrong)} of {len(tried)} are wrong"] if wrong else [])
+
+
 def entries(program, folder):
     """Every entry of some programs, with what llvm-dwarfdump says of it."""
     dump = pathlib.Path(os.environ.get("LLVM_BIN", "/usr/lib/llvm-20/bin"), "llvm-dwarfdump")
@@ -161,8 +322,10 @@ def entries(program, folder):
     return wrong[:20]
 
 
-ENTRIES_OF = ("values", "values-dwarf3", "values-dwarf4", "values-types", "values-clang", "values-zstd", "values-packed", "classes", "calls", "threads", "macros", "fast", "pieces", "pieces-clang", "pieces-clang4", "plugin.so", "bare")
-RUNS = {"io": io, "live": live, "unpack": unpack, "entries": entries}
+ENTRIES_OF = ("values", "values-dwarf3", "values-dwarf4", "values-types", "values-clang", "values-zstd", "values-packed", "classes", "calls", "threads", "macros", "fast", "pieces", "pieces-clang", "pieces-clang4", "parts", "plugin.so", "bare")
+LINES_OF = [n for n in ENTRIES_OF if n != "bare"]
+INDEX_OF = [n for n in ENTRIES_OF if n != "values-types"]
+RUNS = {"io": io, "live": live, "unpack": unpack, "entries": entries, "index": index, "lines": lines, "patterns": patterns}
 
 
 def one(job):

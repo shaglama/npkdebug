@@ -1,0 +1,384 @@
+// Places in a program as people write them: 12, calls.c:12, leaf, calls.c:leaf, *0x401176, +3, and with options -line,
+// -function and -source (plan doc 02 §6, WP-10).
+
+mod:spots;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/lines.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "./files.npk".*;
+
+#[derive(Copy)]
+pub struct:Spot = {
+    int64:file;                  // a source file, or 0
+    int64:line;
+    uint64:address;              // in memory, or 0 if only the line is known
+    int64:debug;                 // the row of DebugInfo.files that it's in
+    UnitId:in_unit;
+    DieRef:entry;                // the function or variable that was named, if one was
+    bool:by_line;                // a line was given, and no name
+    bool:by_address;
+};
+pub fixed Spot:NO_SPOT = Spot{ file: 0i64, line: 0i64, address: 0u64, debug: 0i64, in_unit: UnitId{ i: 0i64 }, entry: DieRef{ of: UnitId{ i: 0i64 }, at: 0i64 },
+                               by_line: false, by_address: false };
+
+pub func:bias_of = uint64(Desk->:d, int64:debug) never fails { pass d.s.images[d.dw.files[debug].about.i].bias; };
+
+// --- addresses and lines ------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:Here = { int64:debug; UnitId:in_unit; LineAt:line; uint64:address; };       // an address in the file, and what's known of it
+
+// The unit and the line that an address in memory belongs to.
+pub func:here_at = Here(Desk->:d, uint64:address) never fails {
+    Here:h = Here{ debug: 0i64, in_unit: NO_UNIT, line: NO_LINE, address: address };
+    ImageId:i = raw image_at(@d.s, address);
+    if (i.i == 0i64) { pass h; }
+    h.debug = raw file_about(@d.dw, i);
+    h.address = address -% d.s.images[i.i].bias;
+    if (h.debug == 0i64) { pass h; }
+    h.in_unit = raw unit_at(@d.s, @d.dw, h.debug, h.address);
+    if (h.in_unit.i == 0i64) { pass h; }
+    UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, h.in_unit);
+    h.line = raw line_at(@d.src, l, h.address);
+    pass h;
+};
+
+pub func:function_name = string(Desk->:d, FunctionRow:f) never fails {
+    if (f.entry.of.i == 0i64) { pass ""; }
+    pass raw copy_of(raw said_text(raw entry_name(@d.s, @d.dw, f.entry)));
+};
+pub func:function_here = FunctionRow(Desk->:d, Here:h) never fails { pass raw function_at(@d.s, @d.dw, @d.functions, h.in_unit, h.address); };
+
+// --- source files by name ---------------------------------------------------------------------------------------------------------------------
+
+// Whether a file goes by this name: the end of its path, from the start of a folder's or a file's name on.
+func:goes_by = bool(string:path, string:name) never fails {
+    if (!(raw ends_in(path, name))) { pass false; }
+    if (path.len == name.len) { pass true; }
+    pass (raw byte_at(path, (path.len - name.len) - 1i64)) == 47u8;
+};
+
+// All source files with a name, also those that only a unit's table names. For that, all tables' heads are read.
+pub func:files_named = List<int64>(Desk->:d, string:name) never fails {
+    for (int64:u in 1i64...d.s.units.count) { discard(raw files_of(@d.s, @d.names, @d.dw, @d.src, UnitId{ i: u })); }
+    List<int64>:out = raw list_init::<int64>(4i64);
+    for (int64:i in 1i64...d.src.files.count) {
+        if ((raw goes_by(raw name_text(@d.s, d.src.files[i].full), name)) || (raw goes_by(raw name_text(@d.s, d.src.files[i].shown), name))) { drop list_push(@out, i); }
+    }
+    pass out;
+};
+
+func:is_among = bool(List<int64>->:l, int64:n) never fails { for (int64:i in 0i64...(<-l).count) { if ((<-l)[i] == n) { pass true; } } pass false; };
+
+// The units whose tables name one of these files.
+func:units_with = List<int64>(Desk->:d, List<int64>->:files) never fails {
+    List<int64>:out = raw list_init::<int64>(8i64);
+    for (int64:u in 1i64...d.s.units.count) {
+        if (raw file_of(@d.s, @d.dw, UnitId{ i: u }) == 0i64) { continue; }
+        UnitLines:l = raw files_of(@d.s, @d.names, @d.dw, @d.src, UnitId{ i: u });
+        for (int64:k in 0i64...l.file_count) { if (raw is_among(files, raw file_number(@d.src, l, k))) { drop list_push(@out, u); break; } }
+    }
+    pass out;
+};
+
+// --- lines ------------------------------------------------------------------------------------------------------------------------------------
+
+func:add_spot = NIL(List<Spot>->:out, Spot:x) never fails {
+    for (int64:i in 0i64...(<-out).count) { if ((<-out)[i].address == x.address && (<-out)[i].line == x.line && (<-out)[i].file == x.file) { pass NIL; } }
+    drop list_push(out, x);
+    pass NIL;
+};
+
+// All places where code of a line begins. If it has none, the next line that has some counts, and `out` has that one.
+pub func:places_of_line = NIL(Desk->:d, List<int64>->:files, int64:line, List<Spot>->:out) never fails {
+    List<int64>:units = raw units_with(d, files);
+    int64:want = line;
+    for (int64:round in 0i64...2i64) {
+        int64:next = 0i64;
+        for (int64:k in 0i64...units.count) {
+            UnitId:u = UnitId{ i: units[k] };
+            UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, u);
+            int64:debug = raw file_of(@d.s, @d.dw, u);
+            for (int64:i in l.first...(l.first + l.count)) {
+                LineRow:r = d.src.rows[i];
+                int64:here_line = r.line => int64;
+                if (!r.statement || here_line < want || r.ends || !(raw is_among(files, r.file => int64))) { continue; }
+                if (here_line > want) { if (next == 0i64 || here_line < next) { next = here_line; } continue; }
+                // Rows of one line that follow each other are one place
+                if (i > l.first) { LineRow:o = d.src.rows[i - 1i64]; if (o.line == r.line && o.file == r.file && !o.ends && o.statement) { continue; } }
+                Spot:x = NO_SPOT;
+                x.file = r.file => int64;
+                x.line = here_line;
+                x.address = r.address +% (raw bias_of(d, debug));
+                x.debug = debug;
+                x.in_unit = u;
+                x.by_line = true;
+                drop add_spot(out, x);
+            }
+        }
+        if ((<-out).count > 0i64 || next == 0i64) { break; }
+        want = next;
+    }
+    pass NIL;
+};
+
+// --- names --------------------------------------------------------------------------------------------------------------------------------------
+
+// What's known of a function or a variable by its entry: file and line of its declaration, and where a function begins.
+func:spot_of_entry = Spot(Desk->:d, int64:debug, DieRef:e) never fails {
+    Spot:x = NO_SPOT;
+    x.debug = debug;
+    x.in_unit = e.of;
+    x.entry = e;
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, e.of);
+    if (p.entry.tag == TAG_SUBPROGRAM) {
+        uint64:start = raw function_start(@d.dw, @w, p.entry);
+        if (start != 0u64) {
+            x.address = start +% (raw bias_of(d, debug));
+            LineAt:at = raw line_at(@d.src, l, start);
+            if (at.good) { x.file = at.file; x.line = at.line; pass x; }
+        }
+    }
+    DieRef:said = e;
+    for (int64:turn in 0i64...4i64) {
+        Place:q = raw place_of(@d.s, @d.dw, said);
+        Walk:v = q.walk;
+        Saying:line = raw said_by(@d.dw.abbrevs, @v, q.entry, AT_DECL_LINE);
+        Saying:file = raw said_by(@d.dw.abbrevs, @v, q.entry, AT_DECL_FILE);
+        if (line.what != Said.Nothing) {
+            x.line = (line.number & 2147483647u64) =>! int64;
+            UnitLines:fl = raw files_of(@d.s, @d.names, @d.dw, @d.src, said.of);
+            x.file = raw file_number(@d.src, fl, (file.number & 1048575u64) =>! int64);
+            break;
+        }
+        Saying:to = raw said_by(@d.dw.abbrevs, @v, q.entry, AT_SPECIFICATION);
+        if (to.what == Said.Nothing) { to = raw said_by(@d.dw.abbrevs, @v, q.entry, AT_ABSTRACT_ORIGIN); }
+        if (to.what == Said.Nothing) { break; }
+        said = raw led_to(@d.s, @d.dw, @v, to);
+        if (said.of.i == 0i64) { break; }
+    }
+    pass x;
+};
+
+// Functions with a name, and with `data` variables too, in the order of the files and of their entries.
+pub func:places_of_name = NIL(Desk->:d, string:name, bool:data, List<Spot>->:out) never fails {
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        List<Found>:found = raw list_init::<Found>(4i64);
+        drop find_names(@d.s, @d.dw, f, name, @found);
+        // By their place in the file
+        for (int64:k in 1i64...found.count) {
+            Found:x = found[k];
+            int64:i = k;
+            while (i > 0i64) decreases i { if (found[i - 1i64].entry.of.i < x.entry.of.i || (found[i - 1i64].entry.of.i == x.entry.of.i && found[i - 1i64].entry.at <= x.entry.at)) { break; } found[i] = found[i - 1i64]; i = i - 1i64; }
+            found[i] = x;
+        }
+        for (int64:k in 0i64...found.count) {
+            if (found[k].kind != NameKind.Function && !(data && found[k].kind == NameKind.Variable)) { continue; }
+            drop add_spot(out, raw spot_of_entry(d, f, found[k].entry));
+        }
+    }
+    pass NIL;
+};
+
+// --- reading ------------------------------------------------------------------------------------------------------------------------------------
+
+pub struct:Where = { List<Spot>:spots; int64:next; bool:good; string:name; };      // where the words behind it begin, and what was named
+
+func:no_table = NIL(Desk->:d) never fails { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass NIL; };
+pub func:has_lines = bool(Desk->:d) never fails { for (int64:f in 1i64...d.dw.files.count) { if (d.dw.files[f].unit_count > 0i64) { pass true; } } pass false; };
+
+// Sets the line that places without a file count from: the one of `main`, if nothing was shown yet.
+pub func:begin_shown = NIL(Desk->:d) never fails {
+    if (d.shown.file != 0i64) { pass NIL; }
+    List<Spot>:l = raw list_init::<Spot>(2i64);
+    drop places_of_name(d, "main", false, @l);
+    if (l.count > 0i64) { d.shown.file = l[0i64].file; d.shown.line = l[0i64].line; pass NIL; }
+    // Any file will do then
+    for (int64:u in 1i64...d.s.units.count) {
+        UnitLines:x = raw files_of(@d.s, @d.names, @d.dw, @d.src, UnitId{ i: u });
+        if (x.file_count > 0i64) { d.shown.file = raw file_number(@d.src, x, is (x.file_count > 1i64) : 1i64 : 0i64); d.shown.line = 1i64; pass NIL; }
+    }
+    pass NIL;
+};
+
+// Where a place ends: at a comma or a blank that's in no quotes and no brackets. `break` lets words such as `if` follow.
+func:place_ends = int64(string:t, int64:at) never fails {
+    int64:depth = 0i64;
+    uint8:quote = 0u8;
+    int64:i = at;
+    while (i < t.len) decreases t.len - i {
+        uint8:c = raw byte_at(t, i);
+        if (quote != 0u8) { if (c == quote) { quote = 0u8; } }
+        else if (c == 34u8 || c == 39u8) { quote = c; }
+        else if (c == 40u8 || c == 60u8 || c == 91u8) { depth = depth + 1i64; }
+        else if ((c == 41u8 || c == 62u8 || c == 93u8) && depth > 0i64) { depth = depth - 1i64; }
+        else if (depth == 0i64 && (c == 44u8 || (raw is_blank(c)))) { break; }
+        i = i + 1i64;
+    }
+    pass i;
+};
+func:unquoted = string(string:t) never fails {
+    if (t.len >= 2i64 && ((raw byte_at(t, 0i64)) == 34u8 || (raw byte_at(t, 0i64)) == 39u8) && (raw byte_at(t, t.len - 1i64)) == (raw byte_at(t, 0i64))) { pass raw copy_of(raw part(t, 1i64, t.len - 1i64)); }
+    pass raw copy_of(t);
+};
+
+// Words that end a place: they belong to `break`.
+func:ends_place = bool(string:t) never fails {
+    int64:at = 0i64;
+    string:w = raw next_word(t, @at);
+    pass (raw same(w, "if")) || (raw begins(w, "if(")) || (raw same(w, "thread")) || (raw same(w, "task")) || (raw same(w, "inferior")) || (raw begins(w, "-"));
+};
+pub func:place_junk = NIL(Desk->:d, string:more) never fails {
+    int64:at = 0i64;
+    string:w = raw copy_of(raw next_word(more, @at));
+    drop wrong_name(d, Code.NamePlace, is (raw is_digit(raw byte_at(w, 0i64))) : "malformed linespec error: unexpected number, \"" : "malformed linespec error: unexpected string, \"", w, "\"");
+    pass NIL;
+};
+
+// The last single colon of a place, which divides a file or a function from what's in it. -1 if there's none.
+func:divider = int64(string:t) never fails {
+    int64:i = 0i64;
+    int64:found = 0i64 - 1i64;
+    while (i < t.len) unbounded {                              // each round takes a byte or two
+        if ((raw byte_at(t, i)) == 58u8) {
+            if ((raw byte_at(t, i + 1i64)) == 58u8) { i = i + 2i64; continue; }
+            if (found < 0i64) { found = i; }
+        }
+        i = i + 1i64;
+    }
+    pass found;
+};
+
+func:only_in = NIL(List<Spot>->:spots, List<int64>->:files) never fails {
+    int64:n = 0i64;
+    for (int64:i in 0i64...(<-spots).count) { Spot:x = (<-spots)[i]; if (raw is_among(files, x.file)) { (<-spots)[n] = x; n = n + 1i64; } }
+    drop list_truncate(spots, n);
+    pass NIL;
+};
+
+// Reads the place at `at` of a text. With `data`, names of variables count too, as `list` has it. If it isn't good, it's said
+// what's wrong.
+pub func:read_where = Where(Desk->:d, string:t, int64:at, bool:data) never fails {
+    Where:w = Where{ spots: raw list_init::<Spot>(2i64), next: at, good: false, name: "" };
+    int64:ends = raw place_ends(t, at);
+    // A name goes on over blanks, up to a comma or to a word that belongs to `break`. Nothing goes on behind a number
+    Number:lone = raw digits(t, is ((raw find_byte(t, 58u8, at)) >= at && (raw find_byte(t, 58u8, at)) < ends) : (raw find_byte(t, 58u8, at)) + 1i64 : at, 10u64);
+    while (!lone.good && ends < t.len) decreases t.len - ends {
+        int64:next = ends;
+        while (next < t.len) decreases t.len - next { if (!(raw is_blank(raw byte_at(t, next)))) { break; } next = next + 1i64; }
+        if (next >= t.len || next == ends || (raw byte_at(t, next)) == 44u8 || (raw ends_place(raw from(t, next)))) { break; }
+        ends = raw place_ends(t, next);
+    }
+    string:words = raw unquoted(raw part(t, at, ends));
+    w.next = ends;
+    if ((raw byte_at(words, 0i64)) == 42u8) {
+        // An address, up to a comma
+        int64:comma = raw find_byte(t, 44u8, at);
+        w.next = is (comma < 0i64) : t.len : comma;
+        Found_:f = raw address_said(d, raw trim(raw part(t, at + 1i64, w.next)));
+        if (!f.good) { pass w; }
+        Here:h = raw here_at(d, f.at);
+        Spot:x = NO_SPOT;
+        x.address = f.at;
+        x.debug = h.debug;
+        x.in_unit = h.in_unit;
+        x.by_address = true;
+        if (h.line.good) { x.file = h.line.file; x.line = h.line.line; }
+        drop list_push(@w.spots, x);
+        w.good = true;
+        pass w;
+    }
+    bool:plus = (raw byte_at(words, 0i64)) == 43u8;
+    bool:minus = (raw byte_at(words, 0i64)) == 45u8;
+    Number:n = raw digits(words, is (plus || minus) : 1i64 : 0i64, 10u64);
+    if (n.good && n.len + (is (plus || minus) : 1i64 : 0i64) == words.len && n.value < 2147483648u64) {
+        if (!(raw has_lines(d))) { drop no_table(d); pass w; }
+        drop begin_shown(d);
+        int64:line = n.value =>! int64;
+        if (plus) { line = d.shown.line + line; } else if (minus) { line = d.shown.line - line; if (line < 1i64) { line = 1i64; } }
+        List<int64>:files = raw list_init::<int64>(1i64);
+        drop list_push(@files, d.shown.file);
+        w.good = true;
+        drop line_spots(d, @files, line, data, @w.spots);
+        pass w;
+    }
+    int64:colon = raw divider(words);
+    if (colon >= 0i64) {
+        string:front = raw unquoted(raw part(words, 0i64, colon));
+        string:rest = raw unquoted(raw from(words, colon + 1i64));
+        if (!(raw has_lines(d))) { drop no_table(d); pass w; }
+        List<int64>:files = raw files_named(d, front);
+        if (files.count == 0i64) { drop wrong_name(d, Code.NamePlace, "No source file named ", front, "."); pass w; }
+        Number:k = raw digits(rest, 0i64, 10u64);
+        if (k.good && k.len == rest.len && k.value < 2147483648u64) {
+            w.good = true;
+            drop line_spots(d, @files, k.value =>! int64, data, @w.spots);
+            pass w;
+        }
+        w.name = raw copy_of(rest);
+        drop places_of_name(d, rest, data, @w.spots);
+        drop only_in(@w.spots, @files);
+        if (w.spots.count == 0i64) { drop wrong_name(d, Code.NamePlace, "Function \"", rest, "\" not defined in \""); drop put(@d.said, front); drop put(@d.said, "\"."); pass w; }
+        w.good = true;
+        pass w;
+    }
+    string:name = raw unquoted(words);
+    w.name = raw copy_of(name);
+    drop places_of_name(d, name, data, @w.spots);
+    if (w.spots.count > 0i64) { w.good = true; pass w; }
+    // A symbol without debug information
+    Named:y = raw symbol_named(@d.s, @d.f, name);
+    if (y.symbol.i != 0i64) {
+        Spot:x = NO_SPOT;
+        x.address = y.address;
+        drop list_push(@w.spots, x);
+        w.good = true;
+        pass w;
+    }
+    if (!(raw has_lines(d)) && d.program.i == 0i64) { drop no_table(d); }
+    else { drop wrong_name(d, Code.NameUnknown, "Function \"", name, "\" not defined."); }
+    pass w;
+};
+
+// For `list` a line is a line. For all others it's where its code begins.
+func:line_spots = NIL(Desk->:d, List<int64>->:files, int64:line, bool:only_text, List<Spot>->:out) never fails {
+    if (!only_text) { drop places_of_line(d, files, line, out); if ((<-out).count > 0i64) { pass NIL; } }
+    for (int64:i in 0i64...(<-files).count) {
+        Spot:x = NO_SPOT;
+        x.file = (<-files)[i];
+        x.line = line;
+        x.by_line = true;
+        drop list_push(out, x);
+    }
+    pass NIL;
+};
+
+// So far an address is a number or a name (WP-17 brings expressions).
+#[derive(Copy)]
+struct:Found_ = { bool:good; uint64:at; };
+func:address_said = Found_(Desk->:d, string:words) never fails {
+    List<Spot>:l = raw list_init::<Spot>(1i64);
+    drop places_of_name(d, words, false, @l);
+    if (l.count > 0i64) { pass Found_{ good: true, at: l[0i64].address }; }
+    AddressSaid:a = raw simple_address(d, words);
+    pass Found_{ good: a.good, at: a.at };
+};

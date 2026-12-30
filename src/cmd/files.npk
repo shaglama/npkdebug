@@ -18,6 +18,7 @@ use "../image/elf.npk".*;
 use "../image/symbols.npk".*;
 use "../image/separate.npk".*;
 use "../image/xz.npk".*;
+use "../dwarf/units.npk".*;
 use "./gdb_names.npk".*;
 use "./table.npk".*;
 use "./settings.npk".*;
@@ -31,6 +32,7 @@ pub func:has_symbols = bool(Desk->:d) never fails {
 // Nobody finds anything in this image any more. Its row stays, for a row's number is never used twice.
 func:forget_image = NIL(Desk->:d, ImageId:i) never fails {
     if (i.i == 0i64) { pass NIL; }
+    drop forget_units(@d.dw, i);
     Image:m = d.s.images[i.i];
     if (m.file >= 0i64) {
         FileBytes:b = d.f.maps[m.file];
@@ -106,6 +108,14 @@ func:say_fault = NIL(Desk->:d, string:given, string:path, string:fault) never fa
     pass NIL;
 };
 
+// Reads the heads of the units, of the file itself or of the one with its debug information.
+pub func:read_units = NIL(Desk->:d, ImageId:i) never fails {
+    int64:file = raw open_debug(@d.s, @d.f, @d.dw, i, i);
+    ImageId:other = d.s.images[i.i].debug;
+    if (file == 0i64 && other.i != 0i64) { file = raw open_debug(@d.s, @d.f, @d.dw, other, i); }
+    pass NIL;
+};
+
 pub func:load_program = NIL(Desk->:d, string:given) never fails {
     if (d.s.here_process.i != 0i64 && !(raw yes_if_typed(d, "A program is being debugged already.\nAre you sure you want to change the file? "))) { pass NIL; }
     string:path = raw absolute(given);
@@ -117,6 +127,7 @@ pub func:load_program = NIL(Desk->:d, string:given) never fails {
     d.program = l.image;
     d.program_path = move(path);
     drop find_debug(d, l.image);
+    drop read_units(d, l.image);
     if (!d.s.options.batch && !(raw has_debug(@d.s, @d.f))) { drop say(d, "(No debugging symbols found in "); drop say(d, given); drop say(d, ")\n"); }
     pass NIL;
 };
@@ -140,6 +151,7 @@ func:forget_symbols = NIL(Desk->:d) never fails {
         m.debug = NO_IMAGE;
         m.symbol_count = 0i64;
         m.unit_count = 0i64;
+        drop forget_units(@d.dw, ImageId{ i: i });
         d.s.images[i] = m;
     }
     pass NIL;
@@ -167,7 +179,10 @@ func:symbol_file = NIL(Desk->:d, string:words) never fails {
         m.unit_count = 0i64;
         m.debug = l.image;
         d.s.images[i] = m;
+        drop forget_units(@d.dw, ImageId{ i: i });
+        drop read_units(d, ImageId{ i: i });
     }
+    if (d.program.i == 0i64) { drop read_units(d, l.image); }
     pass NIL;
 };
 
@@ -217,6 +232,7 @@ func:add_symbol_file = NIL(Desk->:d, string:words) never fails {
         d.s.images[l.image.i] = m;
     }
     drop find_debug(d, l.image);
+    drop read_units(d, l.image);
     drop say(d, "add symbol table from file \"");
     drop say(d, given);
     drop say_line(d, is (has_start || said_.len > 0i64) : "\" at" : "\"");

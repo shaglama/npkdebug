@@ -232,6 +232,14 @@ pub func:k_poll = int64(Block:b, int64:rows, int64:ms) never fails {
     Result<int64>:r = sys(NR_POLL, b.at, rows, ms);
     pass raw said(r);
 };
+// How many processors we may use.
+pub func:k_processors = int64(Block:b) never fails {
+    drop block_clear(b, 0i64, 128i64);
+    if ((raw ask(204i64, 0i64, 128i64, b.at, 0i64, 0i64)) < 0i64) { pass 1i64; }                // sched_getaffinity
+    int64:n = 0i64;
+    for (int64:i in 0i64...1024i64) { if (((raw get8(b, i / 8i64)) >> ((i % 8i64) =>! uint8) & 1u8) == 1u8) { n = n + 1i64; } }
+    pass is (n < 1i64) : 1i64 : n;
+};
 pub func:k_sleep = NIL(int64:ms, Block:b) never fails {
     drop put_int(b, 0i64, ms / 1000i64);
     drop put_int(b, 8i64, (ms % 1000i64) * 1000000i64);

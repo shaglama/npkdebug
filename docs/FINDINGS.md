@@ -37,7 +37,23 @@ The compiler writes whole numbers for Z3 and crosses over to bits where it has t
 
 After `int64:i = n =>! int64;` nothing is known of `i`, even if `n < 16u64` is. A check of `i` that never fails gives the bounds back, as in `reg_from_insn` of [`src/contracts/x64_spec.npk`](../src/contracts/x64_spec.npk).
 
-## 7. What costs time
+## 7. An array literal can't be gone over
+
+```
+func:main = int32(cstring[]:argv) {
+    int64:sum = 0i64;
+    for (int64:n in [1i64, 2i64]) { sum = sum + n; }
+    exit (sum =>! int32);
+};
+```
+
+The checks accept this, and then the emitter stops with `NITPICK-EMIT-002`, "a defect in the compiler". An array with a name works. Seen with the pinned compiler.
+
+## 8. A loop waits for each of its threads
+
+A task ends where the block does that it was begun in, and the body of a loop is such a block. So `for (…) { drop work(i); }` runs one thread after the other, without a word about it. To have them side by side, each is begun by a function that then calls itself for the next one ([`src/dwarf/index_threads.npk`](../src/dwarf/index_threads.npk)).
+
+## 9. What costs time
 
 - Words that are keywords: `end`, `error`, `limit`, `old`, `pid`, `result`, `stack`, `thread`, `tid`, `unit`, `where` and [others](../AGENTS.md#nitpick). `result` in an expression is reported as "expected an expression".
 - `Reader`, `Writer`, `Path` and `write_file` belong to the prelude and the builtins.

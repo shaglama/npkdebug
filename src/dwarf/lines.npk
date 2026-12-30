@@ -1,0 +1,346 @@
+// Line tables: which line of which file each address comes from (plan doc 01 §3, WP-10).
+//
+// The table of a unit is read when somebody asks for the first time. Its rows are then in the order of their addresses, in
+// Sources.rows, and its files are among those of all units, where each has one place, whoever names it.
+
+mod:lines;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../io/paths.npk".*;
+use "./forms.npk".*;
+use "./units.npk".*;
+
+#[derive(Copy)]
+pub struct:LineRow = {
+    uint64:address;              // in the file
+    int32:file;                  // a row of Sources.files
+    int32:line;                  // 0 for code that belongs to none
+    int32:column;
+    bool:statement;              // a good place to stop
+    bool:behind_prologue;
+    bool:ends;                   // nothing is known from here on
+};
+
+#[derive(Copy)]
+pub struct:SourceFile = {
+    NameId:shown;                // as the compiler was told, "calls.c"
+    NameId:full;                 // with its folder
+    NameId:folder;               // where the compiler ran
+    UnitId:unit_;                // the first unit with it
+    bool:has_code;               // some row names it
+};
+
+#[derive(Copy)]
+pub struct:UnitLines = { bool:ready; bool:files_ready; int64:first; int64:count; int64:first_file; int64:file_count; };
+
+pub struct:Sources = {
+    List<SourceFile>:files;      // row 0 is none
+    List<int64>:of_name;         // the file with a full name, by the number of the name
+    List<UnitLines>:units;       // by the number of the unit
+    List<LineRow>:rows;
+    List<int32>:numbers;         // what the file numbers of each unit mean
+};
+pub func:sources_new = Sources() never fails {
+    Sources:r = Sources{ files: raw list_init::<SourceFile>(64i64), of_name: raw list_init::<int64>(256i64), units: raw list_init::<UnitLines>(64i64),
+                         rows: raw list_init::<LineRow>(1024i64), numbers: raw list_init::<int32>(256i64) };
+    drop list_push(@r.files, SourceFile{ shown: NO_NAME, full: NO_NAME, folder: NO_NAME, unit_: NO_UNIT, has_code: false });
+    drop list_push(@r.rows, LineRow{ address: 0u64, file: 0i32, line: 0i32, column: 0i32, statement: false, behind_prologue: false, ends: true });
+    pass r;
+};
+
+// The number of a source file, by its full name. A new one gets a row.
+pub func:source_file = int64(Session->:s, NameTable->:t, Sources->:r, string:shown, string:folder, UnitId:u) never fails {
+    string:at = raw either(raw is_absolute(shown), shown, raw joined(folder, shown));
+    NameId:full = raw name_id(s, t, raw tidy(at));
+    while (r.of_name.count <= full.i) decreases (full.i - r.of_name.count) + 1i64 { drop list_push(@r.of_name, 0i64); }
+    if (r.of_name[full.i] != 0i64) { pass r.of_name[full.i]; }
+    drop list_push(@r.files, SourceFile{ shown: raw name_id(s, t, shown), full: full, folder: raw name_id(s, t, folder), unit_: u, has_code: false });
+    r.of_name[full.i] = r.files.count - 1i64;
+    pass r.files.count - 1i64;
+};
+
+// --- the head of a table ------------------------------------------------------------------------------------------------------------
+
+struct:Table = {
+    bool:good;
+    int64:program;               // where the rows' program begins
+    int64:ends;
+    int64:version;
+    int64:least;                 // bytes of an instruction
+    int64:most;                  // operations of one
+    bool:statement;
+    int64:line_base;
+    int64:line_range;
+    int64:opcode_base;
+    int64:lengths_at;            // how many operands each opcode has
+};
+struct:Name = { string:text; int64:folder; };
+
+// Reads one list of names in the way of DWARF 5: folders or files.
+func:new_names = List<Name>(Dwarf->:d, Unit->:u, uint8[]:b, Cur->:r) never fails {
+    List<Name>:out = raw list_init::<Name>(16i64);
+    int64:kinds = (raw r8(b, r)) => int64;
+    int64:kinds_at = r.at;
+    for (int64:i in 0i64...kinds) { discard(raw r_uleb(b, r)); discard(raw r_uleb(b, r)); }
+    uint64:count = raw r_uleb(b, r);
+    if (r.bad || count > (b.len =>! uint64) || kinds == 0i64) { pass out; }
+    for (int64:i in 0i64...(count =>! int64)) {
+        Cur:k = raw cur_of(b, kinds_at, b.len);
+        Name:n = Name{ text: "", folder: 0i64 };
+        for (int64:x in 0i64...kinds) {
+            uint64:what = raw r_uleb(b, @k);
+            uint64:form = raw r_uleb(b, @k);
+            Saying:v = raw read_said(d, u, b, d.lines, r, form, 0i64);
+            if (what == LNCT_PATH) { n.text = raw copy_of(raw said_text(v)); }
+            else if (what == LNCT_DIRECTORY_INDEX) { n.folder = (v.number & 1048575u64) =>! int64; }
+        }
+        if (r.bad) { break; }
+        drop list_push(@out, move(n));
+    }
+    pass out;
+};
+
+// Reads the head at the unit's place, and writes down which file each of its numbers means.
+func:read_table = Table(Session->:s, NameTable->:t, DebugInfo->:g, Sources->:src, UnitId:id, UnitLines->:l) never fails {
+    Table:h = Table{ good: false, program: 0i64, ends: 0i64, version: 0i64, least: 1i64, most: 1i64, statement: true, line_base: 0i64, line_range: 1i64, opcode_base: 1i64,
+                     lengths_at: 0i64 };
+    Unit:u = s.units[id.i];
+    Dwarf:d = g.files[raw file_of(s, g, id)];
+    if (u.lines_at < 0i64 || u.lines_at >= d.lines.len) { pass h; }
+    uint8[]:b = raw bytes_in(d.lines);
+    Cur:r = raw cur_of(b, u.lines_at, b.len);
+    Unit:own = u;                                               // its head says for itself how long an offset is
+    own.offset_len = 4u8;
+    uint64:len = (raw r32(b, @r)) => uint64;
+    if (len == 4294967295u64) { own.offset_len = 8u8; len = raw r64(b, @r); }
+    if (r.bad || len > ((b.len - r.at) =>! uint64)) { pass h; }
+    h.ends = r.at + (len =>! int64);
+    r.ends = h.ends;
+    h.version = (raw r16(b, @r)) => int64;
+    if (h.version < 2i64 || h.version > 5i64) { pass h; }
+    own.version = h.version =>! uint8;
+    if (h.version >= 5i64) { discard(raw r8(b, @r)); discard(raw r8(b, @r)); }
+    int64:o = own.offset_len => int64;
+    uint64:head_len = raw r_sized(b, @r, o);
+    if (r.bad || head_len > ((h.ends - r.at) =>! uint64)) { pass h; }
+    h.program = r.at + (head_len =>! int64);
+    h.least = (raw r8(b, @r)) => int64;
+    if (h.version >= 4i64) { h.most = (raw r8(b, @r)) => int64; if (h.most == 0i64) { h.most = 1i64; } }
+    h.statement = (raw r8(b, @r)) != 0u8;
+    h.line_base = raw r_signed(b, @r, 1i64);
+    h.line_range = (raw r8(b, @r)) => int64;
+    h.opcode_base = (raw r8(b, @r)) => int64;
+    h.lengths_at = r.at;
+    drop skip(@r, h.opcode_base - 1i64);
+    if (r.bad || h.line_range == 0i64 || h.opcode_base == 0i64) { pass h; }
+    UnitName:n = g.names[id.i];
+    string:where_ = raw copy_of(raw said_text(n.folder));
+    string:own_name = raw copy_of(raw said_text(n.name));
+    int64:own_file = 0i64;
+    if (own_name.len > 0i64) { own_file = raw source_file(s, t, src, own_name, where_, id); }
+    l.first_file = src.numbers.count;
+    l.file_count = 0i64;
+    List<Name>:folders = raw list_init::<Name>(8i64);
+    List<Name>:files = raw list_init::<Name>(16i64);
+    if (h.version >= 5i64) {
+        folders = raw new_names(@d, @own, b, @r);
+        files = raw new_names(@d, @own, b, @r);
+        // A type unit doesn't say where the compiler ran, but the first folder is that one
+        if (where_.len == 0i64 && folders.count > 0i64) { where_ = raw copy_of(string_from_bytes(folders[0i64].text.ptr, folders[0i64].text.len)); }
+    } else {
+        drop list_push(@folders, Name{ text: raw copy_of(where_), folder: 0i64 });
+        // ends with an empty name
+        while (!r.bad) unbounded { TextAt:x = raw r_text(b, @r); if (x.len == 0i64) { break; } drop list_push(@folders, Name{ text: raw copy_of(raw view(b, x)), folder: 0i64 }); }
+        // Numbers begin with 1 here
+        drop list_push(@files, Name{ text: raw copy_of(own_name), folder: 0i64 });
+        while (!r.bad) unbounded {
+            TextAt:x = raw r_text(b, @r);
+            if (x.len == 0i64) { break; }
+            Name:f = Name{ text: raw copy_of(raw view(b, x)), folder: 0i64 };
+            f.folder = ((raw r_uleb(b, @r)) & 1048575u64) =>! int64;
+            discard(raw r_uleb(b, @r));
+            discard(raw r_uleb(b, @r));
+            drop list_push(@files, move(f));
+        }
+    }
+    for (int64:i in 0i64...files.count) {
+        string:name = raw copy_of(string_from_bytes(files[i].text.ptr, files[i].text.len));
+        int64:f = files[i].folder;
+        if (f > 0i64 && f < folders.count && !(raw is_absolute(name))) { name = raw joined(string_from_bytes(folders[f].text.ptr, folders[f].text.len), name); }
+        // Since DWARF 5 folder 0 is written down, and then a header there is shown with it. The unit's own file isn't
+        else if (f == 0i64 && h.version >= 5i64 && !(raw is_absolute(name)) && !(raw same(name, own_name))) { name = raw joined(where_, name); }
+        int64:id_ = is (name.len == 0i64) : own_file : raw source_file(s, t, src, name, where_, id);
+        drop list_push(@src.numbers, id_ =>! int32);
+        l.file_count = l.file_count + 1i64;
+    }
+    h.good = !r.bad;
+    pass h;
+};
+
+// Only the files of a unit's table, without its rows.
+pub func:files_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources->:r, UnitId:u) never fails {
+    while (r.units.count <= u.i) decreases (u.i - r.units.count) + 1i64 { drop list_push(@r.units, UnitLines{ ready: false, files_ready: false, first: 0i64, count: 0i64, first_file: 0i64, file_count: 0i64 }); }
+    UnitLines:l = r.units[u.i];
+    if (l.files_ready) { pass l; }
+    l.files_ready = true;
+    Table:h = raw read_table(s, t, g, r, u, @l);
+    if (!h.good) { }                                            // then it has no files but its own
+    r.units[u.i] = l;
+    pass l;
+};
+
+// The source file with a number of the unit, or 0.
+pub func:file_number = int64(Sources->:r, UnitLines:l, int64:n) never fails {
+    if (n < 0i64 || n >= l.file_count) { pass 0i64; }
+    pass (r.numbers[l.first_file + n]) => int64;
+};
+
+// --- the rows -------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+struct:Run = { uint64:address; int64:first; int64:count; };     // rows between two ends, whose addresses only grow
+
+func:sort_runs = NIL(List<Run>->:l) never fails {
+    // Runs come in the order of their addresses, but for a few
+    for (int64:k in 1i64...(<-l).count) {
+        Run:x = (<-l)[k];
+        int64:i = k;
+        while (i > 0i64) decreases i { if ((<-l)[i - 1i64].address <= x.address) { break; } (<-l)[i] = (<-l)[i - 1i64]; i = i - 1i64; }
+        (<-l)[i] = x;
+    }
+    pass NIL;
+};
+
+pub func:lines_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources->:src, UnitId:u) never fails {
+    UnitLines:l = raw files_of(s, t, g, src, u);
+    if (l.ready || u.i == 0i64) { pass l; }
+    // The head again, for what it says of the program. Its files are known already
+    UnitLines:again = l;
+    int64:numbers = src.numbers.count;
+    Table:h = raw read_table(s, t, g, src, u, @again);
+    drop list_truncate(@src.numbers, numbers);
+    l.ready = true;
+    l.first = src.rows.count;
+    if (!h.good) { src.units[u.i] = l; pass l; }
+    Dwarf:d = g.files[raw file_of(s, g, u)];
+    uint8[]:b = raw bytes_in(d.lines);
+    Cur:r = raw cur_of(b, h.program, h.ends);
+    List<LineRow>:rows = raw list_init::<LineRow>(256i64);
+    List<Run>:runs = raw list_init::<Run>(8i64);
+    int64:from_ = 0i64;                                         // where the present run begins
+    uint64:address = 0u64;
+    int64:file = 1i64;
+    int64:line = 1i64;
+    uint64:column = 0u64;
+    bool:statement = h.statement;
+    bool:prologue = false;
+    int64:op = 0i64;
+    // ends with the table; each round takes a byte or more
+    while (r.at < h.ends && !r.bad) unbounded {
+        int64:opcode = (raw r8(b, @r)) => int64;
+        bool:adds = false;
+        bool:ends = false;
+        if (opcode >= h.opcode_base) {
+            LineStep:x = raw line_step(opcode, h.opcode_base, h.line_base, h.line_range);
+            int64:sum = op + x.address;
+            address = address +% (((sum / h.most) * h.least) =>! uint64);
+            op = sum % h.most;
+            line = line +% x.line;
+            adds = true;
+        }
+        else if (opcode == 0i64) {
+            uint64:len = raw r_uleb(b, @r);
+            if (len == 0u64 || len > ((h.ends - r.at) =>! uint64)) { break; }
+            int64:next = r.at + (len =>! int64);
+            uint64:what = (raw r8(b, @r)) => uint64;
+            if (what == LNE_END_SEQUENCE) { adds = true; ends = true; }
+            else if (what == LNE_SET_ADDRESS) { address = raw r_sized(b, @r, is (len - 1u64 == 4u64) : 4i64 : 8i64); op = 0i64; }
+            r.at = next;
+        }
+        else {
+            uint64:o = opcode =>! uint64;
+            if (o == LNS_COPY) { adds = true; }
+            else if (o == LNS_ADVANCE_PC) { int64:sum = op +% ((raw r_uleb(b, @r)) =>! int64); address = address +% (((sum / h.most) *% h.least) =>! uint64); op = sum % h.most; }
+            else if (o == LNS_ADVANCE_LINE) { line = line +% (raw r_sleb(b, @r)); }
+            else if (o == LNS_SET_FILE) { file = ((raw r_uleb(b, @r)) & 1048575u64) =>! int64; }
+            else if (o == LNS_SET_COLUMN) { column = raw r_uleb(b, @r); }
+            else if (o == LNS_NEGATE_STMT) { statement = !statement; }
+            else if (o == LNS_SET_BASIC_BLOCK || o == LNS_SET_EPILOGUE_BEGIN) { }
+            else if (o == LNS_CONST_ADD_PC) {
+                LineStep:x = raw line_step(255i64, h.opcode_base, h.line_base, h.line_range);
+                int64:sum = op + x.address;
+                address = address +% (((sum / h.most) * h.least) =>! uint64);
+                op = sum % h.most;
+            }
+            else if (o == LNS_FIXED_ADVANCE_PC) { address = address +% ((raw r16(b, @r)) => uint64); op = 0i64; }
+            else if (o == LNS_SET_PROLOGUE_END) { prologue = true; }
+            else if (o == LNS_SET_ISA) { discard(raw r_uleb(b, @r)); }
+            else { for (int64:i in 0i64...((raw u16_at(b, (h.lengths_at + opcode) - 1i64) & 255u16) => int64)) { discard(raw r_uleb(b, @r)); } }
+        }
+        if (!adds) { continue; }
+        int64:shown = raw file_number(src, l, file);
+        if (shown != 0i64 && !ends) { SourceFile:f = src.files[shown]; f.has_code = true; src.files[shown] = f; }
+        int64:good_line = is (line < 0i64 || line > 2147483647i64) : 0i64 : line;
+        drop list_push(@rows, LineRow{ address: address, file: shown =>! int32, line: (is (ends) : 0i64 : good_line) =>! int32, column: (column & 1048575u64) =>! int32,
+                                       statement: statement, behind_prologue: prologue, ends: ends });
+        prologue = false;
+        if (ends) {
+            // What the linker dropped begins at 0, or at an address that nobody has
+            uint64:begins = rows[from_].address;
+            if (begins != 0u64 && begins < (~0u64) - 1u64 && address > begins) { drop list_push(@runs, Run{ address: begins, first: from_, count: rows.count - from_ }); }
+            from_ = rows.count;
+            address = 0u64;
+            file = 1i64;
+            line = 1i64;
+            column = 0u64;
+            statement = h.statement;
+            op = 0i64;
+        }
+    }
+    drop sort_runs(@runs);
+    for (int64:i in 0i64...runs.count) { for (int64:k in 0i64...runs[i].count) { drop list_push(@src.rows, rows[runs[i].first + k]); } }
+    l.count = src.rows.count - l.first;
+    src.units[u.i] = l;
+    pass l;
+};
+
+// --- asking ------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:LineAt = { bool:good; int64:file; int64:line; uint64:low; uint64:high; int64:row; };      // `low` up to in front of `high` come from it
+pub fixed LineAt:NO_LINE = LineAt{ good: false, file: 0i64, line: 0i64, low: 0u64, high: 0u64, row: 0i64 };
+
+// The first row of a unit behind an address.
+func:row_behind = int64(Sources->:r, UnitLines:l, uint64:address) never fails {
+    int64:lo = l.first;
+    int64:hi = l.first + l.count;
+    while (lo < hi) decreases hi - lo {
+        int64:mid = lo + ((hi - lo) / 2i64);
+        if (r.rows[mid].address <= address) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    pass lo;
+};
+
+// The line that an address comes from. Of several rows at one address the last one counts, but one that's a statement goes
+// before others.
+pub func:line_at = LineAt(Sources->:r, UnitLines:l, uint64:address) never fails {
+    int64:next = raw row_behind(r, l, address);
+    if (next <= l.first) { pass NO_LINE; }
+    int64:i = next - 1i64;
+    if (r.rows[i].ends || r.rows[i].line == 0i32) { pass NO_LINE; }
+    int64:k = i;
+    while (!r.rows[k].statement && k > l.first) decreases k {
+        if (r.rows[k - 1i64].address != r.rows[i].address || r.rows[k - 1i64].line == 0i32) { break; }
+        k = k - 1i64;
+    }
+    if (r.rows[k].statement) { i = k; }
+    uint64:high = is (next < l.first + l.count) : r.rows[next].address : r.rows[i].address +% 1u64;
+    pass LineAt{ good: true, file: r.rows[i].file => int64, line: r.rows[i].line => int64, low: r.rows[i].address, high: high, row: i };
+};

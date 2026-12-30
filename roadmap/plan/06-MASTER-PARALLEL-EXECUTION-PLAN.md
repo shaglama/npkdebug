@@ -49,8 +49,8 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-06` | 2 | `done` | `src/cmd/table.npk`, `src/cmd/interp.npk`, `src/cmd/settings.npk`, `src/cmd/gdb_names.npk`, `src/cmd/help.npk`, `src/cmd/help_texts.npk`, `src/cmd/plain.npk`, `src/cmd/running.npk`, `src/cmd/input.npk`, `src/cmd/typed.npk`, `src/cmd/complete.npk`, `src/cmd/line_editor.npk`, `src/cmd/terminal.npk`, `scripts/gen_commands.py`, `tests/commands.py`, `tests/terminal.py`, `tests/views.py` | `PORT-02, PORT-03 -> PORT-13` | `WP-05` | `AT-04`, `AT-08` |
 | `WP-07` | 2 | `done` | `src/image/image.npk`, `src/image/elf.npk`, `src/image/symbols.npk`, `src/image/jumps.npk`, `src/image/separate.npk`, `src/image/xz.npk`, `src/io/inflate.npk`, `src/io/zstd.npk`, `src/io/words.npk`, `src/cmd/files.npk`, `tests/symbols.py` | `PORT-03, PORT-13 -> PORT-05` | `WP-06` | `AT-07`, `AT-08` |
 | `WP-08` | 2 | `done` | `src/dwarf/units.npk`, `src/dwarf/forms.npk`, `src/dwarf/entries.npk`, `src/dwarf/ranges.npk` | `PORT-01, PORT-05 -> NONE` | `WP-07` | `AT-07` |
-| `WP-09` | 2 | `open` | `src/dwarf/index.npk`, `src/dwarf/index_threads.npk`, `src/dwarf/index_files.npk` | `PORT-05 -> PORT-06` | `WP-08` | `AT-07`, `AT-08` |
-| `WP-10` | 2 | `open` | `src/dwarf/lines.npk`, `src/source/files.npk`, `src/source/list.npk`, `src/base/pattern.npk` | `PORT-06, PORT-13 -> NONE` | `WP-09` | `AT-08` |
+| `WP-09` | 2 | `done` | `src/dwarf/index.npk`, `src/dwarf/index_threads.npk` | `PORT-05 -> PORT-06` | `WP-08` | `AT-07`, `AT-08` |
+| `WP-10` | 2 | `done` | `src/dwarf/lines.npk`, `src/source/files.npk`, `src/source/spots.npk`, `src/source/list.npk`, `src/base/pattern.npk` | `PORT-06, PORT-13 -> NONE` | `WP-09` | `AT-08` |
 | `WP-11` | 2 | `open` | `src/dwarf/types.npk`, `src/value/print_type.npk`, `src/value/layout.npk` | `PORT-06, PORT-13 -> NONE` | `WP-09` | `AT-08` |
 | `WP-12` | 2 | `open` | `src/dwarf/scopes.npk`, `src/dwarf/places.npk`, `src/cmd/names.npk` | `PORT-04, PORT-06 -> PORT-07` | `WP-10`, `WP-11` | `AT-07`, `AT-08` |
 | `WP-13` | 2 | `open` | `src/dwarf/split.npk`, `src/dwarf/macros.npk`, `src/expr/macro_expand.npk` | `PORT-06 -> NONE` | `WP-12` | `AT-08` |
@@ -207,9 +207,8 @@ What nobody has tried or decided yet. Whoever settles one moves it to the specif
 | 2 | Other processors, AArch64 above all. Nitpick itself makes x86-64 only | the owner, after 0.1.0 | refused by name |
 | 3 | A signal that waits while a program computes without a system call: is a counted trap at a backward jump quick and safe enough? | `WP-46` | doc 04 §3 |
 | 4 | Do debug registers, `cpuid` traps and `userfaultfd` work on GitHub's machines? | `WP-26`, `WP-46` | the cases with `watch` say yes to the first |
-| 5 | Threads that read a mapped file that gets shorter: can `failsafe` let the program go from any thread? | `WP-09` | doc 00 §5 |
-| 6 | Is the table of instructions quick enough at the start, or does it have to be made at compile time? | `WP-20` | made by a script |
-| 7 | Should `sudo` and the like work below `npkdebug`? The runtime's `NO_NEW_PRIVS` rules it out | §8 | it doesn't, and the manual says so |
+| 5 | Is the table of instructions quick enough at the start, or does it have to be made at compile time? | `WP-20` | made by a script |
+| 6 | Should `sudo` and the like work below `npkdebug`? The runtime's `NO_NEW_PRIVS` rules it out | §8 | it doesn't, and the manual says so |
 
 ## 8. For the sisters
 

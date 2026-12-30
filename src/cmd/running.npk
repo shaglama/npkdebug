@@ -86,6 +86,8 @@ func:behind_prologue = uint64(Desk->:d, uint64:at) never fails {
     pass at + (p =>! uint64);
 };
 
+// Where the program stands.
+pub func:program_place = uint64(Desk->:d) never fails { pass raw register(d, RIP); };
 func:register = uint64(Desk->:d, int64:reg) never fails { pass (raw t_register(@d.s, @d.g, d.s.here_thread, reg)).first; };
 
 // --- going on --------------------------------------------------------------------------------------------------------------------
@@ -359,20 +361,20 @@ func:info_registers = NIL(Desk->:d, string:words) never fails {
 // --- memory ----------------------------------------------------------------------------------------------------------------------
 
 #[derive(Copy)]
-pub struct:Found = { bool:good; uint64:at; };
+pub struct:AddressSaid = { bool:good; uint64:at; };
 // An address: $pc, a name, or a number. Else it's wrong.
-pub func:simple_address = Found(Desk->:d, string:words) never fails {
-    Found:none = Found{ good: false, at: 0u64 };
+pub func:simple_address = AddressSaid(Desk->:d, string:words) never fails {
+    AddressSaid:none = AddressSaid{ good: false, at: 0u64 };
     if ((raw same(words, "$pc")) || (raw same(words, "$rip"))) {
         if (!(raw runs(d))) { drop wrong(d, Code.RunRegister, "No registers."); pass none; }
-        pass Found{ good: true, at: raw register(d, RIP) };
+        pass AddressSaid{ good: true, at: raw register(d, RIP) };
     }
     bool:hex = raw begins(words, "0x");
     Number:n = raw digits(words, is (hex) : 2i64 : 0i64, is (hex) : 16u64 : 10u64);
-    if (n.good) { pass Found{ good: true, at: n.value }; }
+    if (n.good) { pass AddressSaid{ good: true, at: n.value }; }
     string:name = raw copy_of(raw from(words, is (raw begins(words, "&")) : 1i64 : 0i64));
     Named:f = raw symbol_named(@d.s, @d.f, name);
-    if (f.symbol.i != 0i64) { pass Found{ good: true, at: f.address }; }
+    if (f.symbol.i != 0i64) { pass AddressSaid{ good: true, at: f.address }; }
     if (!(raw has_debug(@d.s, @d.f))) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); }
     else { drop wrong_name(d, Code.NameUnknown, "No symbol \"", name, "\" in current context."); }
     pass none;
@@ -393,7 +395,7 @@ func:show_bytes = NIL(Desk->:d, string:words) never fails {
     int64:count = is (n.good) : n.value =>! int64 : 1i64;
     string:letters = raw from(format, is (n.good) : n.len : 0i64);
     if (!(raw same(letters, "xb")) && !(raw same(letters, "bx"))) { drop refuse_command(d, C_X); pass NIL; }
-    Found:f = raw simple_address(d, place);
+    AddressSaid:f = raw simple_address(d, place);
     if (!f.good) { pass NIL; }
     if (count < 0i64 || count > 4096i64) { drop refuse_command(d, C_X); pass NIL; }
     int64:got = raw memory(d, f.at, d.b, 0i64, count);

@@ -16,6 +16,9 @@ use "./cmd/files.npk".*;
 use "./cmd/running.npk".*;
 use "./cmd/interp.npk".*;
 use "./cmd/terminal.npk".*;
+use "./io/calls.npk".*;
+use "./dwarf/units.npk".*;
+use "./dwarf/index_threads.npk".*;
 
 // Writes one text to standard output or standard error, and ends.
 func:say_and_end = NIL(string:text, int64:file) never fails {
@@ -40,7 +43,19 @@ func:do_work = NIL(Desk->:d, bool:early) never fails {
     pass NIL;
 };
 
-func:main = int32(cstring[]:argv) {
+// The index of a large program comes from several threads. That of a small one is made when somebody asks for a name.
+async func:prepare = NIL(Desk->:d) {
+    int64:file = raw file_about(@d.dw, d.program);
+    int64:bytes = d.dw.files[file].info.len + d.dw.files[file].types.len;
+    if (file == 0i64 || bytes < WORTH_IT) { pass NIL; }
+    // More than eight wait for each other's memory more than they help
+    int64:threads = is (bytes / WORTH_IT < 8i64) : (bytes / WORTH_IT) + 1i64 : 8i64;
+    int64:most = raw k_processors(d.b);
+    relay await make_index(@d.s, @d.dw, file, is (threads > most) : most : threads);
+    pass NIL;
+};
+
+async func:main = int32(cstring[]:argv) {
     drop become_if_asked(argv);
     Asked:a = raw read_command_line(argv);
     if (a.wrong.len > 0i64) { drop say_and_end(string_concat("npkdebug: ", a.wrong), 2i64); exit EXIT_USAGE; }
@@ -54,6 +69,7 @@ func:main = int32(cstring[]:argv) {
     if (d.s.options.program.len > 0i64 && !d.quit) {
         string:program = raw copy_of(string_from_bytes(d.s.options.program.ptr, d.s.options.program.len));
         drop load_program(@d, program);
+        (await prepare(@d)) ?! MachineFault;
         drop say_error(@d);
         d.failed = false;
     }
@@ -90,6 +106,7 @@ func:failsafe = int32(Error:e) {
         (WildLeak)          { exit EXIT_DEFECT; },
         (StackExhausted)    { exit EXIT_DEFECT; },
         (MachineFault)      { exit EXIT_DEFECT; },
+        (DeadlineExceeded)  { exit EXIT_DEFECT; },
         (*)                  { exit EXIT_DEFECT; }
     }
     exit EXIT_DEFECT;

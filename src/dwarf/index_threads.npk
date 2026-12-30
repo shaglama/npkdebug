@@ -1,0 +1,78 @@
+// Makes the index of a large file with several threads (plan doc 00 §5 and doc 01 §3, WP-09).
+//
+// A thread gets a copy of the rows of its units and the places of the sections, which nobody changes, and writes rows into
+// memory of its own. It says where that is in a block that was made for it, and that's read when all have ended. So no two
+// of them ever write to the same place, and none outlives the call. Only the first thread traces programs.
+
+mod:index_threads;
+
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "./forms.npk".*;
+use "./units.npk".*;
+use "./index.npk".*;
+
+fixed Duration:LONG = Duration{ ns: 600000000000i64 };         // ten minutes: a hundred gigabytes don't take that
+fixed int64:MOST_THREADS = 32i64;                              // the runtime keeps a list of 64
+pub fixed int64:WORTH_IT = 4194304i64;                         // below so many bytes one thread is done before others have begun
+
+thread async func:scan_part = NIL(Dwarf:d, move List<Unit>:units, int64:base, Block:answer) joins LONG {
+    Scan:c = raw scan_new();
+    Dwarf:own = d;
+    drop scan_units(@units, base, @own, base, base + units.count, @c);
+    drop put_int(answer, 0i64, c.rows.at);
+    drop put_int(answer, 8i64, c.rows.len);
+    drop put_int(answer, 16i64, c.count);
+    pass NIL;
+};
+
+// Begins thread number `k` and then those behind it, up to `n`. A task ends where the block does that it was begun in, so
+// they can't be begun one by one in a loop: each round would wait for its own.
+async func:begin_parts = NIL(Session->:s, Dwarf:d, int64:k, int64:n, Block:answers) {
+    if (k >= n) { pass NIL; }
+    int64:first = raw int64_at(answers, (k * 64i64) + 24i64);
+    int64:count = raw int64_at(answers, (k * 64i64) + 32i64);
+    List<Unit>:mine = raw list_init::<Unit>(count + 1i64);
+    for (int64:i in 0i64...count) { drop list_push(@mine, s.units[first + i]); }
+    drop scan_part(d, move(mine), first, Block{ at: answers.at + (k * 64i64), len: 64i64 });
+    relay await begin_parts(s, d, k + 1i64, n, answers);
+    pass NIL;
+};
+
+// `threads` is how many there may be.
+pub async func:make_index = NIL(Session->:s, DebugInfo->:g, int64:file, int64:threads) {
+    if (g.indexes[file].ready) { pass NIL; }
+    Dwarf:d = g.files[file];
+    int64:n = is (threads > MOST_THREADS) : MOST_THREADS : is (threads < 1i64) : 1i64 : threads;
+    if (n > d.unit_count) { n = is (d.unit_count < 1i64) : 1i64 : d.unit_count; }
+    int64:all = d.info.len + d.types.len;
+    Block:answers = raw block_new(n * 64i64);
+    defer { drop block_free(@answers); }
+    // Neighbours in the file, about as many bytes for each
+    int64:u = d.first_unit;
+    int64:ends = d.first_unit + d.unit_count;
+    int64:given = 0i64;
+    for (int64:k in 0i64...n) {
+        drop put_int(answers, (k * 64i64) + 24i64, u);
+        int64:first = u;
+        while (u < ends) decreases ends - u {
+            if (k < n - 1i64 && given >= (all / n) * (k + 1i64)) { break; }
+            given = given + (s.units[u].ends - s.units[u].at);
+            u = u + 1i64;
+        }
+        drop put_int(answers, (k * 64i64) + 32i64, u - first);
+    }
+    relay await begin_parts(s, d, 0i64, n, answers);
+    // All have ended here
+    List<Scan>:scans = raw list_init::<Scan>(n);
+    for (int64:k in 0i64...n) {
+        Scan:c = raw scan_empty();
+        c.rows = Block{ at: raw int64_at(answers, k * 64i64), len: raw int64_at(answers, (k * 64i64) + 8i64) };
+        c.count = raw int64_at(answers, (k * 64i64) + 16i64);
+        drop list_push(@scans, move(c));
+    }
+    g.indexes[file] = raw gather(@scans);
+    for (int64:k in 0i64...n) { Block:rows = scans[k].rows; drop block_free(@rows); }
+    pass NIL;
+};

@@ -27,6 +27,9 @@ GATES = {
     "plan": "python3 tests/check_plan.py",
     "io": "tests/units/run.py io",
     "live": "tests/units/run.py live",
+    "lines": "tests/units/run.py lines",
+    "patterns": "tests/units/run.py patterns",
+    "index": "tests/units/run.py index",
     "entries": "tests/units/run.py entries",
     "unpack": "tests/units/run.py unpack",
     "terminal": OURS + "tests/terminal.py",
@@ -102,6 +105,24 @@ PLANTED = [
     ("src/dwarf/entries.npk", "if (x.tag == 0u64) { depth = depth - 1i64; }", "if (x.tag == 0u64) { depth = 0i64; }", "entries"),
     ("src/dwarf/ranges.npk", "drop add(out, base +% low, base +% high);", "drop add(out, low, high);", "entries"),
     ("src/dwarf/ranges.npk", "if (low == ~0u64) { base = high; continue; }", "", "entries"),
+    # WP-09
+    ("src/dwarf/index.npk", "counts = has_code || folded_only;", "counts = has_code;", "index", FEW),
+    ("src/dwarf/index.npk", "passed = row < 0i64 || (what == What.Enum && !enum_class);", "passed = row < 0i64;", "index"),
+    ("src/dwarf/index.npk", "&& x.from_ > from_) {", ") {", "index"),
+    ("src/dwarf/index.npk", "((new_one + 1u64) << 32u64)", "(new_one << 32u64)", "index"),
+    ("src/dwarf/index.npk", "if (next > r.at) { r.at = next; } else { drop skip_children(b, @r, @c.kinds, t, @u); }", "r.at = is (next > r.at) : next + 1i64 : r.at;", "index"),
+    ("src/dwarf/index_threads.npk", "drop put_int(answers, (k * 64i64) + 32i64, u - first);", "drop put_int(answers, (k * 64i64) + 32i64, (u - first) / 2i64 + 1i64);", "index"),
+    ("src/dwarf/index.npk", "if (!fits || (whole && in_row >= 0i64)) { continue; }", "if (fits) { continue; }", "index"),
+    # WP-10
+    ("src/dwarf/lines.npk", "LineStep:x = raw line_step(255i64,", "LineStep:x = raw line_step(254i64,", "lines", FEW),
+    ("src/dwarf/lines.npk", "if (begins != 0u64 &&", "if (", "lines"),
+    ("src/dwarf/lines.npk", "file = 1i64;\n            line = 1i64;\n            column = 0u64;", "line = 1i64;\n            column = 0u64;", "lines"),
+    ("src/base/pattern.npk", "for (int64:n in (is (least == 0i64) : 1i64 : least)...most)", "for (int64:n in least...most)", "patterns", FEW),
+    ("src/base/pattern.npk", "s.a = s.a & ~1024u64; }", "}", "commands"),
+    ("src/base/pattern.npk", "holds = left_word && !right_word; }", "holds = !right_word; }", "patterns"),
+    ("src/source/spots.npk", "if (o.line == r.line && o.file == r.file && !o.ends && o.statement) { continue; }", "", "commands"),
+    ("src/source/spots.npk", "if (next == 0i64 || here_line < next) { next = here_line; }", "next = here_line;", "commands"),
+    ("src/source/list.npk", "int64:first = line - (n / 2i64);", "int64:first = line - 5i64;", "commands"),
 ]
 
 
