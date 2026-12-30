@@ -39,6 +39,8 @@ use "../dwarf/types.npk".*;
 use "../image/image.npk".*;
 use "../run/watched.npk".*;
 use "./display.npk".*;
+use "../live/signals.npk".*;
+use "../live/syscall_names.npk".*;
 
 // --- break -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -618,8 +620,47 @@ func:say_what = NIL(Desk->:d, Stop:t) never fails {
         if (words.len > 0i64) { drop say(d, " matching "); drop say(d, words); }
         pass NIL;
     }
+    if (t.kind == StopKind.CatchSignal) {
+        drop say(d, is ((raw find_byte(words, 32u8, 0i64)) > 0i64) : "signals \"" : "signal \"");
+        drop say(d, is (words.len == 0i64) : "<standard signals>" : is (raw same(words, "all")) : "<any signal>" : raw signals_listed(words));
+        drop say(d, "\" ");
+        pass NIL;
+    }
+    if (t.kind == StopKind.CatchCall) {
+        drop say(d, is ((raw find_byte(words, 32u8, 0i64)) > 0i64) : "syscalls \"" : "syscall \"");
+        drop say(d, is (words.len == 0i64) : "<any syscall>" : raw calls_listed(words, false));
+        drop say(d, "\" ");
+        pass NIL;
+    }
     drop say(d, words);
     pass NIL;
+};
+// The names of signals or system calls whose numbers a catchpoint has.
+func:signals_listed = string(string:numbers) never fails {
+    Buf:o = raw buf_new();
+    int64:at = 0i64;
+    while (at < numbers.len) unbounded {                       // each round takes a number
+        Number:x = raw digits(numbers, at, 10u64);
+        if (!x.good) { break; }
+        if (at > 0i64) { drop put_byte(@o, 32u8); }
+        drop put(@o, raw signal_name(raw signal_row(x.value =>! int64)));
+        at = at + x.len + 1i64;
+    }
+    pass raw buf_take(@o);
+};
+func:calls_listed = string(string:numbers, bool:full) never fails {
+    Buf:o = raw buf_new();
+    int64:at = 0i64;
+    while (at < numbers.len) unbounded {                       // each round takes a number
+        Number:x = raw digits(numbers, at, 10u64);
+        if (!x.good) { break; }
+        if (at > 0i64) { drop put(@o, is (full) : " " : ", "); }
+        string:name = raw call_name(x.value =>! int64);
+        if (full && !(raw is_digit(raw byte_at(name, 0i64)))) { drop put_byte(@o, 39u8); drop put(@o, name); drop put(@o, "' ["); drop put_unsigned(@o, x.value); drop put_byte(@o, 93u8); }
+        else { drop put(@o, name); }
+        at = at + x.len + 1i64;
+    }
+    pass raw buf_take(@o);
 };
 // Whether a stop waits for a resolver. Of several places, the one in the file that was there first counts.
 func:is_resolver = bool(Desk->:d, Stop:t) never fails {
@@ -745,10 +786,19 @@ func:format_of_print = string(string:all) never fails {
     pass raw copy_of(raw part(all, is (raw begins(all, "printf ")) : 7i64 : 0i64, is (ends < 0i64) : all.len : ends));
 };
 
+func:catch_word = string(StopKind:k) pure never fails {
+    if (k == StopKind.CatchSignal) { pass "signal"; }
+    if (k == StopKind.CatchCall) { pass "syscall"; }
+    if (k == StopKind.CatchFork) { pass "fork"; }
+    if (k == StopKind.CatchVfork) { pass "vfork"; }
+    if (k == StopKind.CatchExec) { pass "exec"; }
+    pass is (k == StopKind.CatchLoad) : "load" : "unload";
+};
 func:save = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (file name in which to save)"); pass NIL; }
     if (!(raw has_stops(d))) { drop say_line(d, "Nothing to save."); pass NIL; }
     Buf:o = raw buf_new();
+    defer { drop buf_free(@o); }
     for (int64:i in 1i64...d.s.stops.count) {
         Stop:t = d.s.stops[i];
         if (t.number <= 0i64) { continue; }
@@ -760,7 +810,14 @@ func:save = NIL(Desk->:d, string:words) never fails {
         else if (t.kind == StopKind.Watch || t.kind == StopKind.WatchSteps) { drop put(@o, "watch "); drop put(@o, place); }
         else if (t.kind == StopKind.WatchRead) { drop put(@o, "rwatch "); drop put(@o, place); }
         else if (t.kind == StopKind.WatchAccess) { drop put(@o, "awatch "); drop put(@o, place); }
-        else { drop put(@o, "catch "); drop put(@o, place); }
+        else {
+            drop put(@o, "catch ");
+            drop put(@o, raw catch_word(t.kind));
+            // A list of numbers, or a pattern
+            string:list = is (t.kind == StopKind.CatchSignal && !(raw same(place, "all"))) : raw signals_listed(place) : is (t.kind == StopKind.CatchCall) : raw calls_listed(place, false) : raw copy_of(place);
+            if (list.len > 0i64) { drop put_byte(@o, 32u8); }
+            for (int64:k in 0i64...list.len) { uint8:c = raw byte_at(list, k); if (c != 44u8 || t.kind != StopKind.CatchCall) { drop put_byte(@o, c); } }
+        }
         if (t.only_thread != 0i64) { drop put(@o, " thread "); drop put_signed(@o, t.only_thread); }
         drop put_byte(@o, 10u8);
         if (t.condition.i != 0i64) { drop put(@o, "  condition $bpnum "); drop put(@o, raw stop_text(d, t.condition)); drop put_byte(@o, 10u8); }
@@ -791,6 +848,72 @@ pub func:catch_library = NIL(Desk->:d, string:words, bool:load, bool:temporary) 
     drop say(d, is (temporary) : "Temporary catchpoint " : "Catchpoint ");
     drop say_number(d, t.number);
     drop say_line(d, is (load) : " (load)" : " (unload)");
+    pass NIL;
+};
+
+func:make_catch = int64(Desk->:d, StopKind:kind, string:list, bool:temporary) never fails {
+    List<Spot>:nowhere = raw list_init::<Spot>(1i64);
+    int64:row = raw new_stop(d, kind, list, @nowhere);
+    Stop:t = d.s.stops[row];
+    t.waits = false;
+    if (temporary) { t.afterwards = Afterwards.Delete; }
+    d.s.stops[row] = t;
+    drop say(d, "Catchpoint ");
+    drop say_number(d, t.number);
+    drop say(d, " (");
+    pass row;
+};
+func:add_number = NIL(Buf->:o, int64:n) never fails { if (o.len > 0i64) { drop put_byte(o, 32u8); } drop put_signed(o, n); pass NIL; };
+// `catch signal [all | SIGNAL...]`
+pub func:catch_signal = NIL(Desk->:d, string:words, bool:temporary) never fails {
+    Buf:list = raw buf_new();
+    bool:all = false;
+    int64:at = 0i64;
+    while (at < words.len) unbounded {                         // each round takes a word
+        string:w = raw copy_of(raw next_word(words, @at));
+        if (raw same(w, "all")) { all = true; if (list.len > 0i64 || (raw trim(raw from(words, at))).len > 0i64) { drop wrong(d, Code.CliWords, "'all' cannot be caught with other signals"); drop buf_free(@list); pass NIL; } continue; }
+        if (all) { drop wrong(d, Code.CliWords, "'all' cannot be caught with other signals"); drop buf_free(@list); pass NIL; }
+        Number:n = raw digits(w, 0i64, 10u64);
+        int64:row = raw signal_called(w);
+        if (n.good && n.len == w.len) {
+            row = (n.value =>! int64) - 1i64;
+            if (row < 0i64 || row > 14i64) { drop wrong(d, Code.CliWords, "Only signals 1-15 are valid as numeric signals.\nUse \"info signals\" for a list of symbolic signals."); drop buf_free(@list); pass NIL; }
+        }
+        if (row < 0i64) { drop wrong_name(d, Code.CliWords, "Unknown signal name '", w, "'."); drop buf_free(@list); pass NIL; }
+        drop add_number(@list, raw signal_number(row));
+    }
+    string:numbers = raw buf_take(@list);
+    discard(raw make_catch(d, StopKind.CatchSignal, raw either(all, "all", numbers), temporary));
+    if (all) { drop say_line(d, "any signal)"); }
+    else if (numbers.len == 0i64) { drop say_line(d, "standard signals)"); }
+    else { drop say(d, is ((raw find_byte(numbers, 32u8, 0i64)) > 0i64) : "signals " : "signal "); drop say(d, raw signals_listed(numbers)); drop say_line(d, ")"); }
+    pass NIL;
+};
+// `catch syscall [NAME | NUMBER | group:NAME]...`
+pub func:catch_call = NIL(Desk->:d, string:words, bool:temporary) never fails {
+    Buf:list = raw buf_new();
+    int64:at = 0i64;
+    while (at < words.len) unbounded {                         // each round takes a word
+        string:w = raw copy_of(raw next_word(words, @at));
+        Number:n = raw digits(w, 0i64, 10u64);
+        if (n.good && n.len == w.len) { drop add_number(@list, (n.value & 2147483647u64) =>! int64); continue; }
+        int64:colon = is (raw begins(w, "group:")) : 6i64 : is (raw begins(w, "g:")) : 2i64 : 0i64;
+        bool:some = false;
+        string:wanted = raw copy_of(raw from(w, colon));
+        for (int64:i in 0i64...SYSCALL_ROWS) {
+            string:row = string_from_bytes(SYSCALLS[i].ptr, SYSCALLS[i].len);
+            int64:k = 0i64;
+            bool:fits = false;
+            int64:which = 0i64;
+            while (k < row.len) unbounded { string:x = raw next_word(row, @k); if ((which > 0i64) == (colon > 0i64)) { if (raw same(x, wanted)) { fits = true; } } which = which + 1i64; }          // each round takes a word
+            if (fits) { drop add_number(@list, i); some = true; }
+        }
+        if (!some) { drop wrong_name(d, Code.CliWords, is (colon > 0i64) : "Unknown syscall group '" : "Unknown syscall name '", wanted, "'."); drop buf_free(@list); pass NIL; }
+    }
+    string:numbers = raw buf_take(@list);
+    discard(raw make_catch(d, StopKind.CatchCall, numbers, temporary));
+    if (numbers.len == 0i64) { drop say_line(d, "any syscall)"); }
+    else { drop say(d, is ((raw find_byte(numbers, 32u8, 0i64)) > 0i64) : "syscalls " : "syscall "); drop say(d, raw calls_listed(numbers, true)); drop say_line(d, ")"); }
     pass NIL;
 };
 

@@ -349,9 +349,11 @@ Without the processor, each instruction is a step. That takes 5 µs, about half 
 
 **Read.** Doc 03 §7. `signals.talk`. `signal(7)`, `sigaction(2)`.
 
-**Do.** `signals.npk` with `handle`'s table; `siginfo.npk`; `scripts/gen_syscalls.py` makes `syscall_names.npk`; `syscalls.npk` with both stops of a call and the compared watches.
+**Do.** `signals.npk` with `handle`'s table; `scripts/gen_syscalls.py` makes `syscall_names.npk`; both stops of a call, and the compared watches.
 
 **Done when** `signals.talk` passes, and `case:the_kernel_writes_into_watched_memory` too.
+
+**As built.** gdb counts signals from 1 to 15 in an order of its own: 10 is `SIGBUS`, and the kernel's 10 is `SIGUSR1`. So `handle 10`, `signal 10` and `catch signal 10` mean gdb's. As soon as the C library is there, `SIG32` and `SIG33` pass without a word, for it cancels threads with them. The names and groups of system calls are those that gdb answers with; which end of a call a thread has stopped at is asked of the kernel (`PTRACE_GET_SYSCALL_INFO`), so nobody has to count. `catch signal all` doesn't stop at npkdebug's own traps, as gdb does at its own ones in the dynamic linker.
 
 ### WP-28 — Shared libraries
 

@@ -41,6 +41,8 @@ use "./watched.npk".*;
 use "../stack/frame_store.npk".*;
 use "../dwarf/places.npk".*;
 use "./going.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../live/syscall_names.npk".*;
 
 // --- where a place is -------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -544,6 +546,53 @@ pub func:watches_hit = bool(Desk->:d, uint64:slots, bool:by_slots, bool:by_steps
     }
     pass stays;
 };
+// --- signals and system calls ---------------------------------------------------------------------------------------------------------------------------
+
+// Whether a number is in the list that a catchpoint has as its place, or that list means everything.
+func:is_listed = bool(string:list, int64:n) never fails {
+    int64:at = 0i64;
+    while (at < list.len) unbounded {                          // each round takes a number
+        Number:x = raw digits(list, at, 10u64);
+        if (!x.good) { break; }
+        if ((x.value =>! int64) == n) { pass true; }
+        at = at + x.len + 1i64;
+    }
+    pass false;
+};
+func:is_caught = bool(Desk->:d, Stop:t, StopKind:kind, int64:n) never fails {
+    if (t.number <= 0i64 || !t.enabled || t.kind != kind) { pass false; }
+    string:list = raw stop_text(d, t.place);
+    if (raw same(list, "all")) { pass true; }
+    // Without a list these are all signals but the two that a debugger works with
+    if (list.len == 0i64) { pass kind == StopKind.CatchCall || (n != SIGTRAP && n != SIGINT); }
+    pass raw is_listed(list, n);
+};
+pub func:catches_calls = bool(Desk->:d) never fails { for (int64:i in 1i64...d.s.stops.count) { Stop:t = d.s.stops[i]; if (t.kind == StopKind.CatchCall && t.enabled && t.number > 0i64) { pass true; } } pass false; };
+pub func:catches_call = bool(Desk->:d, int64:n) never fails { for (int64:i in 1i64...d.s.stops.count) { if (raw is_caught(d, d.s.stops[i], StopKind.CatchCall, n)) { pass true; } } pass false; };
+// The chosen thread gets a signal, or begins or ends a system call. The answer is whether somebody waited for that; `what` says it.
+pub func:catch_hit = bool(Desk->:d, StopKind:kind, int64:n, string:what) never fails {
+    bool:stays = false;
+    for (int64:i in 1i64...d.s.stops.count) {
+        if (!(raw is_caught(d, d.s.stops[i], kind, n)) || !(raw is_hit(d, i))) { continue; }
+        while (d.run.hit_words.count < d.run.hits.count) decreases d.run.hits.count - d.run.hit_words.count { drop list_push(@d.run.hit_words, ""); }
+        drop list_push(@d.run.hit_words, raw copy_of(what));
+        drop list_push(@d.run.hits, i);
+        drop list_push(@d.run.hit_places, 1i64);
+        stays = true;
+    }
+    pass stays;
+};
+pub func:call_name = string(int64:n) never fails {
+    if (n >= 0i64 && n < SYSCALL_ROWS) {
+        string:row = string_from_bytes(SYSCALLS[n].ptr, SYSCALLS[n].len);
+        int64:blank = raw find_byte(row, 32u8, 0i64);
+        if (row.len > 0i64) { pass raw copy_of(raw part(row, 0i64, is (blank < 0i64) : row.len : blank)); }
+    }
+    Buf:o = raw buf_new();
+    drop put_signed(@o, n);
+    pass raw buf_take(@o);
+};
+
 // A function has gone back to its caller, and nobody can watch its variables any more. A deeper call of the same one goes back there too.
 func:function_left = bool(Desk->:d, int64:row) never fails {
     bool:some = false;

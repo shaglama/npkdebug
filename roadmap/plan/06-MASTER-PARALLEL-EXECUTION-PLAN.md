@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 214 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 215 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -67,7 +67,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-24` | 5 | `open` | `src/run/stops.npk`, `src/run/prologue.npk`, `src/run/run_store.npk`, `src/run/going.npk`, `src/cmd/breaks.npk`, `src/cmd/going_commands.npk` | `PORT-04, PORT-06, PORT-09 -> PORT-12` | `WP-21`, `WP-23` | `AT-08` |
 | `WP-25` | 5 | `open` | `src/run/steps.npk`, `src/run/skip.npk`, `src/cmd/stepping.npk` | `PORT-10, PORT-11, PORT-12 -> NONE` | `WP-19`, `WP-24` | `AT-08` |
 | `WP-26` | 5 | `open` | `src/run/watched.npk`, `tests/questions/` | `PORT-09, PORT-12 -> NONE` | `WP-24` | `AT-08` |
-| `WP-27` | 5 | `open` | `src/live/signals.npk`, `src/live/signal_names.npk`, `src/live/syscalls.npk`, `src/live/syscall_names.npk`, `src/value/signal_value.npk`, `scripts/gen_signals.py`, `scripts/gen_syscalls.py` | `PORT-12 -> NONE` | `WP-25`, `WP-26` | `AT-08` |
+| `WP-27` | 5 | `open` | `src/live/signals.npk`, `src/live/signal_names.npk`, `src/live/syscall_names.npk`, `src/value/signal_value.npk`, `scripts/gen_signals.py`, `scripts/gen_syscalls.py` | `PORT-12 -> NONE` | `WP-25`, `WP-26` | `AT-08` |
 | `WP-28` | 5 | `open` | `src/live/libraries.npk`, `src/image/probes.npk`, `src/cmd/probing.npk` | `PORT-05, PORT-12 -> NONE` | `WP-25` | `AT-08` |
 | `WP-29` | 5 | `open` | `src/live/thread_local.npk`, `src/cmd/threads.npk` | `PORT-11, PORT-12 -> NONE` | `WP-27`, `WP-28` | `AT-08` |
 | `WP-30` | 5 | `open` | `src/live/forks.npk`, `src/live/attach.npk`, `src/cmd/inferiors.npk`, `src/cmd/proc.npk`, `tests/stress.py` | `PORT-12 -> NONE` | `WP-29` | `AT-08`, `AT-16` |

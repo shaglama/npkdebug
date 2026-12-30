@@ -271,9 +271,17 @@ PLANTED = [
     ("src/run/watched.npk", "if (d.run.slots.count >= SLOTS) { drop list_truncate(@d.run.slots, before); pass false; }", "if (d.run.slots.count >= SLOTS) { pass false; }", "talks watching watched"),
     ("src/run/stops.npk", "(raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first < w.cfa) { pass false; }", "false) { pass false; }", "talks watching calls"),
     ("src/run/stops.npk", "if (d.run.in_condition) { pass false; }", "", "talks watching calls"),
-    ("src/run/going.npk", "if (raw written_by_kernel(d)) { break; }", "", "cases", FEW),
+    ("src/run/going.npk", "(raw written_by_kernel(d)) || (raw catches_call(", "(raw catches_call(", "cases", FEW),
     ("src/run/going.npk", "if (v == Verdict.Done && (raw needs_steps(d))) {", "if (false) {", "talks watching"),
     ("src/cmd/going_commands.npk", "if (t.number > d.s.stops[d.run.hits[last]].number) { continue; }", "", "talks watching"),
+    # WP-27
+    ("src/run/stops.npk", "pass kind == StopKind.CatchCall || (n != SIGTRAP && n != SIGINT);", "pass kind == StopKind.CatchCall;", "talks signals", FEW),
+    ("src/run/going.npk", "pass is ((raw watches_memory(d)) || (raw catches_calls(d))) : Going.ToCall : Going.On;", "pass is (raw watches_memory(d)) : Going.ToCall : Going.On;", "talks system calls", FEW),
+    ("src/live/trace.npk", "(<-begins) = op == 1u8;", "(<-begins) = op == 2u8;", "talks system calls"),
+    ("src/cmd/going_commands.npk", "if (n >= 1i64 && n <= 15i64) { pass n - 1i64; }", "if (n >= 1i64 && n <= 15i64) { pass raw signal_row(n); }", "talks signals"),
+    ("src/live/libraries.npk", "for (int64:i in 32i64...34i64) {", "for (int64:i in 34i64...36i64) {", "cases"),
+    ("src/cmd/going_commands.npk", "if (number != 0i64) { d.run.signal = number; d.run.why = Why.Signal; }", "", "talks signals"),
+    ("src/cmd/complete.npk", "int64:colon = is (raw begins(word, \"group:\")) : 6i64 : is (raw begins(word, \"g:\")) : 2i64 : 0i64;", "int64:colon = is (raw begins(word, \"group:\")) : 6i64 : 0i64;", "talks system calls"),
     # What the talks about instructions found besides: signals amid steps, stubs, names in several files
     ("src/run/going.npk", "if (code == ENTERED) { d.run.entered = true; }", "", "talks handlers", FEW),
     ("src/run/steps.npk", "if ((raw rip(d)) != pc) { pass true; }", "", "cases"),

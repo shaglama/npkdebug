@@ -113,6 +113,18 @@ pub func:write_signal = int64(Live->:l, int64:task) never fails {
 
 pub func:interrupt = int64(int64:task) never fails { pass raw k_ptrace(PTRACE_INTERRUPT, task, 0i64, 0i64); };
 
+// Which system call a thread has stopped at: its number, or -1 if it isn't at one. `begins` says which of its two ends that is.
+pub func:call_stopped_at = int64(Live->:l, int64:task, bool->:begins) never fails {
+    drop block_clear(l.words, W_SIGNAL, 128i64);
+    int64:r = raw k_ptrace(PTRACE_GET_SYSCALL_INFO, task, 88i64, l.words.at + W_SIGNAL);
+    if (r <= 0i64) { pass 0i64 - 1i64; }
+    uint8:op = raw get8(l.words, W_SIGNAL);
+    (<-begins) = op == 1u8;
+    // Only the beginning has the number; the end leaves it to the register that keeps it
+    if (op == 1u8) { pass (raw get64(l.words, W_SIGNAL + 24i64)) =>! int64; }
+    pass 0i64 - 1i64;
+};
+
 // --- the debug registers --------------------------------------------------------------------------------------------------
 
 pub func:debug_register = uint64(Live->:l, int64:task, int64:n) never fails {
