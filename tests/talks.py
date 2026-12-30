@@ -360,6 +360,14 @@ def files_of_memory():
                 " ;; restore a.out binary &matrix 40 ;; restore a.out binary &matrix 8 4 ;; restore a.out binary &matrix -1 ;; dump ihex value b.out matrix ;; set var matrix[1][1]=77 ;; restore b.out ;; print matrix ;; dump srec value c.out matrix ;; set var matrix[1][1]=78 ;; restore c.out"
                 " ;; print matrix ;; restore b.out 4 ;; print matrix ;; restore b.out 0 0x404034 0x404038 ;; restore b.out 0 0x5 ;; print matrix ;; restore nosuch binary 0 ;; restore nosuch ;; restore a.out ;; dump srec memory c.out main main+70 ;; restore c.out 0 ;; restore a.out foo"
                 " ;; dump ihex memory d.out 0x404000 0x404100 ;; restore d.out ;; compare-sections ;; compare-sections .data").split(" ;; ")
+    # Memory is searched in pieces, and what's looked for may lie in two of them. What's found may lie in what was found before
+    yield from ("set $from = $sp - 70000 ;; set var *(int *)($from + 15997) = 0x5a17c3e1 ;; set var *(int *)($from + 31998) = 0x5a17c3e1 ;; set var *(int *)($from + 47999) = 0x5a17c3e1 ;; find $from, +70000, 0x5a17c3e1 ;; print $_ - $from"
+                " ;; find/b $from, +70000, (char)0xe1, (char)0xc3, (char)0x17 ;; print $numfound ;; find/b &matrix, +24, (char)0, (char)0 ;; print $numfound").split(" ;; ")
+    # The heap goes over a border of 64 KB, where lines of ihex end
+    yield from ("print ((void *(*)(long))malloc)(1)", "set var *(int *)0x40fffe = 0x11223344")
+    for kind in kinds:
+        for what in ("0x40fff9 0x410016", "0x40fff0 0x410010", "0x40ffff 0x410001"):
+            yield from [f"dump {kind}memory m.out {what}", show]
 
 
 def regions():
