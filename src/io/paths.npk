@@ -1,0 +1,93 @@
+// Names of files (PORT-03, WP-02).
+
+mod:paths;
+
+use "./text.npk".*;
+use "./block.npk".*;
+use "./calls.npk".*;
+
+pub func:is_absolute = bool(string:p) never fails { pass (raw byte_at(p, 0i64)) == 47u8; };
+
+// What's behind the last slash, as a view.
+pub func:last_part = string(string:p) never fails {
+    int64:i = p.len;
+    while (i > 0i64) decreases i { if (p.ptr[i - 1i64] == 47u8) { break; } i = i - 1i64; }
+    pass raw from(p, i);
+};
+// What's in front of it, without the slash: "." if there's none, and "/" for the root.
+pub func:folder_of = string(string:p) never fails {
+    int64:i = p.len;
+    while (i > 0i64) decreases i { if (p.ptr[i - 1i64] == 47u8) { break; } i = i - 1i64; }
+    if (i == 0i64) { pass "."; }
+    if (i == 1i64) { pass "/"; }
+    pass raw part(p, 0i64, i - 1i64);
+};
+
+pub func:joined = string(string:folder, string:p) never fails {
+    if (folder.len == 0i64 || (raw is_absolute(p))) { pass raw copy_of(p); }
+    if (raw ends_in(folder, "/")) { pass string_concat(folder, p); }
+    pass string_concat(string_concat(folder, "/"), p);
+};
+
+// Without `.`, `..` and double slashes, by the text alone.
+pub func:tidy = string(string:p) never fails {
+    Buf:b = raw buf_new();
+    bool:absolute = raw is_absolute(p);
+    if (absolute) { drop put_byte(@b, 47u8); }
+    int64:base = b.len;
+    int64:i = 0i64;
+    while (i < p.len) decreases p.len - i {
+        int64:next = raw find_byte(p, 47u8, i);
+        if (next < 0i64) { next = p.len; }
+        string:word = raw part(p, i, next);
+        if (word.len == 0i64 || (raw same(word, "."))) { }
+        else if (raw same(word, "..")) {
+            string:so_far = raw buf_copy(@b);
+            string:last = raw last_part(so_far);
+            if (b.len > base && !(raw same(last, ".."))) {
+                b.len = b.len - last.len;
+                if (b.len > base) { b.len = b.len - 1i64; }
+            } else if (!absolute) {
+                if (b.len > base) { drop put_byte(@b, 47u8); }
+                drop put(@b, "..");
+            }
+        } else {
+            if (b.len > base) { drop put_byte(@b, 47u8); }
+            drop put(@b, word);
+        }
+        i = next + 1i64;
+        if (next == p.len) { break; }
+    }
+    if (b.len == 0i64) { drop put_byte(@b, 46u8); }
+    pass raw buf_take(@b);
+};
+
+// Where we are.
+pub func:here = string() never fails {
+    Block:b = raw block_new(4096i64);
+    defer { drop block_free(@b); }
+    int64:n = raw k_readlink("/proc/self/cwd", b);
+    if (n <= 0i64) { pass "."; }
+    pass raw text_at(b, 0i64, n);
+};
+pub func:absolute = string(string:p) never fails {
+    if (raw is_absolute(p)) { pass raw tidy(p); }
+    string:h = raw here();
+    string:j = raw joined(h, p);
+    pass raw tidy(j);
+};
+// Where a link leads, or the path itself.
+pub func:followed = string(string:p) never fails {
+    Block:b = raw block_new(4096i64);
+    defer { drop block_free(@b); }
+    string:now = raw absolute(p);
+    for (int64:turn in 0i64...40i64) {
+        int64:n = raw k_readlink(now, b);
+        if (n <= 0i64 || n >= 4096i64) { break; }
+        string:to = raw text_at(b, 0i64, n);
+        string:folder = raw copy_of(raw folder_of(now));
+        string:j = raw joined(folder, to);
+        now = raw tidy(j);
+    }
+    pass move(now);
+};

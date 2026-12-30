@@ -53,6 +53,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** `ESRCH`, `EPERM` and `EIO` are told apart, and a file cut short while it's mapped ends the unit test with a message.
 
+**As built.** A call gives what the kernel gives: 0 or more, or the error's number, negative. So nobody needs Nitpick's `Error` for it. The kernel wants addresses as numbers, in structures too, and Nitpick gives none for its own memory: what goes to the kernel lies in blocks (`block.npk`), pages whose address is known and whose bytes are checked. A reader (`Cur` in `bytes.npk`) that comes to its end is bad from there on and gives zeros, so a loop asks once and not at each step. A file cut short ends in `failsafe` with `MachineFault`, which can't say which file it was.
+
 ### WP-03 — A live program
 
 **Read.** Doc 03 §1 to §4. `ptrace(2)` in full. `tests/seed/tracer.npk`.

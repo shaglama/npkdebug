@@ -1,0 +1,45 @@
+// The number of a kernel's error, and its words (plan doc 00 §7, WP-02).
+//
+// Nitpick names five of the kernel's errors and lets nobody else give one a number (NITPICK-RESOLVE-010). A tracer has
+// to tell `ESRCH` from `EPERM`. The error of `sys` is the kernel's own number, negative, in the memory of the
+// `Error`: it's read there, here and nowhere else (docs/FINDINGS.md).
+
+mod:errors;
+
+use "../contracts/linux_spec.npk".*;
+
+// 1 to 4095 for the kernel's, and 4096 or more for one of Nitpick's own.
+pub func:errno_of = int64(Error:e) never fails {
+    Error:mine = e;
+    wild int32->:word = (@mine) =>! wild int32->;
+    int64:n = (<-word) => int64;
+    pass is (n < 0i64) : 0i64 - n : n;
+};
+
+// In the words that every program uses for them.
+pub func:errno_words = string(int64:n) pure never fails {
+    pick (n) {
+        (EPERM)   { pass "Operation not permitted"; },
+        (ENOENT)  { pass "No such file or directory"; },
+        (ESRCH)   { pass "No such process"; },
+        (EINTR)   { pass "Interrupted system call"; },
+        (EIO)     { pass "Input/output error"; },
+        (E2BIG)   { pass "Argument list too long"; },
+        (ENOEXEC) { pass "Exec format error"; },
+        (EBADF)   { pass "Bad file descriptor"; },
+        (ECHILD)  { pass "No child processes"; },
+        (EAGAIN)  { pass "Resource temporarily unavailable"; },
+        (ENOMEM)  { pass "Cannot allocate memory"; },
+        (EACCES)  { pass "Permission denied"; },
+        (EFAULT)  { pass "Bad address"; },
+        (EBUSY)   { pass "Device or resource busy"; },
+        (EEXIST)  { pass "File exists"; },
+        (ENOTDIR) { pass "Not a directory"; },
+        (EISDIR)  { pass "Is a directory"; },
+        (EINVAL)  { pass "Invalid argument"; },
+        (ENOTTY)  { pass "Inappropriate ioctl for device"; },
+        (ETXTBSY) { pass "Text file busy"; },
+        (ENOSYS)  { pass "Function not implemented"; },
+        (*)       { pass "the system refused it"; }
+    }
+};

@@ -30,8 +30,8 @@ The language: `.nitpick/meta/specs/`, and the [guides](https://github.com/altern
 - Every `while` has `decreases` or `unbounded`; with the latter, a comment says why it ends.
 - Numbers trap when they overflow. Check a length from a file against what's left (`len > end - at`) before you add to it.
 - `failsafe` names every error that can reach it. The compiler lists what's missing, and `(*)` doesn't count.
-- A literal is at most 2⁶³-1, also for `uint64`. `old`, `limit`, `unit`, `stack`, `pid`, `tid`, `thread` and `where` are keywords.
-- A kernel's error has a number only in `src/io/errors.npk`; elsewhere it's asked for there.
+- A literal is at most 2⁶³-1, also for `uint64`. Many plain words are keywords: `end`, `enum`, `error`, `fail`, `fall`, `give`, `impl`, `joins`, `limit`, `old`, `on`, `pick`, `pid`, `prove`, `range`, `raw`, `result`, `stack`, `thread`, `tid`, `till`, `unit`, `use`, `where`, `with`.
+- A system call goes through `src/io/calls.npk`, which gives the error's number, negative. What the kernel reads or writes lies in a block (`src/io/block.npk`).
 - NIKOS follows a `for` that isn't left early, with nothing added to its counter.
 - `scripts/build.sh` is the only build; `npkg` can't build a project outside Nitpick's own tree.
 

@@ -125,5 +125,5 @@ What's learned about the compiler goes to `docs/FINDINGS.md`, as in [npkcee's](h
 | **Debug registers know nothing of the kernel** | `read` changes a watched buffer, and nobody notices | Watched values are compared at the end of each system call that can write (`case:the_kernel_writes_into_watched_memory`). |
 | **The shadow stack** | Newer processors keep a second copy of return addresses. After `return`, or a call into the program, the next `ret` faults | Where a program has one (`pl3_ssp`), it's changed together with the stack (doc 03 §5, §12). |
 | **The red zone** | A call into the program damages 128 bytes below `rsp` | The stack for a call begins below them (doc 03 §12). |
-| **A `Error` has no number** | `EPERM` and `ESRCH` look the same | `src/io/errors.npk` reads it, in this one place (research, "A tracer in Nitpick"). |
+| **An `Error` has no number** | `EPERM` and `ESRCH` look the same | `src/io/errors.npk` reads it, in this one place (research, "A tracer in Nitpick"). |
 | **`\n` in a template string** stays two characters in Nitpick | Lines run together | Constants in `"…"`; the thin path compares text from the first day (`AT-08`). |

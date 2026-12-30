@@ -1,0 +1,326 @@
+// The parts of src/io, called alone with inputs and answers (WP-02, gate AT-07).
+//
+//   io FOLDER          all of it, in a folder that's made for it
+//   io cut FILE        maps a file, has it cut short, and reads behind its new end: that's a bus error, which ends
+//                      in `failsafe`
+
+mod:io;
+
+use "../../src/contracts/handles.npk".*;
+use "../../src/contracts/linux_spec.npk".*;
+use "../../src/contracts/session.npk".*;
+use "../../src/io/errors.npk".*;
+use "../../src/io/block.npk".*;
+use "../../src/io/calls.npk".*;
+use "../../src/io/region.npk".*;
+use "../../src/io/bytes.npk".*;
+use "../../src/io/text.npk".*;
+use "../../src/io/paths.npk".*;
+use "../../src/io/names.npk".*;
+use "./check.npk".*;
+
+func:words_of_cstring = string(cstring:c) never fails { pass string_from_bytes(c.ptr, c.len); };
+
+// --- errors and calls ----------------------------------------------------------------------------------------------------
+
+func:try_errors = NIL(Checks->:c, Block:b) never fails {
+    drop same_number(c, "tracing nobody", raw k_ptrace(PTRACE_CONT, 999999999i64, 0i64, 0i64), 0i64 - ESRCH);
+    drop same_number(c, "tracing process 1", raw k_ptrace(PTRACE_SEIZE, 1i64, 0i64, 0i64), 0i64 - EPERM);
+    drop same_number(c, "a file that isn't there", raw k_open("/nosuch/file", OPEN_READ), 0i64 - ENOENT);
+    drop same_number(c, "a name with a zero in it", raw k_open("a\0b", OPEN_READ), 0i64 - EINVAL);
+    drop same_number(c, "reading from no file", raw k_read(999i64, b.at, 8i64), 0i64 - EBADF);
+    drop same_number(c, "writing to a wrong address", raw k_write(1i64, 1i64, 8i64), 0i64 - EFAULT);
+    drop same_number(c, "waiting without a child", raw k_wait(0i64 - 1i64, b, WALL), 0i64 - ECHILD);
+    drop same_number(c, "a signal to nobody", raw k_kill(999999999i64, 0i64), 0i64 - ESRCH);
+    drop same_number(c, "a program that is none", raw k_execve("/etc/passwd", 0i64, 0i64), 0i64 - EACCES);
+    drop same_text(c, "its words", raw errno_words(ESRCH), "No such process");
+    drop same_text(c, "words of an unknown one", raw errno_words(4000i64), "the system refused it");
+    // Reading past the end of memory that's there: our own /proc/self/mem has nothing at address 0
+    int64:memory = raw k_open("/proc/self/mem", OPEN_READ);
+    drop same_number(c, "memory that isn't there", raw k_pread(memory, b.at, 8i64, 0i64), 0i64 - EIO);
+    drop k_close(memory);
+    pass NIL;
+};
+
+func:try_blocks = NIL(Checks->:c) never fails {
+    Block:b = raw block_new(5000i64);
+    drop same_number(c, "a block has whole pages", b.len, 8192i64);
+    drop same_number(c, "and begins with zeros", raw int64_at(b, 8184i64), 0i64);
+    drop put32(b, 3i64, 0F1E2D3C4hexu32);
+    drop same_number(c, "a word at an odd place", (raw get32(b, 3i64)) => int64, 4058174404i64);
+    drop same_number(c, "with a sign", raw int32_at(b, 3i64), 0i64 - 236792892i64);
+    drop same_number(c, "its second byte", (raw get8(b, 4i64)) => int64, 211i64);
+    drop put16(b, 100i64, 0BEEFhexu16);
+    drop same_number(c, "a half word", (raw get16(b, 100i64)) => int64, 48879i64);
+    drop ok(c, "a text goes in", raw put_text(b, 200i64, "hello"));
+    drop same_text(c, "and comes out", raw text_at(b, 200i64, 5i64), "hello");
+    drop same_number(c, "with a zero behind it", (raw get8(b, 205i64)) => int64, 0i64);
+    drop ok(c, "one that's too long doesn't", !(raw put_text(b, 8188i64, "hello")));
+    Block:d = raw block_new(100i64);
+    drop block_copy(d, 0i64, b, 200i64, 6i64);
+    drop same_text(c, "a copy", raw text_at(d, 0i64, 5i64), "hello");
+    drop block_clear(d, 1i64, 3i64);
+    drop same_text(c, "cleared in the middle", raw text_at(d, 0i64, 5i64), "h\0\0\0o");
+    drop block_free(@b);
+    drop block_free(@d);
+    drop same_number(c, "a block that's gone has nothing", b.len, 0i64);
+    pass NIL;
+};
+
+func:try_waiting = NIL(Checks->:c, Block:b) never fails {
+    // A pipe, a poll on it, and a signal that's read from a file
+    drop same_number(c, "a pipe", raw k_pipe(b), 0i64);
+    int64:from_there = raw int32_at(b, 0i64);
+    int64:to_there = raw int32_at(b, 4i64);
+    drop poll_row(b, 0i64, from_there, 1u16);
+    drop same_number(c, "nothing to read yet", raw k_poll(b, 1i64, 0i64), 0i64);
+    drop put_int(b, 64i64, 1234567890123i64);
+    drop same_number(c, "eight bytes go in", raw k_write_all(to_there, b.at + 64i64, 8i64), 8i64);
+    drop same_number(c, "and there's something", raw k_poll(b, 1i64, 1000i64), 1i64);
+    drop same_number(c, "to read", (raw poll_news(b, 0i64)) => int64, 1i64);
+    drop same_number(c, "eight bytes come out", raw k_read(from_there, b.at + 128i64, 100i64), 8i64);
+    drop same_number(c, "the same ones", raw int64_at(b, 128i64), 1234567890123i64);
+    drop k_close(to_there);
+    drop same_number(c, "and then it's at its end", raw k_read(from_there, b.at + 128i64, 100i64), 0i64);
+    drop k_close(from_there);
+
+    uint64:set = 1u64 << ((SIGUSR1 - 1i64) =>! uint64);
+    drop same_number(c, "a signal is blocked", raw k_block_signals(set, b), 0i64);
+    int64:news = raw k_signal_file(set, b);
+    drop ok(c, "and has a file", news >= 0i64);
+    drop same_number(c, "that has nothing", raw k_read(news, b.at + 256i64, 128i64), 0i64 - EAGAIN);
+    drop same_number(c, "it's sent to ourselves", raw k_kill(raw k_getpid(), SIGUSR1), 0i64);
+    drop same_number(c, "and read", raw k_read(news, b.at + 256i64, 128i64), 128i64);
+    drop same_number(c, "with its number", raw int32_at(b, 256i64), SIGUSR1);
+    drop k_close(news);
+    pass NIL;
+};
+
+// --- files --------------------------------------------------------------------------------------------------------------------
+
+func:make_file = bool(string:path, string:text) never fails {
+    int64:file = raw k_open(path, OPEN_NEW);
+    if (file < 0i64) { pass false; }
+    Buf:t = raw buf_new();
+    drop put(@t, text);
+    bool:good = raw flush_to(@t, file);
+    drop buf_free(@t);
+    drop k_close(file);
+    pass good;
+};
+
+func:try_files = NIL(Checks->:c, string:folder, Block:b) never fails {
+    string:path = raw joined(folder, "some file");
+    drop ok(c, "a file is written", raw make_file(path, "first line\nsecond"));
+    FileFacts:f = raw k_facts(path, b);
+    drop ok(c, "it's a regular one", raw is_regular(f));
+    drop same_number(c, "of this size", f.size, 17i64);
+    drop ok(c, "the folder is one", raw is_folder(raw k_facts(folder, b)));
+    FileBytes:m = raw file_bytes(path);
+    drop same_number(c, "it's read", m.fault, 0i64);
+    drop ok(c, "by mapping it", m.mapped);
+    uint8[]:v = raw file_view(m);
+    drop same_text(c, "with its text", raw view(v, TextAt{ at: 11i64, len: 6i64 }), "second");
+    drop file_free(@m);
+
+    string:none = raw joined(folder, "nothing");
+    drop ok(c, "an empty file is written", raw make_file(none, ""));
+    FileBytes:e = raw file_bytes(none);
+    drop ok(c, "and read", e.fault == 0i64 && e.len == 0i64);
+    drop file_free(@e);
+    drop same_number(c, "a folder can't be read", (raw file_bytes(folder)).fault, 0i64 - EISDIR);
+    drop same_number(c, "nor what isn't there", (raw file_bytes(raw joined(folder, "nosuch"))).fault, 0i64 - ENOENT);
+    // What says that it has 0 bytes, and has some
+    FileBytes:p = raw file_bytes("/proc/self/status");
+    drop ok(c, "a file of the kernel is read through", p.fault == 0i64 && p.len > 100i64 && !p.mapped);
+    uint8[]:pv = raw file_view(p);
+    drop same_text(c, "and has its text", raw view(pv, TextAt{ at: 0i64, len: 5i64 }), "Name:");
+    drop file_free(@p);
+
+    string:other = raw joined(folder, "other");
+    drop same_number(c, "it gets another name", raw k_rename(path, other), 0i64);
+    drop same_number(c, "and goes", raw k_unlink(other), 0i64);
+    drop same_number(c, "for good", raw k_unlink(other), 0i64 - ENOENT);
+    drop same_number(c, "the empty one too", raw k_unlink(none), 0i64);
+    pass NIL;
+};
+
+// --- bytes ----------------------------------------------------------------------------------------------------------------------
+
+func:try_bytes = NIL(Checks->:c) never fails {
+    uint8[24]:raw_ones = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 0FFhexu8, 0FEhexu8, 0E5hexu8, 08Ehexu8, 026hexu8, 07Fhexu8,
+                          0C0hexu8, 0BBhexu8, 078hexu8, 104u8, 105u8, 0u8, 120u8, 121u8, 122u8, 128u8];
+    uint8[]:b = raw_ones[0i64...24i64];
+    Cur:r = raw cur_of(b, 0i64, 24i64);
+    drop same_number(c, "a byte", (raw r8(b, @r)) => int64, 1i64);
+    drop same_number(c, "two", (raw r16(b, @r)) => int64, 770i64);
+    drop same_number(c, "four", (raw r32(b, @r)) => int64, 117835012i64);
+    drop same_number(c, "what's left", raw left(@r), 17i64);
+    r.at = 0i64;
+    drop same_number(c, "eight", (raw r64(b, @r)) =>! int64, 578437695752307201i64);
+    drop same_number(c, "two with a sign", raw r_signed(b, @r, 2i64), 0i64 - 257i64);
+    drop same_number(c, "of variable length", (raw r_uleb(b, @r)) =>! int64, 624485i64);
+    drop same_number(c, "of one byte and a sign", raw r_sleb(b, @r), 0i64 - 1i64);
+    drop same_number(c, "of three and a sign", raw r_sleb(b, @r), 0i64 - 123456i64);
+    TextAt:t = raw r_text(b, @r);
+    drop same_text(c, "a text", raw view(b, t), "hi");
+    drop ok(c, "all was there", !r.bad && r.at == 20i64);
+    t = raw r_text(b, @r);
+    drop ok(c, "one without an end is bad", r.bad && t.len == 0i64);
+    drop same_number(c, "and nothing comes any more", (raw r8(b, @r)) => int64, 0i64);
+    r = raw cur_of(b, 23i64, 24i64);
+    drop same_number(c, "a number that doesn't end", (raw r_uleb(b, @r)) =>! int64, 0i64);
+    drop ok(c, "is bad", r.bad);
+    r = raw cur_of(b, 0i64, 24i64);
+    r.at = 0i64;
+    drop same_number(c, "three", (raw r24(b, @r)) => int64, 197121i64);
+    drop skip(@r, 22i64);
+    drop ok(c, "too far", r.bad);
+    drop ok(c, "a place behind the end", (raw cur_of(b, 25i64, 30i64)).bad && (raw cur_of(b, 0i64 - 1i64, 4i64)).bad);
+    drop same_number(c, "eight bytes where four are", (raw u64_at(b, 20i64)) =>! int64, 0i64);
+    drop same_number(c, "a half word anywhere", (raw u16_at(b, 17i64)) => int64, 26984i64);
+    r = raw cur_of(b, 0i64, 24i64);
+    drop same_number(c, "a size that there isn't", (raw r_sized(b, @r, 3i64)) =>! int64, 0i64);
+    drop ok(c, "is bad too", r.bad);
+    pass NIL;
+};
+
+// --- text, names, paths ----------------------------------------------------------------------------------------------------------
+
+func:try_text = NIL(Checks->:c) never fails {
+    Buf:b = raw buf_new();
+    drop put_signed(@b, (0i64 - 9223372036854775807i64) - 1i64);
+    drop put_byte(@b, 32u8);
+    drop put_unsigned(@b, ~0u64);
+    drop put_byte(@b, 32u8);
+    drop put_hex(@b, 0u64);
+    drop put_byte(@b, 32u8);
+    drop put_address(@b, 4198978u64);
+    drop put_byte(@b, 32u8);
+    drop put_base(@b, 5u64, 2u64, 8i64);
+    drop put_byte(@b, 32u8);
+    drop put_base(@b, ~0u64, 2u64, 0i64);
+    drop same_text(c, "numbers", raw buf_view(@b), "-9223372036854775808 18446744073709551615 0x0 0x0000000000401242 00000101 1111111111111111111111111111111111111111111111111111111111111111");
+    drop buf_clear(@b);
+    drop put(@b, "ab");
+    drop pad(@b, 0i64, 5i64);
+    drop put(@b, "|");
+    drop pad(@b, 0i64, 3i64);
+    drop same_text(c, "columns", raw buf_view(@b), "ab   |");
+    drop buf_clear(@b);
+    for (int64:i in 0i64...1000i64) { drop put(@b, "0123456789"); }
+    drop same_number(c, "a buffer grows", b.len, 10000i64);
+    drop same_text(c, "and keeps what it has", raw part(raw buf_view(@b), 9990i64, 20000i64), "0123456789");
+    drop buf_free(@b);
+
+    drop same_text(c, "without blanks around it", raw trim("  \t a b \n"), "a b");
+    drop same_text(c, "nothing but blanks", raw trim(" \t "), "");
+    drop same_number(c, "a text in a text", raw find("abcabd", "abd", 0i64), 3i64);
+    drop same_number(c, "from a place on", raw find("abcabc", "abc", 1i64), 3i64);
+    drop same_number(c, "that isn't there", raw find("ab", "abc", 0i64), 0i64 - 1i64);
+    drop same_number(c, "nothing is everywhere", raw find("ab", "", 2i64), 2i64);
+    drop ok(c, "order", (raw less("a", "b")) && (raw less("a", "ab")) && !(raw less("b", "ab")) && !(raw less("a", "a")));
+    drop ok(c, "beginnings and ends", (raw begins("break", "br")) && !(raw begins("b", "br")) && (raw ends_in("a.debug", ".debug")) && !(raw ends_in("g", "debug")));
+    Number:n = raw digits("x1f3g", 1i64, 16u64);
+    drop ok(c, "a number in base 16", n.good && n.value == 499u64 && n.len == 3i64);
+    n = raw digits("18446744073709551615", 0i64, 10u64);
+    drop ok(c, "the largest one", n.good && n.value == ~0u64);
+    drop ok(c, "one more is too much", !(raw digits("18446744073709551616", 0i64, 10u64)).good);
+    drop ok(c, "no digit is no number", !(raw digits("abc", 0i64, 10u64)).good);
+    pass NIL;
+};
+
+func:try_paths = NIL(Checks->:c, string:folder, Block:b) never fails {
+    drop same_text(c, "the last part", raw last_part("/usr/bin/gdb"), "gdb");
+    drop same_text(c, "of a plain name", raw last_part("gdb"), "gdb");
+    drop same_text(c, "the folder", raw folder_of("/usr/bin/gdb"), "/usr/bin");
+    drop same_text(c, "of a plain name", raw folder_of("gdb"), ".");
+    drop same_text(c, "of what's in the root", raw folder_of("/vmlinuz"), "/");
+    drop same_text(c, "together", raw joined("/usr", "bin/gdb"), "/usr/bin/gdb");
+    drop same_text(c, "with an absolute one", raw joined("/usr", "/bin/gdb"), "/bin/gdb");
+    drop same_text(c, "dots", raw tidy("/a/./b//../c/"), "/a/c");
+    drop same_text(c, "above the root", raw tidy("/../../a"), "/a");
+    drop same_text(c, "above where we are", raw tidy("../../a/../b"), "../../b");
+    drop same_text(c, "nothing is here", raw tidy("a/.."), ".");
+    drop same_text(c, "two up and one down", raw tidy("a/b/../../c"), "c");
+    drop same_number(c, "we go to a folder", raw k_chdir(folder), 0i64);
+    drop same_text(c, "and are there", raw here(), folder);
+    drop same_text(c, "from there", raw absolute("x/../y"), raw joined(folder, "y"));
+    drop same_text(c, "a link is followed", raw followed("/proc/self/cwd"), folder);
+    drop same_text(c, "what's no link stays", raw followed("nosuch"), raw joined(folder, "nosuch"));
+    pass NIL;
+};
+
+func:try_names = NIL(Checks->:c) never fails {
+    Session:s = raw session_init();
+    NameTable:t = raw name_table();
+    drop same_number(c, "the empty name is 0", (raw name_id(@s, @t, "")).i, 0i64);
+    NameId:a = raw name_id(@s, @t, "main");
+    NameId:b = raw name_id(@s, @t, "leaf");
+    drop ok(c, "two names have two numbers", a.i != b.i && a.i != 0i64);
+    drop same_number(c, "and keep them", (raw name_id(@s, @t, "main")).i, a.i);
+    Buf:w = raw buf_new();
+    bool:all = true;
+    for (int64:i in 0i64...5000i64) { drop buf_clear(@w); drop put_signed(@w, i); discard(raw name_id(@s, @t, raw buf_view(@w))); }
+    for (int64:i in 0i64...5000i64) {
+        drop buf_clear(@w);
+        drop put_signed(@w, i);
+        NameId:n = raw name_id(@s, @t, raw buf_view(@w));
+        if (n.i != b.i + 1i64 + i || !(raw same(raw name_text(@s, n), raw buf_view(@w)))) { all = false; }
+    }
+    drop buf_free(@w);
+    drop ok(c, "five thousand of them", all);
+    drop same_text(c, "and the first is still there", raw name_text(@s, a), "main");
+    drop same_text(c, "a number that nobody has", raw name_text(@s, NameId{ i: 99999i64 }), "");
+    pass NIL;
+};
+
+func:cut_short = int32(string:path) never fails {
+    FileBytes:m = raw file_bytes(path);
+    if (m.fault != 0i64 || !m.mapped) { pass 3i32; }
+    int64:file = raw k_open(path, OPEN_NEW);
+    if (file < 0i64) { pass 4i32; }
+    uint8[]:v = raw file_view(m);
+    Cur:r = raw cur_of(v, 0i64, v.len);
+    if ((raw r8(v, @r)) == 65u8) { pass 5i32; }
+    pass 6i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 3i64) { exit (raw cut_short(raw words_of_cstring(argv[2i64]))); }
+    if (argv.len != 2i64) { exit 2i32; }
+    string:folder = raw copy_of(raw words_of_cstring(argv[1i64]));
+    Block:b = raw block_new(4096i64);
+    Checks:c = raw checks_new();
+    drop try_errors(@c, b);
+    drop try_blocks(@c);
+    drop try_waiting(@c, b);
+    drop try_files(@c, folder, b);
+    drop try_bytes(@c);
+    drop try_text(@c);
+    drop try_paths(@c, folder, b);
+    drop try_names(@c);
+    drop block_free(@b);
+    exit (raw checks_end(@c, "io"));
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (RequiresViolated)  { exit 81i32; },
+        (EnsuresViolated)   { exit 82i32; },
+        (IntOverflow)       { exit 83i32; },
+        (OutOfBounds)       { exit 84i32; },
+        (LimitViolated)     { exit 85i32; },
+        (DecreasesViolated) { exit 86i32; },
+        (ShiftRange)        { exit 87i32; },
+        (DivByZero)         { exit 88i32; },
+        (DivOverflow)       { exit 89i32; },
+        (HeapOom)           { exit 90i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (Unreachable)       { exit 92i32; },
+        (WildLeak)          { exit 93i32; },
+        (StackExhausted)    { exit 94i32; },
+        (MachineFault)      { exit 95i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 99i32;
+};
