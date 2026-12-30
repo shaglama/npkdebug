@@ -177,6 +177,18 @@ FEATURES = {
 }
 OWN_SET = {"pl3_ssp"}         # neither in user_regs_struct nor in the area of XSAVE
 
+# The parts of XSAVE's area behind the old 512 bytes: number for `cpuid`, size, and for each of its registers the
+# place in it and the length. The order is that of the arguments of contracts.npk.
+PARTS = {
+    2: (256, {f"ymm{n}h": (16 * n, 16) for n in range(16)}),
+    5: (64, {f"k{n}": (8 * n, 8) for n in range(8)}),
+    6: (512, {f"zmm{n}h": (32 * n, 32) for n in range(16)}),
+    7: (1024, {f"{r}": (64 * (n - 16) + more, size) for n in range(16, 32) for r, more, size in ((f"xmm{n}", 0, 16), (f"ymm{n}h", 16, 16), (f"zmm{n}h", 32, 32))}),
+    9: (8, {"pkru": (0, 4)}),
+}
+# Processors that have less, or put it somewhere else. The program is told the layout, so all can be tried anywhere.
+OTHER_LAYOUTS = [(0, 0, 0, 0, 0), (576, 0, 0, 0, 0), (576, 0, 0, 0, 832), (576, 1088, 1152, 1664, 0), (576, 832, 896, 1408, 2432)]
+
 
 def ask_gdb(folder, without=()):
     pathlib.Path(folder, "one.s").write_text(".globl _start\n_start: nop\nnop\n")
@@ -207,22 +219,40 @@ def compile_ours(level):
     out_of([ROOT / "scripts/build.sh", level, "tests/contracts/contracts.npk", f"build/contracts{level}"], cwd=ROOT, env=dict(os.environ, LLVM_BIN=str(LLVM)))
 
 
-def check_registers(c, dwarf, gdb, insns):
-    layout = [c["parts"][i][0] for i in (2, 5, 6, 7, 9)]        # ymm, k, zmm_low, zmm_high, pkru
+def ours(layout):
+    """What contracts.npk prints for a processor with this layout, and its registers by number."""
     said = [out_of([ROOT / f"build/contracts{level}", *layout]) for level in ("-O0", "-O2")]
     if said[0] != said[1]:
         bad.append("contracts.npk says something else at -O2 than at -O0")
-    regs = {int(m[1]): dict(user=int(m[2]), at=int(m[3]), len=int(m[4]), name=m[5]) for m in re.finditer(r"^reg (\d+) user (-?\d+) at (\d+) len (\d+) name (\w*)$", said[1], re.M)}
+    return said[1], {int(m[1]): dict(user=int(m[2]), at=int(m[3]), len=int(m[4]), name=m[5]) for m in re.finditer(r"^reg (\d+) user (-?\d+) at (\d+) len (\d+) name (\w*)$", said[1], re.M)}
+
+
+def check_places(layout, regs, number, c):
+    """Each register is where this layout has it, or nowhere if it has none."""
+    due = {name: (part + at, size) if part else (0, 0) for part, (_, registers) in zip(layout, PARTS.values()) for name, (at, size) in registers.items()}
+    for name, place in due.items():
+        got = regs[number[name]]
+        if (got["at"], got["len"]) != place:
+            bad.append(f"with the layout {layout}, {name} is said to be at {got['at']} with {got['len']} bytes, and it's at {place[0]} with {place[1]}")
+    for name, at in c["floats"].items():
+        if regs[number[name]]["at"] != at:
+            bad.append(f"{name} is at {at} of user_fpregs_struct, and at {regs[number[name]]['at']} here")
+    for name, got in ((r["name"], r) for r in regs.values() if r["name"]):
+        if got["user"] < 0 and not got["len"] and name not in OWN_SET and name not in due:
+            bad.append(f"nothing says where {name} is")
+
+
+def check_registers(c, dwarf, gdb, insns):
+    layout = [c["parts"][part][0] for part in PARTS]
+    said, regs = ours(layout)
     if len(regs) != 156:
-        bad.append(f"contracts.npk names {len(regs)} registers, and there are 156")
+        raise SystemExit(f"contracts.npk names {len(regs)} registers, and there are 156")
     number = {r["name"]: n for n, r in regs.items() if r["name"]}
     if set(number) != {name for name, _ in gdb.values()}:
-        bad.append(f"only here or only for gdb: {sorted(set(number) ^ {name for name, _ in gdb.values()})}")
+        raise SystemExit(f"only here or only for gdb: {sorted(set(number) ^ {name for name, _ in gdb.values()})}")
     for n, (name, size) in gdb.items():
         if regs[n]["name"] != name:
             bad.append(f"register {n} is {name} for gdb, and {regs[n]['name']!r} here")
-        elif regs[n]["user"] < 0 and not regs[n]["len"] and name not in OWN_SET and (n < 57 or layout[0 if n < 73 else 4 if name == "pkru" else 1] != "0"):
-            bad.append(f"gdb has {name}, and nothing says where it is")
         elif regs[n]["len"] > size:
             bad.append(f"{name} has {size} bytes for gdb, and {regs[n]['len']} here")
     for name, word in c["user"].items():
@@ -230,21 +260,16 @@ def check_registers(c, dwarf, gdb, insns):
             bad.append(f"{name} is word {word} of user_regs_struct, and {regs[number[name]]['user']} here")
     if sum(r["user"] >= 0 for r in regs.values()) != len(c["user"]):
         bad.append("a register is said to be in user_regs_struct, and it isn't")
-    for name, at in c["floats"].items():
-        if regs[number[name]]["at"] != at:
-            bad.append(f"{name} is at {at} of user_fpregs_struct, and at {regs[number[name]]['at']} here")
-    # The last register of each part ends where the part does
-    for part, last, step in ((2, "ymm15h", 16), (5, "k7", 8), (6, "zmm15h", 32), (7, "zmm31h", 32), (9, "pkru", 4)):
-        at, size = c["parts"][part]
-        r = regs[number[last]]
-        if at and r["at"] + r["len"] != at + (4 if last == "pkru" else size):
-            bad.append(f"{last} ends at {r['at'] + r['len']} of the XSAVE area, and its part goes from {at} to {at + size}")
-        if not at and r["len"]:
-            bad.append(f"{last} has a place, and this processor doesn't have it")
-    if c["sizes"] not in said[1]:
+    for part, (size, _) in PARTS.items():
+        if c["parts"][part][0] and c["parts"][part][1] != size:
+            bad.append(f"part {part} of the XSAVE area has {c['parts'][part][1]} bytes on this processor, and {size} here")
+    check_places(layout, regs, number, c)
+    for other in OTHER_LAYOUTS:
+        check_places(other, ours(other)[1], number, c)
+    if c["sizes"] not in said:
         bad.append(f"<sys/user.h> says {c['sizes']}")
     # In the ways of counting of DWARF and of instructions
-    mine = {int(m[1]): int(m[2]) for m in re.finditer(r"^dwarf (\d+) reg (-?\d+)$", said[1], re.M)}
+    mine = {int(m[1]): int(m[2]) for m in re.finditer(r"^dwarf (\d+) reg (-?\d+)$", said, re.M)}
     same = {"rflags": "eflags", "fcw": "fctrl", "fsw": "fstat"}
     for n, name in enumerate(dwarf):
         name = re.sub(r"^mm(\d)$", r"st\1", same.get(name, name))
@@ -252,7 +277,7 @@ def check_registers(c, dwarf, gdb, insns):
             bad.append(f"DWARF's register {n} is {name}, and here it's {regs[mine[n]]['name'] if mine[n] >= 0 else 'none'}")
         elif name not in number and mine[n] >= 0:
             bad.append(f"DWARF's register {n} is {regs[mine[n]]['name']} here, and readelf says {name}")
-    mine = {int(m[1]): int(m[2]) for m in re.finditer(r"^insn (\d+) reg (\d+)$", said[1], re.M)}
+    mine = {int(m[1]): int(m[2]) for m in re.finditer(r"^insn (\d+) reg (\d+)$", said, re.M)}
     for n, name in enumerate(insns):
         if regs[mine[n]]["name"] != name:
             bad.append(f"register {n} of an instruction is {name}, and here it's {regs[mine[n]]['name']}")
@@ -268,7 +293,7 @@ def main():
         c, dwarf, gdb, insns = (job.result() for job in jobs)
         layout, known = check_registers(c, dwarf["registers"], gdb, insns)
     print("\n".join(bad) or f"{c['count']} constants are those of the C headers, {dwarf['count']} those of llvm-dwarfdump and readelf, and {dwarf['unasked']} more are the standard's; "
-          f"{known} registers are where gdb, the headers and this processor have them (XSAVE: {', '.join(map(str, layout))})")
+          f"{known} registers are where gdb, the headers and this processor have them, and on {len(OTHER_LAYOUTS)} others (XSAVE here: {', '.join(map(str, layout))})")
     return 1 if bad else 0
 
 
