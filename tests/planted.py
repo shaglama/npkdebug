@@ -253,7 +253,7 @@ PLANTED = [
     ("src/insn/decode.npk", "if ((flags & FLAG_ADDRESS32) != 0i64 && !x.address32) { pass false; }", "", "insns forms"),
     ("src/insn/decode.npk", "if (!has_v && x.vvvv != 0i64 && x.line != (MAPS_VEX * 256i64) + 77hexi64) { pass true; }", "", "insns random"),
     ("src/insn/decode.npk", "pass is ((raw cell(x, F_IMMS)) % 5i64 == 2i64) : to & 65535u64 : to;", "pass to;", "insns forms"),
-    ("src/insn/table.npk", '    "eq|lt|le|unord|neq|nlt|nle|ord",', '    "eq|le|lt|unord|neq|nlt|nle|ord",', "insns forms"),
+    ("src/insn/table.npk", "|ord|eq_uq|nge|ngt|", "|ord|nge|eq_uq|ngt|", "insns forms"),
     # WP-21
     ("src/insn/insn_text.npk", "if (last && (raw elides_lock(x, c == 0F3hexu8)))", "if (last && (raw elides_lock(x, true)))", "insns random"),
     ("src/insn/insn_text.npk", "if (swapped && k >= count - 2i64) { k = (count - 1i64) - (k - (count - 2i64)); }", "", "insns forms", FEW),
@@ -265,7 +265,7 @@ PLANTED = [
     ("src/cmd/disassemble.npk", "else if (s.file == file && s.line > line) {", "else if (false) {", "talks disassembled calls"),
     ("src/cmd/framing.npk", "if (!at.calls) { drop show_line_code(d, f, at.file, at.line); }", "drop show_line_code(d, f, at.file, at.line);", "talks disassembled folded-2"),
     # What the talks about instructions found besides: signals amid steps, stubs, names in several files
-    ("src/run/going.npk", "if (code == TRAP_ENTERED) { d.run.entered = true; }", "", "talks handlers", FEW),
+    ("src/run/going.npk", "if (code == ENTERED) { d.run.entered = true; }", "", "talks handlers", FEW),
     ("src/run/steps.npk", "if ((raw rip(d)) != pc) { pass true; }", "", "cases"),
     ("src/run/steps.npk", "if (!(raw has_line(d, now))) { pass true; }\n            back = true;", "back = true;", "talks by signal"),
     ("src/run/steps.npk", "(<-there) = d.s.symbols[n.symbol.i].kind != SymbolKind.Resolver;", "(<-there) = true;", "talks tails"),

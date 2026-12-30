@@ -440,7 +440,8 @@ def disassembled(program):
         for f in sorted(n for n in set(names) if names.count(n) == 1):
             yield from (f"disassemble {how}{f}" for how in ("", "/r ", "/b ", "/m ", "/s ", "/rs "))
         yield from ["set disassembly-flavor intel", *(f"disassemble /s {f}" for f in sorted(set(names) & {"main", "again", "_start", "last"})), "set disassembly-flavor att", "break main", "run", "disassemble", "disassemble /s", "set disassemble-next-line on"]
-        yield from ["step", "stepi", "next", "stepi", "stepi", "up", "down", "finish"] * 5
+        # What the first function of an assembler program was called by, gdb guesses from junk on the stack
+        yield from ["step", "stepi", "next", "stepi", "stepi", *([] if program == "beginnings" else ["up", "down"]), "finish"] * 5
     return talk
 
 
