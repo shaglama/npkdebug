@@ -53,7 +53,11 @@ The checks accept this, and then the emitter stops with `NITPICK-EMIT-002`, "a d
 
 A task ends where the block does that it was begun in, and the body of a loop is such a block. So `for (…) { drop work(i); }` runs one thread after the other, without a word about it. To have them side by side, each is begun by a function that then calls itself for the next one ([`src/dwarf/index_threads.npk`](../src/dwarf/index_threads.npk)).
 
-## 9. What costs time
+## 9. Two structs with one name
+
+Two modules may each have a `struct:Slot` of their own that nobody else sees. If both have a `List<Slot>`, the compiler names both lists `npk.prelude.List<Slot>`, and `llc` refuses the program with "redefinition of type". One of them got another name ([`src/run/run_store.npk`](../src/run/run_store.npk)). Seen with the pinned compiler.
+
+## 10. What costs time
 
 - Words that are keywords: `end`, `error`, `limit`, `old`, `pid`, `result`, `stack`, `thread`, `tid`, `unit`, `where` and [others](../AGENTS.md#nitpick). `result` in an expression is reported as "expected an expression".
 - `Reader`, `Writer`, `Path` and `write_file` belong to the prelude and the builtins.

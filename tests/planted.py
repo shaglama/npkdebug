@@ -180,7 +180,7 @@ PLANTED = [
     # WP-24
     ("src/run/prologue.npk", "{ pass at.line.high +% bias; }", "{ pass p; }", "talks step calls", FEW),
     ("src/run/stops.npk", "if (seen) { continue; }", "", "talks"),
-    ("src/run/stops.npk", "t.hits = t.hits + 1i64;\n        if (t.ignore > 0i64) {", "if (t.ignore > 0i64) {", "cases"),
+    ("src/run/stops.npk", "t.hits = t.hits + 1i64;\n    if (t.ignore > 0i64) {", "if (t.ignore > 0i64) {", "cases"),
     ("src/run/stops.npk", "if (t.enable_count == 0i64) { t.enabled = false; }", "if (t.enable_count <= 1i64) { t.enabled = false; }", "cases"),
     ("src/source/spots.npk", "if (raw goes_elsewhere(d, l, i)) { continue; }", "", "talks"),
     ("src/run/going.npk", "        if (one || ((raw wants_trap(d, pc)) && d.s.threads[t.i].signal == 0i64)) {", "        if (one) {", "cases"),
@@ -264,6 +264,16 @@ PLANTED = [
     ("src/cmd/disassemble.npk", "if (how.function && at >= how.ends) { }\n    else if", "if", "talks disassembled fast"),
     ("src/cmd/disassemble.npk", "else if (s.file == file && s.line > line) {", "else if (false) {", "talks disassembled calls"),
     ("src/cmd/framing.npk", "if (!at.calls) { drop show_line_code(d, f, at.file, at.line); }", "drop show_line_code(d, f, at.file, at.line);", "talks disassembled folded-2"),
+    # WP-26
+    ("src/run/watched.npk", "d.run.slots[i].len == n && d.run.slots[i].bits == bits", "d.run.slots[i].len == n", "talks watching watched", FEW),
+    ("src/run/watched.npk", "    if (at >= 0i64) { drop take_places(d, i); }\n    Seen:how", "    Seen:how", "talks watching pointed"),
+    ("src/run/watched.npk", "if (all[i].at < all[next].at) { next = i; }", "if (all[i].at > all[next].at) { next = i; }", "talks watching watched"),
+    ("src/run/watched.npk", "if (d.run.slots.count >= SLOTS) { drop list_truncate(@d.run.slots, before); pass false; }", "if (d.run.slots.count >= SLOTS) { pass false; }", "talks watching watched"),
+    ("src/run/stops.npk", "(raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first < w.cfa) { pass false; }", "false) { pass false; }", "talks watching calls"),
+    ("src/run/stops.npk", "if (d.run.in_condition) { pass false; }", "", "talks watching calls"),
+    ("src/run/going.npk", "if (raw written_by_kernel(d)) { break; }", "", "cases", FEW),
+    ("src/run/going.npk", "if (v == Verdict.Done && (raw needs_steps(d))) {", "if (false) {", "talks watching"),
+    ("src/cmd/going_commands.npk", "if (t.number > d.s.stops[d.run.hits[last]].number) { continue; }", "", "talks watching"),
     # What the talks about instructions found besides: signals amid steps, stubs, names in several files
     ("src/run/going.npk", "if (code == ENTERED) { d.run.entered = true; }", "", "talks handlers", FEW),
     ("src/run/steps.npk", "if ((raw rip(d)) != pc) { pass true; }", "", "cases"),

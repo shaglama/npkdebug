@@ -87,6 +87,7 @@ PROGRAMS = {
     "plugin.so": ("plugin.c", CC + " -g -shared -fPIC {src} -o {out}"),
     "plain.so": ("plugin.c", CC + " -shared -fPIC {src} -o {out}"),
     "dirt.so": ("dirt.c", CC + " -shared -fPIC {src} -o {out}"),
+    "pointed": ("pointed.c", C),
     "tails": ("tails.c", CC + " -g -O2 -no-pie -Wl,-z,lazy {src} -o {out}"),
     "doubles": ("doubles.c", CC + " -O0 -no-pie {src} doubles_a.c doubles_b.c -o {out}"),
     "handled": ("handled.c", CC + " -g -O0 -no-pie {src} -o {out}"),

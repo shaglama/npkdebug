@@ -226,6 +226,8 @@ def threads(ours):
     is always the same."""
     talks_of = {
         "threads": (["break work", "run", *["continue"] * 3], {"exited normally]": 1, "[New Thread": 2, "hit Breakpoint 1, work": 2, "[Switching to Thread": 2, "shared 31": 1}),
+        # Who writes to a watched variable is the one that stops
+        "threads watched": (["break main", "run", "watch shared", *["continue"] * 5], {"hit Hardware watchpoint 2: shared": 3, "meet () at threads.c:8": 1, "at threads.c:17": 2, "New value = 31": 1, "exited normally]": 1}),
         # Here the first thread leaves before all others
         "leaving": (["break count", "run", "print n", "continue", "continue", "print n", "continue"], {"exited normally]": 1, "[New Thread": 3, "hit Breakpoint 1, count (n=1)": 3, "$2 = 1": 1}),
     }
@@ -234,7 +236,7 @@ def threads(ours):
         name, n = asked
         commands, want = talks_of[name]
         try:
-            said = subprocess.run([*ours, "-q", "-nx", "-batch", *(w for c in commands for w in ("-ex", c)), str(harness.build(name))], capture_output=True, text=True, timeout=30).stdout
+            said = subprocess.run([*ours, "-q", "-nx", "-batch", *(w for c in commands for w in ("-ex", c)), str(harness.build(name.split()[0]))], capture_output=True, text=True, timeout=30).stdout
         except subprocess.TimeoutExpired:
             return [(f"{name} {n}", "it ends", "it doesn't in 30 seconds")]
         return [(f"{name} {n}: {text!r}", str(count), str(said.count(text))) for text, count in want.items() if said.count(text) != count]
