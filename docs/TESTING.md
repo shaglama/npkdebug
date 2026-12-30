@@ -70,7 +70,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 
 ## The cases
 
-A case is a small talk with a debugger, with every answer known: 203 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
+A case is a small talk with a debugger, with every answer known: 205 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
 
 Where gdb does something else than the case says, the case has a line `differs`, with a letter and a reason. It then **has to** fail with gdb. So a reason can't stay when it no longer holds, and npkdebug can't be given an expectation that nobody else shares without a word about it.
 
@@ -126,6 +126,8 @@ What has to be out of an answer: numbers of processes, addresses, which of two t
 tests/commands.py talks                    # all of them, the first twelve differences
 tests/commands.py --all talks calls        # these two parts, with every difference
 ```
+
+Scripts are tested with files: [`tests/scripts`](../tests/scripts) has one for each part of the language, in pieces with a line of dashes between them. Both debuggers read piece after piece in one run, so an error ends only the piece that it's in.
 
 `ALLOWED` lists the few answers that differ on purpose, each with its reason, and `even()` takes gdb's own mistakes out. What a new talk finds is repaired, or gets a reason there.
 
