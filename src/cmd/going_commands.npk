@@ -35,16 +35,33 @@ use "./typed.npk".*;
 use "./framing.npk".*;
 use "./breaks.npk".*;
 use "./running.npk".*;
+use "./script.npk".*;
 
 // --- what's said at a stop ---------------------------------------------------------------------------------------------------------------------------------------------------
 
 // Tells why the program stopped, and where. `in_line`: a step ended in the function where it began, so the line is enough.
 pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
+    // What was still to be done at an earlier stop isn't done any more
+    d.goings = (d.goings + 1i64) & 1152921504606846975i64;
+    d.after_stop = "";
+    if (d.run.why == Why.Ended && !d.failed) { drop hook_of_stop(d); }
     if (d.run.why == Why.Ended || !(raw runs(d)) || d.failed) { pass NIL; }
     if (d.run.why == Why.Trap) {
         // A function that we called has come back, long after its command. All is as it was in front of that, and nobody is told
         uint64:pc = raw register_of(d, d.s.here_thread, RIP);
         for (int64:k in 0i64...d.run.calls.count) { if (d.run.calls[k].home == pc) { drop end_call(d, k); pass NIL; } }
+    }
+    if (!d.failed) { drop hook_of_stop(d); }
+    // What's to be done at the breakpoints that were hit, the first one first. `silent` in front says that nobody is told
+    int64:told = 0i64 - 1i64;
+    if (d.run.why == Why.Place) {
+        for (int64:i in 0i64...d.run.hits.count) {
+            string:own = raw stop_text(d, d.s.stops[d.run.hits[i]].commands);
+            bool:silent = raw begins(own, "silent\n");
+            if (!silent && told < 0i64) { told = i; }
+            d.after_stop = string_concat(string_from_bytes(d.after_stop.ptr, d.after_stop.len), raw from(own, is (silent) : 7i64 : 0i64));
+        }
+        if (told < 0i64 && d.run.hits.count > 0i64) { drop delete_hit(d); pass NIL; }
     }
     if (d.s.here_thread.i != before.i && before.i != 0i64) {
         drop say(d, "[Switching to ");
@@ -53,7 +70,7 @@ pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails 
     }
     if (d.run.why == Why.Signal) { drop say_signal(d, d.s.here_thread); drop show_stop(d); }
     else if (d.run.why == Why.Place && d.run.hits.count > 0i64) {
-        int64:row = d.run.hits[0i64];
+        int64:row = d.run.hits[told];
         Stop:t = d.s.stops[row];
         bool:temporary = t.afterwards == Afterwards.Delete;
         drop put_byte(@d.out, 10u8);
@@ -69,35 +86,21 @@ pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails 
         if (d.run.most_threads > 1i64) { drop put_who(d, d.s.here_thread, ""); drop say(d, " hit "); }
         drop say(d, is (temporary) : "Temporary breakpoint " : "Breakpoint ");
         drop say_number(d, t.number);
-        if (t.location_count > 1i64) { drop say(d, "."); drop say_number(d, d.run.hit_places[0i64]); }
+        if (t.location_count > 1i64) { drop say(d, "."); drop say_number(d, d.run.hit_places[told]); }
         drop say(d, ", ");
         drop show_stop(d);
         drop set_variable_int(d, "_hit_bpnum", t.number);
-        drop set_variable_int(d, "_hit_locno", d.run.hit_places[0i64]);
+        drop set_variable_int(d, "_hit_locno", d.run.hit_places[told]);
     }
     else if (in_line) { drop show_line_only(d); }
     else { drop show_stop(d); }
     drop show_displays(d);
-    // What's to be done at the breakpoints that were hit, the first one first
-    int64:i = d.run.hits.count;
-    while (i > 0i64) decreases i {
-        i = i - 1i64;
-        Stop:t = d.s.stops[d.run.hits[i]];
-        if (t.commands.i != 0i64) { drop do_text(d, raw stop_text(d, t.commands)); }
-    }
-    for (int64:k in 0i64...d.run.hits.count) { if (d.s.stops[d.run.hits[k]].afterwards == Afterwards.Delete) { drop delete_stop(d, d.run.hits[k]); } }
+    drop delete_hit(d);
     pass NIL;
 };
-// Puts the lines of a text on the list of what's to be done.
-func:do_text = NIL(Desk->:d, string:all) never fails {
-    int64:ends = all.len;
-    while (ends > 0i64) decreases ends {
-        int64:from_ = ends;
-        while (from_ > 0i64) decreases from_ { if ((raw byte_at(all, from_ - 1i64)) == 10u8) { break; } from_ = from_ - 1i64; }
-        string:line = raw copy_of(raw part(all, from_, ends));
-        if (line.len > 0i64) { drop do_next(d, LineKind.Command, line, "", 0i64); }
-        ends = from_ - 1i64;
-    }
+// The temporary ones among those that were hit are done now.
+func:delete_hit = NIL(Desk->:d) never fails {
+    for (int64:k in 0i64...d.run.hits.count) { if (d.s.stops[d.run.hits[k]].afterwards == Afterwards.Delete) { drop delete_stop(d, d.run.hits[k]); } }
     pass NIL;
 };
 
@@ -134,9 +137,9 @@ func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
         string:e = raw copy_of(string_from_bytes(d.environment[i].ptr, d.environment[i].len));
         drop list_push(@env, move(e));
     }
-    string:folder = raw text_value(d, S_CWD);
+    string:folder = raw copy_of(raw text_value(d, S_CWD));
     StartOrder:o = StartOrder{ program: raw copy_of(d.program_path), words: raw copy_of(raw text_value(d, S_ARGS)), environment: move(env),
-                               folder: raw copy_of(folder), shell: is (raw is_on(d, S_STARTUP_WITH_SHELL)) : raw shell_path(d) : "",
+                               folder: move(folder), shell: is (raw is_on(d, S_STARTUP_WITH_SHELL)) : raw shell_path(d) : "",
                                wrapper: raw copy_of(raw text_value(d, S_EXEC_WRAPPER)), random_places: !(raw is_on(d, S_DISABLE_RANDOMIZATION)) };
     d.s.last_thread_number = 0i64;
     d.run.most_threads = 1i64;

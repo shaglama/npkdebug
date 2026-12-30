@@ -298,7 +298,7 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** the frames of `stack.talk` and `fast.talk` are gdb's, as far as breakpoints get there.
 
-**As built so far.** Frames of functions that were folded in, of handlers, of our own calls, and of functions whose last call was a jump. `frame apply` and `faas` are still to come.
+**As built so far.** Frames of functions that were folded in, of handlers, of our own calls, and of functions whose last call was a jump. `frame apply` and `faas` do a command in each, and end when it lets the frame go; those and `thread apply` are in `cmd/threads.npk`.
 
 **Checkpoint CP-4.** Follow doc 06 §5.5.
 
@@ -314,7 +314,7 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** `breakpoints.talk` passes, but for `watch` and scripts.
 
-**As built so far.** A place is looked up again when a library comes or goes and when the program's file changes. Conditions, counters, commands, `dprintf`, `save` and `clear` are there; `hbreak` uses ordinary traps so far, and `rbreak` is still to come.
+**As built so far.** A place is looked up again when a library comes or goes and when the program's file changes. Conditions, counters, commands, `dprintf`, `rbreak`, `save` and `clear` are there; `hbreak` uses ordinary traps so far. A name without debug information means every function that has it, in each library and in each version, and the program's own stub as long as the library isn't there. Where a resolver chooses the function, a stop of our own waits at the end of the resolver, or the program's table already says what was chosen.
 
 ### WP-25 — Steps
 
@@ -350,7 +350,7 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** `libraries.talk` passes with glibc, and a program with musl does the same.
 
-**As built so far.** The dynamic linker has probes for each change of its list (`probes.npk`), and stops of our own wait at three of them, where gdb's wait too. `info sharedlibrary`, `catch load` and `catch unload` are there.
+**As built so far.** The dynamic linker has probes for each change of its list (`probes.npk`), and stops of our own wait at three of them, where gdb's wait too. `info sharedlibrary`, `sharedlibrary`, `catch load` and `catch unload` are there, also with several lists of the linker (`dlmopen`), and `info probes` and `break -probe`.
 
 ### WP-29 — Threads
 
@@ -360,7 +360,7 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** `threads.talk` passes 200 times in a row under load.
 
-**As built so far.** All threads are stopped before anybody looks at one of them. The first thread's end is told only when all others are gone, so it's waited for last. A thread that was asked to stop may have stopped for something else already; its stop then comes when it's stepping. `tests/commands.py threads` runs one program 80 times for that. The commands about threads are still to come.
+**As built so far.** All threads are stopped before anybody looks at one of them. The first thread's end is told only when all others are gone, so it's waited for last. A thread that was asked to stop may have stopped for something else already; its stop then comes when it's stepping. `tests/commands.py threads` runs one program 80 times for that. `info threads`, `thread`, `thread apply`, `thread name` and `thread find` are there. `interrupt` and `non-stop` are still to come.
 
 ### WP-30 — Processes
 
@@ -437,6 +437,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Do.** `script.npk`, `printf.npk`, `logging.npk`, `shell.npk` with `pipe`.
 
 **Done when** `scripts.talk` passes, and `commands.talk` is empty of pending cases.
+
+**As built so far.** All lines that are still to be done are on one list, and nothing calls the interpreter for a block: behind the lines of a loop, a hook or a command of the user's stands one that says what comes then. So an error leaves the list in order, and loops cost no memory. The commands of a breakpoint come when the command that led there is done, as with gdb. `printf` is in `cmd/printing.npk`, `shell` in `cmd/plain.npk`.
 
 ### WP-38 — MI
 

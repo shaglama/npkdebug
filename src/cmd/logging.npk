@@ -1,0 +1,59 @@
+// `set logging`: what's said goes into a file too, or only there (PORT-13, plan doc 02 §2, WP-37). table.npk writes it.
+
+mod:logging;
+
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/errors.npk".*;
+use "../io/text.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+
+func:tell = NIL(Desk->:d, string:how, string:name) never fails {
+    if (d.s.options.batch) { pass NIL; }
+    drop say(d, how);
+    drop say(d, name);
+    drop say_line(d, ".");
+    pass NIL;
+};
+
+// `set logging enabled on` and `off`.
+pub func:switch_log = NIL(Desk->:d, bool:on_) never fails {
+    string:name = raw copy_of(string_from_bytes(d.log_name.ptr, d.log_name.len));
+    if (!on_) {
+        if (d.log < 0i64) { pass NIL; }
+        drop write_out(d);
+        drop k_close(d.log);
+        d.log = 0i64 - 1i64;
+        d.log_only = false;
+        drop tell(d, "Done logging to ", name);
+        pass NIL;
+    }
+    if (d.log >= 0i64) { drop say(d, "Already logging to "); drop say(d, name); drop say_line(d, "."); pass NIL; }
+    name = raw copy_of(raw text_value(d, S_LOGGING_FILE));
+    int64:file = raw k_open(name, is (raw is_on(d, S_LOGGING_OVERWRITE)) : OPEN_NEW : OPEN_BEHIND);
+    if (file < 0i64) {
+        d.values[S_LOGGING_ENABLED] = "off";
+        d.numbers[S_LOGGING_ENABLED] = 0i64;
+        drop wrong_name(d, Code.FileAccess, "set logging: ", raw errno_words(0i64 - file), ".");
+        pass NIL;
+    }
+    bool:only = raw is_on(d, S_LOGGING_REDIRECT);
+    drop tell(d, is (only) : "Redirecting output to " : "Copying output to ", name);
+    drop tell(d, is (raw is_on(d, S_LOGGING_DEBUGREDIRECT)) : "Redirecting debug output to " : "Copying debug output to ", name);
+    drop write_out(d);
+    d.log = file;
+    d.log_only = only;
+    d.log_name = move(name);
+    pass NIL;
+};
+// How it's written counts from the next time on.
+pub func:log_goes_on = NIL(Desk->:d) never fails {
+    if (d.log < 0i64) { pass NIL; }
+    string:name = raw copy_of(string_from_bytes(d.log_name.ptr, d.log_name.len));
+    drop warn(d, string_concat(string_concat("Currently logging to ", name), ".  Turn the logging off and on to make the new setting effective."));
+    pass NIL;
+};

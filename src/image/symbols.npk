@@ -184,6 +184,14 @@ pub func:symbol_in = SymbolId(Session->:s, Files->:f, ImageId:i, string:name) ne
     pass best;
 };
 
+// All of them: a library may have several versions of a function.
+pub func:symbols_in = NIL(Session->:s, Files->:f, ImageId:i, string:name, List<SymbolId>->:out) never fails {
+    Image:m = s.images[i.i];
+    uint8[]:b = raw image_bytes(s, f, i);
+    for (int64:k in m.first_symbol...(m.first_symbol + m.symbol_count)) { if (raw is_named(f, b, s.symbols[k].name_at, name)) { drop list_push(out, SymbolId{ i: k }); } }
+    pass NIL;
+};
+
 #[derive(Copy)]
 pub struct:Named = { ImageId:image; SymbolId:symbol; uint64:address; uint64:offset; };       // the address in memory, and how far behind it
 
@@ -206,6 +214,12 @@ pub func:symbol_named = Named(Session->:s, Files->:f, string:name) never fails {
         if (y.i != 0i64) { pass Named{ image: from_, symbol: y, address: s.symbols[y.i].address +% m.bias, offset: 0u64 }; }
     }
     pass NOT_NAMED;
+};
+// The same for a name that somebody gives. As long as a function's library isn't there, the program's own stub stands for it.
+pub func:symbol_known_as = Named(Session->:s, Files->:f, string:name) never fails {
+    Named:n = raw symbol_named(s, f, name);
+    if (n.symbol.i != 0i64 || name.len == 0i64) { pass n; }
+    pass raw symbol_named(s, f, string_concat(name, "@plt"));
 };
 
 // The rows of an image in the order of their addresses, and those at one place in the order of their names: the row in

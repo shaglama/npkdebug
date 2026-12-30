@@ -126,9 +126,13 @@ func:add_op = int64(Reading->:r, NodeKind:k, Op:op, int64:a, int64:b) never fail
 func:add_value = int64(Reading->:r, ValueId:v) never fails { int64:n = raw add_node(r, NodeKind.Constant, 0i64, 0i64); r.tree.nodes[n].value = v; pass n; };
 func:add_type = int64(Reading->:r, NodeKind:k, TypeId:t, int64:a) never fails { int64:n = raw add_node(r, k, a, 0i64); r.tree.nodes[n].type = t; pass n; };
 
+// A sign that no expression has.
+func:is_strange = bool(Reading->:r) never fails { pass r.token == Token.Sign && (raw find_byte("`\\#;", raw letter(r, r.from_), 0i64)) >= 0i64; };
+func:strange_sign = NIL(Desk->:d, Reading->:r) never fails { drop wrong_name(d, Code.ExprSyntax, "Invalid character '", raw word_here(r), "' in expression."); pass NIL; };
 // Where the text can't go on.
 func:syntax = int64(Desk->:d, Reading->:r) never fails {
     if (d.failed) { pass 0i64; }
+    if (raw is_strange(r)) { drop strange_sign(d, r); pass 0i64; }
     if (r.from_ >= r.ends) { drop wrong(d, Code.ExprSyntax, "A syntax error in expression, near the end of `"); drop put(@d.said, raw part(r.t, 0i64, r.ends)); }
     else { drop wrong(d, Code.ExprSyntax, "A syntax error in expression, near `"); drop put(@d.said, raw part(r.t, r.from_, r.ends)); }
     drop put(@d.said, "'.");
@@ -615,7 +619,12 @@ func:quoted_name = int64(Desk->:d, Reading->:r) never fails {
     drop step(r);
     if (raw is_sign(r, "::")) { drop step(r); pass raw name_within(d, r, name); }
     Meaning:m = raw look_up(d, @r.scene, name);
-    if (m.kind == MeaningKind.Nothing) { drop wrong(d, Code.ExprSyntax, "Invalid character constant."); pass 0i64; }
+    if (m.kind == MeaningKind.Nothing) {
+        // Two letters can only be a mistake about one
+        if (name.len <= 2i64 || (raw find_byte(name, 92u8, 0i64)) >= 0i64) { drop wrong(d, Code.ExprSyntax, "Invalid character constant."); }
+        else { drop wrong_name(d, Code.NameUnknown, "No symbol \"", name, "\" in current context."); }
+        pass 0i64;
+    }
     pass raw meaning_node(d, r, name, m, r.scene.frame);
 };
 
@@ -966,6 +975,8 @@ pub func:read_expression = Tree(Desk->:d, string:t, int64:at, Scene:scene, bool:
     drop list_push(@r.tree.nodes, Node{ kind: NodeKind.Constant, op: Op.Add, a: 0i64, b: 0i64, c: 0i64, next: 0i64, type: NO_TYPE, value: NO_VALUE, meaning: NO_MEANING, frame: NO_FRAME, name: NO_NAME, face: NO_FACE, number: 0i64, flag: false });
     drop step(@r);
     int64:x = raw comma(d, @r);
+    // It was seen before anything was asked about the name in front of it
+    if (d.failed && d.code == Code.NameUnknown && (raw is_strange(@r))) { drop strange_sign(d, @r); }
     if (!d.failed && r.token != Token.Done && (commas || !(raw is_sign(@r, ",")))) {
         if ((raw is_sign(@r, ")")) || (raw is_sign(@r, "]"))) { drop wrong(d, Code.ExprSyntax, "Junk after end of expression."); } else { discard(raw syntax(d, @r)); }
     }

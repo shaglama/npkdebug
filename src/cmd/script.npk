@@ -1,0 +1,666 @@
+// What makes scripts of commands: blocks of lines, if and while, commands of the user's own with their hooks, the commands of
+// breakpoints, eval and pipe (PORT-13, plan doc 02 §2, WP-37).
+//
+// Nothing here calls the interpreter for the lines of a block. They're put on the desk's list, with a line behind them that says
+// what comes then: the next round of a loop, the end of a command, the hook behind it.
+
+mod:script;
+
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/session.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/handles.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/errors.npk".*;
+use "../io/names.npk".*;
+use "../io/region.npk".*;
+use "../io/text.npk".*;
+use "../live/start.npk".*;
+use "../live/trace.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../target/target.npk".*;
+use "../run/run_store.npk".*;
+use "../run/stops.npk".*;
+use "../value/value.npk".*;
+use "../expr/eval.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./input.npk".*;
+use "./settings.npk".*;
+use "./typed.npk".*;
+use "./breaks.npk".*;
+use "./printing.npk".*;
+use "./interp.npk".*;
+use "./plain.npk".*;
+
+func:own_name = string(Desk->:d, int64:i) never fails { pass raw copy_of(string_from_bytes(d.own[i].name.ptr, d.own[i].name.len)); };
+func:own_text = string(Desk->:d, int64:i) never fails { pass raw copy_of(string_from_bytes(d.own[i].text.ptr, d.own[i].text.len)); };
+// The command that was defined with exactly this name, or NOT_THERE.
+func:defined_as = int64(Desk->:d, string:name) never fails {
+    for (int64:i in 0i64...d.own.count) { if (d.own[i].defined && (raw same(string_from_bytes(d.own[i].name.ptr, d.own[i].name.len), name))) { pass i; } }
+    pass NOT_THERE;
+};
+
+// --- blocks ---------------------------------------------------------------------------------------------------------------------
+
+func:first_word = string(string:line) never fails { int64:at = 0i64; pass raw copy_of(raw next_word(line, @at)); };
+
+// The words that begin a block which has an `end` of its own. What's inside may be no commands at all.
+#[derive(Copy)]
+pub enum:Opens = { Nothing; Lines; Words; };
+func:opens = Opens(string:line) never fails {
+    int64:at = 0i64;
+    string:w = raw copy_of(raw next_word(line, @at));
+    if ((raw same(w, "if")) || (raw begins(w, "if(")) || (raw same(w, "while")) || (raw begins(w, "while(")) || (raw same(w, "commands")) || (raw same(w, "define"))) { pass Opens.Lines; }
+    if (raw same(w, "document")) { pass Opens.Words; }
+    bool:alone = at >= line.len;
+    if (alone && ((raw same(w, "python")) || (raw same(w, "py")) || (raw same(w, "guile")) || (raw same(w, "gu")))) { pass Opens.Words; }
+    pass Opens.Nothing;
+};
+
+// The next line of whoever gave the last one: somebody who types, a file, or the block that's done now.
+struct:Next = { bool:there; int64:number; string:text; };
+func:next_line = Next(Desk->:d, Line->:l, int64:depth) never fails {
+    Next:none = Next{ there: false, number: 0i64, text: "" };
+    if (l.kind == LineKind.Command && l.file.len == 0i64) {
+        for (int64:i in 0i64...depth) { drop say(d, " "); }
+        drop say(d, ">");
+        drop write_out(d);
+        d.unfinished = "";
+        Buf:line = raw buf_new();
+        defer { drop buf_free(@line); }
+        if (!(raw read_line(@d.input, @line))) { pass none; }
+        pass Next{ there: true, number: 0i64, text: raw buf_copy(@line) };
+    }
+    // Those that say what comes behind this command stay above the lines that are taken from below them
+    int64:i = d.lines.count - 1i64;
+    while (i >= 0i64) decreases i + 1i64 { if (d.lines[i].kind != LineKind.AfterCommand && d.lines[i].kind != LineKind.AfterHook) { break; } i = i - 1i64; }
+    if (i < 0i64) { pass none; }
+    if (d.lines[i].kind != l.kind) { pass none; }
+    int64:number = d.lines[i].number;
+    string:text = raw copy_of(string_from_bytes(d.lines[i].text.ptr, d.lines[i].text.len));
+    for (int64:k in i...(d.lines.count - 1i64)) {
+        LineKind:kind = d.lines[k + 1i64].kind;
+        string:x = raw copy_of(string_from_bytes(d.lines[k + 1i64].text.ptr, d.lines[k + 1i64].text.len));
+        string:f = raw copy_of(string_from_bytes(d.lines[k + 1i64].file.ptr, d.lines[k + 1i64].file.len));
+        // What goes wrong is told with the last line that was read
+        int64:n = is (kind == LineKind.AfterCommand) : number : d.lines[k + 1i64].number;
+        d.lines[k] = Line{ kind: kind, text: move(x), file: move(f), number: n, hooked: false };
+    }
+    discard(raw list_pop(@d.lines));
+    pass Next{ there: true, number: number, text: move(text) };
+};
+
+pub struct:Lines_ = { bool:good; int64:other; string:text; };         // `other`: where the lines behind `else` begin, or -1
+
+// Reads up to the `end` that belongs to this line, or to the end of what's there. Lines come without blanks around them, and
+// without comments, unless it's `words`.
+func:block_behind = Lines_(Desk->:d, Line->:l, int64:depth, bool:words) never fails {
+    Buf:o = raw buf_new();
+    int64:other = 0i64 - 1i64;
+    int64:inside = 0i64;
+    bool:raw_words = words;
+    while (true) unbounded {                                   // ends with `end`, or with the lines
+        Next:x = raw next_line(d, l, depth + inside);
+        if (!x.there) { break; }
+        string:t = raw copy_of(raw trim(x.text));
+        if (raw same(t, "end")) {
+            if (inside == 0i64) { break; }
+            inside = inside - 1i64;
+            raw_words = words;
+            drop put(@o, "end\n");
+            continue;
+        }
+        if (raw_words) {
+            // Blanks at the end of a line say nothing
+            int64:ends = x.text.len;
+            while (ends > 0i64) decreases ends { if (!(raw is_blank(raw byte_at(x.text, ends - 1i64)))) { break; } ends = ends - 1i64; }
+            drop put(@o, raw part(x.text, 0i64, ends));
+            drop put_byte(@o, 10u8);
+            continue;
+        }
+        if (t.len == 0i64 || (raw byte_at(t, 0i64)) == 35u8) { continue; }
+        if (inside == 0i64 && (raw same(t, "else")) && (raw begins(raw first_word(l.text), "if"))) {
+            if (other >= 0i64) { drop warn(d, "Error reading in canned sequence of commands."); pass Lines_{ good: false, other: other, text: "" }; }
+            other = o.len;
+            continue;
+        }
+        Opens:how = raw opens(t);
+        // One blank behind `if` and `while`
+        string:w = raw first_word(t);
+        if ((raw same(w, "if")) || (raw same(w, "while"))) { t = string_concat(string_concat(w, " "), raw trim(raw from(t, w.len))); }
+        drop put(@o, t);
+        drop put_byte(@o, 10u8);
+        if (how != Opens.Nothing) { inside = inside + 1i64; raw_words = how == Opens.Words; }
+    }
+    pass Lines_{ good: true, other: other, text: raw buf_take(@o) };
+};
+
+// Says how a block is typed.
+func:tell_how = NIL(Desk->:d, Line->:l, string:what) never fails {
+    if (l.kind != LineKind.Command || l.file.len > 0i64 || !d.input.terminal) { pass NIL; }
+    drop say(d, what);
+    drop say(d, "\nEnd with a line saying just \"end\".\n");
+    pass NIL;
+};
+
+// Lines as `show user` and `info breakpoints` show them.
+pub func:say_lines = NIL(Desk->:d, string:all, int64:indent) never fails {
+    int64:at = 0i64;
+    int64:depth = 0i64;
+    bool:words = false;                                        // of another language, or just words
+    while (at < all.len) decreases all.len - at {
+        int64:ends = raw find_byte(all, 10u8, at);
+        if (ends < 0i64) { ends = all.len; }
+        string:line = raw copy_of(raw trim(raw part(all, at, ends)));
+        if (words && !(raw same(line, "end"))) { drop say_line(d, raw part(all, at, ends)); at = ends + 1i64; continue; }
+        words = (raw opens(line)) == Opens.Words;
+        at = ends + 1i64;
+        string:w = raw first_word(line);
+        // An `else` with nothing behind it says nothing
+        if ((raw same(w, "else")) && (raw begins(raw from(all, at), "end\n"))) { continue; }
+        if (((raw same(w, "end")) || (raw same(w, "else"))) && depth > 0i64) { depth = depth - 1i64; }
+        drop put_times(@d.out, 32u8, indent + (2i64 * depth));
+        drop say_line(d, line);
+        if ((raw opens(line)) != Opens.Nothing || (raw same(w, "else"))) { depth = depth + 1i64; }
+    }
+    pass NIL;
+};
+
+// --- if and while ------------------------------------------------------------------------------------------------------------------
+
+func:holds = bool(Desk->:d, string:words) never fails {
+    ValueId:v = raw value_of_words(d, words);
+    if (d.failed) { pass false; }
+    v = raw decayed(d, v);
+    if (d.failed) { pass false; }
+    pass raw is_true(d, v);
+};
+
+func:if_ = NIL(Desk->:d, string:words, Line->:l) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "if command requires an argument."); pass NIL; }
+    Lines_:b = raw block_behind(d, l, 1i64, false);
+    if (!b.good) { pass NIL; }
+    bool:yes = raw holds(d, words);
+    if (d.failed) { pass NIL; }
+    drop do_next(d, LineKind.EndOfIf, "", "", 0i64);
+    int64:cut = is (b.other < 0i64) : b.text.len : b.other;
+    drop do_text(d, LineKind.Inner, raw copy_of(is (yes) : raw part(b.text, 0i64, cut) : raw from(b.text, cut)), 0i64);
+    pass NIL;
+};
+func:while_ = NIL(Desk->:d, string:words, Line->:l) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "while command requires an argument."); pass NIL; }
+    Lines_:b = raw block_behind(d, l, 1i64, false);
+    if (b.good) { drop do_next(d, LineKind.Loop, string_concat(string_concat(words, "\n"), b.text), "", 0i64); }
+    pass NIL;
+};
+pub func:next_round = NIL(Desk->:d, string:all) never fails {
+    int64:cut = raw find_byte(all, 10u8, 0i64);
+    if (!(raw holds(d, raw copy_of(raw part(all, 0i64, cut))))) { pass NIL; }
+    drop do_next(d, LineKind.Loop, all, "", 0i64);
+    drop do_text(d, LineKind.Inner, raw copy_of(raw from(all, cut + 1i64)), 0i64);
+    pass NIL;
+};
+
+// `loop_break` and `loop_continue`. False if nothing is there to leave: then they're no commands at all.
+pub func:leave = bool(Desk->:d, bool:again) never fails {
+    int64:loop_ = 0i64 - 1i64;
+    int64:block = 0i64 - 1i64;
+    bool:in_own = false;
+    int64:i = d.lines.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        LineKind:k = d.lines[i].kind;
+        if (k == LineKind.Loop) { loop_ = i; break; }
+        if (k == LineKind.EndOfIf) { block = i; continue; }
+        if (k == LineKind.Inner || k == LineKind.Restore) { continue; }
+        in_own = k == LineKind.EndOfCall;
+        break;
+    }
+    int64:to = is (loop_ >= 0i64) : loop_ + (is (again) : 1i64 : 0i64) : block;
+    if (to < 0i64) { pass in_own; }
+    if (loop_ < 0i64 && again) { drop warn(d, "Error executing canned sequence of commands."); if (in_own) { to = i + 1i64; } }
+    while (d.lines.count > to) decreases d.lines.count { Line:l = raw list_pop(@d.lines); if (l.kind == LineKind.Restore) { drop set_value(d, l.number, l.text); } }
+    pass true;
+};
+
+// --- commands of the user's own ---------------------------------------------------------------------------------------------------------
+
+// The words behind a command. One can have blanks if it's in quotes or if they're behind a backslash; both stay.
+func:arguments = List<string>(string:words) never fails {
+    List<string>:all = raw list_init::<string>(4i64);
+    int64:at = 0i64;
+    while (at < words.len) decreases words.len - at {
+        while (at < words.len) decreases words.len - at { if (!(raw is_blank(raw byte_at(words, at)))) { break; } at = at + 1i64; }
+        int64:from_ = at;
+        uint8:quote = 0u8;
+        while (at < words.len) unbounded {                     // each round takes one or two
+            uint8:c = raw byte_at(words, at);
+            if (c == 92u8 && at + 1i64 < words.len) { at = at + 2i64; continue; }
+            if (quote != 0u8) { if (c == quote) { quote = 0u8; } }
+            else if (c == 34u8 || c == 39u8) { quote = c; }
+            else if (raw is_blank(c)) { break; }
+            at = at + 1i64;
+        }
+        if (at > from_) { drop list_push(@all, raw copy_of(raw part(words, from_, at))); }
+    }
+    pass all;
+};
+
+// Puts the arguments in the place of $argc, $arg0 and so on. One that isn't there stays, for the line may never be done.
+func:with_arguments = string(string:all, List<string>->:given) never fails {
+    if ((raw find(all, "$arg", 0i64)) < 0i64) { pass raw copy_of(all); }
+    Buf:o = raw buf_new();
+    int64:at = 0i64;
+    int64:own = 0i64;                                          // so many blocks deep in what's done some other time
+    while (at < all.len) decreases all.len - at {
+        int64:ends = raw find_byte(all, 10u8, at);
+        if (ends < 0i64) { ends = all.len; }
+        string:line = raw part(all, at, ends);
+        at = ends + 1i64;
+        string:w = raw first_word(line);
+        if (own > 0i64) {
+            if (raw same(w, "end")) { own = own - 1i64; } else if ((raw opens(line)) != Opens.Nothing) { own = own + 1i64; }
+            drop put(@o, line);
+            drop put_byte(@o, 10u8);
+            continue;
+        }
+        if ((raw same(w, "commands")) || (raw same(w, "define")) || (raw same(w, "document")) || (raw opens(line)) == Opens.Words) { own = 1i64; }
+        int64:i = 0i64;
+        while (i < line.len) unbounded {                       // each round takes a byte or more
+            int64:next = is (own > 0i64) : 0i64 - 1i64 : raw find(line, "$arg", i);
+            if (next < 0i64) { drop put(@o, raw from(line, i)); break; }
+            drop put(@o, raw part(line, i, next));
+            i = next + 4i64;
+            if ((raw byte_at(line, i)) == 99u8) { drop put_signed(@o, given.count); i = i + 1i64; continue; }
+            Number:n = raw digits(line, i, 10u64);
+            if (n.good && n.value < (given.count =>! uint64)) { drop put(@o, string_from_bytes((<-given)[n.value =>! int64].ptr, (<-given)[n.value =>! int64].len)); i = i + n.len; continue; }
+            drop put(@o, "$arg");
+        }
+        drop put_byte(@o, 10u8);
+    }
+    pass raw buf_take(@o);
+};
+// Whether a line of a command of the user's wants an argument that wasn't given.
+pub func:lacks_argument = bool(Desk->:d, string:line) never fails {
+    if (d.depth == 0i64) { pass false; }
+    int64:at = raw find(line, "$arg", 0i64);
+    if (at < 0i64) { pass false; }
+    Number:n = raw digits(line, at + 4i64, 10u64);
+    if (!n.good) { pass false; }
+    drop wrong(d, Code.CliWords, "Missing argument ");
+    drop put_unsigned(@d.said, n.value);
+    drop put(@d.said, " in user function.");
+    pass true;
+};
+
+pub func:do_own = NIL(Desk->:d, int64:i, string:words) never fails {
+    if (d.own[i].text.len == 0i64) { pass NIL; }
+    int64:most = raw number_of(d, S_MAX_USER_CALL_DEPTH);
+    if (most >= 0i64 && d.depth >= most) { drop wrong(d, Code.CliWords, "Max user call depth exceeded -- command aborted."); pass NIL; }
+    List<string>:given = raw arguments(words);
+    d.depth = d.depth + 1i64;
+    drop do_next(d, LineKind.EndOfCall, "", "", 0i64);
+    drop do_text(d, LineKind.Inner, raw with_arguments(raw own_text(d, i), @given), 0i64);
+    pass NIL;
+};
+
+// `info hook-line` for `info line`.
+func:hook_name = string(string:name, string:how) never fails {
+    int64:cut = name.len;
+    while (cut > 0i64) decreases cut { if ((raw byte_at(name, cut - 1i64)) == 32u8) { break; } cut = cut - 1i64; }
+    pass string_concat(string_concat(raw copy_of(raw part(name, 0i64, cut)), how), raw from(name, cut));
+};
+pub func:begin_hook = NIL(Desk->:d, int64:i) never fails {
+    d.own[i].busy = true;
+    drop do_next(d, LineKind.HookDone, "", "", i);
+    drop do_own(d, i, "");
+    pass NIL;
+};
+// Lets the hooks of a command have their turn. True if there are any: the command itself is on the list then.
+pub func:hooked = bool(Desk->:d, string:name, Line->:l, string:line) never fails {
+    int64:front = raw defined_as(d, raw hook_name(name, "hook-"));
+    int64:behind = raw defined_as(d, raw hook_name(name, "hookpost-"));
+    // Within a hook the command itself has none
+    if (front >= 0i64) { if (d.own[front].busy) { pass false; } }
+    if (behind >= 0i64) { if (d.own[behind].busy) { pass false; } }
+    if (front < 0i64 && behind < 0i64) { pass false; }
+    if (behind >= 0i64) { drop do_next(d, LineKind.AfterHook, "", "", behind); }
+    drop list_push(@d.lines, Line{ kind: l.kind, text: raw copy_of(line), file: raw copy_of(l.file), number: l.number, hooked: true });
+    if (front >= 0i64) { drop begin_hook(d, front); }
+    pass true;
+};
+// The hook of a stop, which isn't a command that somebody gives.
+pub func:hook_of_stop = NIL(Desk->:d) never fails {
+    if (d.hooks == 0i64) { pass NIL; }
+    int64:i = raw defined_as(d, "hook-stop");
+    if (i < 0i64) { pass NIL; }
+    if (d.own[i].busy) { pass NIL; }
+    int64:base = d.lines.count;
+    drop begin_hook(d, i);
+    drop do_lines(d, base);
+    if (!d.failed) { pass NIL; }
+    d.failed = false;
+    drop write_out(d);
+    Buf:w = raw buf_new();
+    drop put(@w, "Error while running hook_stop:\n");
+    drop put(@w, raw buf_view(@d.said));
+    drop put_byte(@w, 10u8);
+    drop write_wrong(d, @w);
+    drop buf_free(@w);
+    pass NIL;
+};
+
+// The command that a name is, exactly. What stands in front of its last word must be a command that others can stand behind.
+struct:Name_ = { bool:good; string:name; int64:id; };
+func:name_to_define = Name_(Desk->:d, string:words) never fails {
+    Name_:bad = Name_{ good: false, name: "", id: NOT_THERE };
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (name of command to define)."); pass bad; }
+    int64:cut = words.len;
+    while (cut > 0i64) decreases cut { if (raw is_blank(raw byte_at(words, cut - 1i64))) { break; } cut = cut - 1i64; }
+    string:last = raw copy_of(raw from(words, cut));
+    string:front = raw copy_of(raw trim(raw part(words, 0i64, cut)));
+    string:prefix = "";
+    if (front.len > 0i64) {
+        Meant:m = raw command_of(d, front);
+        if (m.id < 0i64) { pass bad; }
+        bool:takes = is (m.id < COMMAND_COUNT) : (raw has_parts(m.id)) || m.id == C_SET || m.id == C_SHOW : d.own[m.id - COMMAND_COUNT].prefix;
+        if (m.at < front.len || !takes) { drop wrong_name(d, Code.CliWords, "\"", front, "\" is not a prefix command."); pass bad; }
+        prefix = string_concat(raw full_name_of(d, m.id), " ");
+    }
+    for (int64:i in 0i64...last.len) {
+        if (!(raw of_a_name(raw byte_at(last, i)))) { drop wrong_name(d, Code.CliWords, "Junk in argument list: \"", raw from(last, i), "\""); pass bad; }
+    }
+    pass Name_{ good: true, name: string_concat(prefix, last), id: raw exactly(d, string_concat(prefix, last)) };
+};
+pub func:full_name_of = string(Desk->:d, int64:id) never fails { if (id >= COMMAND_COUNT) { pass raw own_name(d, id - COMMAND_COUNT); } pass raw command_name(id); };
+// The command with this very name, be it a short one.
+func:exactly = int64(Desk->:d, string:name) never fails {
+    for (int64:i in 0i64...d.own.count) { if (raw same(string_from_bytes(d.own[i].name.ptr, d.own[i].name.len), name)) { pass COMMAND_COUNT + i; } }
+    for (int64:k in 0i64...COMMAND_COUNT) {
+        for (int64:n in 0i64...16i64) { string:other = raw name_of(k, n); if (other.len == 0i64) { break; } if (raw same(other, name)) { pass k; } }
+    }
+    pass NOT_THERE;
+};
+func:last_word = string(string:name) never fails {
+    int64:cut = name.len;
+    while (cut > 0i64) decreases cut { if ((raw byte_at(name, cut - 1i64)) == 32u8) { break; } cut = cut - 1i64; }
+    pass raw copy_of(raw from(name, cut));
+};
+
+func:define = NIL(Desk->:d, string:words, Line->:l) never fails {
+    Name_:n = raw name_to_define(d, words);
+    if (!n.good) { pass NIL; }
+    if (n.id >= COMMAND_COUNT) {
+        // A prefix that has no lines yet gets them without a question
+        if (d.own[n.id - COMMAND_COUNT].defined && (!d.own[n.id - COMMAND_COUNT].prefix || d.own[n.id - COMMAND_COUNT].text.len > 0i64)) {
+            if (!(raw yes_to(d, string_concat(string_concat("Redefine command \"", words), "\"? ")))) { pass NIL; }
+        }
+    }
+    else if (n.id >= 0i64 && (raw same(raw command_name(n.id), n.name))) { if (!(raw yes_to(d, string_concat(string_concat("Really redefine built-in command \"", words), "\"? ")))) { pass NIL; } }
+    // A hook belongs to a command that's there
+    string:last = raw last_word(n.name);
+    int64:cut = is (raw begins(last, "hook-")) : 5i64 : is (raw begins(last, "hookpost-")) : 9i64 : 0i64;
+    if (cut > 0i64) {
+        string:of = string_concat(raw copy_of(raw part(n.name, 0i64, n.name.len - last.len)), raw from(last, cut));
+        int64:id = raw exactly(d, of);
+        bool:is_one = id >= 0i64;
+        if (is_one) { is_one = raw same(raw full_name_of(d, id), of); }
+        if (!is_one && ((raw begins(of, "set ")) || (raw begins(of, "show ")))) {
+            Buf:so_far = raw buf_new();
+            SettingAt:s = raw find_setting(raw from(of, is (raw begins(of, "set ")) : 4i64 : 5i64), @so_far);
+            is_one = s.id >= 0i64;
+            if (is_one) { is_one = raw ends_in(of, raw setting_name(s.id)); }
+            drop buf_free(@so_far);
+        }
+        if (!is_one) {
+            drop warn(d, string_concat(string_concat("Your new `", words), "' command does not hook any existing command."));
+            if (!(raw yes_to(d, "Proceed? "))) { pass NIL; }
+        }
+    }
+    drop tell_how(d, l, string_concat(string_concat("Type commands for definition of \"", words), "\"."));
+    Lines_:b = raw block_behind(d, l, 0i64, false);
+    if (!b.good) { pass NIL; }
+    int64:i = raw defined_as(d, n.name);
+    if (i < 0i64) { i = raw add_own(d, n.name); }
+    if (cut > 0i64) { d.hooks = d.hooks + 1i64; }
+    d.own[i].text = raw copy_of(b.text);
+    pass NIL;
+};
+func:add_own = int64(Desk->:d, string:name) never fails {
+    // An alias gives way to it
+    for (int64:i in 0i64...d.own.count) {
+        if (raw same(string_from_bytes(d.own[i].name.ptr, d.own[i].name.len), name)) { d.own[i].defined = true; d.own[i].target = NOT_THERE; d.own[i].text = ""; pass i; }
+    }
+    drop list_push(@d.own, Own{ name: raw copy_of(name), text: "", target: NOT_THERE, unlisted: false, defined: true, prefix: false, help: "", documented: false, busy: false });
+    pass d.own.count - 1i64;
+};
+func:define_prefix = NIL(Desk->:d, string:words) never fails {
+    Name_:n = raw name_to_define(d, words);
+    if (!n.good) { pass NIL; }
+    if (n.id >= 0i64 && n.id < COMMAND_COUNT) { drop wrong_name(d, Code.CliWords, "Command \"", words, "\" is built-in."); pass NIL; }
+    int64:i = is (n.id >= 0i64) : n.id - COMMAND_COUNT : raw add_own(d, n.name);
+    d.own[i].prefix = true;
+    pass NIL;
+};
+
+func:document = NIL(Desk->:d, string:words, Line->:l) never fails {
+    Name_:n = raw name_to_define(d, words);
+    if (!n.good) { pass NIL; }
+    if (n.id < 0i64) { drop wrong_name(d, Code.CliCommand, "Undefined command: \"", words, "\"."); pass NIL; }
+    if (n.id < COMMAND_COUNT) { drop wrong_name(d, Code.CliWords, "Command \"", words, "\" is built-in."); pass NIL; }
+    drop tell_how(d, l, string_concat(string_concat("Type documentation for \"", words), "\"."));
+    Lines_:b = raw block_behind(d, l, 0i64, true);
+    string:t = raw copy_of(b.text);
+    if (raw ends_in(t, "\n")) { t = raw copy_of(raw part(t, 0i64, t.len - 1i64)); }
+    d.own[n.id - COMMAND_COUNT].help = move(t);
+    d.own[n.id - COMMAND_COUNT].documented = true;
+    pass NIL;
+};
+
+// The rows of `own` that were defined, in the order of the alphabet.
+pub func:sorted_own = List<int64>(Desk->:d) never fails {
+    List<int64>:rows = raw list_init::<int64>(8i64);
+    for (int64:i in 0i64...d.own.count) {
+        if (!d.own[i].defined) { continue; }
+        drop list_push(@rows, i);
+        int64:k = rows.count - 1i64;
+        while (k > 0i64) decreases k {
+            int64:a = rows[k - 1i64];
+            if (!(raw less(string_from_bytes(d.own[i].name.ptr, d.own[i].name.len), string_from_bytes(d.own[a].name.ptr, d.own[a].name.len)))) { break; }
+            rows[k] = a;
+            k = k - 1i64;
+        }
+        rows[k] = i;
+    }
+    pass rows;
+};
+func:show_own = NIL(Desk->:d, int64:i) never fails {
+    if (d.own[i].prefix) { drop say(d, "User prefixcommand \""); drop say(d, raw own_name(d, i)); drop say(d, "\":\n"); }
+    if (d.own[i].prefix && d.own[i].text.len == 0i64) { drop say(d, "\n"); pass NIL; }
+    drop say(d, "User command \"");
+    drop say(d, raw own_name(d, i));
+    drop say(d, "\":\n");
+    drop say_lines(d, raw own_text(d, i), 2i64);
+    drop say(d, "\n");
+    pass NIL;
+};
+pub func:show_user = NIL(Desk->:d, string:words) never fails {
+    List<int64>:rows = raw sorted_own(d);
+    if (words.len == 0i64) { for (int64:k in 0i64...rows.count) { drop show_own(d, rows[k]); } pass NIL; }
+    Meant:m = raw command_of(d, words);
+    if (m.id < 0i64) { pass NIL; }
+    bool:is_own = m.id >= COMMAND_COUNT;
+    if (is_own) { is_own = d.own[m.id - COMMAND_COUNT].defined; }
+    if (!is_own) { drop wrong(d, Code.CliWords, "Not a user command."); pass NIL; }
+    int64:i = m.id - COMMAND_COUNT;
+    string:front = string_concat(raw own_name(d, i), " ");
+    drop show_own(d, i);
+    if (d.own[i].prefix) { for (int64:k in 0i64...rows.count) { if (raw begins(string_from_bytes(d.own[rows[k]].name.ptr, d.own[rows[k]].name.len), front)) { drop show_own(d, rows[k]); } } }
+    pass NIL;
+};
+
+// What `help` says of a command that was defined.
+pub func:help_own = NIL(Desk->:d, int64:i) never fails {
+    drop say_line(d, raw own_help(d, i));
+    if (d.own[i].prefix) { drop say(d, "\n"); drop say_own_parts(d, i); }
+    for (int64:k in 0i64...2i64) {
+        string:hook = raw hook_name(raw own_name(d, i), is (k == 0i64) : "hook-" : "hookpost-");
+        if ((raw defined_as(d, hook)) >= 0i64) { drop say(d, is (k == 0i64) : "\nDone before it: " : "\nDone behind it: "); drop say_line(d, hook); }
+    }
+    pass NIL;
+};
+pub func:own_help = string(Desk->:d, int64:i) never fails {
+    pass raw either(d.own[i].documented, string_from_bytes(d.own[i].help.ptr, d.own[i].help.len), "User-defined.");
+};
+func:say_own_parts = NIL(Desk->:d, int64:i) never fails {
+    string:front = string_concat(raw own_name(d, i), " ");
+    drop say(d, "List of \"");
+    drop say(d, raw own_name(d, i));
+    drop say(d, "\" subcommands:\n\n");
+    List<int64>:rows = raw sorted_own(d);
+    for (int64:k in 0i64...rows.count) {
+        string:n = raw own_name(d, rows[k]);
+        if (!(raw begins(n, front))) { continue; }
+        drop say_own_row(d, rows[k]);
+    }
+    pass NIL;
+};
+pub func:say_own_row = NIL(Desk->:d, int64:i) never fails {
+    drop say(d, raw own_name(d, i));
+    drop say(d, " -- ");
+    string:t = raw own_help(d, i);
+    int64:ends = raw find_byte(t, 10u8, 0i64);
+    drop say_line(d, raw part(t, 0i64, is (ends < 0i64) : t.len : ends));
+    pass NIL;
+};
+// Somebody gave the name of a prefix alone.
+pub func:say_prefix = NIL(Desk->:d, int64:i) never fails {
+    drop say(d, "\"");
+    drop say(d, raw own_name(d, i));
+    drop say(d, "\" must be followed by the name of a subcommand.\n");
+    drop say_own_parts(d, i);
+    pass NIL;
+};
+
+// --- commands of breakpoints --------------------------------------------------------------------------------------------------------------
+
+// `commands [BREAKPOINT...]`: without a number, those that the last command made.
+func:commands = NIL(Desk->:d, string:words, Line->:l) never fails {
+    List<int64>:rows = raw list_init::<int64>(4i64);
+    if (words.len == 0i64) {
+        for (int64:n in d.run.first_of_batch...(d.s.last_stop_number + 1i64)) { if (n > 0i64) { drop find_stop(d, n, @rows); } }
+        if (d.s.last_stop_number == 0i64) { drop wrong(d, Code.CliWords, "No breakpoints specified."); }
+    }
+    else {
+        int64:at = 0i64;
+        uint8:c = raw byte_at(words, 0i64);
+        // As with gdb, words that are no numbers are passed over
+        if (!(raw is_digit(c)) && c != 36u8 && c != 45u8) { pass NIL; }
+        while (at < words.len && !d.failed) unbounded {        // each round takes a word
+            Span:x = raw next_span(d, words, @at);
+            if (x.flaw != Flaw.None) { drop say_flaw_of(d, @x, "breakpoint"); break; }
+            for (int64:n in x.first...(x.last + 1i64)) { drop find_stop(d, n, @rows); if (rows.count > 100000i64) { break; } }
+        }
+    }
+    if (d.failed || rows.count == 0i64) { pass NIL; }
+    Buf:which = raw buf_new();
+    if (words.len > 0i64) { drop put(@which, words); }
+    else { drop put_signed(@which, d.run.first_of_batch); if (d.s.last_stop_number > d.run.first_of_batch) { drop put(@which, "-"); drop put_signed(@which, d.s.last_stop_number); } }
+    drop tell_how(d, l, string_concat(string_concat("Type commands for breakpoint(s) ", raw buf_take(@which)), ", one per line."));
+    Lines_:b = raw block_behind(d, l, 0i64, false);
+    if (!b.good) { pass NIL; }
+    for (int64:i in 0i64...rows.count) {
+        NameId:own = is (b.text.len == 0i64) : NO_NAME : raw set_stop_text(d, b.text);
+        d.s.stops[rows[i]].commands = own;
+    }
+    pass NIL;
+};
+func:find_stop = NIL(Desk->:d, int64:n, List<int64>->:rows) never fails {
+    for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number == n) { drop list_push(rows, i); pass NIL; } }
+    drop say(d, "No breakpoint number ");
+    drop say_number(d, n);
+    drop say_line(d, ".");
+    pass NIL;
+};
+
+// --- eval and pipe ---------------------------------------------------------------------------------------------------------------------------
+
+func:eval = NIL(Desk->:d, string:words) never fails {
+    string:line = raw formatted(d, words);
+    if (!d.failed) { drop do_next(d, LineKind.Inner, line, "", 0i64); }
+    pass NIL;
+};
+
+// `pipe [-d WORD] COMMAND | COMMAND OF THE SHELL`
+func:pipe = NIL(Desk->:d, string:words) never fails {
+    int64:at = 0i64;
+    string:cut = "|";
+    int64:i = at;
+    string:w = raw copy_of(raw next_word(words, @i));
+    if (raw same(w, "-d")) {
+        cut = raw copy_of(raw next_word(words, @i));
+        if (cut.len == 0i64) { drop wrong(d, Code.CliWords, "-d requires an argument"); pass NIL; }
+        at = i;
+    }
+    if (at >= words.len) { drop wrong(d, Code.CliWords, "Missing COMMAND"); pass NIL; }
+    int64:bar = raw find(words, cut, at);
+    if (bar < 0i64) { drop wrong(d, Code.CliWords, "Missing delimiter before SHELL_COMMAND"); pass NIL; }
+    string:command = raw copy_of(raw trim(raw part(words, at, bar)));
+    string:shell = raw copy_of(raw trim(raw from(words, bar + cut.len)));
+    if (shell.len == 0i64) { drop wrong(d, Code.CliWords, "Missing SHELL_COMMAND"); pass NIL; }
+    if (command.len == 0i64) { command = raw copy_of(string_from_bytes(d.before.ptr, d.before.len)); }
+    if (command.len == 0i64) { drop wrong(d, Code.CliWords, "No previous command to relaunch"); pass NIL; }
+    drop write_out(d);
+    string:said = raw said_by_command(d, command);
+    if (d.failed && said.len == 0i64) { pass NIL; }
+    int64:file = raw k_memory_file();
+    if (file < 0i64) { drop wrong_name(d, Code.FileAccess, "Can't keep what the command said: ", raw errno_words(0i64 - file), "."); pass NIL; }
+    discard(raw k_write_text(file, said));
+    // The shell reads it from its beginning
+    Buf:line = raw buf_new();
+    drop put(@line, "{ ");
+    drop put(@line, shell);
+    drop put(@line, "\n} < /proc/");
+    drop put_signed(@line, raw k_getpid());
+    drop put(@line, "/fd/");
+    drop put_signed(@line, file);
+    Status:r = raw run_command(@d.g.live, "/bin/sh", raw buf_take(@line), @d.environment);
+    drop k_close(file);
+    drop note_shell(d, r);
+    pass NIL;
+};
+// Does a command, and gives what it says instead of writing it.
+pub func:said_by_command = string(Desk->:d, string:command) never fails {
+    int64:from_ = d.out.len;
+    int64:base = d.lines.count;
+    d.held = d.held + 1i64;
+    drop do_next(d, LineKind.Inner, command, "", 0i64);
+    drop do_lines(d, base);
+    d.held = d.held - 1i64;
+    string:said = raw copy_of(raw from(raw buf_view(@d.out), from_));
+    d.out.len = from_;
+    pass said;
+};
+
+// --- the commands -------------------------------------------------------------------------------------------------------------------------------
+
+// Commands that take lines behind their own, or put some on the list.
+pub func:script_command = bool(Desk->:d, int64:id, string:words, Line->:l) never fails {
+    pick (id) {
+        (C_IF) { drop if_(d, words, l); },
+        (C_WHILE) { drop while_(d, words, l); },
+        (C_DEFINE) { drop define(d, words, l); },
+        (C_DEFINE_PREFIX) { drop define_prefix(d, words); },
+        (C_DOCUMENT) { drop document(d, words, l); },
+        (C_COMMANDS) { drop commands(d, words, l); },
+        (C_EVAL) { drop eval(d, words); },
+        (C_PIPE) { drop pipe(d, words); },
+        (C_DONT_REPEAT) { d.again = ""; },
+        (C_STOP) { },
+        (C_END) { drop wrong(d, Code.CliWords, "This command cannot be used at the top level."); },
+        (*) { pass false; }
+    }
+    pass true;
+};

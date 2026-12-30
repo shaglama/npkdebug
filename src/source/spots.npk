@@ -29,6 +29,7 @@ use "../expr/tree.npk".*;
 use "../expr/parser.npk".*;
 use "../expr/eval.npk".*;
 use "./files.npk".*;
+use "../cmd/probing.npk".*;
 
 #[derive(Copy)]
 pub struct:Spot = {
@@ -41,9 +42,10 @@ pub struct:Spot = {
     bool:by_line;                // a line was given, and no name
     bool:by_address;
     bool:folded;                 // a copy of a function that was folded into another one
+    bool:resolver;               // the code that chooses the function that was meant
 };
 pub fixed Spot:NO_SPOT = Spot{ file: 0i64, line: 0i64, address: 0u64, debug: 0i64, in_unit: UnitId{ i: 0i64 }, entry: DieRef{ of: UnitId{ i: 0i64 }, at: 0i64 },
-                               by_line: false, by_address: false, folded: false };
+                               by_line: false, by_address: false, folded: false, resolver: false };
 
 pub func:bias_of = uint64(Desk->:d, int64:debug) never fails { pass d.s.images[d.dw.files[debug].about.i].bias; };
 
@@ -371,8 +373,92 @@ func:line_of_function = bool(Desk->:d, string:name, string:line, Where->:w) neve
 
 // Reads the place at `at` of a text. With `data`, names of variables count too, as `list` has it. If it isn't good, it's said
 // what's wrong.
+// Functions without debug information that have a name: one in each file that has it. Those that others see go before those that
+// belong to one file alone.
+func:places_of_code = NIL(Desk->:d, string:name, List<Spot>->:out) never fails {
+    for (int64:turn in 0i64...2i64) {
+        for (int64:i in 1i64...d.s.images.count) {
+            Image:m = d.s.images[i];
+            if (m.kind == ImageKind.Debug || m.file < 0i64) { continue; }
+            List<SymbolId>:all = raw list_init::<SymbolId>(2i64);
+            drop symbols_in(@d.s, @d.f, ImageId{ i: i }, name, @all);
+            if (all.count == 0i64 && m.debug.i != 0i64) { drop symbols_in(@d.s, @d.f, m.debug, name, @all); }
+            for (int64:k in 0i64...all.count) {
+                Symbol:y = d.s.symbols[all[k].i];
+                uint64:at = y.address +% m.bias;
+                if ((y.rank < 2u8) != (turn == 0i64) || !(raw lies_in_code(d, at))) { continue; }
+                Spot:x = NO_SPOT;
+                x.address = at;
+                if (y.kind == SymbolKind.Resolver) {
+                    uint64:to = raw chosen_by(d, name, at);
+                    if (to != 0u64) { x.address = to; } else { x.resolver = true; x.by_address = true; }
+                }
+                drop list_push(out, x);
+            }
+        }
+        if ((<-out).count > 0i64) { pass NIL; }
+    }
+    pass NIL;
+};
+
+// The function that a resolver has chosen, or 0 as long as nobody knows: it told us, or the program has the address already.
+pub func:chosen_by = uint64(Desk->:d, string:name, uint64:resolver) never fails {
+    for (int64:i in 0i64...d.run.resolvers.count) { if (d.run.resolvers[i] == resolver) { pass d.run.chosen[i]; } }
+    if (d.s.here_process.i == 0i64) { pass 0u64; }
+    for (int64:i in 1i64...d.s.images.count) {
+        Image:m = d.s.images[i];
+        if (m.file < 0i64 || m.kind == ImageKind.Debug) { continue; }
+        SymbolId:slot = raw symbol_in(@d.s, @d.f, ImageId{ i: i }, string_concat(name, "@got.plt"));
+        if (slot.i == 0i64) { continue; }
+        Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+        if ((raw memory(d, d.s.symbols[slot.i].address +% m.bias, b, 0i64, 8i64)) != 8i64) { continue; }
+        uint64:to = raw get64(b, 0i64);
+        // Before the first call it leads back into the program's own stubs
+        int64:c = raw section_at(@d.s, @d.f, to);
+        if (to == 0u64 || to == resolver || c == 0i64) { continue; }
+        if (raw begins(raw section_name(@d.s, @d.f, c), ".plt")) { continue; }
+        drop note_chosen(d, resolver, to);
+        pass to;
+    }
+    pass 0u64;
+};
+pub func:note_chosen = NIL(Desk->:d, uint64:resolver, uint64:to) never fails {
+    for (int64:i in 0i64...d.run.resolvers.count) { if (d.run.resolvers[i] == resolver) { d.run.chosen[i] = to; pass NIL; } }
+    drop list_push(@d.run.resolvers, resolver);
+    drop list_push(@d.run.chosen, to);
+    pass NIL;
+};
+
+// `-probe`, `-probe-stap` and `-probe-dtrace` with a probe's name behind them.
+func:read_probe = Where(Desk->:d, string:t, int64:at) never fails {
+    Where:w = Where{ spots: raw list_init::<Spot>(2i64), next: at, good: false, name: "", line: 0i64 };
+    int64:i = at;
+    string:how = raw copy_of(raw next_word(t, @i));
+    string:which = raw copy_of(raw next_word(t, @i));
+    if (which.len == 0i64) { drop wrong_name(d, Code.NameUnknown, "Function \"", how, "\" not defined."); pass w; }
+    w.next = i;
+    if (!(raw same(how, "-probe-dtrace"))) {
+        List<uint64>:places = raw places_of_probe(d, which);
+        for (int64:k in 0i64...places.count) { Spot:x = NO_SPOT; x.address = places[k]; x.by_address = true; drop list_push(@w.spots, x); }
+    }
+    w.good = w.spots.count > 0i64;
+    if (!w.good) {
+        int64:first = raw find_byte(which, 58u8, 0i64);
+        int64:last = is (first < 0i64) : first : is ((raw find_byte(which, 58u8, first + 1i64)) >= 0i64) : raw find_byte(which, 58u8, first + 1i64) : first;
+        drop wrong(d, Code.NamePlace, "No probe matching objfile=`");
+        drop put(@d.said, raw either(last > first, raw part(which, 0i64, first), "<any>"));
+        drop put(@d.said, "', provider=`");
+        drop put(@d.said, raw either(first >= 0i64, raw part(which, is (last > first) : first + 1i64 : 0i64, last), "<any>"));
+        drop put(@d.said, "', name=`");
+        drop put(@d.said, raw from(which, last + 1i64));
+        drop put(@d.said, "'");
+    }
+    pass w;
+};
+
 pub func:read_where = Where(Desk->:d, string:t, int64:at, bool:data) never fails {
     Where:w = Where{ spots: raw list_init::<Spot>(2i64), next: at, good: false, name: "", line: 0i64 };
+    if (raw begins(raw from(t, at), "-probe")) { pass raw read_probe(d, t, at); }
     int64:ends = raw place_ends(t, at);
     // A name goes on over blanks, up to a comma or to a word that belongs to `break`. Nothing goes on behind a number
     Number:lone = raw digits(t, is ((raw find_byte(t, 58u8, at)) >= at && (raw find_byte(t, 58u8, at)) < ends) : (raw find_byte(t, 58u8, at)) + 1i64 : at, 10u64);
@@ -448,10 +534,15 @@ pub func:read_where = Where(Desk->:d, string:t, int64:at, bool:data) never fails
     drop places_of_name(d, name, data, @w.spots);
     if (w.spots.count > 0i64) { w.good = true; pass w; }
     // A symbol without debug information
-    Named:y = raw symbol_named(@d.s, @d.f, name);
+    Named:y = raw symbol_known_as(@d.s, @d.f, name);
+    if (y.symbol.i != 0i64 && !data) { drop places_of_code(d, name, @w.spots); if (w.spots.count > 0i64) { w.good = true; pass w; } }
     if (y.symbol.i != 0i64 && (data || (raw lies_in_code(d, y.address)))) {
         Spot:x = NO_SPOT;
         x.address = y.address;
+        if (!data && d.s.symbols[y.symbol.i].kind == SymbolKind.Resolver) {
+            uint64:to = raw chosen_by(d, name, y.address);
+            if (to != 0u64) { x.address = to; } else { x.resolver = true; x.by_address = true; }
+        }
         drop list_push(@w.spots, x);
         w.good = true;
         pass w;

@@ -118,6 +118,8 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:an_answer_is_whole_or_an_error` | C | gdb writes `$1 = ` and then finds that it can't go on, and the number is used up. `npkdebug` shows `print/a main` as an address, and refuses an unknown format before it answers. |
 | `case:the_kernel_writes_into_watched_memory` | C | gdb doesn't notice that `read` changed a watched buffer. `npkdebug` compares at the end of the system call. |
 | `case:recording_knows_every_instruction` | D | gdb's recorder stops at AES, SHA and many vector instructions. `npkdebug` lets the processor run them. |
+| `case:a_breakpoint_at_a_chosen_function` | C | A function such as `strlen` is chosen by a resolver. In a program that binds all its names at the start, the resolver has done that before gdb looks, so gdb waits for it in vain. `npkdebug` reads what was chosen from the program's own table. |
+| `case:a_frame_that_goes_ends_frame_apply` | B | gdb goes on with another frame when the command let one go, and with `-c` it never ends. `npkdebug` ends there. |
 | `case:nitpick_names_are_whole` | C | gdb shows `npk.traps.third` as `npk.traps[third]`. It takes the names of all symbols for Ada's, so `main.cold` is `main[cold]` and `foo__bar` is `foo.bar` in C too. `npkdebug` shows each name as it's in the file. |
 
 **Small ones** that no case asks for are named in `ALLOWED` of `tests/talks.py`, each with its reason: gdb loses the sign of a `_Float16`, or a character in front of an incomplete one.

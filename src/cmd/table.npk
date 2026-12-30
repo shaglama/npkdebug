@@ -11,6 +11,7 @@ use "../contracts/rows.npk".*;
 use "../contracts/diag_catalog.npk".*;
 use "../contracts/session.npk".*;
 use "../io/block.npk".*;
+use "../io/calls.npk".*;
 use "../io/region.npk".*;
 use "../io/text.npk".*;
 use "../io/names.npk".*;
@@ -30,21 +31,33 @@ use "./input.npk".*;
 
 #[derive(Copy)]
 pub enum:LineKind = {
-    Command;
+    Command;                     // typed, or from a file
+    Inner;                       // of a block, a hook, a command of the user's, or whatever a command wants to be done
+    AtStop;                      // of a breakpoint. It counts as long as the program hasn't gone on: `number` is Desk.goings
+    AfterCommand;                // a Command is done with all that came of it. `file` and `number` say where it stands
     EndOfFile;                   // the end of a file with commands
-    Restore;                     // a setting gets its old value back, also after an error: `file` names it
+    Restore;                     // the setting `number` gets its old value back, also after an error
     EndOfCall;                   // the end of a command that the user defined
+    EndOfIf;
+    Loop;                        // the next round of a `while`: its condition, and its lines behind that
+    AfterHook;                   // now comes the hook that's own command `number`
+    HookDone;                    // it was that one
 };
 
 // A line that's still to be done.
-pub struct:Line = { LineKind:kind; string:text; string:file; int64:number; };
+pub struct:Line = { LineKind:kind; string:text; string:file; int64:number; bool:hooked; };       // `hooked`: its hooks have had their turn
 
-// A command that the user made: another name for something.
+// A command that the user made: another name for something, or lines of its own.
 pub struct:Own = {
     string:name;                 // also of several words, such as "info zz"
-    string:text;                 // what it stands for, with its first arguments
+    string:text;                 // what it stands for, with its first arguments, or its lines
     int64:target;                // the command in there, or NOT_THERE if it's a setting
     bool:unlisted;                 // not offered, and not listed
+    bool:defined;                // with `define`: `text` has its lines
+    bool:prefix;                 // with `define-prefix`: others can stand behind it
+    string:help;
+    bool:documented;             // `help` may be empty then
+    bool:busy;                   // a hook that's running isn't begun again
 };
 
 // A source file that was read, or that can't be.
@@ -103,7 +116,14 @@ pub struct:Desk = {
     int64:page_used;             // lines since the last key
     string:unfinished;           // the last output, if its line has no end yet
     bool:page_left;              // somebody has seen enough of this command
-    int64:shell_result;          // what the last command of a shell ended with, or -1
+    int64:goings;                // counts how often the program went on
+    string:after_stop;           // the commands of the breakpoints where it stopped, still to be done
+    int64:depth;                 // so many commands of the user's are inside each other
+    int64:hooks;                 // how many there are
+    int64:held;                  // what's said stays in `out` as long as this isn't 0: somebody wants to look at it
+    int64:log;                   // the file that gets what's said too, or -1
+    string:log_name;
+    bool:log_only;               // and the screen gets nothing
 };
 
 // --- saying ----------------------------------------------------------------------------------------------------------------
@@ -143,6 +163,11 @@ func:write_pages = NIL(Desk->:d) never fails {
 
 // Writes what was said. The program that we debug writes to the same place, so this comes before it goes on.
 pub func:write_out = NIL(Desk->:d) never fails {
+    if (d.held > 0i64) { pass NIL; }
+    if (d.log >= 0i64) {
+        discard(raw k_write_text(d.log, raw buf_view(@d.out)));
+        if (d.log_only) { drop buf_clear(@d.out); pass NIL; }
+    }
     if (d.page_left) { drop buf_clear(@d.out); pass NIL; }
     if (d.page > 0i64) { drop write_pages(d); }
     // What's behind the last end of a line
@@ -176,8 +201,17 @@ pub func:warn = NIL(Desk->:d, string:text) never fails {
     drop put(@w, "warning: ");
     drop put(@w, text);
     drop put_byte(@w, 10u8);
-    discard(raw flush_to(@w, 2i64));
+    drop write_wrong(d, @w);
     drop buf_free(@w);
+    pass NIL;
+};
+// What's wrong goes to standard error, and to the log.
+pub func:write_wrong = NIL(Desk->:d, Buf->:w) never fails {
+    if (d.log >= 0i64) {
+        discard(raw k_write_text(d.log, raw buf_view(w)));
+        if (d.log_only) { drop buf_clear(w); pass NIL; }
+    }
+    discard(raw flush_to(w, 2i64));
     pass NIL;
 };
 
@@ -277,6 +311,12 @@ pub func:find_command = int64(Desk->:d, string:prefix, string:word, Buf->:list) 
     int64:count = 0i64;
     drop buf_clear(list);
     List<string>:all = raw list_init::<string>(8i64);
+    // What the user has defined takes the place of a command with the same name
+    for (int64:i in 0i64...d.own.count) {
+        if (d.own[i].name.len != prefix.len + word.len) { continue; }
+        string:name = string_from_bytes(d.own[i].name.ptr, d.own[i].name.len);
+        if ((raw begins(name, prefix)) && (raw same(raw from(name, prefix.len), word))) { pass COMMAND_COUNT + i; }
+    }
     for (int64:id in 0i64...COMMAND_COUNT) {
         string:row = string_from_bytes(COMMANDS[id].ptr, COMMANDS[id].len);
         int64:bar = raw find_byte(row, BAR, 1i64);
@@ -299,7 +339,6 @@ pub func:find_command = int64(Desk->:d, string:prefix, string:word, Buf->:list) 
         if (!(raw begins(name, prefix))) { continue; }
         string:last = raw from(name, prefix.len);
         if ((raw find_byte(last, 32u8, 0i64)) >= 0i64 || !(raw begins(last, word))) { continue; }
-        if (last.len == word.len) { pass COMMAND_COUNT + i; }
         count = count + 1i64;
         found = COMMAND_COUNT + i;
         string:o = raw copy_of(last);
@@ -366,7 +405,8 @@ pub func:desk_new = Desk() never fails {
                said: raw buf_new(), failed: false, code: Code.CliCommand, values: raw list_init::<string>(SETTING_COUNT),
                numbers: raw list_init::<int64>(SETTING_COUNT), lines: raw list_init::<Line>(16i64), quit: false, program: NO_IMAGE, program_path: "",
                environment: raw list_init::<string>(64i64), input: raw input_new(), own: raw list_init::<Own>(8i64), before: "", again: "", history: raw list_init::<string>(64i64), shown_history: 0i64, page: 0i64,
-               page_width: 80i64, page_used: 0i64, unfinished: "", page_left: false, shell_result: 0i64 - 1i64 };
+               page_width: 80i64, page_used: 0i64, unfinished: "", page_left: false,
+               goings: 0i64, after_stop: "", depth: 0i64, hooks: 0i64, held: 0i64, log: 0i64 - 1i64, log_name: "", log_only: false };
 };
 // The first row of each list that nobody means.
 pub func:desk_begin = NIL(Desk->:d) never fails { drop list_push(@d.frames, raw no_frame_more()); pass NIL; };
@@ -378,6 +418,17 @@ pub func:desk_free = NIL(Desk->:d) never fails {
 };
 
 pub func:do_next = NIL(Desk->:d, LineKind:kind, string:text, string:file, int64:number) never fails {
-    drop list_push(@d.lines, Line{ kind: kind, text: raw copy_of(text), file: raw copy_of(file), number: number });
+    drop list_push(@d.lines, Line{ kind: kind, text: raw copy_of(text), file: raw copy_of(file), number: number, hooked: false });
+    pass NIL;
+};
+// Puts the lines of a text on the list, the first one on top.
+pub func:do_text = NIL(Desk->:d, LineKind:kind, string:all, int64:number) never fails {
+    int64:ends = all.len;
+    while (ends > 0i64) decreases ends {
+        int64:from_ = ends;
+        while (from_ > 0i64) decreases from_ { if ((raw byte_at(all, from_ - 1i64)) == 10u8) { break; } from_ = from_ - 1i64; }
+        if (from_ < ends) { drop do_next(d, kind, raw part(all, from_, ends), "", number); }
+        ends = from_ - 1i64;
+    }
     pass NIL;
 };

@@ -19,6 +19,8 @@ use "./table.npk".*;
 use "./settings.npk".*;
 use "./typed.npk".*;
 use "./running.npk".*;
+use "./script.npk".*;
+use "../value/value.npk".*;
 
 // What stands behind a backslash, as in C. `at` is behind it, and moves on.
 pub func:escaped = int64(string:s, int64->:at) never fails {
@@ -60,7 +62,14 @@ func:echo = NIL(Desk->:d, string:words) never fails {
 pub func:shell = NIL(Desk->:d, string:words) never fails {
     drop write_out(d);
     Status:r = raw run_command(@d.g.live, raw shell_path(d), words, @d.environment);
-    d.shell_result = is (r.told == Told.Exited) : r.code : 0i64 - 1i64;
+    drop note_shell(d, r);
+    pass NIL;
+};
+// How a command of the shell has ended is there for scripts.
+pub func:note_shell = NIL(Desk->:d, Status:r) never fails {
+    bool:exited = r.told == Told.Exited;
+    if (exited) { drop set_variable_int(d, "_shell_exitcode", r.code); drop set_variable(d, "_shell_exitsignal", raw nothing_value(d)); }
+    else { drop set_variable(d, "_shell_exitcode", raw nothing_value(d)); drop set_variable_int(d, "_shell_exitsignal", r.code); }
     pass NIL;
 };
 
@@ -100,7 +109,7 @@ func:quit = NIL(Desk->:d, string:words) never fails {
 };
 
 // Puts the lines of a file on the list. One with a backslash at its end goes on in the next.
-pub func:source = NIL(Desk->:d, string:given, string:from_file, int64:from_line) never fails {
+pub func:source = NIL(Desk->:d, string:given) never fails {
     string:path = raw copy_of(given);
     if (raw begins(path, "~/")) { path = string_concat(raw from_environment(d, "HOME"), raw from(path, 1i64)); }
     FileBytes:m = raw file_bytes(path);
@@ -126,10 +135,10 @@ pub func:source = NIL(Desk->:d, string:given, string:from_file, int64:from_line)
             line = string_concat(line, raw part(piece, 0i64, piece.len - 1i64));
             number = number + 1i64;
         }
-        drop list_push(@rows, Line{ kind: LineKind.Command, text: move(line), file: raw copy_of(path), number: first });
+        drop list_push(@rows, Line{ kind: LineKind.Command, text: move(line), file: raw copy_of(path), number: first, hooked: false });
     }
     drop file_free(@m);
-    drop do_next(d, LineKind.EndOfFile, path, from_file, from_line);
+    drop do_next(d, LineKind.EndOfFile, path, "", 0i64);
     int64:k = rows.count;
     while (k > 0i64) decreases k {
         k = k - 1i64;
@@ -138,11 +147,16 @@ pub func:source = NIL(Desk->:d, string:given, string:from_file, int64:from_line)
     pass NIL;
 };
 
-func:source_command = NIL(Desk->:d, string:words, string:file, int64:number) never fails {
+func:source_command = NIL(Desk->:d, string:words) never fails {
     string:w = raw copy_of(words);
-    if ((raw begins(w, "-v ")) || (raw begins(w, "-s "))) { w = raw copy_of(raw trim(raw from(w, 2i64))); }
+    bool:loud = false;
+    while ((raw begins(w, "-v ")) || (raw begins(w, "-s "))) unbounded { if (raw begins(w, "-v ")) { loud = true; } w = raw copy_of(raw trim(raw from(w, 2i64))); }        // each round takes a word
     if (w.len == 0i64) { drop wrong(d, Code.CliWords, "source command requires file name of file to source."); pass NIL; }
-    drop source(d, w, file, number);
+    if (loud) {
+        drop do_next(d, LineKind.Restore, raw text_value(d, S_TRACE_COMMANDS), "", S_TRACE_COMMANDS);
+        drop set_value(d, S_TRACE_COMMANDS, "on");
+    }
+    drop source(d, w);
     pass NIL;
 };
 
@@ -219,6 +233,7 @@ func:show = NIL(Desk->:d, string:words) never fails {
     }
     if ((raw begins("environment", word)) && word.len >= 3i64) { drop show_environment(d, rest); pass NIL; }
     if ((raw begins("commands", word)) && word.len >= 3i64) { drop show_commands(d, rest); pass NIL; }
+    if ((raw begins("user", word)) && word.len >= 2i64) { drop show_user(d, rest); pass NIL; }
     if (raw show_setting(d, words)) { pass NIL; }
     drop wrong_name(d, Code.CliCommand, "Undefined show command: \"", words, "\".  Try \"help show\".");
     pass NIL;
@@ -226,7 +241,7 @@ func:show = NIL(Desk->:d, string:words) never fails {
 
 // --- commands --------------------------------------------------------------------------------------------------------------------
 
-pub func:plain_command = bool(Desk->:d, int64:id, string:words, string:file, int64:number) never fails {
+pub func:plain_command = bool(Desk->:d, int64:id, string:words) never fails {
     pick (id) {
         (C_ECHO) { drop echo(d, words); },
         (C_SHELL) { drop shell(d, words); },
@@ -237,7 +252,7 @@ pub func:plain_command = bool(Desk->:d, int64:id, string:words, string:file, int
             else { drop say_folder(d); }
         },
         (C_QUIT) { drop quit(d, words); },
-        (C_SOURCE) { drop source_command(d, words, file, number); },
+        (C_SOURCE) { drop source_command(d, words); },
         (C_WITH) { drop cmd_with(d, words); },
         (C_SHOW) { drop show(d, words); },
         (C_UNSET_ENVIRONMENT) { drop unset_environment(d, words); },

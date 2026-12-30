@@ -13,6 +13,7 @@ use "../image/image.npk".*;
 use "../stack/frames.npk".*;
 use "./gdb_names.npk".*;
 use "./table.npk".*;
+use "./logging.npk".*;
 
 pub fixed int64:NO_LIMIT = 0i64 - 1i64;
 
@@ -49,6 +50,7 @@ func:choice_named = string(string:choices, int64:n) never fails {
 func:keep = NIL(Desk->:d, int64:id, string:value, int64:number) never fails {
     d.values[id] = raw copy_of(value);
     d.numbers[id] = number;
+    if (id == S_LOGGING_ENABLED && d.values.count == SETTING_COUNT) { drop switch_log(d, number == 1i64); }
     // How far the stack goes depends on these, so it's asked again
     if (id == S_BACKTRACE_LIMIT || id == S_BACKTRACE_PAST_ENTRY || id == S_BACKTRACE_PAST_MAIN) {
         FrameId:here = d.s.here_frame;
@@ -337,6 +339,17 @@ pub func:change_setting = bool(Desk->:d, string:words) never fails {
         if (raw why_left_out(d, raw part(raw buf_view(@name), 0i64, name.len - 1i64))) { pass true; }
         string:group = raw copy_of(raw part(raw buf_view(@name), 0i64, name.len - 1i64));
         int64:at = s.taken;
+        string:value = raw copy_of(raw trim(raw from(words, at)));
+        if ((raw same(group, "logging")) && ((raw same(value, "on")) || (raw same(value, "off")))) {
+            // Its old form
+            drop say(d, "Warning: 'set logging ");
+            drop say(d, value);
+            drop say(d, "', an alias for the command 'set logging enabled', is deprecated.\nUse 'set logging enabled ");
+            drop say(d, value);
+            drop say(d, "'.\n\n");
+            drop set_value(d, S_LOGGING_ENABLED, value);
+            pass true;
+        }
         if (at >= words.len) { drop wrong_name(d, Code.CliWords, "\"set ", group, "\" must be followed by the name of a subcommand."); pass true; }
         drop wrong(d, Code.CliCommand, "Undefined set ");
         drop put(@d.said, group);
@@ -348,6 +361,7 @@ pub func:change_setting = bool(Desk->:d, string:words) never fails {
         pass true;
     }
     drop set_value(d, s.id, raw from(words, s.taken));
+    if (!d.failed && (s.id == S_LOGGING_OVERWRITE || s.id == S_LOGGING_REDIRECT || s.id == S_LOGGING_DEBUGREDIRECT)) { drop log_goes_on(d); }
     pass true;
 };
 

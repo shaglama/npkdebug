@@ -210,7 +210,7 @@ def talks(ours):
         program, talk = talks_.TALKS[name]
         commands = [*talks_.SETUP, *talk()]
         told = [ask(tool, commands, program=(str(harness.build(program)),), folder=str(harness.SOURCES), size=len(commands)) for tool in (run.GDB, ours)]
-        rows = [(f"{name}: {c}", x, y) for c, x, y in zip(commands, *([talks_.plain(harness.OF_ITSELF.sub("", t).replace("\n\n", "\n")) for t in part] for part in told))]
+        rows = [(f"{name}: {c}", x, y) for c, x, y in zip(commands, *([talks_.plain(re.sub(r"\n\n+", "\n", harness.OF_ITSELF.sub("", t))) for t in part] for part in told))]
         return len(rows), [r for r in rows if talks_.even(name, r[1]) != talks_.even(name, r[2]) and not any(re.fullmatch(p, r[0].split(": ", 1)[1]) for p, _ in talks_.ALLOWED)]
 
     asked, wrong = 0, []

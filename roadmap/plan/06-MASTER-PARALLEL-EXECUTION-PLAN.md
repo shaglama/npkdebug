@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 203 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 205 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -68,8 +68,8 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-25` | 5 | `open` | `src/run/steps.npk`, `src/run/skip.npk`, `src/cmd/stepping.npk` | `PORT-10, PORT-11, PORT-12 -> NONE` | `WP-19`, `WP-24` | `AT-08` |
 | `WP-26` | 5 | `open` | `src/live/watch.npk`, `src/run/watched.npk` | `PORT-09, PORT-12 -> NONE` | `WP-24` | `AT-08` |
 | `WP-27` | 5 | `open` | `src/live/signals.npk`, `src/live/signal_names.npk`, `src/live/syscalls.npk`, `src/live/syscall_names.npk`, `src/value/signal_value.npk`, `scripts/gen_signals.py`, `scripts/gen_syscalls.py` | `PORT-12 -> NONE` | `WP-25`, `WP-26` | `AT-08` |
-| `WP-28` | 5 | `open` | `src/live/libraries.npk`, `src/image/probes.npk` | `PORT-05, PORT-12 -> NONE` | `WP-25` | `AT-08` |
-| `WP-29` | 5 | `open` | `src/live/threads.npk`, `src/live/thread_local.npk`, `src/cmd/threads.npk` | `PORT-11, PORT-12 -> NONE` | `WP-27`, `WP-28` | `AT-08` |
+| `WP-28` | 5 | `open` | `src/live/libraries.npk`, `src/image/probes.npk`, `src/cmd/probing.npk` | `PORT-05, PORT-12 -> NONE` | `WP-25` | `AT-08` |
+| `WP-29` | 5 | `open` | `src/live/thread_local.npk`, `src/cmd/threads.npk` | `PORT-11, PORT-12 -> NONE` | `WP-27`, `WP-28` | `AT-08` |
 | `WP-30` | 5 | `open` | `src/live/forks.npk`, `src/live/attach.npk`, `src/cmd/inferiors.npk`, `src/cmd/proc.npk`, `tests/stress.py` | `PORT-12 -> NONE` | `WP-29` | `AT-08`, `AT-16` |
 | `WP-31` | 5 | `open` | `src/target/core.npk`, `src/target/core_out.npk`, `tests/diff_gdb.py` | `PORT-04, PORT-11 -> NONE` | `WP-30` | `AT-08`, `AT-15` |
 | `WP-32` | 6 | `open` | `src/lang/cpp.npk`, `src/lang/cpp_names.npk`, `src/lang/overloads.npk`, `src/lang/demangle.npk` | `PORT-08, PORT-09, PORT-12 -> NONE` | `WP-31` | `AT-08` |
@@ -77,7 +77,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-34` | 6 | `open` | `src/lang/npk.npk`, `src/lang/npk_errors.npk`, `src/lang/npk_expr.npk`, `scripts/gen_npk_errors.py` | `PORT-05, PORT-08, PORT-12 -> NONE` | `WP-31` | `AT-08` |
 | `WP-35` | 6 | `open` | `tests/suite.py` | `PORT-06 -> NONE` | `WP-31` | `AT-11`, `AT-15` |
 | `WP-36` | 6 | `open` | `src/view/parse.npk`, `src/view/show.npk`, `src/view/built_in.view` | `PORT-08, PORT-09 -> NONE` | `WP-33`, `WP-34` | `AT-08` |
-| `WP-37` | 7 | `open` | `src/cmd/script.npk`, `src/cmd/printf.npk`, `src/cmd/logging.npk`, `src/cmd/shell.npk` | `PORT-09, PORT-13 -> NONE` | `WP-31` | `AT-08` |
+| `WP-37` | 7 | `open` | `src/cmd/script.npk`, `src/cmd/logging.npk`, `tests/scripts/` | `PORT-09, PORT-13 -> NONE` | `WP-31` | `AT-08` |
 | `WP-38` | 7 | `open` | `src/front/mi.npk`, `src/front/mi_variables.npk`, `tests/mi/` | `PORT-13 -> NONE` | `WP-37` | `AT-17` |
 | `WP-39` | 7 | `open` | `src/front/json.npk`, `src/front/dap.npk`, `tests/dap/` | `PORT-13 -> NONE` | `WP-37` | `AT-18` |
 | `WP-40` | 7 | `open` | `src/front/screen.npk`, `src/front/windows.npk`, `src/front/colours.npk` | `PORT-13 -> NONE` | `WP-37` | `AT-07` |

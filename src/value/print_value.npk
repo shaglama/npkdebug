@@ -27,6 +27,7 @@ use "./value.npk".*;
 use "./arith.npk".*;
 use "./floats.npk".*;
 use "./print_type.npk".*;
+use "../dwarf/scopes.npk".*;
 
 // How something is to look: the settings of `set print`, and what the command said otherwise.
 #[derive(Copy)]
@@ -67,7 +68,14 @@ pub func:put_symbol = bool(Desk->:d, Buf->:o, uint64:at, bool:blank) never fails
     if (most >= 0i64 && n.offset > (most =>! uint64)) { pass false; }
     if (blank) { drop put_byte(o, 32u8); }
     drop put_byte(o, 60u8);
-    drop put(o, raw symbol_name(@d.s, @d.f, n.image, n.symbol));
+    // Of several names for one place, the function's own is the one that its debug information has
+    string:own = "";
+    if ((d.f.sections[c].flags & SHF_EXECINSTR) != 0u64) {
+        Here:h = raw here_at(d, at);
+        FunctionRow:f = raw function_here(d, h);
+        if (f.entry.of.i != 0i64 && f.start == h.address -% n.offset) { if (raw is_c_unit(d, f.entry.of)) { own = raw function_name(d, f); } }
+    }
+    drop put(o, raw either(own.len > 0i64, own, raw symbol_name(@d.s, @d.f, n.image, n.symbol)));
     if (n.offset != 0u64) { drop put_byte(o, 43u8); drop put_unsigned(o, n.offset); }
     if (raw is_on(d, S_PRINT_SYMBOL_FILENAME)) {
         Here:h = raw here_at(d, at);
