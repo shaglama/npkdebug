@@ -46,7 +46,7 @@ func:model_of = ValueId(Desk->:d, TypeId:t) never fails {
 
 func:symbol_value = ValueId(Desk->:d, Node:x, bool:quiet, bool:only_place) never fails {
     Symbol:y = d.s.symbols[x.meaning.symbol.symbol.i];
-    if (y.kind == SymbolKind.Function || y.kind == SymbolKind.Resolver || (y.kind == SymbolKind.Other && (raw is_code_symbol(d, x.meaning.symbol)))) { pass raw value_at(d, raw known_type(d, T_TEXT), x.meaning.symbol.address); }
+    if (y.kind == SymbolKind.Function || y.kind == SymbolKind.Resolver || (y.kind == SymbolKind.Other && (raw is_code_symbol(d, x.meaning.symbol)))) { pass raw value_at(d, raw known_type(d, is (y.kind == SymbolKind.Resolver) : T_RESOLVER : T_TEXT), x.meaning.symbol.address); }
     if (!only_place && !quiet) {
         drop wrong_name(d, Code.ExprTypes, "'", raw name_text(@d.s, x.name), "' has unknown type; cast it to its declared type");
         pass NO_VALUE;
@@ -217,7 +217,7 @@ func:call_value = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:as_type, bool:quie
         if (d.failed) { pass NO_VALUE; }
         ft = to;
     }
-    bool:unknown = ft.i == (raw known_type(d, T_TEXT)).i;
+    bool:unknown = raw is_bare_code(d, ft);
     TypeId:back_ = is (unknown) : as_type : d.s.types[ft.i].target;
     if (!unknown && d.s.types[ft.i].kind != TypeKind.Function) {
         if (raw is_number_kind(d.s.types[ft.i].kind)) {

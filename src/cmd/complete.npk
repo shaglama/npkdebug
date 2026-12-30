@@ -96,8 +96,17 @@ func:add_symbols = NIL(Desk->:d, Fits->:f, string:word, bool:code) never fails {
         for (int64:k in d.s.images[i].first_symbol...(d.s.images[i].first_symbol + d.s.images[i].symbol_count)) {
             Symbol:y = d.s.symbols[k];
             if (code && y.kind != SymbolKind.Function && y.kind != SymbolKind.Resolver) { continue; }
-            // Those of the PLT aren't names of the program
-            if (y.name_at < 0i64) { continue; }
+            if (y.name_at < 0i64) {
+                // Those that we made: a stub of the PLT stands for its function too, and for the address that it goes to
+                string:stub = raw symbol_name(@d.s, @d.f, ImageId{ i: i }, SymbolId{ i: k });
+                if (!(raw ends_in(stub, "@plt")) || (raw begins(stub, "*ABS*")) || !(raw begins(stub, word))) { continue; }
+                string:plain = raw copy_of(raw part(stub, 0i64, stub.len - 4i64));
+                drop add_if(f, plain, word);
+                drop add(f, stub);
+                if (!code) { drop add(f, string_concat(plain, "@got[plt]")); }
+                if (f.cut) { pass NIL; }
+                continue;
+            }
             if (word.len > 0i64 && (y.name_at >= b.len || b[y.name_at] != (raw byte_at(word, 0i64)))) { continue; }
             string:n = raw symbol_name(@d.s, @d.f, ImageId{ i: i }, SymbolId{ i: k });
             if ((raw begins(n, word)) && (raw find_byte(n, 64u8, 0i64)) < 0i64) { drop add(f, n); if (f.cut) { pass NIL; } }

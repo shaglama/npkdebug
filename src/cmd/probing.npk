@@ -1,0 +1,184 @@
+// Commands about probes, the places that a program's makers have marked for tools: info probes, enable and disable probes (PORT-13,
+// plan doc 03 §9, WP-28). image/probes.npk finds them.
+
+mod:probing;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../base/pattern.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../image/probes.npk".*;
+use "../run/run_store.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+
+pub struct:ProbeRow = { string:provider; string:name; string:object; uint64:address; uint64:counter; };
+
+// The probes whose provider, name and file fit. An empty pattern fits all.
+struct:ProbeWanted = { bool:good; Pattern:provider; Pattern:name; Pattern:object; };
+func:read_wanted_probes = ProbeWanted(Desk->:d, string:words) never fails {
+    int64:at = 0i64;
+    string:a = raw copy_of(raw next_word(words, @at));
+    string:b = raw copy_of(raw next_word(words, @at));
+    string:c = raw copy_of(raw next_word(words, @at));
+    ProbeWanted:w = ProbeWanted{ good: true, provider: raw pattern_of(a, false), name: raw pattern_of(b, false), object: raw pattern_of(c, false) };
+    string:fault = "";
+    string:which = "";
+    if (w.provider.fault.len > 0i64) { fault = raw copy_of(w.provider.fault); which = "provider"; }
+    else if (w.name.fault.len > 0i64) { fault = raw copy_of(w.name.fault); which = "probe"; }
+    else if (w.object.fault.len > 0i64) { fault = raw copy_of(w.object.fault); which = "object file"; }
+    if (which.len > 0i64) {
+        drop wrong_name(d, Code.CliWords, "Invalid ", which, " regexp: ");
+        drop put(@d.said, fault);
+        w.good = false;
+    }
+    pass w;
+};
+pub func:all_probes = List<ProbeRow>(Desk->:d) never fails {
+    List<ProbeRow>:out = raw list_init::<ProbeRow>(32i64);
+    for (int64:i in 1i64...d.s.images.count) {
+        Image:m = d.s.images[i];
+        if (m.file < 0i64 || m.kind == ImageKind.Debug) { continue; }
+        List<Probe>:own = raw probes_of(@d.s, @d.f, ImageId{ i: i });
+        for (int64:k in 0i64...own.count) {
+            drop list_push(@out, ProbeRow{ provider: raw copy_of(string_from_bytes(own[k].provider.ptr, own[k].provider.len)), name: raw copy_of(string_from_bytes(own[k].name.ptr, own[k].name.len)),
+                                           object: raw copy_of(raw name_text(@d.s, m.path)), address: own[k].address +% m.bias, counter: is (own[k].counter == 0u64) : 0u64 : own[k].counter +% m.bias });
+        }
+    }
+    pass out;
+};
+func:fits_wanted = bool(ProbeWanted->:w, List<ProbeRow>->:all, int64:i) never fails {
+    if (!(raw fits(@w.provider, string_from_bytes((<-all)[i].provider.ptr, (<-all)[i].provider.len)))) { pass false; }
+    if (!(raw fits(@w.name, string_from_bytes((<-all)[i].name.ptr, (<-all)[i].name.len)))) { pass false; }
+    pass raw fits(@w.object, string_from_bytes((<-all)[i].object.ptr, (<-all)[i].object.len));
+};
+// The rows that fit, by provider, name and address.
+func:fitting = List<int64>(Desk->:d, ProbeWanted->:w, List<ProbeRow>->:all) never fails {
+    List<int64>:rows = raw list_init::<int64>(32i64);
+    for (int64:i in 0i64...(<-all).count) {
+        if (!(raw fits_wanted(w, all, i))) { continue; }
+        drop list_push(@rows, i);
+        int64:k = rows.count - 1i64;
+        while (k > 0i64) decreases k { if (!(raw comes_first(all, i, rows[k - 1i64]))) { break; } rows[k] = rows[k - 1i64]; k = k - 1i64; }
+        rows[k] = i;
+    }
+    pass rows;
+};
+func:comes_first = bool(List<ProbeRow>->:all, int64:a, int64:b) never fails {
+    string:pa = string_from_bytes((<-all)[a].provider.ptr, (<-all)[a].provider.len);
+    string:pb = string_from_bytes((<-all)[b].provider.ptr, (<-all)[b].provider.len);
+    if (!(raw same(pa, pb))) { pass raw less(pa, pb); }
+    string:na = string_from_bytes((<-all)[a].name.ptr, (<-all)[a].name.len);
+    string:nb = string_from_bytes((<-all)[b].name.ptr, (<-all)[b].name.len);
+    if (!(raw same(na, nb))) { pass raw less(na, nb); }
+    pass (<-all)[a].address < (<-all)[b].address;
+};
+func:in_column = NIL(Desk->:d, string:s, int64:width) never fails { int64:from_ = d.out.len; drop say(d, s); drop pad(@d.out, from_, width); drop say(d, " "); pass NIL; };
+
+func:info_probes = NIL(Desk->:d, string:words, bool:stap) never fails {
+    ProbeWanted:w = raw read_wanted_probes(d, words);
+    if (!w.good) { pass NIL; }
+    List<ProbeRow>:all = raw all_probes(d);
+    List<int64>:rows = raw fitting(d, @w, @all);
+    // Those of DTrace have another form, which no program here has
+    if (rows.count == 0i64 || !stap) { drop say_line(d, "No probes matched."); pass NIL; }
+    int64:providers = 8i64;
+    int64:names = 4i64;
+    int64:objects = 6i64;
+    for (int64:i in 0i64...rows.count) {
+        if (all[rows[i]].provider.len > providers) { providers = all[rows[i]].provider.len; }
+        if (all[rows[i]].name.len > names) { names = all[rows[i]].name.len; }
+        if (all[rows[i]].object.len > objects) { objects = all[rows[i]].object.len; }
+    }
+    drop say(d, "Type ");
+    drop in_column(d, "Provider", providers);
+    drop in_column(d, "Name", names);
+    drop in_column(d, "Where", 18i64);
+    // The place of a probe's counter, if one of these has any
+    int64:counters = 9i64;
+    for (int64:i in 0i64...rows.count) { if (all[rows[i]].counter != 0u64) { counters = 18i64; } }
+    drop in_column(d, "Semaphore", counters);
+    drop in_column(d, "Object", objects);
+    drop say(d, "\n");
+    for (int64:i in 0i64...rows.count) {
+        int64:k = rows[i];
+        drop say(d, "stap ");
+        drop in_column(d, string_from_bytes(all[k].provider.ptr, all[k].provider.len), providers);
+        drop in_column(d, string_from_bytes(all[k].name.ptr, all[k].name.len), names);
+        drop put_address(@d.out, all[k].address);
+        drop say(d, " ");
+        int64:from_ = d.out.len;
+        if (all[k].counter != 0u64) { drop put_address(@d.out, all[k].counter); }
+        drop pad(@d.out, from_, counters);
+        drop say(d, " ");
+        drop in_column(d, string_from_bytes(all[k].object.ptr, all[k].object.len), objects);
+        drop say(d, "\n");
+    }
+    pass NIL;
+};
+// Those of this kind are always on: they cost nothing, for they're an instruction that does nothing.
+func:switch_probes = NIL(Desk->:d, string:words, bool:on_) never fails {
+    ProbeWanted:w = raw read_wanted_probes(d, words);
+    if (!w.good) { pass NIL; }
+    List<ProbeRow>:all = raw all_probes(d);
+    // File after file, each from its last one to its first
+    List<int64>:rows = raw list_init::<int64>(32i64);
+    int64:at = 0i64;
+    while (at < all.count) decreases all.count - at {
+        int64:ends = at;
+        while (ends < all.count) decreases all.count - ends { if (!(raw same(string_from_bytes(all[ends].object.ptr, all[ends].object.len), string_from_bytes(all[at].object.ptr, all[at].object.len)))) { break; } ends = ends + 1i64; }
+        if (ends <= at) { break; }
+        for (int64:k in at...ends) { int64:row = (ends - 1i64) - (k - at); if (raw fits_wanted(@w, @all, row)) { drop list_push(@rows, row); } }
+        at = ends;
+    }
+    if (rows.count == 0i64) { drop say_line(d, "No probes matched."); pass NIL; }
+    for (int64:i in 0i64...rows.count) {
+        int64:k = rows[i];
+        drop say(d, "Probe ");
+        drop say(d, string_from_bytes(all[k].provider.ptr, all[k].provider.len));
+        drop say(d, ":");
+        drop say(d, string_from_bytes(all[k].name.ptr, all[k].name.len));
+        drop say_line(d, is (on_) : " cannot be enabled." : " cannot be disabled.");
+    }
+    pass NIL;
+};
+
+// The places of `-probe [OBJECT:][PROVIDER:]NAME`. Each name is one in full.
+pub func:places_of_probe = List<uint64>(Desk->:d, string:words) never fails {
+    List<uint64>:out = raw list_init::<uint64>(2i64);
+    string:object = "";
+    string:provider = "";
+    string:name = raw copy_of(words);
+    int64:one = raw find_byte(words, 58u8, 0i64);
+    if (one >= 0i64) {
+        int64:two = raw find_byte(words, 58u8, one + 1i64);
+        provider = raw copy_of(raw part(words, 0i64, one));
+        name = raw copy_of(raw from(words, one + 1i64));
+        if (two >= 0i64) { object = raw copy_of(provider); provider = raw copy_of(raw part(words, one + 1i64, two)); name = raw copy_of(raw from(words, two + 1i64)); }
+    }
+    List<ProbeRow>:all = raw all_probes(d);
+    for (int64:i in 0i64...all.count) {
+        if (!(raw same(string_from_bytes(all[i].name.ptr, all[i].name.len), name))) { continue; }
+        if (provider.len > 0i64) { if (!(raw same(string_from_bytes(all[i].provider.ptr, all[i].provider.len), provider))) { continue; } }
+        if (object.len > 0i64) { if (!(raw ends_in(string_from_bytes(all[i].object.ptr, all[i].object.len), object))) { continue; } }
+        drop list_push(@out, all[i].address);
+    }
+    pass out;
+};
+
+pub func:probe_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_INFO_PROBES) { drop info_probes(d, words, true); },
+        (C_INFO_PROBES_ALL) { drop info_probes(d, words, true); },
+        (C_INFO_PROBES_STAP) { drop info_probes(d, words, true); },
+        (C_INFO_PROBES_DTRACE) { drop info_probes(d, words, false); },
+        (C_ENABLE_PROBES) { drop switch_probes(d, words, true); },
+        (C_DISABLE_PROBES) { drop switch_probes(d, words, false); },
+        (*) { pass false; }
+    }
+    pass true;
+};

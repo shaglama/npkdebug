@@ -62,6 +62,7 @@ func:read_order = Order(Desk->:d, string:words) never fails {
         string:n = raw copy_of(raw from(w, 1i64));
         if (n.len >= 2i64 && (raw begins("force-condition", n))) { o.force = true; at = i; continue; }
         if ((raw begins("qualified", n))) { at = i; continue; }
+        if ((raw same(n, "probe")) || (raw same(n, "probe-stap")) || (raw same(n, "probe-dtrace"))) { break; }
         bool:takes = (raw begins("source", n)) || (raw begins("function", n)) || (raw begins("line", n)) || (raw begins("label", n));
         if (!takes) { drop wrong_name(d, Code.NamePlace, "invalid explicit argument, \"", w, "\""); pass o; }
         string:v = raw copy_of(raw next_word(words, @i));
@@ -157,8 +158,9 @@ pub func:say_stop = NIL(Desk->:d, int64:row) never fails {
     drop say_number(d, t.number);
     if (t.location_count == 0i64) { drop say(d, " ("); drop say(d, raw stop_text(d, t.place)); drop say_line(d, ") pending."); pass NIL; }
     Location:l = d.s.locations[t.first_location.i];
-    drop say(d, " at ");
+    drop say(d, is (l.resolver) : " at gnu-indirect-function resolver at " : " at ");
     drop say_hex(d, l.address);
+    if (t.location_count > 1i64 && (raw begins(raw stop_text(d, t.place), "-probe"))) { drop say(d, " ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
     if (t.location_count > 1i64) { drop say(d, ": "); drop say(d, raw stop_text(d, t.place)); drop say(d, ". ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
     if (l.line > 0i64 && l.file.i != 0i64) { drop say(d, ": file "); drop say(d, raw name_text(@d.s, l.file)); drop say(d, ", line "); drop say_number(d, l.line); drop say(d, "."); }
     drop say_line(d, "");
@@ -492,7 +494,7 @@ func:kind_word = string(StopKind:k) pure never fails {
     if (k == StopKind.WatchAccess) { pass "acc watchpoint"; }
     pass "catchpoint";
 };
-func:put_location = NIL(Desk->:d, Location:l) never fails {
+func:put_location = NIL(Desk->:d, Location:l, string:place) never fails {
     drop put_address(@d.out, l.address);
     drop put_byte(@d.out, 32u8);
     if (l.line > 0i64 && l.file.i != 0i64) {
@@ -504,6 +506,8 @@ func:put_location = NIL(Desk->:d, Location:l) never fails {
         drop say_number(d, l.line);
         pass NIL;
     }
+    // A probe is known by its name
+    if (raw begins(place, "-probe")) { drop say(d, place); pass NIL; }
     discard(raw put_symbol(d, @d.out, l.address, false));
     pass NIL;
 };
@@ -518,20 +522,21 @@ func:say_what = NIL(Desk->:d, Stop:t) never fails {
     drop say(d, words);
     pass NIL;
 };
-func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide) never fails {
+func:is_resolver = bool(Desk->:d, Stop:t) never fails { if (t.location_count != 1i64) { pass false; } pass d.s.locations[t.first_location.i].resolver; };
+func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails {
     Stop:t = d.s.stops[row];
     int64:from_ = d.out.len;
     drop say_number(d, t.number);
     drop pad(@d.out, from_, 8i64);
     from_ = d.out.len;
-    drop say(d, raw kind_word(t.kind));
-    drop pad(@d.out, from_, 15i64);
+    drop say(d, is (raw is_resolver(d, t)) : "STT_GNU_IFUNC resolver" : raw kind_word(t.kind));
+    drop pad(@d.out, from_, kinds);
     drop say(d, is (t.afterwards == Afterwards.Keep) : "keep " : is (t.afterwards == Afterwards.Delete) : "del  " : "dis  ");
     bool:on_ = t.enabled && (t.location_count != 1i64 || d.s.locations[t.first_location.i].enabled);
     drop say(d, is (on_) : "y   " : "n   ");
     if (raw is_break(t.kind)) {
         if (t.location_count == 0i64) { from_ = d.out.len; drop say(d, "<PENDING>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say(d, raw stop_text(d, t.place)); }
-        else if (t.location_count == 1i64) { drop put_location(d, d.s.locations[t.first_location.i]); }
+        else if (t.location_count == 1i64) { drop put_location(d, d.s.locations[t.first_location.i], raw copy_of(raw stop_text(d, t.place))); }
         else { from_ = d.out.len; drop say(d, "<MULTIPLE>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); }
     }
     else { from_ = d.out.len; drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say_what(d, t); }
@@ -554,9 +559,9 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide) never fails {
             drop say_number(d, t.number);
             drop say(d, ".");
             drop say_number(d, i + 1i64);
-            drop pad(@d.out, from_, 28i64);
+            drop pad(@d.out, from_, 13i64 + kinds);
             drop say(d, is (l.enabled) : "y   " : "n   ");
-            drop put_location(d, l);
+            drop put_location(d, l, raw copy_of(raw stop_text(d, t.place)));
             drop say_line(d, "");
         }
     }
@@ -584,11 +589,15 @@ func:info_breakpoints = NIL(Desk->:d, string:words) never fails {
         if (d.s.stops[rows[i]].location_count > 0i64) { wide = true; }
         for (int64:k in 0i64...d.run.lost.count) { if (d.run.lost[k] == rows[i]) { wide = true; } }
     }
-    drop say_line(d, is (wide) : "Num     Type           Disp Enb Address            What" : "Num     Type           Disp Enb Address    What");
+    int64:kinds = 15i64;
+    for (int64:i in 0i64...rows.count) { if (raw is_resolver(d, d.s.stops[rows[i]])) { kinds = 23i64; } }
+    drop say(d, "Num     Type");
+    drop put_times(@d.out, 32u8, kinds - 4i64);
+    drop say_line(d, is (wide) : "Disp Enb Address            What" : "Disp Enb Address    What");
     uint64:last = 0u64;
     bool:some = false;
     for (int64:i in 0i64...rows.count) {
-        drop row_of_stop(d, rows[i], wide);
+        drop row_of_stop(d, rows[i], wide, kinds);
         Stop:t = d.s.stops[rows[i]];
         if (t.location_count > 0i64) { last = d.s.locations[t.first_location.i + t.location_count - 1i64].address; some = true; }
     }

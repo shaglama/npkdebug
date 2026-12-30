@@ -40,12 +40,13 @@ use "./stepping.npk".*;
 use "../live/libraries.npk".*;
 use "./script.npk".*;
 use "./threads.npk".*;
+use "./probing.npk".*;
 
 // Commands that have parts, but mean something with other words behind them too.
 func:takes_words = bool(int64:id) pure never fails {
     pass id == C_THREAD || id == C_FRAME || id == C_DELETE || id == C_ENABLE || id == C_DISABLE || id == C_SKIP || id == C_RECORD
         || id == C_SET || id == C_SHOW || id == C_INFO_FRAME || id == C_INFO_PROC || id == C_SELECT_FRAME || id == C_RECORD_FULL
-        || id == C_INFO_PROBES || id == C_THREAD_APPLY || id == C_FRAME_APPLY || id == C_MAINTENANCE_WITH;
+        || id == C_THREAD_APPLY || id == C_FRAME_APPLY || id == C_MAINTENANCE_WITH;
 };
 
 pub struct:Meant = { int64:id; int64:at; };                    // the command, and where the words behind it begin
@@ -298,7 +299,8 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
     if (raw region_command(d, m.id, words)) { pass NIL; }
     if (raw going_command(d, m.id, words)) { pass NIL; }
     if (raw stepping_command(d, m.id, words)) { pass NIL; }
-    if (m.id == C_INFO_SHAREDLIBRARY) { drop info_libraries(d, words); pass NIL; }
+    if (raw library_command(d, m.id, words)) { pass NIL; }
+    if (raw probe_command(d, m.id, words)) { pass NIL; }
     if (m.id == C_CATCH_LOAD || m.id == C_TCATCH_LOAD) { drop catch_library(d, words, true, m.id == C_TCATCH_LOAD); pass NIL; }
     if (m.id == C_CATCH_UNLOAD || m.id == C_TCATCH_UNLOAD) { drop catch_library(d, words, false, m.id == C_TCATCH_UNLOAD); pass NIL; }
     if (m.id == C_X) { drop examine(d, words); pass NIL; }

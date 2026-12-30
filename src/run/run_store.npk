@@ -54,6 +54,18 @@ pub enum:Way_ = { Both; ReadOnly; WriteOnly; };
 #[derive(Copy)]
 pub struct:Region_ = { int64:number; uint64:low; uint64:high; bool:enabled; Way_:way; int64:width; bool:cache; };        // up to in front of `high`, which is 0 for the end of all
 
+// A library that the dynamic linker has in one of its lists.
+#[derive(Copy)]
+pub struct:SharedLibrary = {
+    int64:image;                 // a row of Session.images, or 0 if nobody wants to know what's in it
+    NameId:path;
+    uint64:bias;
+    uint64:low;                  // whole pages, from `low` to in front of `high`
+    uint64:high;
+    int64:space;                 // the list that it's in: 0, or that of a `dlmopen`
+    int64:order;                 // its place in the lists
+};
+
 pub struct:RunStore = {
     List<Region_>:regions;       // by their addresses
     int64:last_region;
@@ -82,7 +94,8 @@ pub struct:RunStore = {
     ImageId:linker;              // the dynamic linker, once it's there
     uint64:link_list;            // where it keeps its list
     bool:has_probes;             // it stops only when the list is whole
-    List<int64>:libraries;       // rows of Session.images, in its order
+    List<SharedLibrary>:libraries;       // the linker itself is the first one
+    int64:spaces;                // so many lists has the linker that aren't empty
     List<int64>:lost;            // rows of Session.stops that had places in a library which has gone
     bool:library_event;          // the stop is because of `set stop-on-solib-events`
     string:event_words;          // what a catchpoint tells
@@ -96,6 +109,10 @@ pub struct:RunStore = {
     bool:fresh;                  // the program comes to where it stands for the first time, so a trap there counts
     bool:lent;                   // the memory belongs to a child of `vfork` too
     List<string>:thread_names;   // those that somebody gave, by the rows of Session.threads
+    List<uint64>:resolvers;      // code that chooses functions, and which ones it chose: the same rows
+    List<uint64>:chosen;
+    List<uint64>:resolving;      // resolvers that are at work, and where each of them goes back to
+    List<uint64>:resolved_at;
     int64:first_of_batch;        // the number of the first breakpoint that the last command made
     bool:in_batch;               // it makes several
     int64:reloaded;              // counts how often the program's files came anew, for places that have to be looked up again
@@ -103,5 +120,5 @@ pub struct:RunStore = {
 pub func:run_store_new = RunStore() never fails {
     pass RunStore{ regions: raw list_init::<Region_>(2i64), last_region: 0i64, own_regions: false, displays: raw list_init::<Display>(4i64), display_words: raw list_init::<string>(4i64), last_display: 0i64, ways: raw list_init::<SignalWay>(160i64), hits: raw list_init::<int64>(4i64), hit_places: raw list_init::<int64>(4i64), goals: raw list_init::<Goal>(4i64), why: Why.Nothing, signal: 0i64,
                    most_threads: 0i64, condition_failed: false, inside: raw list_init::<DieRef>(4i64), went_in: false, hidden_folded: 0i64, calls: raw list_init::<OpenCall>(2i64), call_regs: raw list_init::<RegBytes>(4i64), skip_files: raw list_init::<string>(2i64), skip_functions: raw list_init::<string>(2i64), skip_glob: raw list_init::<bool>(2i64),
-                   skip_pattern: raw list_init::<bool>(2i64), skip_state: raw list_init::<int64>(2i64), linker: NO_IMAGE, link_list: 0u64, has_probes: false, libraries: raw list_init::<int64>(8i64), lost: raw list_init::<int64>(2i64), library_event: false, event_words: "", left_: raw list_init::<int64>(1i64), early: raw list_init::<int64>(4i64), bases: raw list_init::<uint64>(8i64), goal_thread: NO_THREAD, goal_function: NO_DIE, goal_was_return: false, late_trap: 0u64, fresh: false, lent: false, thread_names: raw list_init::<string>(2i64), first_of_batch: 0i64, in_batch: false, reloaded: 0i64 };
+                   skip_pattern: raw list_init::<bool>(2i64), skip_state: raw list_init::<int64>(2i64), linker: NO_IMAGE, link_list: 0u64, has_probes: false, libraries: raw list_init::<SharedLibrary>(8i64), spaces: 0i64, lost: raw list_init::<int64>(2i64), library_event: false, event_words: "", left_: raw list_init::<int64>(1i64), early: raw list_init::<int64>(4i64), bases: raw list_init::<uint64>(8i64), goal_thread: NO_THREAD, goal_function: NO_DIE, goal_was_return: false, late_trap: 0u64, fresh: false, lent: false, thread_names: raw list_init::<string>(2i64), resolvers: raw list_init::<uint64>(2i64), chosen: raw list_init::<uint64>(2i64), resolving: raw list_init::<uint64>(2i64), resolved_at: raw list_init::<uint64>(2i64), first_of_batch: 0i64, in_batch: false, reloaded: 0i64 };
 };

@@ -49,6 +49,12 @@ func:text_of_program = string(Desk->:d, uint64:at) never fails {
 };
 
 func:add_library = ImageId(Desk->:d, string:path, uint64:bias) never fails {
+    ImageId:i = raw read_library(d, path, bias);
+    if (i.i == 0i64) { pass i; }
+    drop list_push(@d.run.libraries, SharedLibrary{ image: i.i, path: raw name_id(@d.s, @d.names, path), bias: bias, low: (d.s.images[i.i].low +% bias) & ~4095u64, high: (d.s.images[i.i].high +% bias +% 4095u64) & ~4095u64, space: 0i64, order: 0i64 });
+    pass i;
+};
+func:read_library = ImageId(Desk->:d, string:path, uint64:bias) never fails {
     // `set sysroot` puts a folder in front of all paths
     string:root = raw text_value(d, S_SYSROOT);
     string:whole = is (root.len > 0i64 && !(raw begins(root, "target:")) && (raw begins(path, "/"))) : string_concat(root, path) : raw copy_of(path);
@@ -87,6 +93,7 @@ pub func:begin_libraries = NIL(Desk->:d) never fails {
     if (path.len == 0i64) { pass NIL; }
     ImageId:i = raw add_library(d, path, base);
     if (i.i == 0i64) { pass NIL; }
+    d.run.spaces = 1i64;
     d.run.linker = i;
     SymbolId:list = raw symbol_in(@d.s, @d.f, i, "_r_debug");
     if (list.i == 0i64) { pass NIL; }
@@ -109,7 +116,7 @@ pub func:begin_libraries = NIL(Desk->:d) never fails {
                                      ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: places.count });
     for (int64:k in 0i64...places.count) {
         drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: places[k], enabled: true, inserted: false, covered: 0u8, slot: 0i8 - 1i8,
-                                                 process: d.s.here_process, line: 0i64, file: NO_NAME, function: NO_DIE });
+                                                 process: d.s.here_process, line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
     }
     pass NIL;
 };
@@ -128,6 +135,12 @@ pub func:forget_libraries = NIL(Desk->:d) never fails {
     d.run.linker = NO_IMAGE;
     d.run.link_list = 0u64;
     drop list_clear(@d.run.libraries);
+    // Another run may choose other functions
+    drop list_clear(@d.run.resolvers);
+    drop list_clear(@d.run.chosen);
+    drop list_clear(@d.run.resolving);
+    drop list_clear(@d.run.resolved_at);
+    d.run.spaces = 0i64;
     pass NIL;
 };
 func:forget_with_debug = NIL(Desk->:d, ImageId:i) never fails {
@@ -143,44 +156,68 @@ pub func:libraries_changed = bool(Desk->:d) never fails {
     if (r == 0u64) { pass false; }
     // While it's still at work, the list may be broken
     if (!d.run.has_probes && ((raw word(d, r +% 24u64)) & 4294967295u64) != 0u64) { pass false; }
-    List<int64>:there = raw list_init::<int64>(8i64);           // rows of images
+    List<bool>:there = raw list_init::<bool>(8i64);             // by the rows of libraries
+    for (int64:i in 0i64...d.run.libraries.count) { drop list_push(@there, false); }
     List<string>:came = raw list_init::<string>(4i64);
-    uint64:m = raw word(d, r +% 8u64);
     int64:n = 0i64;
-    while (m != 0u64 && n < 65536i64) decreases 65536i64 - n {
-        uint64:bias = raw word(d, m);
-        uint64:name_at = raw word(d, m +% 8u64);
-        uint64:dynamic = raw word(d, m +% 16u64);
-        m = raw word(d, m +% 24u64);
-        n = n + 1i64;
-        // The first one is the program
-        if (n == 1i64) { continue; }
-        int64:known = 0i64;
-        for (int64:i in 1i64...d.s.images.count) {
-            Image:x = d.s.images[i];
-            if ((x.kind == ImageKind.Library || x.kind == ImageKind.Kernel) && x.file >= 0i64 && x.bias == bias && dynamic -% x.bias < x.high) { known = i; }
-        }
-        if (known == 0i64) {
+    int64:space = 0i64;
+    d.run.spaces = 0i64;
+    // Each `dlmopen` with a list of its own puts another one behind the first: the linker says so with version 2
+    while (r != 0u64 && space < 16i64) decreases 16i64 - space {
+        uint64:m = raw word(d, r +% 8u64);
+        if (m != 0u64) { d.run.spaces = d.run.spaces + 1i64; }
+        int64:first = n;
+        while (m != 0u64 && n < 65536i64) decreases 65536i64 - n {
+            uint64:bias = raw word(d, m);
+            uint64:name_at = raw word(d, m +% 8u64);
+            uint64:dynamic = raw word(d, m +% 16u64);
+            m = raw word(d, m +% 24u64);
+            n = n + 1i64;
+            // The first one of all is the program
+            if (n == 1i64) { continue; }
+            int64:known = 0i64 - 1i64;
+            for (int64:i in 0i64...d.run.libraries.count) {
+                SharedLibrary:x = d.run.libraries[i];
+                if (x.bias == bias && dynamic >= x.low && dynamic < x.high && (x.space == space || !there[i])) { known = i; }
+            }
+            if (known >= 0i64) {
+                there[known] = true;
+                SharedLibrary:x = d.run.libraries[known];
+                x.order = n;
+                d.run.libraries[known] = x;
+                continue;
+            }
+            // The kernel's own library has no file
+            bool:of_kernel = false;
+            for (int64:i in 1i64...d.s.images.count) { Image:x = d.s.images[i]; if (x.kind == ImageKind.Kernel && x.file >= 0i64 && x.bias == bias) { of_kernel = true; } }
+            if (of_kernel) { continue; }
             string:name = raw text_of_program(d, name_at);
             if (name.len == 0i64) { continue; }
-            known = (raw add_library(d, name, bias)).i;
-            if (known == 0i64) { continue; }
-            drop list_push(@d.run.libraries, known);
+            ImageId:i = raw add_library(d, name, bias);
+            if (i.i == 0i64) { continue; }
+            int64:row = d.run.libraries.count - 1i64;
+            SharedLibrary:x = d.run.libraries[row];
+            x.space = space;
+            x.order = n;
+            // Somebody may want to know about it later, or never
+            if (!(raw is_on(d, S_AUTO_SOLIB_ADD))) { drop forget_with_debug(d, i); x.image = 0i64; }
+            d.run.libraries[row] = x;
+            drop list_push(@there, true);
             drop list_push(@came, move(name));
         }
-        else if (d.s.images[known].kind == ImageKind.Library && !(raw is_listed(d, known))) { drop list_push(@d.run.libraries, known); }
-        drop list_push(@there, known);
+        r = is (((raw word(d, r)) & 4294967295u64) >= 2u64) : raw word(d, r +% 40u64) : 0u64;
+        space = space + 1i64;
     }
     List<string>:went = raw list_init::<string>(4i64);
     int64:kept = 0i64;
     for (int64:i in 0i64...d.run.libraries.count) {
-        int64:row = d.run.libraries[i];
-        bool:here_ = false;
-        for (int64:k in 0i64...there.count) { if (there[k] == row) { here_ = true; } }
-        if (here_) { d.run.libraries[kept] = row; kept = kept + 1i64; continue; }
-        drop list_push(@went, raw copy_of(raw name_text(@d.s, d.s.images[row].path)));
-        drop note_lost(d, ImageId{ i: row });
-        drop forget_with_debug(d, ImageId{ i: row });
+        SharedLibrary:x = d.run.libraries[i];
+        // The linker itself is there, whether or not its list is ready
+        if (there[i] || n == 0i64) { d.run.libraries[kept] = x; kept = kept + 1i64; continue; }
+        drop list_push(@went, raw copy_of(raw name_text(@d.s, x.path)));
+        if (x.image == 0i64) { continue; }
+        drop note_lost(d, ImageId{ i: x.image });
+        drop forget_with_debug(d, ImageId{ i: x.image });
     }
     drop list_truncate(@d.run.libraries, kept);
     if (came.count == 0i64 && went.count == 0i64) { pass false; }
@@ -209,8 +246,6 @@ func:note_lost = NIL(Desk->:d, ImageId:i) never fails {
     drop warn(d, raw buf_take(@o));
     pass NIL;
 };
-func:is_listed = bool(Desk->:d, int64:row) never fails { for (int64:i in 0i64...d.run.libraries.count) { if (d.run.libraries[i] == row) { pass true; } } pass false; };
-
 // Whether a catchpoint is about one of these.
 func:caught = bool(Desk->:d, List<string>->:names, bool:came) never fails {
     if ((<-names).count == 0i64) { pass false; }
@@ -242,33 +277,131 @@ func:caught = bool(Desk->:d, List<string>->:names, bool:came) never fails {
 
 // --- info sharedlibrary ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
+// The libraries in `space`, or in all of them with -1, whose names fit. How many there were.
+func:list_libraries = int64(Desk->:d, Pattern->:p, bool:all, int64:space) never fails {
+    int64:n = 0i64;
+    bool:bare = false;
+    bool:tells_space = space < 0i64 && d.run.spaces > 1i64;
+    for (int64:i in 0i64...d.run.libraries.count) {
+        SharedLibrary:x = d.run.libraries[i];
+        string:path = raw copy_of(raw name_text(@d.s, x.path));
+        if (space >= 0i64 && x.space != space) { continue; }
+        if (!all) { if (!(raw fits(p, path))) { continue; } }
+        if (n == 0i64) { drop say_line(d, is (tells_space) : "From                To                  Linker NS Syms Read   Shared Object Library" : "From                To                  Syms Read   Shared Object Library"); }
+        n = n + 1i64;
+        drop put_address(@d.out, x.low);
+        drop say(d, "  ");
+        drop put_address(@d.out, x.high);
+        drop say(d, "  ");
+        if (tells_space) { int64:from_ = d.out.len; drop say_number(d, x.space); drop pad(@d.out, from_, 10i64); }
+        bool:has = false;
+        if (x.image != 0i64) {
+            ImageId:debug = d.s.images[x.image].debug;
+            has = (raw section_named(@d.s, @d.f, ImageId{ i: x.image }, ".debug_info")) != 0i64;
+            if (!has && debug.i != 0i64) { has = (raw section_named(@d.s, @d.f, debug, ".debug_info")) != 0i64; }
+            if (!has) { bare = true; }
+        }
+        drop say(d, is (x.image == 0i64) : "No          " : is (has) : "Yes         " : "Yes (*)     ");
+        drop say_line(d, path);
+    }
+    if (bare) { drop say_line(d, "(*): Shared library is missing debugging information."); }
+    pass n;
+};
 pub func:info_libraries = NIL(Desk->:d, string:words) never fails {
     Pattern:p = raw pattern_of(words, false);
     if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; }
+    if ((raw list_libraries(d, @p, words.len == 0i64, 0i64 - 1i64)) > 0i64) { pass NIL; }
+    drop say_line(d, is (words.len > 0i64) : "No shared libraries matched." : "No shared libraries loaded at this time.");
+    pass NIL;
+};
+
+// `info linker-namespaces [N]`: each list of the linker by itself.
+func:info_space = bool(Desk->:d, int64:space) never fails {
     int64:n = 0i64;
-    bool:bare = false;
-    for (int64:k in 0i64...d.run.libraries.count) {
-        int64:i = d.run.libraries[k];
-        string:path = raw copy_of(raw name_text(@d.s, d.s.images[i].path));
-        if (words.len > 0i64) { if (!(raw fits(@p, path))) { continue; } }
-        if (n == 0i64) { drop say_line(d, "From                To                  Syms Read   Shared Object Library"); }
-        n = n + 1i64;
-        int64:c = raw section_named(@d.s, @d.f, ImageId{ i: i }, ".text");
-        uint64:low = d.f.sections[c].address +% d.s.images[i].bias;
-        drop put_address(@d.out, low);
-        drop say(d, "  ");
-        drop put_address(@d.out, low +% (d.f.sections[c].len =>! uint64));
-        ImageId:debug = d.s.images[i].debug;
-        bool:has = (raw section_named(@d.s, @d.f, ImageId{ i: i }, ".debug_info")) != 0i64;
-        if (!has && debug.i != 0i64) { has = (raw section_named(@d.s, @d.f, debug, ".debug_info")) != 0i64; }
-        drop say(d, is (has) : "  Yes         " : "  Yes (*)     ");
-        if (!has) { bare = true; }
-        drop say_line(d, path);
-    }
-    if (n == 0i64) {
-        if (words.len > 0i64) { drop say(d, "No shared libraries matched.\n"); } else { drop say_line(d, "No shared libraries loaded at this time."); }
+    for (int64:i in 0i64...d.run.libraries.count) { if (d.run.libraries[i].space == space) { n = n + 1i64; } }
+    if (n == 0i64) { pass false; }
+    drop say(d, "\n");
+    drop say_number(d, n);
+    drop say(d, is (n == 1i64) : " library loaded in linker namespace " : " libraries loaded in linker namespace ");
+    drop say_number(d, space);
+    drop say_line(d, ":");
+    Pattern:any_ = raw pattern_of("", false);
+    discard(raw list_libraries(d, @any_, true, space));
+    pass true;
+};
+pub func:info_spaces = NIL(Desk->:d, string:words) never fails {
+    if (d.run.libraries.count == 0i64) { drop wrong(d, Code.RunNoProgram, "Current inferior does not support linker namespaces.  Use \"info sharedlibrary\" instead."); pass NIL; }
+    if (words.len == 0i64) {
+        drop say(d, "There are ");
+        drop say_number(d, d.run.spaces);
+        drop say_line(d, " linker namespaces loaded.");
+        for (int64:k in 0i64...16i64) { discard(raw info_space(d, k)); }
         pass NIL;
     }
-    if (bare) { drop say_line(d, "(*): Shared library is missing debugging information."); }
+    // [[2]] is the same as 2
+    bool:hugged = (raw begins(words, "[[")) && (raw ends_in(words, "]]"));
+    string:own = is (hugged) : raw copy_of(raw part(words, 2i64, words.len - 2i64)) : raw copy_of(words);
+    Number:n = raw digits(own, 0i64, 10u64);
+    if (!n.good || n.len != own.len) { drop wrong_name(d, Code.CliWords, "Invalid linker namespace identifier: ", words, ""); pass NIL; }
+    bool:there = false;
+    if (n.value < 16u64) { there = raw info_space(d, n.value =>! int64); }
+    if (!there) { drop say(d, "\nLinker namespace "); drop say(d, own); drop say_line(d, " is not active."); }
     pass NIL;
+};
+
+// --- what's in them ------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// `sharedlibrary [PATTERN]`: reads the symbols of those that nobody wanted to know about.
+func:read_libraries = NIL(Desk->:d, string:words) never fails {
+    Pattern:p = raw pattern_of(words, false);
+    if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; }
+    bool:some = false;
+    for (int64:i in 0i64...d.run.libraries.count) {
+        SharedLibrary:x = d.run.libraries[i];
+        string:path = raw copy_of(raw name_text(@d.s, x.path));
+        if (x.image != 0i64) { continue; }
+        if (words.len > 0i64) { if (!(raw fits(@p, path))) { continue; } }
+        x.image = (raw read_library(d, path, x.bias)).i;
+        d.run.libraries[i] = x;
+        some = true;
+    }
+    if (some) { drop forget_frames(d); drop renew_stops(d); }
+    pass NIL;
+};
+// `nosharedlibrary`: they're known by their names alone.
+func:drop_libraries = NIL(Desk->:d) never fails {
+    for (int64:i in 0i64...d.run.libraries.count) {
+        SharedLibrary:x = d.run.libraries[i];
+        if (x.image == 0i64) { continue; }
+        drop forget_with_debug(d, ImageId{ i: x.image });
+        x.image = 0i64;
+        d.run.libraries[i] = x;
+    }
+    d.run.linker = NO_IMAGE;
+    // Now they stand as in the linker's list, where the linker itself comes last
+    for (int64:i in 1i64...d.run.libraries.count) {
+        SharedLibrary:x = d.run.libraries[i];
+        int64:k = i;
+        while (k > 0i64) decreases k { if (d.run.libraries[k - 1i64].order <= x.order) { break; } SharedLibrary:y = d.run.libraries[k - 1i64]; d.run.libraries[k] = y; k = k - 1i64; }
+        d.run.libraries[k] = x;
+    }
+    drop forget_frames(d);
+    drop renew_stops(d);
+    pass NIL;
+};
+// The list that has the library with this address in it. The program itself is in the first one.
+pub func:space_of = int64(Desk->:d, uint64:at) never fails {
+    for (int64:i in 0i64...d.run.libraries.count) { SharedLibrary:x = d.run.libraries[i]; if (at >= x.low && at < x.high) { pass x.space; } }
+    pass 0i64;
+};
+
+pub func:library_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_INFO_SHAREDLIBRARY) { drop info_libraries(d, words); },
+        (C_INFO_LINKER_NAMESPACES) { drop info_spaces(d, words); },
+        (C_SHAREDLIBRARY) { drop read_libraries(d, words); },
+        (C_NOSHAREDLIBRARY) { drop drop_libraries(d); },
+        (*) { pass false; }
+    }
+    pass true;
 };

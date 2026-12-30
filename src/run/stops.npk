@@ -36,6 +36,7 @@ use "../cmd/interp.npk".*;
 use "./run_store.npk".*;
 use "../live/libraries.npk".*;
 use "./prologue.npk".*;
+use "../contracts/x64_spec.npk".*;
 
 // --- where a place is -------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -178,7 +179,7 @@ pub func:set_locations = NIL(Desk->:d, int64:row, List<Spot>->:places) never fai
         bool:on_ = is (i < off.count) : !off[i] : true;
         NameId:file = is (x.file > 0i64) : d.src.files[x.file].shown : NO_NAME;
         drop list_push(@d.s.locations, Location{ stop: StopId{ i: row }, address: x.address, enabled: on_, inserted: false, covered: 0u8, slot: 0i8 - 1i8, process: d.s.here_process,
-                                                 line: x.line, file: file, function: x.entry });
+                                                 line: x.line, file: file, function: x.entry, resolver: x.resolver });
     }
     t.waits = t.location_count == 0i64;
     d.s.stops[row] = t;
@@ -379,6 +380,36 @@ func:condition_holds = bool(Desk->:d, int64:row) never fails {
     pass yes;
 };
 
+// --- functions that are chosen ------------------------------------------------------------------------------------------------------------------------------------------------------
+
+fixed int64:RESOLVED = 0i64 - 2i64;                            // the number of the stop where a resolver goes back to
+// A resolver begins to look for the function that breakpoints wait for. A stop of our own waits where it goes back to.
+func:resolver_begins = NIL(Desk->:d, uint64:address) never fails {
+    for (int64:i in 0i64...d.run.resolving.count) { if (d.run.resolving[i] == address) { pass NIL; } }
+    Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+    if ((raw memory(d, (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first, b, 0i64, 8i64)) != 8i64) { pass NIL; }
+    uint64:back = raw get64(b, 0i64);
+    drop list_push(@d.run.resolving, address);
+    drop list_push(@d.run.resolved_at, back);
+    drop list_push(@d.s.stops, Stop{ number: RESOLVED, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64,
+                                     ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 1i64 });
+    drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: back, enabled: true, inserted: false, covered: 0u8, slot: 0i8 - 1i8,
+                                             process: d.s.here_process, line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
+    pass NIL;
+};
+func:resolver_is_done = NIL(Desk->:d, int64:row, uint64:address) never fails {
+    uint64:to = (raw t_register(@d.s, @d.g, d.s.here_thread, RAX)).first;
+    for (int64:i in 0i64...d.run.resolved_at.count) {
+        if (d.run.resolved_at[i] != address) { continue; }
+        if (to != 0u64) { drop note_chosen(d, d.run.resolving[i], to); }
+        d.run.resolved_at[i] = 0u64;
+        d.run.resolving[i] = 0u64;
+    }
+    drop delete_stop(d, row);
+    drop renew_stops(d);
+    pass NIL;
+};
+
 // What it means that the chosen thread has come to an address: which stops were hit is in `hits` then, and the answer is
 // whether the program has to stay here for one of them.
 pub func:hit_at = bool(Desk->:d, uint64:address) never fails {
@@ -390,7 +421,14 @@ pub func:hit_at = bool(Desk->:d, uint64:address) never fails {
         int64:place = 0i64;
         for (int64:k in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + k]; if (l.address == address && l.enabled) { place = k + 1i64; break; } }
         if (place == 0i64) { continue; }
+        if (t.number == RESOLVED) { drop resolver_is_done(d, i, address); continue; }
         if (t.number < 0i64) { if (raw libraries_changed(d)) { stays = true; } continue; }
+        if (d.s.locations[t.first_location.i + place - 1i64].resolver) {
+            t.hits = t.hits + 1i64;
+            d.s.stops[i] = t;
+            drop resolver_begins(d, address);
+            continue;
+        }
         if (t.only_thread != 0i64 && t.only_thread != d.s.threads[d.s.here_thread.i].number) { continue; }
         if (!(raw condition_holds(d, i))) { continue; }
         t = d.s.stops[i];

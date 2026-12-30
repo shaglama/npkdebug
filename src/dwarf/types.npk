@@ -66,33 +66,35 @@ pub fixed int64:T_NOTHING = 26i64;               // of a convenience variable wi
 pub fixed int64:T_INT32 = 27i64;
 pub fixed int64:T_INT16 = 28i64;
 pub fixed int64:T_INT8 = 29i64;
-pub fixed int64:T_COUNT = 30i64;
+pub fixed int64:T_RESOLVER = 30i64;              // code that chooses a function
+pub fixed int64:T_COUNT = 31i64;
 
 // Their names, kinds, sizes, signs and encodings, in the same order
-fixed string[30]:PLAIN_NAMES = [
+fixed string[31]:PLAIN_NAMES = [
     "void", "int", "unsigned int", "long", "unsigned long", "long long", "unsigned long long", "__int128",
     "unsigned __int128", "char", "signed char", "unsigned char", "short", "unsigned short", "bool", "float",
     "double", "long double", "int64_t", "wchar_t", "char16_t", "char32_t", "_Float128", "_Float16",
-    "<text variable, no debug info>", "<data variable, no debug info>", "void", "int32_t", "int16_t", "int8_t"
+    "<text variable, no debug info>", "<data variable, no debug info>", "void", "int32_t", "int16_t", "int8_t",
+    "<text gnu-indirect-function variable, no debug info>"
 ];
-fixed TypeKind[30]:PLAIN_KINDS = [
+fixed TypeKind[31]:PLAIN_KINDS = [
     TypeKind.Void, TypeKind.Integer, TypeKind.Integer, TypeKind.Integer, TypeKind.Integer, TypeKind.Integer, TypeKind.Integer,
     TypeKind.Integer, TypeKind.Integer, TypeKind.Character, TypeKind.Character, TypeKind.Character, TypeKind.Integer, TypeKind.Integer,
     TypeKind.Boolean, TypeKind.Float, TypeKind.Float, TypeKind.Float, TypeKind.Integer, TypeKind.Character, TypeKind.Character,
     TypeKind.Character, TypeKind.Float, TypeKind.Float, TypeKind.Function, TypeKind.Unknown, TypeKind.Void, TypeKind.Integer,
-    TypeKind.Integer, TypeKind.Integer
+    TypeKind.Integer, TypeKind.Integer, TypeKind.Function
 ];
-fixed int64[30]:PLAIN_SIZES = [
+fixed int64[31]:PLAIN_SIZES = [
     1i64, 4i64, 4i64, 8i64, 8i64, 8i64, 8i64, 16i64, 16i64, 1i64, 1i64, 1i64, 2i64, 2i64, 1i64,
-    4i64, 8i64, 16i64, 8i64, 4i64, 2i64, 4i64, 16i64, 2i64, 1i64, 0i64, 0i64, 4i64, 2i64, 1i64
+    4i64, 8i64, 16i64, 8i64, 4i64, 2i64, 4i64, 16i64, 2i64, 1i64, 0i64, 0i64, 4i64, 2i64, 1i64, 1i64
 ];
-fixed bool[30]:PLAIN_SIGNS = [
+fixed bool[31]:PLAIN_SIGNS = [
     false, true, false, true, false, true, false, true, false, true, true, false, true, false, false,
-    true, true, true, true, true, false, false, true, true, false, false, false, true, true, true
+    true, true, true, true, true, false, false, true, true, false, false, false, true, true, true, false
 ];
-fixed int64[30]:PLAIN_CODES = [
+fixed int64[31]:PLAIN_CODES = [
     0i64, 5i64, 7i64, 5i64, 7i64, 5i64, 7i64, 5i64, 7i64, 6i64, 6i64, 8i64, 5i64, 7i64, 2i64,
-    4i64, 4i64, 4i64, 5i64, 5i64, 16i64, 16i64, 4i64, 4i64, 0i64, 0i64, 0i64, 5i64, 5i64, 5i64
+    4i64, 4i64, 4i64, 5i64, 5i64, 16i64, 16i64, 4i64, 4i64, 0i64, 0i64, 0i64, 5i64, 5i64, 5i64, 0i64
 ];
 
 pub func:known_type = TypeId(Desk->:d, int64:n) never fails {
@@ -115,9 +117,15 @@ pub func:known_type = TypeId(Desk->:d, int64:n) never fails {
         Type:text = d.s.types[d.types.known[T_TEXT]];
         text.target = TypeId{ i: d.types.known[T_INT] };
         d.s.types[d.types.known[T_TEXT]] = text;
+        text = d.s.types[d.types.known[T_RESOLVER]];
+        text.target = TypeId{ i: d.types.known[T_INT] };
+        d.s.types[d.types.known[T_RESOLVER]] = text;
     }
     pass TypeId{ i: d.types.known[n] };
 };
+
+// Whether a type is that of code without debug information.
+pub func:is_bare_code = bool(Desk->:d, TypeId:t) never fails { pass t.i != 0i64 && (t.i == (raw known_type(d, T_TEXT)).i || t.i == (raw known_type(d, T_RESOLVER)).i); };
 
 pub func:pointer_to = TypeId(Desk->:d, TypeId:t) never fails {
     if (d.types.more[t.i].pointer.i != 0i64) { pass d.types.more[t.i].pointer; }
