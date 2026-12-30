@@ -282,8 +282,17 @@ func:apply_to_frames = NIL(Desk->:d, Apply->:a, int64:first, int64:last) never f
     while (i <= last) unbounded {                              // ends with the stack
         if (!(raw has_frame(d, i))) { break; }
         d.s.here_frame = FrameId{ i: i + 1i64 };
-        bool:good = raw do_here(d, a, Head.OfFrame, i);
-        if (!good || d.goings != goings) { break; }
+        int64:before = d.goings;
+        uint64:function = d.s.frames[i + 1i64].function;
+        uint64:address = d.frames[d.frames[i + 1i64].physical].cfa;
+        if (!(raw do_here(d, a, Head.OfFrame, i))) { break; }
+        if (d.goings != before) {
+            // The program has gone on. As long as this frame is there, so are those around it
+            bool:same_one = raw runs(d);
+            if (same_one) { same_one = raw has_frame(d, i); }
+            if (same_one) { same_one = d.s.frames[i + 1i64].function == function && d.frames[d.frames[i + 1i64].physical].cfa == address; }
+            if (!same_one) { break; }
+        }
         i = i + 1i64;
     }
     if (d.goings == goings) { drop back_to_level(d, level); }

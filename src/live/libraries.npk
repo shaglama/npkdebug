@@ -176,9 +176,11 @@ pub func:libraries_changed = bool(Desk->:d) never fails {
             // The first one of all is the program
             if (n == 1i64) { continue; }
             int64:known = 0i64 - 1i64;
+            int64:twin = 0i64 - 1i64;                          // the linker itself stands in several lists, but it's there only once
             for (int64:i in 0i64...d.run.libraries.count) {
                 SharedLibrary:x = d.run.libraries[i];
-                if (x.bias == bias && dynamic >= x.low && dynamic < x.high && (x.space == space || !there[i])) { known = i; }
+                if (x.bias != bias || dynamic < x.low || dynamic >= x.high) { continue; }
+                if (x.space == space) { known = i; } else { twin = i; }
             }
             if (known >= 0i64) {
                 there[known] = true;
@@ -193,6 +195,15 @@ pub func:libraries_changed = bool(Desk->:d) never fails {
             if (of_kernel) { continue; }
             string:name = raw text_of_program(d, name_at);
             if (name.len == 0i64) { continue; }
+            if (twin >= 0i64) {
+                SharedLibrary:x = d.run.libraries[twin];
+                x.path = raw name_id(@d.s, @d.names, name);
+                x.space = space;
+                x.order = n;
+                drop list_push(@d.run.libraries, x);
+                drop list_push(@there, true);
+                continue;
+            }
             ImageId:i = raw add_library(d, name, bias);
             if (i.i == 0i64) { continue; }
             int64:row = d.run.libraries.count - 1i64;
@@ -214,6 +225,9 @@ pub func:libraries_changed = bool(Desk->:d) never fails {
         SharedLibrary:x = d.run.libraries[i];
         // The linker itself is there, whether or not its list is ready
         if (there[i] || n == 0i64) { d.run.libraries[kept] = x; kept = kept + 1i64; continue; }
+        bool:elsewhere = false;
+        for (int64:k in 0i64...d.run.libraries.count) { if (k != i && d.run.libraries[k].bias == x.bias && d.run.libraries[k].low == x.low && (is (k < i) : (k < kept) : there[k])) { elsewhere = true; } }
+        if (elsewhere) { continue; }
         drop list_push(@went, raw copy_of(raw name_text(@d.s, x.path)));
         if (x.image == 0i64) { continue; }
         drop note_lost(d, ImageId{ i: x.image });
@@ -362,7 +376,7 @@ func:read_libraries = NIL(Desk->:d, string:words) never fails {
         if (x.image != 0i64) { continue; }
         if (words.len > 0i64) { if (!(raw fits(@p, path))) { continue; } }
         x.image = (raw read_library(d, path, x.bias)).i;
-        d.run.libraries[i] = x;
+        for (int64:k in 0i64...d.run.libraries.count) { SharedLibrary:y = d.run.libraries[k]; if (y.bias == x.bias && y.low == x.low) { y.image = x.image; d.run.libraries[k] = y; } }
         some = true;
     }
     if (some) { drop forget_frames(d); drop renew_stops(d); }
@@ -374,8 +388,7 @@ func:drop_libraries = NIL(Desk->:d) never fails {
         SharedLibrary:x = d.run.libraries[i];
         if (x.image == 0i64) { continue; }
         drop forget_with_debug(d, ImageId{ i: x.image });
-        x.image = 0i64;
-        d.run.libraries[i] = x;
+        for (int64:k in 0i64...d.run.libraries.count) { SharedLibrary:y = d.run.libraries[k]; if (y.image == x.image) { y.image = 0i64; d.run.libraries[k] = y; } }
     }
     d.run.linker = NO_IMAGE;
     // Now they stand as in the linker's list, where the linker itself comes last

@@ -373,6 +373,32 @@ func:line_of_function = bool(Desk->:d, string:name, string:line, Where->:w) neve
 
 // Reads the place at `at` of a text. With `data`, names of variables count too, as `list` has it. If it isn't good, it's said
 // what's wrong.
+// Functions without debug information that have a name: one in each file that has it. Those that others see go before those that
+// belong to one file alone.
+func:places_of_code = NIL(Desk->:d, string:name, List<Spot>->:out) never fails {
+    for (int64:turn in 0i64...2i64) {
+        for (int64:i in 1i64...d.s.images.count) {
+            Image:m = d.s.images[i];
+            if (m.kind == ImageKind.Debug || m.file < 0i64) { continue; }
+            SymbolId:id = raw symbol_in(@d.s, @d.f, ImageId{ i: i }, name);
+            if (id.i == 0i64 && m.debug.i != 0i64) { id = raw symbol_in(@d.s, @d.f, m.debug, name); }
+            if (id.i == 0i64) { continue; }
+            Symbol:y = d.s.symbols[id.i];
+            uint64:at = y.address +% m.bias;
+            if ((y.rank < 2u8) != (turn == 0i64) || !(raw lies_in_code(d, at))) { continue; }
+            Spot:x = NO_SPOT;
+            x.address = at;
+            if (y.kind == SymbolKind.Resolver) {
+                uint64:to = raw chosen_by(d, name, at);
+                if (to != 0u64) { x.address = to; } else { x.resolver = true; x.by_address = true; }
+            }
+            drop list_push(out, x);
+        }
+        if ((<-out).count > 0i64) { pass NIL; }
+    }
+    pass NIL;
+};
+
 // The function that a resolver has chosen, or 0 as long as nobody knows: it told us, or the program has the address already.
 pub func:chosen_by = uint64(Desk->:d, string:name, uint64:resolver) never fails {
     for (int64:i in 0i64...d.run.resolvers.count) { if (d.run.resolvers[i] == resolver) { pass d.run.chosen[i]; } }
@@ -507,6 +533,7 @@ pub func:read_where = Where(Desk->:d, string:t, int64:at, bool:data) never fails
     if (w.spots.count > 0i64) { w.good = true; pass w; }
     // A symbol without debug information
     Named:y = raw symbol_known_as(@d.s, @d.f, name);
+    if (y.symbol.i != 0i64 && !data) { drop places_of_code(d, name, @w.spots); if (w.spots.count > 0i64) { w.good = true; pass w; } }
     if (y.symbol.i != 0i64 && (data || (raw lies_in_code(d, y.address)))) {
         Spot:x = NO_SPOT;
         x.address = y.address;

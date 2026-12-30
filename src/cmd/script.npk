@@ -32,6 +32,7 @@ use "./typed.npk".*;
 use "./breaks.npk".*;
 use "./printing.npk".*;
 use "./interp.npk".*;
+use "./plain.npk".*;
 
 func:own_name = string(Desk->:d, int64:i) never fails { pass raw copy_of(string_from_bytes(d.own[i].name.ptr, d.own[i].name.len)); };
 func:own_text = string(Desk->:d, int64:i) never fails { pass raw copy_of(string_from_bytes(d.own[i].text.ptr, d.own[i].text.len)); };
@@ -111,7 +112,14 @@ func:block_behind = Lines_(Desk->:d, Line->:l, int64:depth, bool:words) never fa
             drop put(@o, "end\n");
             continue;
         }
-        if (raw_words) { drop put(@o, x.text); drop put_byte(@o, 10u8); continue; }
+        if (raw_words) {
+            // Blanks at the end of a line say nothing
+            int64:ends = x.text.len;
+            while (ends > 0i64) decreases ends { if (!(raw is_blank(raw byte_at(x.text, ends - 1i64)))) { break; } ends = ends - 1i64; }
+            drop put(@o, raw part(x.text, 0i64, ends));
+            drop put_byte(@o, 10u8);
+            continue;
+        }
         if (t.len == 0i64 || (raw byte_at(t, 0i64)) == 35u8) { continue; }
         if (inside == 0i64 && (raw same(t, "else")) && (raw begins(raw first_word(l.text), "if"))) {
             if (other >= 0i64) { drop warn(d, "Error reading in canned sequence of commands."); pass Lines_{ good: false, other: other, text: "" }; }
@@ -288,6 +296,7 @@ pub func:lacks_argument = bool(Desk->:d, string:line) never fails {
 };
 
 pub func:do_own = NIL(Desk->:d, int64:i, string:words) never fails {
+    if (d.own[i].text.len == 0i64) { pass NIL; }
     int64:most = raw number_of(d, S_MAX_USER_CALL_DEPTH);
     if (most >= 0i64 && d.depth >= most) { drop wrong(d, Code.CliWords, "Max user call depth exceeded -- command aborted."); pass NIL; }
     List<string>:given = raw arguments(words);
@@ -424,7 +433,7 @@ func:add_own = int64(Desk->:d, string:name) never fails {
     for (int64:i in 0i64...d.own.count) {
         if (raw same(string_from_bytes(d.own[i].name.ptr, d.own[i].name.len), name)) { d.own[i].defined = true; d.own[i].target = NOT_THERE; d.own[i].text = ""; pass i; }
     }
-    drop list_push(@d.own, Own{ name: raw copy_of(name), text: "", target: NOT_THERE, unlisted: false, defined: true, prefix: false, help: "", busy: false });
+    drop list_push(@d.own, Own{ name: raw copy_of(name), text: "", target: NOT_THERE, unlisted: false, defined: true, prefix: false, help: "", documented: false, busy: false });
     pass d.own.count - 1i64;
 };
 func:define_prefix = NIL(Desk->:d, string:words) never fails {
@@ -446,6 +455,7 @@ func:document = NIL(Desk->:d, string:words, Line->:l) never fails {
     string:t = raw copy_of(b.text);
     if (raw ends_in(t, "\n")) { t = raw copy_of(raw part(t, 0i64, t.len - 1i64)); }
     d.own[n.id - COMMAND_COUNT].help = move(t);
+    d.own[n.id - COMMAND_COUNT].documented = true;
     pass NIL;
 };
 
@@ -502,7 +512,7 @@ pub func:help_own = NIL(Desk->:d, int64:i) never fails {
     pass NIL;
 };
 pub func:own_help = string(Desk->:d, int64:i) never fails {
-    pass raw either(d.own[i].help.len > 0i64, string_from_bytes(d.own[i].help.ptr, d.own[i].help.len), "User-defined.");
+    pass raw either(d.own[i].documented, string_from_bytes(d.own[i].help.ptr, d.own[i].help.len), "User-defined.");
 };
 func:say_own_parts = NIL(Desk->:d, int64:i) never fails {
     string:front = string_concat(raw own_name(d, i), " ");
@@ -618,7 +628,7 @@ func:pipe = NIL(Desk->:d, string:words) never fails {
     drop put_signed(@line, file);
     Status:r = raw run_command(@d.g.live, "/bin/sh", raw buf_take(@line), @d.environment);
     drop k_close(file);
-    d.shell_result = is (r.told == Told.Exited) : r.code : 0i64 - 1i64;
+    drop note_shell(d, r);
     pass NIL;
 };
 // Does a command, and gives what it says instead of writing it.

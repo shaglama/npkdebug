@@ -426,7 +426,87 @@ def lists(program):
     return talk
 
 
+def script(name):
+    """The parts of tests/scripts/NAME.gdb, each read from a file of its own, so that an error ends only one of them."""
+    def talk():
+        folder = harness.ROOT / "build/tmp/scripts" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "hello.gdb").write_text("echo hello\\n\nprint 1\n")
+        yield f"cd {folder}"
+        # Questions are asked, and nobody is there to answer
+        yield "set confirm on"
+        for i, part in enumerate((harness.ROOT / "tests/scripts" / f"{name}.gdb").read_text().split("---\n")):
+            (folder / f"{i}.gdb").write_text(part)
+            yield f"source {i}.gdb"
+    return talk
+
+
+def stubs():
+    """Functions of a library before it's there, when only the program's own stub is known, and others that a resolver chooses."""
+    yield from ("print printf ;; print &printf ;; print *printf ;; print sizeof(printf) ;; ptype printf ;; whatis printf ;; print printf(\"x\") ;; print printf@plt ;; print 'printf@plt' ;; print nosuch ;; info symbol printf ;; info address printf"
+                " ;; info line printf ;; info scope printf ;; list printf ;; break printf ;; tbreak printf ;; break printf if 1 == 1 ;; break *printf ;; info breakpoints ;; x/2xb printf ;; skip function printf ;; until printf ;; print fflush == printf"
+                " ;; print puts ;; break puts ;; break __stack_chk_fail ;; delete ;; break printf ;; run ;; bt ;; info breakpoints ;; print printf ;; print 'printf@plt' ;; finish ;; delete ;; tbreak printf ;; continue ;; info symbol printf"
+                " ;; print $_exitcode ;; kill ;; print printf ;; info breakpoints ;; complete break print").split(" ;; ")
+    yield from ("complete break print ;; complete break ma ;; complete break __stack ;; complete print fflu ;; complete list prin ;; complete x/x prin ;; list _start ;; list ;; ptype _start ;; whatis _start ;; whatis &_start ;; ptype &_start"
+                " ;; ptype *_start ;; whatis *_start ;; list leaf ;; list _start ;; list ;; ptype &printf ;; ptype 'printf@plt' ;; ptype stdout ;; ptype _init ;; whatis _edata ;; ptype _edata ;; ptype &_edata ;; print _edata ;; print &_edata"
+                " ;; print sizeof(_edata)").split(" ;; ")
+    yield from ("break main ;; run ;; print strlen ;; print &strlen ;; whatis strlen ;; whatis &strlen ;; ptype strlen ;; ptype &strlen ;; ptype *strlen ;; print sizeof strlen ;; print strlen + 1 ;; print (long)strlen ;; print/x strlen"
+                " ;; output strlen ;; print strlen == 0 ;; x/1xb strlen ;; info symbol strlen ;; info address strlen ;; break strlen ;; info breakpoints ;; print $strlen = strlen ;; info line strlen ;; info scope strlen ;; list strlen"
+                " ;; ptype strlen(\"a\") ;; print &strlen == &strlen ;; print malloc ;; print *malloc ;; print malloc + 1 ;; print malloc == 0 ;; print !malloc ;; print -malloc ;; print malloc[1] ;; print stdout ;; print environ ;; print &environ"
+                " ;; print (long)&environ").split(" ;; ")
+
+
+def chosen():
+    """Breakpoints at functions that are chosen when the program starts."""
+    yield from ("print plus ;; break plus ;; break strlen ;; info breakpoints ;; run ;; bt ;; info breakpoints ;; continue ;; continue ;; bt ;; info breakpoints ;; continue ;; info breakpoints ;; print plus ;; print plus(1,2) ;; break plus"
+                " ;; print strlen ;; print $x = malloc ;; whatis $x ;; print $y = strlen ;; run ;; print (int)plus(2,3) ;; print $f = by_adding ;; print $g = &by_adding ;; print $x(3)").split(" ;; ")
+
+
+def spaces():
+    """Libraries in several lists of the dynamic linker."""
+    yield from ("info sharedlibrary ;; info linker-namespaces ;; print $_linker_namespace_count ;; break look ;; run ;; info sharedlibrary ;; info linker-namespaces ;; continue ;; info sharedlibrary ;; info linker-namespaces"
+                " ;; print $_linker_namespace ;; print $_linker_namespace_count ;; continue ;; info linker-namespaces ;; info linker-namespaces 1 ;; info linker-namespaces 5 ;; info linker-namespaces [[2]] ;; info linker-namespaces x"
+                " ;; info linker-namespaces 1 2 ;; info sharedlibrary counter ;; info sharedlibrary zz ;; break count ;; info breakpoints ;; continue ;; bt ;; print $_linker_namespace ;; print $_linker_namespace_count ;; print counted"
+                " ;; print &counted ;; frame 1 ;; print $_linker_namespace ;; delete 2 ;; continue ;; info linker-namespaces ;; continue ;; info linker-namespaces ;; continue ;; info linker-namespaces ;; info sharedlibrary").split(" ;; ")
+    yield "run"
+    yield from ("info sharedlibrary ;; continue ;; info sharedlibrary ;; info linker-namespaces ;; continue ;; info sharedlibrary ;; info linker-namespaces 2 ;; break count ;; continue ;; print $_linker_namespace ;; next ;; next ;; print $_linker_namespace ;; step ;; info symbol $pc ;; finish ;; delete 2 ;; continue ;; info sharedlibrary ;; continue ;; info sharedlibrary ;; continue ;; info sharedlibrary").split(" ;; ")
+
+
+def probes():
+    """Probes, and libraries whose symbols nobody wants."""
+    yield from ("info probes ;; enable probes ;; break main ;; run ;; info probes ;; info probes stap rtld ;; info probes all rtld init ;; info probes stap . . ld-linux ;; info probes stap . . nosuch ;; info probes dtrace ;; info probes nosuch"
+                " ;; info probes stap [ ;; info probes stap a [ ;; info probes stap a b [ ;; disable probes rtld map_start ;; enable probes rtld ;; disable probes nosuch ;; break -probe-stap rtld:init_start ;; break -probe rtld:map_start"
+                " ;; break -probe-stap libc:cond_wait ;; break -probe nosuch ;; break -probe-stap libc.so.6:libc:setjmp ;; break -probe-dtrace rtld:init_start ;; break -probe ;; tbreak -probe-stap setjmp ;; info breakpoints ;; nosharedlibrary"
+                " ;; info sharedlibrary ;; sharedlibrary ld ;; info sharedlibrary ;; sharedlibrary [ ;; sharedlibrary ;; info sharedlibrary ;; print puts ;; nosharedlibrary ;; print puts ;; print printf ;; bt").split(" ;; ")
+
+
+def patterns():
+    """A breakpoint in every function that fits a pattern."""
+    yield from ("rbreak ^t.o$ ;; rbreak ^t.o$  ;; info breakpoints ;; delete ;; rbreak calls.c:^d ;; rbreak nosuch ;; rbreak [ ;; rbreak calls.c: ;; rbreak nosuch.c:leaf ;; rbreak nosuch.c: ;; rbreak calls.c : ^d ;; rbreak calls.c:nosuch"
+                " ;; rbreak ^main ;; rbreak lea ;; rbreak ^_start$ ;; info breakpoints ;; delete ;; rbreak ;; run ;; info breakpoints").split(" ;; ")
+
+
+def logging():
+    """What's said goes into a file."""
+    folder = harness.ROOT / "build/tmp/logging"
+    folder.mkdir(parents=True, exist_ok=True)
+    yield from [f"cd {folder}", "shell rm -f q1 q2"]
+    yield from ("set logging file q1 ;; set logging enabled on ;; set logging overwrite on ;; set logging redirect on ;; set logging debugredirect on ;; set logging file q2 ;; set logging enabled off ;; shell cat q1 ;; set logging enabled on"
+                " ;; print 1 ;; nosuch ;; set logging enabled off ;; shell cat q2 ;; set logging on ;; echo hi\\n ;; set logging off ;; shell cat q2 ;; with logging enabled on -- print 5 ;; show logging enabled ;; shell cat q2 ;; set logging xx"
+                " ;; set logging enabled maybe ;; set logging overwrite ;; set logging file ;; set logging file a b ;; show logging file").split(" ;; ")
+
+
+def odd_signs():
+    """What no expression has, what can't be compared, and what $_ is."""
+    yield from ("print $z < 3 ;; print $z == 3 ;; print $z != 3 ;; print $z >= 3 ;; print 3 > $z ;; print $z < $z ;; print $z == $z ;; print 1.5 < &total ;; print &total < 1.5 ;; print &total == 1.5 ;; print leaf < 1.5 ;; print 1 ; 2 ;; print 1;"
+                " ;; print ; ;; print 1 ` 2 ;; print nosuch # 2 ;; print nosuch + # ;; print total # ;; print total \\ ;; print total \\ 2 ;; print \\x ;; print 1 ? ;; print 1 @ 2 ` 3 ;; print 1 $ ;; print 1 } ;; print 1 ] ;; print 1 \"x\""
+                " ;; print sizeof \\ ;; print (int) \\ ;; print -\\ ;; info breakpoints ;; break leaf ;; break two ;; info breakpoints ;; print $_ ;; info breakpoints 1 ;; print $_ ;; whatis $_ ;; output total ;; info line leaf ;; print $_"
+                " ;; info symbol leaf ;; print $_ ;; info address leaf ;; print $_ ;; info breakpoints 9 ;; print $_ ;; print $_ ;; print $__ ;; list leaf ;; print $_ ;; info scope leaf ;; print $_").split(" ;; ")
+
+
 TALKS = {
+    **{f"script {n}": ("resting" if n == "threads" else "calls", script(n)) for n in ("own", "loops", "hooks", "stops", "pipes", "frames", "threads")},
+    "stubs": ("calls", stubs), "chosen": ("chosen", chosen), "spaces": ("spaces", spaces), "probes": ("calls", probes), "patterns": ("calls", patterns), "logging": ("calls", logging), "odd signs": ("calls", odd_signs),
     **{f"lists {p}": (p, lists(p)) for p in ("calls", "values", "values-clang", "kinds", "scopes", "scopes-fast", "scopes-clang", "fast", "pieces", "pieces-clang", "parts", "folded-2", "folded-clang", "threads", "values-dwarf4", "values-dwarf3", "calls-symbols", "registers")},
     "files": ("calls", files), "broken calls": ("signals", broken_calls),
     "names parts": ("parts", names), "libraries": ("loads", libraries), "red zone": ("calls", red_zone), "layouts": ("layouts", layouts), "texts": ("values", texts), "regions": ("values", regions), "files of memory": ("values", files_of_memory), "displays": ("calls", displays), "elsewhere": ("calls", elsewhere), "next folded": ("folded", by_lines("again", 14, "next")), "next folded-2": ("folded-2", by_lines("again", 14, "next")),
@@ -474,6 +554,9 @@ def even(name, text):
     text = text.strip()
     if name.startswith("folded") and text.startswith("Line "):
         # gdb goes over the copies by where it keeps them in its own memory
+        text = "\n".join(sorted(text.splitlines()))
+    if name == "spaces" and "loaded in linker namespace" in text:
+        # In the lists behind the first one, gdb has them in no order
         text = "\n".join(sorted(text.splitlines()))
     if name.startswith("lists"):
         # gdb takes `calls.1` for a name of Ada (doc 02 §9)

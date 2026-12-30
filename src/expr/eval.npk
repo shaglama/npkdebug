@@ -158,8 +158,9 @@ func:changed = ValueId(Desk->:d, Tree->:t, int64:to, ValueId:left, ValueId:right
     if (quiet) { pass left; }
     if (t.nodes[to].kind == NodeKind.Convenience && d.vals.more[left.i].variable >= 0i64) {
         string:name = raw copy_of(raw name_text(@d.s, t.nodes[to].name));
-        // An array of the program stands for its address there
-        ValueId:v = is ((raw value_kind(d, right)) == TypeKind.Array && d.s.values[right.i].whereabouts == Whereabouts.Memory) : raw decayed(d, right) : right;
+        // An array of the program stands for its address there, and a function does so too
+        TypeKind:given = raw value_kind(d, right);
+        ValueId:v = is ((given == TypeKind.Array || given == TypeKind.Function) && d.s.values[right.i].whereabouts == Whereabouts.Memory) : raw decayed(d, right) : right;
         if (d.failed) { pass NO_VALUE; }
         drop set_variable(d, name, v);
         if (d.failed) { pass NO_VALUE; }
@@ -234,6 +235,10 @@ func:call_value = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:as_type, bool:quie
         if (!quiet && !(raw runs(d))) { pass raw trouble(d, "You can't do that without a process to debug."); }
         string:who = "";
         if (t.nodes[x.a].kind == NodeKind.Name) { who = raw copy_of(raw name_text(@d.s, t.nodes[x.a].name)); }
+        if (who.len == 0i64 && d.s.values[f.i].whereabouts == Whereabouts.Memory) {
+            Named:n = raw symbol_at(@d.s, @d.f, d.s.values[f.i].address, true);
+            if (n.symbol.i != 0i64 && n.offset == 0u64) { who = raw symbol_name(@d.s, @d.f, n.image, n.symbol); }
+        }
         if (who.len == 0i64) { pass raw trouble(d, "function has unknown return type; cast the call to its declared return type"); }
         drop wrong_name(d, Code.ExprTypes, "'", who, "' has unknown return type; cast the call to its declared return type");
         pass NO_VALUE;

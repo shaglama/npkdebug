@@ -20,7 +20,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests/cases"))
 import harness  # noqa: E402
 
-OURS = "scripts/build.sh -O2 src/npkdebug.npk build/npkdebug >/dev/null && "
+OURS = "scripts/build.sh -O0 src/npkdebug.npk build/npkdebug >/dev/null && "
 GATES = {
     "seed": "tests/at01_seed.sh",
     "contracts": "tests/contracts/check_headers.py",
@@ -225,6 +225,25 @@ PLANTED = [
     ("src/run/going.npk", "            drop let_go(d, t, how);", "            drop let_go(d, t, Going.On);", "threads", FEW),
     ("src/run/going.npk", "if (raw has_ended(d, process)) { pass raw t_news_now(@d.g, process); }", "if (false) { pass raw t_news_now(@d.g, process); }", "threads"),
     ("src/live/memory.npk", "    if (got == n) { pass got; }\n", "    if (got == n || got == 0i64 - ESRCH) { pass got; }\n", "threads"),
+    # WP-23, WP-24, WP-28, WP-29 and WP-37
+    ("src/cmd/script.npk", "int64:to = is (loop_ >= 0i64) : loop_ + (is (again) : 1i64 : 0i64) : block;", "int64:to = is (loop_ >= 0i64) : loop_ + 1i64 : block;", "talks script loops", FEW),
+    ("src/cmd/script.npk", "if (d.own[front].busy) { pass false; }", "", "talks script hooks"),
+    ("src/cmd/script.npk", "(raw opens(line)) == Opens.Words) { own = 1i64; }", "(raw opens(line)) == Opens.Words) { }", "talks script loops"),
+    ("src/cmd/interp.npk", "if (l.kind == LineKind.AtStop && l.number != d.goings) { continue; }", "", "talks script stops", FEW),
+    ("src/cmd/interp.npk", "if (l.kind == LineKind.HookDone) { d.own[l.number].busy = false; continue; }", "if (l.kind == LineKind.HookDone) { continue; }", "talks script hooks"),
+    ("src/cmd/going_commands.npk", "if (!silent && told < 0i64) { told = i; }", "if (told < 0i64) { told = i; }", "talks script stops"),
+    ("src/cmd/threads.npk", "if (d.goings == goings) { drop back_to_level(d, level); }", "", "talks script frames", FEW),
+    ("src/cmd/threads.npk", "if (!same_one) { break; }", "", "talks script frames"),
+    ("src/cmd/threads.npk", "int64:row = is (upward) : i : d.s.threads.count - i;", "int64:row = i;", "talks script threads"),
+    ("src/cmd/threads.npk", "drop stand_at(d, here_.i);\n    drop back_to_level(d, level);", "drop stand_at(d, here_.i);", "talks script threads"),
+    ("src/cmd/names.npk", "if (first == 0i64) { first = d.s.last_stop_number; d.run.in_batch = true; }", "if (first == 0i64) { first = d.s.last_stop_number; }", "talks patterns"),
+    ("src/live/libraries.npk", "x.space = space;", "", "talks spaces", FEW),
+    ("src/live/libraries.npk", "if (x.space == space) { known = i; } else { twin = i; }", "known = i;", "talks spaces"),
+    ("src/live/libraries.npk", "if (elsewhere) { continue; }", "", "talks spaces"),
+    ("src/image/symbols.npk", "pass raw symbol_named(s, f, string_concat(name, \"@plt\"));", "pass n;", "talks stubs"),
+    ("src/run/stops.npk", "if (to != 0u64) { drop note_chosen(d, d.run.resolving[i], to); }", "", "talks chosen"),
+    ("src/source/spots.npk", "if (raw begins(raw section_name(@d.s, @d.f, c), \".plt\")) { continue; }", "", "talks chosen"),
+    ("src/cmd/probing.npk", "int64:row = (ends - 1i64) - (k - at);", "int64:row = k;", "talks probes"),
 ]
 
 

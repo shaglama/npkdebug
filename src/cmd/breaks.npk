@@ -158,11 +158,11 @@ pub func:say_stop = NIL(Desk->:d, int64:row) never fails {
     drop say_number(d, t.number);
     if (t.location_count == 0i64) { drop say(d, " ("); drop say(d, raw stop_text(d, t.place)); drop say_line(d, ") pending."); pass NIL; }
     Location:l = d.s.locations[t.first_location.i];
-    drop say(d, is (l.resolver) : " at gnu-indirect-function resolver at " : " at ");
+    drop say(d, is (l.resolver && t.location_count == 1i64) : " at gnu-indirect-function resolver at " : " at ");
     drop say_hex(d, l.address);
-    if (t.location_count > 1i64 && (raw begins(raw stop_text(d, t.place), "-probe"))) { drop say(d, " ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
+    if (t.location_count > 1i64 && l.line == 0i64) { drop say(d, " ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
     if (t.location_count > 1i64) { drop say(d, ": "); drop say(d, raw stop_text(d, t.place)); drop say(d, ". ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
-    if (l.line > 0i64 && l.file.i != 0i64) { drop say(d, ": file "); drop say(d, raw name_text(@d.s, l.file)); drop say(d, ", line "); drop say_number(d, l.line); drop say(d, "."); }
+    if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) { drop say(d, ": file "); drop say(d, raw name_text(@d.s, l.file)); drop say(d, ", line "); drop say_number(d, l.line); drop say(d, "."); }
     drop say_line(d, "");
     pass NIL;
 };
@@ -497,7 +497,7 @@ func:kind_word = string(StopKind:k) pure never fails {
 func:put_location = NIL(Desk->:d, Location:l, string:place) never fails {
     drop put_address(@d.out, l.address);
     drop put_byte(@d.out, 32u8);
-    if (l.line > 0i64 && l.file.i != 0i64) {
+    if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) {
         string:name = is (l.function.of.i != 0i64) : raw name_at(d, l.function) : "";
         if (name.len > 0i64) { drop say(d, "in "); drop say(d, name); drop say(d, " "); }
         drop say(d, "at ");

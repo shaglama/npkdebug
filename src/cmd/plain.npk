@@ -20,6 +20,7 @@ use "./settings.npk".*;
 use "./typed.npk".*;
 use "./running.npk".*;
 use "./script.npk".*;
+use "../value/value.npk".*;
 
 // What stands behind a backslash, as in C. `at` is behind it, and moves on.
 pub func:escaped = int64(string:s, int64->:at) never fails {
@@ -61,7 +62,14 @@ func:echo = NIL(Desk->:d, string:words) never fails {
 pub func:shell = NIL(Desk->:d, string:words) never fails {
     drop write_out(d);
     Status:r = raw run_command(@d.g.live, raw shell_path(d), words, @d.environment);
-    d.shell_result = is (r.told == Told.Exited) : r.code : 0i64 - 1i64;
+    drop note_shell(d, r);
+    pass NIL;
+};
+// How a command of the shell has ended is there for scripts.
+pub func:note_shell = NIL(Desk->:d, Status:r) never fails {
+    bool:exited = r.told == Told.Exited;
+    if (exited) { drop set_variable_int(d, "_shell_exitcode", r.code); drop set_variable(d, "_shell_exitsignal", raw nothing_value(d)); }
+    else { drop set_variable(d, "_shell_exitcode", raw nothing_value(d)); drop set_variable_int(d, "_shell_exitsignal", r.code); }
     pass NIL;
 };
 
