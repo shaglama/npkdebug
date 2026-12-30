@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Makes src/insn/table.npk: what each sequence of bytes is (plan doc 01 §8, WP-20).
+
+    scripts/gen_insns.py [NPKASM]        NPKASM is a clone of github.com/shaglama/npkasm, ../npkasm by itself
+
+npkasm has a table of all forms of all instructions, from names to bytes, checked against NASM. This script encodes a sample of
+each form, asks gdb what it is, once in the words of AT&T and once in Intel's, and takes from the answers which operands there are,
+where they come from, and in which order they're written. So the table goes from bytes to gdb's words, and says nothing that gdb
+doesn't say.
+
+What it leaves out, and why:
+- forms that 64-bit code doesn't have
+- forms for which gdb says (bad): those of processors that never came, or that lost them
+- a second name for the same bytes: gdb has one
+"""
+import collections
+import concurrent.futures
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+FROM = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "../npkasm").resolve()
+if not (FROM / "src/encode/insn_table.npk").exists():
+    FROM = pathlib.Path("/home/randy/Workspace/REPOS/npkasm")
+BASE = 35                       # a cell is a character whose code is this much more than its value
+
+# --- npkasm's rows, whose cells src/contracts/encoder_spec.npk there explains -----------------------------------------------------
+Row = collections.namedtuple("Row", "name modes ops places enc pp wait map opcode modrm spare tail imms opsize asize w l marks bcst flags last sib")
+
+
+def rows():
+    text = (FROM / "src/encode/insn_table.npk").read_text()
+    for m in re.finditer(r'^    "([a-z0-9_]+) ((?:[^"\\]|\\.)*)"', text, re.M):
+        cells = m[2].replace('\\"', '"').replace("\\\\", "\\")
+        for i in range(0, len(cells), 34):
+            c = [ord(x) - BASE for x in cells[i:i + 34]]
+            n = c[2]
+            yield Row(m[1], c[0], tuple(c[3:3 + n]), tuple(c[8:8 + n]), c[13], c[14] & 3, c[14] >> 2, c[15], c[16] * 16 + c[17], c[18], c[19] * 16 + c[20], c[21] & 1,
+                      tuple(x for x in c[22:24] if x), c[24], c[25] & 3, c[26] & 1, c[26] >> 1 & 3, c[29], c[30], c[31], c[32], c[33] & 32)
+
+
+AT_REG, AT_RM, AT_VVVV, AT_LOW3, AT_IS4 = 1, 2, 3, 4, 5
+LEGACY, VEX, EVEX, XOP, REX2 = range(5)
+ONLY_REGISTERS = {1, 2, 3, 4, 5, 24, 26, 27, 28, 37, 42, 43, 44, 45, 46, 47, 48, 49, *range(53, 72)}
+ONLY_MEMORY = {*range(11, 24), 50, 51, 52}
+GROUPS = {(0, 0): 0, (0, 1): 1, (0, 2): 2, (0, 3): 3, (1, 1): 4, (1, 2): 5, (1, 3): 6, (1, 5): 7, (1, 7): 8, (2, 1): 9, (2, 2): 10, (2, 3): 11, (2, 4): 12, (2, 5): 13, (2, 6): 14, (2, 7): 15,
+          (3, 8): 16, (3, 9): 17, (3, 10): 18}
+# The bytes of an immediate, by npkasm's kind of it, and how many there are
+FIELDS = {1: 1, 2: 1, 3: 2, 4: 4, 5: 4, 6: 8, 7: 1, 8: 2, 9: 4, 10: 1, 11: 1, 12: 1}
+VALUES = {1: b"\x5a", 2: b"\x34\x12", 4: b"\x78\x56\x34\x12", 8: bytes([0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11])}
+# The same with the sign set: gdb shows how far it extends that
+MINUS = {1: b"\x80", 2: b"\x00\x80", 4: b"\x00\x00\x00\x80", 8: bytes(7) + b"\x80"}
+# Numbers that no operand has by itself, so that each says where it comes from: rbx, rdi, rbp, and xmm6 in the last byte
+REG, RM, V, IS4 = 3, 7, 5, 6
+
+
+def in_rm(r):
+    return next((o for o, a in zip(r.ops, r.places) if a == AT_RM), None)
+
+
+def encoded(r, memory, w=None, l=None, b=0, imm=None, address32=False, mask=0):
+    """A sample's bytes, or None if there's none of this kind."""
+    rm = in_rm(r)
+    if memory and (rm is None or rm in ONLY_REGISTERS) or not memory and rm in ONLY_MEMORY:
+        return None
+    w, l = r.w if w is None else w, r.l if l is None else l
+    low = AT_LOW3 in r.places
+    field = r.modrm - 2 if 2 <= r.modrm <= 9 else REG
+    if r.modrm == 10:
+        body = bytes([r.spare])
+    elif not r.modrm:
+        body = b""
+    elif memory and (rm in (50, 51, 52) or r.sib):
+        body = bytes([0x44 | field << 3, V << 3 | RM, 0x10])
+    else:
+        body = bytes([(0x40 if memory else 0xC0) | field << 3 | RM]) + (b"\x10" if memory else b"")
+    values = MINUS if imm == "minus" else VALUES
+    tail = b"".join(values[FIELDS[k]] if imm in (None, "minus") or FIELDS[k] > 1 else bytes([imm]) for k in r.imms)
+    if 20 in r.ops:
+        tail += VALUES[8]
+    if AT_IS4 in r.places:
+        tail = tail[:-1] + bytes([IS4 << 4 | (tail[-1] & 15 if tail else 0)])
+    if r.tail:
+        tail += bytes([r.spare])
+    code = r.opcode + (RM if low else 0)
+    v = V if AT_VVVV in r.places else 0
+    if r.enc == LEGACY:
+        out = b"\x9b" if r.wait else b""
+        out += b"\x67" if r.asize == 2 or address32 else b""
+        out += b"\x66" if r.pp == 1 or r.opsize == 1 and not r.flags & 64 else b""
+        out += {2: b"\xf3", 3: b"\xf2"}.get(r.pp, b"") + (b"\x48" if w else b"") + (b"", b"\x0f", b"\x0f\x38", b"\x0f\x3a")[r.map]
+    elif r.enc in (VEX, XOP):
+        out = bytes([0xC4 if r.enc == VEX else 0x8F, 0xE0 | r.map, w << 7 | (~v & 15) << 3 | (l & 1) << 2 | r.pp])
+    else:
+        out = bytes([0x62, 0xF0 | r.map, w << 7 | (~v & 15) << 3 | 4 | r.pp, r.last ^ 8 if r.map == 4 else l << 5 | b << 4 | 8 | mask])
+    return out + bytes([code]) + body + tail
+
+
+# --- asking gdb -------------------------------------------------------------------------------------------------------------------------
+WIDTH = 32
+
+
+def ask(samples, flavor):
+    """What gdb says of each sample."""
+    with tempfile.TemporaryDirectory(prefix="npkdebug-insns-") as d:
+        folder = pathlib.Path(d)
+        (folder / "bytes").write_bytes(b"".join((s + b"\x90" * WIDTH)[:WIDTH] for s in samples))
+        (folder / "s.S").write_text(f'.globl _start\n_start:\n.incbin "{folder}/bytes"\n')
+        subprocess.run(["gcc", "-nostdlib", "-static", "-Wl,-Ttext=0x10000000", "-Wl,--build-id=none", "-s", "-o", folder / "s", folder / "s.S"], check=True)
+
+        def one(part):
+            low, high = len(samples) * part // 8, len(samples) * (part + 1) // 8
+            script = folder / f"{part}.gdb"
+            script.write_text(f"set disassembly-flavor {flavor}\nset width 0\nset height 0\n" + "".join(f"x/i {0x10000000 + i * WIDTH:#x}\n" for i in range(low, high)))
+            said = subprocess.run(["gdb", "-q", "-nx", "-batch", "-x", script, folder / "s"], capture_output=True, text=True).stdout
+            return [line.split("\t", 1)[1] for line in said.split("\n") if re.match(r"\s+0x\w+:\t", line)]
+
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            out = [x for part in pool.map(one, range(8)) for x in part]
+    assert len(out) == len(samples), (len(out), len(samples))
+    return out
+
+
+PREFIX = re.compile(r"(lock|repz|repnz|rep|data16|addr32|cs|ds|es|ss|fs|gs|bnd|notrack|\{evex\}|\{vex\}|rex(\.[WRXB]+)?)$")
+
+
+def taken_apart(text):
+    """The prefixes, the name, and the operands."""
+    text = re.sub(r" +# .*", "", re.sub(r"\((8087|287) only\)", "", text))
+    words, front = text.split(), []
+    while words and PREFIX.match(words[0]):
+        front.append(words.pop(0))
+    name = words.pop(0) if words else ""
+    out, depth, now = [], 0, ""
+    for c in " ".join(words):
+        depth += (c in "([{") - (c in ")]}")
+        if c == "," and depth == 0:
+            out.append(now)
+            now = ""
+        else:
+            now += c
+    return front, name, [x.strip() for x in [*out, now] if x.strip()]
+
+
+# --- what an operand is -------------------------------------------------------------------------------------------------------------------
+# Its place (the list) and what it is there: a class of registers, a size of memory, or one of FIXED. The decoder has the same numbers.
+PLACES = ["none", "reg", "rm", "low", "vvvv", "last", "memory", "immediate", "second", "target", "address", "fixed", "flags", "round", "sae"]
+CLASSES = ["b", "w", "d", "q", "x", "y", "z", "m", "k", "c", "t", "n", "T", "f", "s"]
+SIZES = ["", "BYTE PTR", "WORD PTR", "DWORD PTR", "QWORD PTR", "FWORD PTR", "TBYTE PTR", "OWORD PTR", "XMMWORD PTR", "YMMWORD PTR", "ZMMWORD PTR", "WORD BCST", "DWORD BCST", "QWORD BCST"]
+FIXED = []                      # each in both ways of writing
+NUMBERS = {}
+for kind, names in (("q", "rax rcx rdx rbx rsp rbp rsi rdi"), ("d", "eax ecx edx ebx esp ebp esi edi"), ("w", "ax cx dx bx sp bp si di"), ("b", "al cl dl bl spl bpl sil dil"), ("b", "al cl dl bl ah ch dh bh"),
+                    ("s", "es cs ss ds fs gs ? ?")):
+    NUMBERS.update({n: (kind, i) for i, n in enumerate(names.split())})
+for front, kind in (("xmm", "x"), ("ymm", "y"), ("zmm", "z"), ("mm", "m"), ("k", "k"), ("cr", "c"), ("db", "t"), ("dr", "t"), ("bnd", "n"), ("tmm", "T")):
+    NUMBERS.update({f"{front}{i}": (kind, i) for i in range(8)})
+NUMBERS.update({f"st({i})": ("f", i) for i in range(8)}, st=("f", 0))
+
+
+def understood(text, r, memory, att):
+    """(place, what, more) of one operand, or None. `more` is a value, or how far a byte's displacement counts."""
+    bare = re.sub(r"\{(1to\d+)\}$", "", text)
+    star = bare.lstrip("*")
+    if text.startswith("{"):
+        return ("round" if "-sae" in text else "sae" if text == "{sae}" else "flags", 0, 0)
+    name = star[1:] if att and star.startswith("%") and ":" not in star else star if not att else ""
+    if name in NUMBERS:
+        kind, n = NUMBERS[name]
+        at = [p for p, there in (("reg", r.modrm == 1 and n == REG), ("rm", 0 < r.modrm < 10 and not memory and n == RM), ("low", AT_LOW3 in r.places and n == RM), ("vvvv", AT_VVVV in r.places and n == V),
+                                 ("last", AT_IS4 in r.places and n == IS4)) if there]
+        assert len(at) < 2, (text, r)
+        return (at[0], CLASSES.index(kind), 0) if at else ("fixed", name, 0)
+    if m := re.fullmatch(r"\$(0x[0-9a-f]+|\d+)" if att else r"(0x[0-9a-f]+|\d+)", bare):
+        return ("immediate", 0, int(m[1], 0))
+    if att:
+        if m := re.fullmatch(r"(0x[0-9a-f]+)\(%[re]di(,%\w+,\d)?\)", star):
+            return ("memory", 0, int(m[1], 0) // 16)
+        if m := re.fullmatch(r"(%ds:)?(0x[0-9a-f]+)", star):
+            return ("address", 0, int(m[2], 0))
+    else:
+        if m := re.fullmatch(r"(\w+ (?:PTR|BCST) )?(?:ds:)?\[[re]di(\+[xyz]mm5\*1|\+[re]bp\*\d)?\+(0x[0-9a-f]+)\]", bare):
+            vector = {"x": 1, "y": 2, "z": 3}.get((m[2] or "+-")[1], 0)
+            return ("memory", SIZES.index((m[1] or "").strip()) + len(SIZES) * vector, int(m[3], 0) // 16)
+        if m := re.fullmatch(r"(\w+ PTR )?ds:(0x[0-9a-f]+)", bare):
+            return ("address", SIZES.index((m[1] or "").strip()), int(m[2], 0))
+    return ("fixed", star, 0) if re.search(r"[\[(]", star) else None
+
+
+def shape(r, memory, text, att):
+    """The operands of a text, or None if there's one that isn't understood."""
+    out, parts = [], []
+    for x in taken_apart(text)[2]:
+        # `{dfv=of, cf} %bl,%dil`: the flags stand in front, without a comma
+        if m := re.fullmatch(r"(\{dfv=[^}]*\}) *(.+)", x):
+            parts.append(m[1])
+            x = m[2]
+        # Intel's words have the rounding right behind an operand. The decoder's text puts no comma there
+        m = re.fullmatch(r"([^{]+)(\{(?:r\w-)?sae\})", x)
+        parts += [m[1], m[2]] if m else [x]
+    for x in parts:
+        o = understood(x, r, memory, att)
+        if o is None:
+            return None
+        out.append(o)
+    # Immediates by the order of their fields
+    fields = [int.from_bytes(VALUES[FIELDS[k]], "little") for k in r.imms]
+    seen = 0
+    for i, o in enumerate(out):
+        if o[0] == "immediate":
+            if r.imms and 7 <= r.imms[0] <= 9:
+                out[i] = ("target", 0, 0)
+            elif not r.imms and o[2] == 1 or len(fields) == 0:
+                out[i] = ("fixed", "$1" if att else "1", 0)
+            else:
+                out[i] = ("immediate" if len(fields) < 2 or o[2] == fields[0] else "second", 0, o[2])
+                seen += 1
+        if o[0] == "address" and r.imms and 7 <= r.imms[0] <= 9:
+            out[i] = ("target", 0, 0)
+    return out
+
+
+# --- the forms ----------------------------------------------------------------------------------------------------------------------------
+ANY = 4
+Form = collections.namedtuple("Form", "group opcode low modrm second tail memory pp wait size w l b last address32 att intel operands turned imms shift times evex vex")
+
+
+def main():
+    table = [r for r in rows() if r.modes & 4 and r.enc != REX2 and not (r.name == "xchg" and r.modrm == 10)]
+    # npkasm writes these two without the operands that the processor reads
+    table = [r._replace(modrm=1, ops=(3, 8), places=(AT_REG, AT_RM)) if r.name in ("ud0", "ud1", "ud2b") else r for r in table]
+    lost = collections.Counter()
+
+    def forms_of(samples):
+        """samples: (row, memory, w, l, b, imm)"""
+        code = [encoded(r, m, w, l, b, i) for r, m, w, l, b, i in samples]
+        att, intel = ask(code, "att"), ask(code, "intel")
+        for (r, memory, w, l, b, imm), s, a, i in zip(samples, code, att, intel):
+            front, name, _ = taken_apart(a)
+            if "(bad)" in a or not name:
+                lost["(bad)"] += 1
+                yield None
+                continue
+            legacy = r.enc == LEGACY
+            if r.name.startswith("hint_nop") and not name.startswith("nop"):
+                lost["a nop that has got a meaning"] += 1
+                yield None
+                continue
+            if legacy and any(x.startswith("rex") for x in front) or "data16" in front:
+                lost["a prefix that says nothing"] += 1
+                yield None
+                continue
+            x, y = shape(r, memory, a, True), shape(r, memory, i, False)
+            if x is None or y is None:
+                raise SystemExit(f"{r.name} {s.hex()}: {a!r} {i!r} isn't understood")
+            yield r, memory, w, l, b, imm, front, name, taken_apart(i)[1], x, y, s, a, i
+
+    def minus_of(samples):
+        code = [encoded(r, m, w, l, b, i) for r, m, w, l, b, i in samples]
+        return zip(code, ask(code, "att"))
+
+    def form(told, any_w=False, any_l=False):
+        r, memory, w, l, b, imm, front, name, intel, x, y, s, a, i = told
+        legacy = r.enc == LEGACY
+        # What only AT&T's words have counts as well: `monitor %rax,%ecx,%edx`
+        shown, turned = y, True
+        places = [(o[0], o[1] if o[0] == "fixed" else 0) for o in x]
+        simple = [o[0] for o in y]
+        if [p for p, _ in places] == simple and len(x) > 1:
+            turned = False
+        flags_first = simple[:1] == ["flags"]
+        operands = tuple((PLACES.index(o[0]), o[1] if o[0] != "fixed" else o[1]) for o in y)
+        both = tuple((PLACES.index(o[0]), o[1]) for o in x)
+        shift = next((o[2] for o in y if o[0] == "memory"), 1)
+        times = next((int(m) for m in re.findall(r"\{1to(\d+)\}", a)), 0)
+        size = 0 if not legacy else 1 if r.opsize == 1 and not r.flags & 64 else 3 if r.w else 2 if r.opsize == 2 else 0
+        return Form(GROUPS[(r.enc, r.map)], r.opcode, AT_LOW3 in r.places, r.modrm, r.spare if r.modrm == 10 else -1, r.spare if r.tail else -1, 1 if memory else 2 if in_rm(r) is not None else 0,
+                    r.pp, r.wait, size, ANY if legacy or any_w else w, ANY if legacy or any_l else l, b if r.enc == EVEX and r.map != 4 else 0, r.last if r.enc == EVEX and r.map == 4 else -1, r.asize == 2, name, intel,
+                    (operands, both), turned, tuple(FIELDS[k] for k in r.imms), shift, times, "{evex}" in front, "{vex}" in front)
+    # First as they are, with memory and with a register
+    plain = [(r, m, r.w, r.l, 0, None) for r in table for m in (False, True) if encoded(r, m) is not None]
+    first = collections.OrderedDict()
+    for t in forms_of(plain):
+        if t:
+            first.setdefault(form(t)[:15], t)
+    print(f"{len(plain)} samples, {len(first)} forms, left out: {dict(lost)}", file=sys.stderr)
+    # W and L may say nothing: then another value gives the same text, and no other form has it
+    lost.clear()
+    more = [(k, t, "w") for k, t in first.items() if t[0].enc != LEGACY] + [(k, t, "l") for k, t in first.items() if t[0].enc != LEGACY and not (t[0].enc == EVEX and t[0].map == 4)]
+    other = [(t[0], t[1], 1 - t[2] if what == "w" else t[2], (0 if t[3] else 1) if what == "l" else t[3], 0, None) for k, t, what in more]
+    free = {k: set() for k in first}
+    for (k, t, what), o in zip(more, forms_of(other)):
+        if o and (o[6], o[7], o[8], o[9], o[10]) == (t[6], t[7], t[8], t[9], t[10]):
+            free[k].add(what)
+    forms = [form(t, "w" in free[k], "l" in free[k]) for k, t in first.items()]
+    # EVEX with b: the element of an address counts for all, or the rounding is said, or that exceptions are silent
+    bs = [(r, m, r.w, r.l, 1, None) for r in {t[0]: 0 for t in first.values()} if r.enc == EVEX and r.map != 4 for m in (False, True) if encoded(r, m) is not None and (r.bcst if m else r.marks & 12)]
+    told_b = [t for t in forms_of(bs) if t]
+    forms += [form(t, False, not t[1]) for t in told_b]
+    # A byte at the end that's a part of the name
+    named = [t for t in first.values() if tuple(FIELDS[k] for k in t[0].imms) == (1,) and 7 not in t[0].imms and AT_IS4 not in t[0].places]
+    named += [t for t in told_b if tuple(FIELDS[k] for k in t[0].imms) == (1,)]
+    trial = [(r, m, w, l, b, n) for r, m, w, l, b, *_ in named for n in range(8)]
+    changing = {}
+    for (r, m, w, l, b, n), t in zip(trial, forms_of(trial)):
+        k = (r, m, w, l, b)
+        if t and (t[7], t[8]) != changing.setdefault(k, (t[7], t[8])):
+            changing[k] = None
+    whole = [(*k, n) for k, v in changing.items() if v is None for n in range(256)]
+    general = {(t[0], t[1], t[2], t[3], t[4]): t for t in named}
+    words = collections.defaultdict(dict)
+    for q, t in zip(whole, forms_of(whole)):
+        if t and t[7] != general[q[:5]][7]:
+            words[q[:5]][q[5]] = t[7]
+    # `vcmpps` with 1 is `vcmpltps`: what stands in the middle depends on the byte, and is the same for many names
+    lists, special = {}, {}
+    for k, by_number in words.items():
+        t = general[k]
+        for cut in range(len(t[7]), 0, -1):
+            if all(n.startswith(t[7][:cut]) and n.endswith(t[7][cut:]) for n in by_number.values()):
+                break
+        else:
+            raise SystemExit(f"{t[7]} has no pattern: {by_number}")
+        middle = tuple((n, x[cut:len(x) - len(t[7]) + cut]) for n, x in sorted(by_number.items()))
+        special[form(t)[:15]] = (lists.setdefault(middle, len(lists)) + 1, cut)
+    # How wide an immediate is shown, by the bytes of a negative one
+    first_all = [*first.values(), *told_b]
+    signs = [t for t in first_all if t[0].imms and not 7 <= t[0].imms[0] <= 9]
+    widths = {}
+    for t, (code, a) in zip(signs, minus_of([(r, m, w, l, b, "minus") for r, m, w, l, b, *_ in signs])):
+        shown = [int(x, 16) for x in re.findall(r"\$(0x[0-9a-f]+)", a)]
+        wide = []
+        for k in t[0].imms:
+            n = FIELDS[k]
+            low = int.from_bytes(MINUS[n], "little")
+            wide.append(max((w for w in (1, 2, 4, 8) if (low - (1 << 8 * n) if w > n else low) % (1 << 8 * w) in shown), default=n))
+        widths[form(t)[:15]] = tuple(wide)
+    print(f"{len(told_b)} forms with b, {len(special)} where the last byte is a part of the name, by {len(lists)} lists, left out: {dict(lost)}", file=sys.stderr)
+    return forms, special, lists, widths
+
+
+# --- the table ----------------------------------------------------------------------------------------------------------------------------------
+def log2(n):
+    assert n & (n - 1) == 0, n
+    return n.bit_length() - 1
+
+
+def written(forms, special, lists, widths):
+    names = {n: i for i, n in enumerate(sorted({f.att for f in forms} | {f.intel for f in forms}))}
+    fixed = {}
+    buckets = collections.defaultdict(list)
+    seen = set()
+    for f in forms:
+        if f[:15] in seen:
+            continue
+        seen.add(f[:15])
+        intel, att = ([o for o in ops if PLACES[o[0]] != "flags"] for ops in f.operands)
+        # AT&T writes the same operands the other way round, but for two instructions, and a few have some that Intel leaves out
+        same = len(att) > 1 and [o[0] for o in att] == [o[0] for o in intel] and f.att.startswith(("enter", "extrq", "insertq"))
+        att = att if same else att[::-1]
+        if not intel:
+            intel = [(PLACES.index("fixed"), "")] * len(att)
+        # In AT&T's words the rounding of a conversion from a register stands behind that
+        swapped = [o[0] for o in att] != [o[0] for o in intel] and len(att) > 1
+        if swapped:
+            att[-1], att[-2] = att[-2], att[-1]
+        ops = [(PLACES.index("flags"), 0)] if any(PLACES[o[0]] == "flags" for o in f.operands[0]) else []
+        assert [o[0] for o in att] == [o[0] for o in intel], (f, att, intel)
+        for a, b in zip(att, intel):
+            ops.append((a[0], fixed.setdefault((a[1], b[1]), len(fixed)) if PLACES[a[0]] == "fixed" else b[1]))
+        assert len(ops) <= 5, f
+        ops += [(0, 0)] * (5 - len(ops))
+        number, cut = special.get(f[:15], (0, 0))
+        two = lambda v: [16, 0] if v < 0 else [v >> 4, v & 15]
+        # The bytes of each immediate, and how many are shown
+        imms = [*(1 + log2(n) + 5 * log2(w) for n, w in zip(f.imms, widths.get(f[:15], f.imms))), 0, 0][:2]
+        cells = [f.memory + 3 * (0 if f.group < 9 or f.group == 12 else 1 + f.b), f.modrm, *two(f.second), *two(f.tail), f.pp | f.wait << 2, f.size, f.w * 5 + f.l, *two(f.last),
+                 f.address32 | f.low << 1 | same << 2 | f.evex << 3 | f.vex << 4 | swapped << 5, sum(1 for o in ops if o[0]), *(x for o in ops for x in o), *imms, log2(f.shift), log2(f.times or 1),
+                 *divmod(names[f.att], 90), *divmod(names[f.intel], 90), number, cut]
+        assert len(cells) == ROW and all(0 <= c < 90 for c in cells), (f, cells)
+        # The most particular ones are tried first
+        rank = (f.modrm != 10, f.tail < 0, f.modrm < 2, f.pp == 0, {1: 0, 3: 1, 2: 2, 0: 3}[f.size], not f.address32)
+        for low in range(8 if f.low else 1):
+            buckets[f.group * 256 + f.opcode + low].append((rank, "".join(chr(BASE + c) for c in cells)))
+    text = lambda t: '"' + t.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    commit = subprocess.run(["git", "-C", FROM, "log", "-1", "--format=%h"], capture_output=True, text=True).stdout.strip()
+    out = ["// What each sequence of bytes is: the forms of all instructions that 64-bit code has.", "//",
+           f"// Made by scripts/gen_insns.py from npkasm's table (src/encode/insn_table.npk, commit {commit}) and from gdb's answers. Don't edit",
+           "// it; change the script and run it again. A line has the forms of one opcode, " + f"{ROW} characters each, whose values are their codes less {BASE}.",
+           "// decode.npk says what stands where.", "", "mod:table;", ""]
+    def array(name, comment, values):
+        out.append(f"// {comment}")
+        out.append(f"pub fixed string[{len(values)}]:{name} = [")
+        out.extend(f"    {text(v)}," for v in values[:-1])
+        out.append(f"    {text(values[-1])}")
+        out.append("];")
+    array("FORMS", "By the kind of prefix and the map, 256 for each", ["".join(r for _, r in sorted(buckets[k], key=lambda x: x[0])) for k in range(19 * 256)])
+    array("INSN_NAMES", "In the order of the alphabet", list(names))
+    array("FIXED_ATT", "Operands that an instruction always has, as AT&T writes them", [a if a[0] in "$(-" or a[:1].isdigit() else "%" + a for a, _ in fixed])
+    array("FIXED_INTEL", "The same as Intel writes them; an empty one isn't written", [b for _, b in fixed])
+    rows_of = ["" for _ in lists]
+    for middle, n in lists.items():
+        by = dict(middle)
+        rows_of[n] = "|".join(by.get(i, "") for i in range(max(by) + 1))
+    array("COMPARISONS", "What stands in the middle of a name by the last byte", rows_of)
+    print(f"{len(seen)} forms, {len(names)} names, {len(fixed)} fixed operands", file=sys.stderr)
+    return "\n".join(out) + "\n"
+
+
+ROW = 33
+
+if __name__ == "__main__":
+    (ROOT / "src/insn/table.npk").write_text(written(*main()))

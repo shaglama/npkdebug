@@ -1,0 +1,388 @@
+// What the bytes at an address are as an instruction (PORT-10, plan doc 01 §8, WP-20).
+//
+// table.npk has the forms of all instructions by their prefix, map and opcode. The first form of a line that fits is the one: its
+// line is sorted so that the most particular ones come first. What a form's characters mean stands here, and scripts/gen_insns.py
+// writes them in the same order. att.npk and intel.npk make text of it.
+
+mod:decode;
+
+use "../io/block.npk".*;
+use "./table.npk".*;
+
+// --- a form --------------------------------------------------------------------------------------------------------------------------------
+
+pub fixed int64:ROW = 33i64;
+fixed int64:BASE = 35i64;
+pub fixed int64:F_MEMORY = 0i64;         // 0 no matter, 1 memory in ModR/M, 2 a register; and 3 if EVEX.b must be 0, 6 if it must be 1
+pub fixed int64:F_MODRM = 1i64;          // 0 none, 1 any, 2..9 the field /0../7, 10 the very byte of F_SECOND
+pub fixed int64:F_SECOND = 2i64;         // in two halves, as all bytes; 16 for none
+pub fixed int64:F_TAIL = 4i64;           // the last byte, which is a part of the opcode
+pub fixed int64:F_PP = 6i64;             // 1 for 66, 2 for F3, 3 for F2; and 4 when a 9B stands in front
+pub fixed int64:F_SIZE = 7i64;           // 0 no matter, 1 with 66, 2 without 66 and W, 3 with W
+pub fixed int64:F_WL = 8i64;             // 5 times W, and the length; 4 is no matter
+pub fixed int64:F_LAST = 9i64;           // the last byte of an EVEX prefix in the map of APX
+pub fixed int64:F_FLAGS = 11i64;
+pub fixed int64:F_COUNT = 12i64;         // of operands
+pub fixed int64:F_OPERANDS = 13i64;      // five times a place and what's there, in Intel's order
+pub fixed int64:F_IMMS = 23i64;          // two: 1 + log2 of its bytes, and 5 times log2 of how many are shown
+pub fixed int64:F_SHIFT = 25i64;         // log2 of what a displacement of one byte counts
+pub fixed int64:F_TIMES = 26i64;         // log2 of how often one element counts
+pub fixed int64:F_ATT = 27i64;           // the names, 90 times the first and the second
+pub fixed int64:F_INTEL = 29i64;
+pub fixed int64:F_LIST = 31i64;          // 1 + the row of COMPARISONS
+pub fixed int64:F_CUT = 32i64;           // where that goes into the name
+
+pub fixed int64:FLAG_ADDRESS32 = 1i64;
+pub fixed int64:FLAG_LOW = 2i64;
+pub fixed int64:FLAG_SAME = 4i64;        // AT&T has the same order as Intel
+pub fixed int64:FLAG_EVEX = 8i64;        // it says that it's not VEX, if nothing else shows that
+pub fixed int64:FLAG_VEX = 16i64;
+pub fixed int64:FLAG_SWAPPED = 32i64;    // AT&T has the last two the other way round
+
+// Where an operand comes from
+pub fixed int64:IN_NOTHING = 0i64;
+pub fixed int64:IN_REG = 1i64;
+pub fixed int64:IN_RM = 2i64;
+pub fixed int64:IN_LOW = 3i64;           // the opcode's low three bits
+pub fixed int64:IN_VVVV = 4i64;
+pub fixed int64:IN_LAST = 5i64;          // the upper half of the last byte
+pub fixed int64:IN_MEMORY = 6i64;
+pub fixed int64:IN_IMMEDIATE = 7i64;
+pub fixed int64:IN_SECOND = 8i64;        // the second immediate
+pub fixed int64:IN_TARGET = 9i64;
+pub fixed int64:IN_ADDRESS = 10i64;      // eight bytes without ModR/M
+pub fixed int64:IN_FIXED = 11i64;        // always the same: a row of FIXED_ATT and FIXED_INTEL
+pub fixed int64:IN_FLAGS = 12i64;        // {dfv=}
+pub fixed int64:IN_ROUND = 13i64;
+pub fixed int64:IN_SAE = 14i64;
+
+// Classes of registers
+pub fixed int64:CLASS_BYTE = 0i64;
+pub fixed int64:CLASS_WORD = 1i64;
+pub fixed int64:CLASS_DWORD = 2i64;
+pub fixed int64:CLASS_QWORD = 3i64;
+pub fixed int64:CLASS_XMM = 4i64;
+pub fixed int64:CLASS_YMM = 5i64;
+pub fixed int64:CLASS_ZMM = 6i64;
+pub fixed int64:CLASS_MM = 7i64;
+pub fixed int64:CLASS_MASK = 8i64;
+pub fixed int64:CLASS_CONTROL = 9i64;
+pub fixed int64:CLASS_DEBUG = 10i64;
+pub fixed int64:CLASS_BOUND = 11i64;
+pub fixed int64:CLASS_TILE = 12i64;
+pub fixed int64:CLASS_FLOAT = 13i64;
+pub fixed int64:CLASS_SEGMENT = 14i64;
+
+// The kinds of prefix, by the first of their maps in FORMS
+pub fixed int64:MAPS_VEX = 4i64;
+pub fixed int64:MAPS_EVEX = 9i64;
+pub fixed int64:MAP_APX = 12i64;
+pub fixed int64:MAPS_XOP = 16i64;
+
+pub fixed int64:NO_REGISTER = 0i64 - 1i64;
+pub fixed int64:IS_RIP = 0i64 - 2i64;
+pub fixed int64:LONGEST = 15i64;         // bytes that an instruction can have
+
+pub struct:Insn = {
+    bool:good;
+    int64:len;
+    int64:line;                  // of FORMS
+    int64:at;                    // where its form begins in there
+    // What stands in front, in this order: the bytes themselves
+    uint8[15]:fronts;
+    int64:front_count;
+    int64:rex;                   // the byte, or -1
+    bool:has_66;
+    uint8:repeats;               // F2 or F3, the last one, or 0
+    bool:address32;
+    int64:segment;               // 4 or 5 for fs and gs, or -1
+    // The numbers of the registers
+    int64:reg;
+    int64:rm;
+    int64:low;
+    int64:vvvv;
+    int64:last;
+    bool:wide;                   // W
+    int64:length;                // L
+    int64:mask;
+    bool:zero;
+    bool:b;                      // of EVEX
+    bool:far_registers;          // one from 16 on
+    // Memory
+    bool:memory;
+    bool:has_sib;
+    int64:base;
+    int64:index;
+    int64:scale;                 // 1, 2, 4 or 8
+    int64:disp;
+    int64:disp_size;             // 0, 1 or 4 bytes
+    uint64[2]:imms;
+};
+
+pub func:form_cell = int64(int64:line, int64:at, int64:which) never fails { pass (FORMS[line].ptr[at + which] => int64) - BASE; };
+pub func:cell = int64(Insn->:x, int64:which) never fails { pass raw form_cell(x.line, x.at, which); };
+func:cell_byte = int64(int64:line, int64:at, int64:which) never fails {
+    int64:high = raw form_cell(line, at, which);
+    pass is (high == 16i64) : NO_REGISTER : (high * 16i64) + raw form_cell(line, at, which + 1i64);
+};
+pub func:is_there = bool(Insn->:x, int64:flag) never fails { pass ((raw cell(x, F_FLAGS)) & flag) != 0i64; };
+
+func:nothing = Insn() never fails {
+    pass Insn{ good: false, len: 1i64, line: 0i64, at: 0i64, fronts: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], front_count: 0i64, rex: NO_REGISTER, has_66: false, repeats: 0u8,
+               address32: false, segment: NO_REGISTER, reg: 0i64, rm: 0i64, low: 0i64, vvvv: 0i64, last: 0i64, wide: false, length: 0i64, mask: 0i64, zero: false, b: false, far_registers: false,
+               memory: false, has_sib: false, base: NO_REGISTER, index: NO_REGISTER, scale: 1i64, disp: 0i64, disp_size: 0i64, imms: [0u64, 0u64] };
+};
+
+// --- reading ----------------------------------------------------------------------------------------------------------------------------------
+
+func:byte_of = int64(Block:b, int64:at, int64:ends) never fails { pass is (at < ends) : (raw get8(b, at)) => int64 : 0i64; };
+func:number_of_bytes = uint64(Block:b, int64:at, int64:n, int64:ends) never fails {
+    uint64:v = 0u64;
+    for (int64:i in 0i64...n) { v = v | (((raw byte_of(b, at + i, ends)) =>! uint64) << ((i * 8i64) =>! uint64)); }
+    pass v;
+};
+pub func:extended = uint64(uint64:v, int64:from_, int64:to) pure never fails {
+    if (from_ >= 8i64) { pass v; }
+    uint64:x = v;
+    uint64:sign = 1u64 << (((from_ * 8i64) - 1i64) =>! uint64);
+    if (to > from_ && (v & sign) != 0u64) { x = v | (0u64 -% (sign << 1u64)); }
+    if (to >= 8i64) { pass x; }
+    pass x & ((1u64 << ((to * 8i64) =>! uint64)) - 1u64);
+};
+
+// Everything in front of the opcode, and the opcode itself: `line` is where to look for the form. Where ModR/M would be is the answer,
+// or 0 if it's nothing.
+func:read_front = int64(Block:b, int64:from_, int64:ends, Insn->:x) never fails {
+    int64:i = from_;
+    // Prefixes in any order, and REX right in front of the opcode
+    while (i < ends) decreases ends - i {
+        uint8:c = raw get8(b, i);
+        bool:is_one = true;
+        if (c == 66hexu8) { x.has_66 = true; }
+        else if (c == 0F2hexu8 || c == 0F3hexu8) { x.repeats = c; }
+        else if (c == 67hexu8) { x.address32 = true; }
+        else if (c == 64hexu8 || c == 65hexu8) { x.segment = (c => int64) - 96i64; }
+        else if (c != 0F0hexu8 && c != 2Ehexu8 && c != 36hexu8 && c != 3Ehexu8 && c != 26hexu8) { is_one = false; }
+        if (!is_one) { break; }
+        if (x.front_count < 15i64) { x.fronts[x.front_count] = c; x.front_count = x.front_count + 1i64; }
+        i = i + 1i64;
+    }
+    int64:c = raw byte_of(b, i, ends);
+    if (i >= ends) { pass 0i64; }
+    if ((c & 0F0hexi64) == 40hexi64) {
+        x.rex = c;
+        x.wide = (c & 8i64) != 0i64;
+        i = i + 1i64;
+        c = raw byte_of(b, i, ends);
+        if (i >= ends || (c & 0F0hexi64) == 40hexi64) { pass 0i64; }
+    }
+    int64:r = is (x.rex >= 0i64) : (x.rex & 4i64) * 2i64 : 0i64;
+    int64:v = is (x.rex >= 0i64) : (x.rex & 2i64) * 4i64 : 0i64;
+    int64:e = is (x.rex >= 0i64) : (x.rex & 1i64) * 8i64 : 0i64;
+    x.reg = r;
+    x.index = v;
+    x.base = e;
+    bool:plain = x.rex < 0i64 && !x.has_66 && x.repeats == 0u8;
+    int64:next = raw byte_of(b, i + 1i64, ends);
+    if (c == 0C4hexi64 || c == 0C5hexi64 || (c == 8Fhexi64 && (next & 31i64) >= 8i64)) {
+        if (!plain) { pass 0i64; }
+        int64:third = next;
+        int64:map = 1i64;
+        x.reg = is ((next & 80hexi64) == 0i64) : 8i64 : 0i64;
+        if (c != 0C5hexi64) {
+            third = raw byte_of(b, i + 2i64, ends);
+            map = next & 31i64;
+            x.index = is ((next & 40hexi64) == 0i64) : 8i64 : 0i64;
+            x.base = is ((next & 20hexi64) == 0i64) : 8i64 : 0i64;
+            x.wide = (third & 80hexi64) != 0i64;
+            i = i + 1i64;
+        }
+        x.vvvv = 15i64 - ((third >> 3i64) & 15i64);
+        x.length = (third >> 2i64) & 1i64;
+        int64:line = 0i64 - 1i64;
+        if (c == 8Fhexi64) { if (map <= 10i64) { line = MAPS_XOP + (map - 8i64); } }
+        else if (map >= 1i64 && map <= 3i64) { line = MAPS_VEX + (map - 1i64); }
+        else if (map == 5i64) { line = MAPS_VEX + 3i64; }
+        else if (map == 7i64) { line = MAPS_VEX + 4i64; }
+        if (line < 0i64 || i + 2i64 >= ends) { pass 0i64; }
+        x.line = (line * 256i64) + raw byte_of(b, i + 2i64, ends);
+        // The two bits say which of 66, F3 and F2 would be there
+        x.last = third & 3i64;
+        pass i + 3i64;
+    }
+    if (c == 62hexi64) {
+        if (!plain) { pass 0i64; }
+        int64:one = next;
+        int64:two = raw byte_of(b, i + 2i64, ends);
+        int64:three = raw byte_of(b, i + 3i64, ends);
+        int64:map = one & 7i64;
+        if (map == 0i64 || i + 4i64 >= ends) { pass 0i64; }
+        x.reg = (is ((one & 80hexi64) == 0i64) : 8i64 : 0i64) + (is ((one & 10hexi64) == 0i64) : 16i64 : 0i64);
+        x.index = (is ((one & 40hexi64) == 0i64) : 8i64 : 0i64) + (is ((two & 4i64) == 0i64) : 16i64 : 0i64);
+        x.base = (is ((one & 20hexi64) == 0i64) : 8i64 : 0i64) + (is ((one & 8i64) != 0i64) : 16i64 : 0i64);
+        x.wide = (two & 80hexi64) != 0i64;
+        x.vvvv = (15i64 - ((two >> 3i64) & 15i64)) + (is ((three & 8i64) == 0i64) : 16i64 : 0i64);
+        x.last = two & 3i64;
+        x.length = (three >> 5i64) & 3i64;
+        x.b = (three & 10hexi64) != 0i64;
+        x.zero = (three & 80hexi64) != 0i64;
+        x.mask = three & 7i64;
+        x.disp = three;                                        // for the forms of APX, until the address is read
+        x.line = ((MAPS_EVEX + (map - 1i64)) * 256i64) + raw byte_of(b, i + 4i64, ends);
+        x.far_registers = (one & 10hexi64) == 0i64 || (one & 8i64) != 0i64 || (two & 4i64) == 0i64 || (three & 8i64) == 0i64;
+        pass i + 5i64;
+    }
+    if (c == 0D5hexi64) {
+        // REX2 of APX: a fourth and a fifth bit for each register
+        if (x.rex >= 0i64 || i + 2i64 >= ends) { pass 0i64; }
+        x.reg = ((next & 4i64) * 2i64) + ((next & 40hexi64) / 4i64);
+        x.index = ((next & 2i64) * 4i64) + ((next & 20hexi64) / 2i64);
+        x.base = ((next & 1i64) * 8i64) + (next & 10hexi64);
+        x.wide = (next & 8i64) != 0i64;
+        x.far_registers = (next & 70hexi64) != 0i64;
+        x.line = ((next >> 7i64) * 256i64) + raw byte_of(b, i + 2i64, ends);
+        pass i + 3i64;
+    }
+    if (c != 0Fhexi64) { x.line = c; pass i + 1i64; }
+    if (next == 38hexi64 || next == 3Ahexi64) {
+        if (i + 2i64 >= ends) { pass 0i64; }
+        x.line = (is (next == 38hexi64) : 512i64 : 768i64) + raw byte_of(b, i + 2i64, ends);
+        pass i + 3i64;
+    }
+    if (i + 1i64 >= ends) { pass 0i64; }
+    x.line = 256i64 + next;
+    pass i + 2i64;
+};
+
+// Whether a form is what the prefixes and ModR/M say. `loose` lets a 66 stand where it says nothing.
+func:fits_form = bool(Insn->:x, int64:at, int64:modrm, int64:apx, bool:loose) never fails {
+    int64:kind = raw form_cell(x.line, at, F_MODRM);
+    if (kind == 10i64) { if (modrm != (raw cell_byte(x.line, at, F_SECOND))) { pass false; } }
+    else if (kind >= 2i64) { if (((modrm >> 3i64) & 7i64) != kind - 2i64) { pass false; } }
+    int64:memory = raw form_cell(x.line, at, F_MEMORY);
+    if (memory % 3i64 != 0i64) { if ((modrm < 0C0hexi64) != (memory % 3i64 == 1i64)) { pass false; } }
+    if (memory >= 3i64) { if (x.b != (memory >= 6i64)) { pass false; } }
+    int64:flags = raw form_cell(x.line, at, F_FLAGS);
+    if ((flags & FLAG_ADDRESS32) != 0i64 && !x.address32) { pass false; }
+    int64:pp = (raw form_cell(x.line, at, F_PP)) & 3i64;
+    if (x.line < MAPS_VEX * 256i64) {
+        if (pp == 1i64) { if (!x.has_66 || x.repeats != 0u8) { pass false; } }
+        else if (pp != 0i64) { if (x.repeats != (is (pp == 2i64) : 0F3hexu8 : 0F2hexu8)) { pass false; } }
+        int64:size = raw form_cell(x.line, at, F_SIZE);
+        bool:short = x.has_66 && pp != 1i64;
+        if (size == 3i64) { if (!x.wide) { pass false; } }
+        else if (size == 1i64) { if (!short || x.wide) { pass false; } }
+        else if (size == 2i64) { if (x.wide || (short && !loose)) { pass false; } }
+        // 90 is `nop` as long as nothing makes it another exchange
+        if (x.line == 90hexi64 && (flags & FLAG_LOW) != 0i64 && x.base == 0i64 && !x.has_66) { pass false; }
+        if (x.line == 90hexi64 && (flags & FLAG_LOW) == 0i64 && x.base != 0i64) { pass false; }
+        pass true;
+    }
+    if (pp != x.last) { pass false; }
+    int64:wl = raw form_cell(x.line, at, F_WL);
+    if (wl / 5i64 != 4i64) { if ((wl / 5i64 == 1i64) != x.wide) { pass false; } }
+    if (wl % 5i64 != 4i64) { if (wl % 5i64 != x.length) { pass false; } }
+    int64:last = raw cell_byte(x.line, at, F_LAST);
+    if (last >= 0i64) { if ((last ^ 8i64) != (apx | (is (x.vvvv >= 16i64) : 8i64 : 0i64))) { pass false; } }
+    pass true;
+};
+
+// ModR/M with all that belongs to it. The answer is where it ends.
+func:read_address = int64(Block:b, int64:from_, int64:ends, int64:modrm, Insn->:x, bool:vector) never fails {
+    int64:i = from_ + 1i64;
+    int64:mod_ = modrm >> 6i64;
+    int64:rm = modrm & 7i64;
+    x.reg = x.reg + ((modrm >> 3i64) & 7i64);
+    if (mod_ == 3i64) {
+        // A register. For a vector X is the fifth bit of its number, so that's kept too
+        x.rm = rm + x.base;
+        x.scale = x.index & 8i64;
+        x.base = NO_REGISTER;
+        x.index = NO_REGISTER;
+        pass i;
+    }
+    x.memory = true;
+    int64:sib_base = rm;
+    if (rm == 4i64) {
+        int64:sib = raw byte_of(b, i, ends);
+        i = i + 1i64;
+        x.has_sib = true;
+        x.scale = 1i64 << (sib >> 6i64);
+        x.index = x.index + ((sib >> 3i64) & 7i64);
+        sib_base = sib & 7i64;
+        if (vector) { x.index = (x.index & 15i64) + (is (x.vvvv >= 16i64) : 16i64 : 0i64); }
+        else if (x.index == 4i64) { x.index = NO_REGISTER; }
+    }
+    else { x.index = NO_REGISTER; }
+    x.disp_size = is (mod_ == 1i64) : 1i64 : is (mod_ == 2i64) : 4i64 : 0i64;
+    if (mod_ == 0i64 && sib_base == 5i64) {
+        x.disp_size = 4i64;
+        x.base = is (rm == 4i64) : NO_REGISTER : IS_RIP;
+    }
+    else { x.base = x.base + sib_base; }
+    if (x.disp_size > 0i64) { x.disp = (raw extended(raw number_of_bytes(b, i, x.disp_size, ends), x.disp_size, 8i64)) =>! int64; }
+    pass i + x.disp_size;
+};
+
+// Reads one instruction from `at` on. As long as `good` isn't set, the byte there is nothing.
+pub func:decode = Insn(Block:b, int64:at, int64:left_) never fails {
+    int64:ends = at + (is (left_ < LONGEST) : left_ : LONGEST);
+    Insn:x = raw nothing();
+    int64:i = raw read_front(b, at, ends, @x);
+    if (i == 0i64) { pass x; }
+    int64:modrm = raw byte_of(b, i, ends);
+    int64:apx = x.disp;
+    x.disp = 0i64;
+    // The first form that fits. One with a last byte of its own is looked at when we know where that is
+    for (int64:turn in 0i64...2i64) {
+        for (int64:n in 0i64...(FORMS[x.line].len / ROW)) {
+            int64:row = n * ROW;
+            if (!(raw fits_form(@x, row, modrm, apx, turn == 1i64))) { continue; }
+            Insn:y = x;
+            y.at = row;
+            int64:next = i;
+            int64:kind = raw form_cell(x.line, row, F_MODRM);
+            if (kind == 10i64) { next = i + 1i64; }
+            else if (kind != 0i64) { next = raw read_address(b, i, ends, modrm, @y, (raw vector_index(@y)) != 0i64); }
+            else { y.low = (x.line & 7i64) + x.base; y.base = NO_REGISTER; y.index = NO_REGISTER; }
+            if (y.disp_size == 1i64) { y.disp = y.disp * (1i64 << (raw form_cell(x.line, row, F_SHIFT))); }
+            for (int64:k in 0i64...2i64) {
+                int64:c = raw form_cell(x.line, row, F_IMMS + k);
+                if (c == 0i64) { continue; }
+                int64:size = 1i64 << ((c % 5i64) - 1i64);
+                y.imms[k] = raw extended(raw number_of_bytes(b, next, size, ends), size, 1i64 << (c / 5i64));
+                next = next + size;
+            }
+            if ((raw has_address(@y))) { y.disp = (raw number_of_bytes(b, next, is (x.address32) : 4i64 : 8i64, ends)) =>! int64; next = next + (is (x.address32) : 4i64 : 8i64); }
+            int64:tail = raw cell_byte(x.line, row, F_TAIL);
+            if (tail >= 0i64) { if ((raw byte_of(b, next, ends)) != tail) { continue; } next = next + 1i64; }
+            y.last = (y.imms[0i64] >> 4u64 & 15u64) =>! int64;
+            if (next > ends) { pass x; }
+            y.len = next - at;
+            y.good = true;
+            pass y;
+        }
+        // What's left is one that a 66 doesn't change
+        if (!x.has_66) { break; }
+    }
+    pass x;
+};
+func:has_address = bool(Insn->:x) never fails {
+    for (int64:k in 0i64...(raw cell(x, F_COUNT))) { if ((raw cell(x, F_OPERANDS + (k * 2i64))) == IN_ADDRESS) { pass true; } }
+    pass false;
+};
+// The kinds of memory: these sizes, and as many more for each class of vector that the index may be
+pub fixed int64:SIZE_COUNT = 14i64;
+pub fixed string[14]:SIZE_WORDS = ["", "BYTE PTR ", "WORD PTR ", "DWORD PTR ", "QWORD PTR ", "FWORD PTR ", "TBYTE PTR ", "OWORD PTR ", "XMMWORD PTR ", "YMMWORD PTR ", "ZMMWORD PTR ", "WORD BCST ", "DWORD BCST ", "QWORD BCST "];
+// 1, 2 or 3 if the index of the address is an xmm, ymm or zmm, and 0 if not.
+pub func:vector_index = int64(Insn->:x) never fails {
+    for (int64:k in 0i64...(raw cell(x, F_COUNT))) { if ((raw cell(x, F_OPERANDS + (k * 2i64))) == IN_MEMORY) { pass (raw cell(x, F_OPERANDS + (k * 2i64) + 1i64)) / SIZE_COUNT; } }
+    pass 0i64;
+};
+
+// Where a jump or a call goes, if it says so.
+pub func:target_of = uint64(Insn->:x, uint64:address) never fails { pass address +% (x.len =>! uint64) +% x.imms[0i64]; };
+pub func:has_target = bool(Insn->:x) never fails {
+    for (int64:k in 0i64...(raw cell(x, F_COUNT))) { if ((raw cell(x, F_OPERANDS + (k * 2i64))) == IN_TARGET) { pass true; } }
+    pass false;
+};

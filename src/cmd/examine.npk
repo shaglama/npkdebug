@@ -19,6 +19,7 @@ use "./table.npk".*;
 use "./settings.npk".*;
 use "./values.npk".*;
 use "./running.npk".*;
+use "./disassemble.npk".*;
 
 func:bytes_of_size = int64(uint8:s) pure never fails { pass is (s == 98u8) : 1i64 : is (s == 104u8) : 2i64 : is (s == 103u8) : 8i64 : 4i64; };
 
@@ -81,12 +82,23 @@ pub func:examine = NIL(Desk->:d, string:words) never fails {
     }
     else if (!d.vals.has_next) { drop wrong(d, Code.CliWords, "Argument required (starting display address)."); pass NIL; }
     if (format == 115u8 && size == 103u8) { drop warn(d, "Unable to display strings with size 'g', using 'b' instead."); size = 98u8; }
-    if (format == 105u8) { drop refuse_command(d, C_X); pass NIL; }
     d.vals.last_format = format;
+    if (format == 105u8) { d.vals.last_count = count; drop examine_insns(d, from_, count); pass NIL; }
     // The next one starts with bytes again
     d.vals.last_size = is (format == 115u8) : 98u8 : size;
     d.vals.last_count = count;
     drop show_pieces(d, from_, count, format, size, @l);
+    pass NIL;
+};
+
+// `x/3i`. The next `x` goes on behind the last one, and $_ is where that begins.
+pub func:examine_insns = NIL(Desk->:d, uint64:from_, int64:count) never fails {
+    uint64:last = from_;
+    uint64:next = raw show_insns(d, from_, count, @last);
+    if (d.failed) { pass NIL; }
+    d.vals.next_address = next;
+    d.vals.has_next = true;
+    if (count != 0i64) { drop note_last(d, last, raw known_type(d, T_INT8), true); }
     pass NIL;
 };
 
