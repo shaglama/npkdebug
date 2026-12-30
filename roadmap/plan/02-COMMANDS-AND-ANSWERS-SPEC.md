@@ -21,6 +21,7 @@ Options have one dash or two, and a value behind `=` or as the next word.
 | `-q`, `-nx`, `-nh` | no greeting; no files with settings |
 | `-cd DIR`, `-d DIR`, `-tty NAME`, `-tui`, `-w`, `-l N` | as in gdb |
 | `--return-child-result` | the exit code is the program's |
+| `--tape FILE` | open a recording (doc 04 §3) |
 | `--serve PLACE` | be the other side of `target remote` (doc 03 §11) |
 | `--report[=json]` | run the program, and explain its end (doc 04 §5) |
 | `--version`, `--help`, `--configuration` | say so, and end |

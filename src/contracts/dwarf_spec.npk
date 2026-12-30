@@ -1,0 +1,647 @@
+// DWARF's numbers, and the arithmetic of its smallest parts (PORT-01, plan doc 01 §2, §3 and §7, WP-01).
+//
+// A constant is called as in the standard, without DW_ and in capitals. tests/contracts/check_headers.py asks
+// llvm-dwarfdump for the name of each tag, attribute, form, operation, encoding, language and rule.
+
+mod:dwarf_spec;
+
+// --- tags: what an entry is --------------------------------------------------------------------------
+pub fixed uint64:TAG_ARRAY_TYPE                  = 1u64;
+pub fixed uint64:TAG_CLASS_TYPE                  = 2u64;
+pub fixed uint64:TAG_ENTRY_POINT                 = 3u64;
+pub fixed uint64:TAG_ENUMERATION_TYPE            = 4u64;
+pub fixed uint64:TAG_FORMAL_PARAMETER            = 5u64;
+pub fixed uint64:TAG_IMPORTED_DECLARATION        = 8u64;
+pub fixed uint64:TAG_LABEL                       = 00Ahexu64;
+pub fixed uint64:TAG_LEXICAL_BLOCK               = 00Bhexu64;
+pub fixed uint64:TAG_MEMBER                      = 00Dhexu64;
+pub fixed uint64:TAG_POINTER_TYPE                = 00Fhexu64;
+pub fixed uint64:TAG_REFERENCE_TYPE              = 010hexu64;
+pub fixed uint64:TAG_COMPILE_UNIT                = 011hexu64;
+pub fixed uint64:TAG_STRING_TYPE                 = 012hexu64;
+pub fixed uint64:TAG_STRUCTURE_TYPE              = 013hexu64;
+pub fixed uint64:TAG_SUBROUTINE_TYPE             = 015hexu64;
+pub fixed uint64:TAG_TYPEDEF                     = 016hexu64;
+pub fixed uint64:TAG_UNION_TYPE                  = 017hexu64;
+pub fixed uint64:TAG_UNSPECIFIED_PARAMETERS      = 018hexu64;
+pub fixed uint64:TAG_VARIANT                     = 019hexu64;
+pub fixed uint64:TAG_COMMON_BLOCK                = 01Ahexu64;
+pub fixed uint64:TAG_COMMON_INCLUSION            = 01Bhexu64;
+pub fixed uint64:TAG_INHERITANCE                 = 01Chexu64;
+pub fixed uint64:TAG_INLINED_SUBROUTINE          = 01Dhexu64;
+pub fixed uint64:TAG_MODULE                      = 01Ehexu64;
+pub fixed uint64:TAG_PTR_TO_MEMBER_TYPE          = 01Fhexu64;
+pub fixed uint64:TAG_SET_TYPE                    = 020hexu64;
+pub fixed uint64:TAG_SUBRANGE_TYPE               = 021hexu64;
+pub fixed uint64:TAG_WITH_STMT                   = 022hexu64;
+pub fixed uint64:TAG_ACCESS_DECLARATION          = 023hexu64;
+pub fixed uint64:TAG_BASE_TYPE                   = 024hexu64;
+pub fixed uint64:TAG_CATCH_BLOCK                 = 025hexu64;
+pub fixed uint64:TAG_CONST_TYPE                  = 026hexu64;
+pub fixed uint64:TAG_CONSTANT                    = 027hexu64;
+pub fixed uint64:TAG_ENUMERATOR                  = 028hexu64;
+pub fixed uint64:TAG_FILE_TYPE                   = 029hexu64;
+pub fixed uint64:TAG_FRIEND                      = 02Ahexu64;
+pub fixed uint64:TAG_NAMELIST                    = 02Bhexu64;
+pub fixed uint64:TAG_NAMELIST_ITEM               = 02Chexu64;
+pub fixed uint64:TAG_PACKED_TYPE                 = 02Dhexu64;
+pub fixed uint64:TAG_SUBPROGRAM                  = 02Ehexu64;
+pub fixed uint64:TAG_TEMPLATE_TYPE_PARAMETER     = 02Fhexu64;
+pub fixed uint64:TAG_TEMPLATE_VALUE_PARAMETER    = 030hexu64;
+pub fixed uint64:TAG_THROWN_TYPE                 = 031hexu64;
+pub fixed uint64:TAG_TRY_BLOCK                   = 032hexu64;
+pub fixed uint64:TAG_VARIANT_PART                = 033hexu64;
+pub fixed uint64:TAG_VARIABLE                    = 034hexu64;
+pub fixed uint64:TAG_VOLATILE_TYPE               = 035hexu64;
+pub fixed uint64:TAG_DWARF_PROCEDURE             = 036hexu64;
+pub fixed uint64:TAG_RESTRICT_TYPE               = 037hexu64;
+pub fixed uint64:TAG_INTERFACE_TYPE              = 038hexu64;
+pub fixed uint64:TAG_NAMESPACE                   = 039hexu64;
+pub fixed uint64:TAG_IMPORTED_MODULE             = 03Ahexu64;
+pub fixed uint64:TAG_UNSPECIFIED_TYPE            = 03Bhexu64;
+pub fixed uint64:TAG_PARTIAL_UNIT                = 03Chexu64;
+pub fixed uint64:TAG_IMPORTED_UNIT               = 03Dhexu64;
+pub fixed uint64:TAG_CONDITION                   = 03Fhexu64;
+pub fixed uint64:TAG_SHARED_TYPE                 = 040hexu64;
+pub fixed uint64:TAG_TYPE_UNIT                   = 041hexu64;
+pub fixed uint64:TAG_RVALUE_REFERENCE_TYPE       = 042hexu64;
+pub fixed uint64:TAG_TEMPLATE_ALIAS              = 043hexu64;
+pub fixed uint64:TAG_COARRAY_TYPE                = 044hexu64;
+pub fixed uint64:TAG_GENERIC_SUBRANGE            = 045hexu64;
+pub fixed uint64:TAG_DYNAMIC_TYPE                = 046hexu64;
+pub fixed uint64:TAG_ATOMIC_TYPE                 = 047hexu64;
+pub fixed uint64:TAG_CALL_SITE                   = 048hexu64;
+pub fixed uint64:TAG_CALL_SITE_PARAMETER         = 049hexu64;
+pub fixed uint64:TAG_SKELETON_UNIT               = 04Ahexu64;
+pub fixed uint64:TAG_IMMUTABLE_TYPE              = 04Bhexu64;
+pub fixed uint64:TAG_FORMAT_LABEL                = 04101hexu64;
+pub fixed uint64:TAG_FUNCTION_TEMPLATE           = 04102hexu64;
+pub fixed uint64:TAG_CLASS_TEMPLATE              = 04103hexu64;
+pub fixed uint64:TAG_GNU_CALL_SITE               = 04109hexu64;
+pub fixed uint64:TAG_GNU_CALL_SITE_PARAMETER     = 0410Ahexu64;
+pub fixed uint64:TAG_GNU_TEMPLATE_TEMPLATE_PARAM = 04106hexu64;
+pub fixed uint64:TAG_GNU_TEMPLATE_PARAMETER_PACK = 04107hexu64;
+pub fixed uint64:TAG_GNU_FORMAL_PARAMETER_PACK   = 04108hexu64;
+
+// --- attributes: what's said about it ----------------------------------------------------------------
+pub fixed uint64:AT_SIBLING                        = 1u64;
+pub fixed uint64:AT_LOCATION                       = 2u64;
+pub fixed uint64:AT_NAME                           = 3u64;
+pub fixed uint64:AT_ORDERING                       = 9u64;
+pub fixed uint64:AT_BYTE_SIZE                      = 00Bhexu64;
+pub fixed uint64:AT_BIT_OFFSET                     = 00Chexu64;
+pub fixed uint64:AT_BIT_SIZE                       = 00Dhexu64;
+pub fixed uint64:AT_STMT_LIST                      = 010hexu64;
+pub fixed uint64:AT_LOW_PC                         = 011hexu64;
+pub fixed uint64:AT_HIGH_PC                        = 012hexu64;
+pub fixed uint64:AT_LANGUAGE                       = 013hexu64;
+pub fixed uint64:AT_DISCR                          = 015hexu64;
+pub fixed uint64:AT_DISCR_VALUE                    = 016hexu64;
+pub fixed uint64:AT_VISIBILITY                     = 017hexu64;
+pub fixed uint64:AT_IMPORT                         = 018hexu64;
+pub fixed uint64:AT_STRING_LENGTH                  = 019hexu64;
+pub fixed uint64:AT_COMMON_REFERENCE               = 01Ahexu64;
+pub fixed uint64:AT_COMP_DIR                       = 01Bhexu64;
+pub fixed uint64:AT_CONST_VALUE                    = 01Chexu64;
+pub fixed uint64:AT_CONTAINING_TYPE                = 01Dhexu64;
+pub fixed uint64:AT_DEFAULT_VALUE                  = 01Ehexu64;
+pub fixed uint64:AT_INLINE                         = 020hexu64;
+pub fixed uint64:AT_IS_OPTIONAL                    = 021hexu64;
+pub fixed uint64:AT_LOWER_BOUND                    = 022hexu64;
+pub fixed uint64:AT_PRODUCER                       = 025hexu64;
+pub fixed uint64:AT_PROTOTYPED                     = 027hexu64;
+pub fixed uint64:AT_RETURN_ADDR                    = 02Ahexu64;
+pub fixed uint64:AT_START_SCOPE                    = 02Chexu64;
+pub fixed uint64:AT_BIT_STRIDE                     = 02Ehexu64;
+pub fixed uint64:AT_UPPER_BOUND                    = 02Fhexu64;
+pub fixed uint64:AT_ABSTRACT_ORIGIN                = 031hexu64;
+pub fixed uint64:AT_ACCESSIBILITY                  = 032hexu64;
+pub fixed uint64:AT_ADDRESS_CLASS                  = 033hexu64;
+pub fixed uint64:AT_ARTIFICIAL                     = 034hexu64;
+pub fixed uint64:AT_BASE_TYPES                     = 035hexu64;
+pub fixed uint64:AT_CALLING_CONVENTION             = 036hexu64;
+pub fixed uint64:AT_COUNT                          = 037hexu64;
+pub fixed uint64:AT_DATA_MEMBER_LOCATION           = 038hexu64;
+pub fixed uint64:AT_DECL_COLUMN                    = 039hexu64;
+pub fixed uint64:AT_DECL_FILE                      = 03Ahexu64;
+pub fixed uint64:AT_DECL_LINE                      = 03Bhexu64;
+pub fixed uint64:AT_DECLARATION                    = 03Chexu64;
+pub fixed uint64:AT_DISCR_LIST                     = 03Dhexu64;
+pub fixed uint64:AT_ENCODING                       = 03Ehexu64;
+pub fixed uint64:AT_EXTERNAL                       = 03Fhexu64;
+pub fixed uint64:AT_FRAME_BASE                     = 040hexu64;
+pub fixed uint64:AT_FRIEND                         = 041hexu64;
+pub fixed uint64:AT_IDENTIFIER_CASE                = 042hexu64;
+pub fixed uint64:AT_MACRO_INFO                     = 043hexu64;
+pub fixed uint64:AT_NAMELIST_ITEM                  = 044hexu64;
+pub fixed uint64:AT_PRIORITY                       = 045hexu64;
+pub fixed uint64:AT_SEGMENT                        = 046hexu64;
+pub fixed uint64:AT_SPECIFICATION                  = 047hexu64;
+pub fixed uint64:AT_STATIC_LINK                    = 048hexu64;
+pub fixed uint64:AT_TYPE                           = 049hexu64;
+pub fixed uint64:AT_USE_LOCATION                   = 04Ahexu64;
+pub fixed uint64:AT_VARIABLE_PARAMETER             = 04Bhexu64;
+pub fixed uint64:AT_VIRTUALITY                     = 04Chexu64;
+pub fixed uint64:AT_VTABLE_ELEM_LOCATION           = 04Dhexu64;
+pub fixed uint64:AT_ALLOCATED                      = 04Ehexu64;
+pub fixed uint64:AT_ASSOCIATED                     = 04Fhexu64;
+pub fixed uint64:AT_DATA_LOCATION                  = 050hexu64;
+pub fixed uint64:AT_BYTE_STRIDE                    = 051hexu64;
+pub fixed uint64:AT_ENTRY_PC                       = 052hexu64;
+pub fixed uint64:AT_USE_UTF8                       = 053hexu64;
+pub fixed uint64:AT_EXTENSION                      = 054hexu64;
+pub fixed uint64:AT_RANGES                         = 055hexu64;
+pub fixed uint64:AT_TRAMPOLINE                     = 056hexu64;
+pub fixed uint64:AT_CALL_COLUMN                    = 057hexu64;
+pub fixed uint64:AT_CALL_FILE                      = 058hexu64;
+pub fixed uint64:AT_CALL_LINE                      = 059hexu64;
+pub fixed uint64:AT_DESCRIPTION                    = 05Ahexu64;
+pub fixed uint64:AT_BINARY_SCALE                   = 05Bhexu64;
+pub fixed uint64:AT_DECIMAL_SCALE                  = 05Chexu64;
+pub fixed uint64:AT_SMALL                          = 05Dhexu64;
+pub fixed uint64:AT_DECIMAL_SIGN                   = 05Ehexu64;
+pub fixed uint64:AT_DIGIT_COUNT                    = 05Fhexu64;
+pub fixed uint64:AT_PICTURE_STRING                 = 060hexu64;
+pub fixed uint64:AT_MUTABLE                        = 061hexu64;
+pub fixed uint64:AT_THREADS_SCALED                 = 062hexu64;
+pub fixed uint64:AT_EXPLICIT                       = 063hexu64;
+pub fixed uint64:AT_OBJECT_POINTER                 = 064hexu64;
+pub fixed uint64:AT_ENDIANITY                      = 065hexu64;
+pub fixed uint64:AT_ELEMENTAL                      = 066hexu64;
+pub fixed uint64:AT_PURE                           = 067hexu64;
+pub fixed uint64:AT_RECURSIVE                      = 068hexu64;
+pub fixed uint64:AT_SIGNATURE                      = 069hexu64;
+pub fixed uint64:AT_MAIN_SUBPROGRAM                = 06Ahexu64;
+pub fixed uint64:AT_DATA_BIT_OFFSET                = 06Bhexu64;
+pub fixed uint64:AT_CONST_EXPR                     = 06Chexu64;
+pub fixed uint64:AT_ENUM_CLASS                     = 06Dhexu64;
+pub fixed uint64:AT_LINKAGE_NAME                   = 06Ehexu64;
+pub fixed uint64:AT_STRING_LENGTH_BIT_SIZE         = 06Fhexu64;
+pub fixed uint64:AT_STRING_LENGTH_BYTE_SIZE        = 070hexu64;
+pub fixed uint64:AT_RANK                           = 071hexu64;
+pub fixed uint64:AT_STR_OFFSETS_BASE               = 072hexu64;
+pub fixed uint64:AT_ADDR_BASE                      = 073hexu64;
+pub fixed uint64:AT_RNGLISTS_BASE                  = 074hexu64;
+pub fixed uint64:AT_DWO_ID                         = 075hexu64;
+pub fixed uint64:AT_DWO_NAME                       = 076hexu64;
+pub fixed uint64:AT_REFERENCE                      = 077hexu64;
+pub fixed uint64:AT_RVALUE_REFERENCE               = 078hexu64;
+pub fixed uint64:AT_MACROS                         = 079hexu64;
+pub fixed uint64:AT_CALL_ALL_CALLS                 = 07Ahexu64;
+pub fixed uint64:AT_CALL_ALL_SOURCE_CALLS          = 07Bhexu64;
+pub fixed uint64:AT_CALL_ALL_TAIL_CALLS            = 07Chexu64;
+pub fixed uint64:AT_CALL_RETURN_PC                 = 07Dhexu64;
+pub fixed uint64:AT_CALL_VALUE                     = 07Ehexu64;
+pub fixed uint64:AT_CALL_ORIGIN                    = 07Fhexu64;
+pub fixed uint64:AT_CALL_PARAMETER                 = 080hexu64;
+pub fixed uint64:AT_CALL_PC                        = 081hexu64;
+pub fixed uint64:AT_CALL_TAIL_CALL                 = 082hexu64;
+pub fixed uint64:AT_CALL_TARGET                    = 083hexu64;
+pub fixed uint64:AT_CALL_TARGET_CLOBBERED          = 084hexu64;
+pub fixed uint64:AT_CALL_DATA_LOCATION             = 085hexu64;
+pub fixed uint64:AT_CALL_DATA_VALUE                = 086hexu64;
+pub fixed uint64:AT_NORETURN                       = 087hexu64;
+pub fixed uint64:AT_ALIGNMENT                      = 088hexu64;
+pub fixed uint64:AT_EXPORT_SYMBOLS                 = 089hexu64;
+pub fixed uint64:AT_DELETED                        = 08Ahexu64;
+pub fixed uint64:AT_DEFAULTED                      = 08Bhexu64;
+pub fixed uint64:AT_LOCLISTS_BASE                  = 08Chexu64;
+pub fixed uint64:AT_MIPS_LINKAGE_NAME              = 02007hexu64;
+pub fixed uint64:AT_DW_AT_INTEL_OTHER_ENDIAN       = 02026hexu64;
+pub fixed uint64:AT_GHS_RSM                        = 02083hexu64;
+pub fixed uint64:AT_GHS_FRSM                       = 02085hexu64;
+pub fixed uint64:AT_GHS_FRAMES                     = 02086hexu64;
+pub fixed uint64:AT_GHS_RSO                        = 02087hexu64;
+pub fixed uint64:AT_GHS_SUBCPU                     = 02092hexu64;
+pub fixed uint64:AT_GHS_LBRACE_LINE                = 02093hexu64;
+pub fixed uint64:AT_GNU_VECTOR                     = 02107hexu64;
+pub fixed uint64:AT_GNU_ODR_SIGNATURE              = 0210Fhexu64;
+pub fixed uint64:AT_GNU_TEMPLATE_NAME              = 02110hexu64;
+pub fixed uint64:AT_GNU_CALL_SITE_VALUE            = 02111hexu64;
+pub fixed uint64:AT_GNU_CALL_SITE_DATA_VALUE       = 02112hexu64;
+pub fixed uint64:AT_GNU_CALL_SITE_TARGET           = 02113hexu64;
+pub fixed uint64:AT_GNU_CALL_SITE_TARGET_CLOBBERED = 02114hexu64;
+pub fixed uint64:AT_GNU_TAIL_CALL                  = 02115hexu64;
+pub fixed uint64:AT_GNU_ALL_TAIL_CALL_SITES        = 02116hexu64;
+pub fixed uint64:AT_GNU_ALL_CALL_SITES             = 02117hexu64;
+pub fixed uint64:AT_GNU_ALL_SOURCE_CALL_SITES      = 02118hexu64;
+pub fixed uint64:AT_GNU_MACROS                     = 02119hexu64;
+pub fixed uint64:AT_GNU_DELETED                    = 0211Ahexu64;
+pub fixed uint64:AT_GNU_DWO_NAME                   = 02130hexu64;
+pub fixed uint64:AT_GNU_DWO_ID                     = 02131hexu64;
+pub fixed uint64:AT_GNU_RANGES_BASE                = 02132hexu64;
+pub fixed uint64:AT_GNU_ADDR_BASE                  = 02133hexu64;
+pub fixed uint64:AT_GNU_PUBNAMES                   = 02134hexu64;
+pub fixed uint64:AT_GNU_PUBTYPES                   = 02135hexu64;
+pub fixed uint64:AT_GNU_DISCRIMINATOR              = 02136hexu64;
+pub fixed uint64:AT_GNU_LOCVIEWS                   = 02137hexu64;
+pub fixed uint64:AT_GNU_ENTRY_VIEW                 = 02138hexu64;
+
+// --- forms: how it's stored --------------------------------------------------------------------------
+pub fixed uint64:FORM_ADDR           = 1u64;
+pub fixed uint64:FORM_BLOCK2         = 3u64;
+pub fixed uint64:FORM_BLOCK4         = 4u64;
+pub fixed uint64:FORM_DATA2          = 5u64;
+pub fixed uint64:FORM_DATA4          = 6u64;
+pub fixed uint64:FORM_DATA8          = 7u64;
+pub fixed uint64:FORM_STRING         = 8u64;
+pub fixed uint64:FORM_BLOCK          = 9u64;
+pub fixed uint64:FORM_BLOCK1         = 00Ahexu64;
+pub fixed uint64:FORM_DATA1          = 00Bhexu64;
+pub fixed uint64:FORM_FLAG           = 00Chexu64;
+pub fixed uint64:FORM_SDATA          = 00Dhexu64;
+pub fixed uint64:FORM_STRP           = 00Ehexu64;
+pub fixed uint64:FORM_UDATA          = 00Fhexu64;
+pub fixed uint64:FORM_REF_ADDR       = 010hexu64;
+pub fixed uint64:FORM_REF1           = 011hexu64;
+pub fixed uint64:FORM_REF2           = 012hexu64;
+pub fixed uint64:FORM_REF4           = 013hexu64;
+pub fixed uint64:FORM_REF8           = 014hexu64;
+pub fixed uint64:FORM_REF_UDATA      = 015hexu64;
+pub fixed uint64:FORM_INDIRECT       = 016hexu64;
+pub fixed uint64:FORM_SEC_OFFSET     = 017hexu64;
+pub fixed uint64:FORM_EXPRLOC        = 018hexu64;
+pub fixed uint64:FORM_FLAG_PRESENT   = 019hexu64;
+pub fixed uint64:FORM_STRX           = 01Ahexu64;
+pub fixed uint64:FORM_ADDRX          = 01Bhexu64;
+pub fixed uint64:FORM_REF_SUP4       = 01Chexu64;
+pub fixed uint64:FORM_STRP_SUP       = 01Dhexu64;
+pub fixed uint64:FORM_DATA16         = 01Ehexu64;
+pub fixed uint64:FORM_LINE_STRP      = 01Fhexu64;
+pub fixed uint64:FORM_REF_SIG8       = 020hexu64;
+pub fixed uint64:FORM_IMPLICIT_CONST = 021hexu64;
+pub fixed uint64:FORM_LOCLISTX       = 022hexu64;
+pub fixed uint64:FORM_RNGLISTX       = 023hexu64;
+pub fixed uint64:FORM_REF_SUP8       = 024hexu64;
+pub fixed uint64:FORM_STRX1          = 025hexu64;
+pub fixed uint64:FORM_STRX2          = 026hexu64;
+pub fixed uint64:FORM_STRX3          = 027hexu64;
+pub fixed uint64:FORM_STRX4          = 028hexu64;
+pub fixed uint64:FORM_ADDRX1         = 029hexu64;
+pub fixed uint64:FORM_ADDRX2         = 02Ahexu64;
+pub fixed uint64:FORM_ADDRX3         = 02Bhexu64;
+pub fixed uint64:FORM_ADDRX4         = 02Chexu64;
+pub fixed uint64:FORM_GNU_ADDR_INDEX = 01F01hexu64;
+pub fixed uint64:FORM_GNU_STR_INDEX  = 01F02hexu64;
+pub fixed uint64:FORM_GNU_REF_ALT    = 01F20hexu64;
+pub fixed uint64:FORM_GNU_STRP_ALT   = 01F21hexu64;
+
+// --- kinds of units ----------------------------------------------------------------------------------
+pub fixed uint64:UT_COMPILE       = 1u64;
+pub fixed uint64:UT_TYPE          = 2u64;
+pub fixed uint64:UT_PARTIAL       = 3u64;
+pub fixed uint64:UT_SKELETON      = 4u64;
+pub fixed uint64:UT_SPLIT_COMPILE = 5u64;
+pub fixed uint64:UT_SPLIT_TYPE    = 6u64;
+
+// --- encodings of numbers ----------------------------------------------------------------------------
+pub fixed uint64:ATE_ADDRESS         = 1u64;
+pub fixed uint64:ATE_BOOLEAN         = 2u64;
+pub fixed uint64:ATE_COMPLEX_FLOAT   = 3u64;
+pub fixed uint64:ATE_FLOAT           = 4u64;
+pub fixed uint64:ATE_SIGNED          = 5u64;
+pub fixed uint64:ATE_SIGNED_CHAR     = 6u64;
+pub fixed uint64:ATE_UNSIGNED        = 7u64;
+pub fixed uint64:ATE_UNSIGNED_CHAR   = 8u64;
+pub fixed uint64:ATE_IMAGINARY_FLOAT = 9u64;
+pub fixed uint64:ATE_PACKED_DECIMAL  = 00Ahexu64;
+pub fixed uint64:ATE_NUMERIC_STRING  = 00Bhexu64;
+pub fixed uint64:ATE_EDITED          = 00Chexu64;
+pub fixed uint64:ATE_SIGNED_FIXED    = 00Dhexu64;
+pub fixed uint64:ATE_UNSIGNED_FIXED  = 00Ehexu64;
+pub fixed uint64:ATE_DECIMAL_FLOAT   = 00Fhexu64;
+pub fixed uint64:ATE_UTF             = 010hexu64;
+pub fixed uint64:ATE_UCS             = 011hexu64;
+pub fixed uint64:ATE_ASCII           = 012hexu64;
+
+// --- languages ---------------------------------------------------------------------------------------
+pub fixed uint64:LANG_C89            = 1u64;
+pub fixed uint64:LANG_C              = 2u64;
+pub fixed uint64:LANG_ADA83          = 3u64;
+pub fixed uint64:LANG_C_PLUS_PLUS    = 4u64;
+pub fixed uint64:LANG_COBOL74        = 5u64;
+pub fixed uint64:LANG_COBOL85        = 6u64;
+pub fixed uint64:LANG_FORTRAN77      = 7u64;
+pub fixed uint64:LANG_FORTRAN90      = 8u64;
+pub fixed uint64:LANG_PASCAL83       = 9u64;
+pub fixed uint64:LANG_MODULA2        = 00Ahexu64;
+pub fixed uint64:LANG_JAVA           = 00Bhexu64;
+pub fixed uint64:LANG_C99            = 00Chexu64;
+pub fixed uint64:LANG_ADA95          = 00Dhexu64;
+pub fixed uint64:LANG_FORTRAN95      = 00Ehexu64;
+pub fixed uint64:LANG_PLI            = 00Fhexu64;
+pub fixed uint64:LANG_OBJC           = 010hexu64;
+pub fixed uint64:LANG_OBJC_PLUS_PLUS = 011hexu64;
+pub fixed uint64:LANG_D              = 013hexu64;
+pub fixed uint64:LANG_PYTHON         = 014hexu64;
+pub fixed uint64:LANG_OPENCL         = 015hexu64;
+pub fixed uint64:LANG_GO             = 016hexu64;
+pub fixed uint64:LANG_MODULA3        = 017hexu64;
+pub fixed uint64:LANG_HASKELL        = 018hexu64;
+pub fixed uint64:LANG_C_PLUS_PLUS_03 = 019hexu64;
+pub fixed uint64:LANG_C_PLUS_PLUS_11 = 01Ahexu64;
+pub fixed uint64:LANG_OCAML          = 01Bhexu64;
+pub fixed uint64:LANG_RUST           = 01Chexu64;
+pub fixed uint64:LANG_C11            = 01Dhexu64;
+pub fixed uint64:LANG_SWIFT          = 01Ehexu64;
+pub fixed uint64:LANG_JULIA          = 01Fhexu64;
+pub fixed uint64:LANG_DYLAN          = 020hexu64;
+pub fixed uint64:LANG_C_PLUS_PLUS_14 = 021hexu64;
+pub fixed uint64:LANG_FORTRAN03      = 022hexu64;
+pub fixed uint64:LANG_FORTRAN08      = 023hexu64;
+pub fixed uint64:LANG_RENDERSCRIPT   = 024hexu64;
+pub fixed uint64:LANG_BLISS          = 025hexu64;
+pub fixed uint64:LANG_KOTLIN         = 026hexu64;
+pub fixed uint64:LANG_ZIG            = 027hexu64;
+pub fixed uint64:LANG_CRYSTAL        = 028hexu64;
+pub fixed uint64:LANG_C_PLUS_PLUS_17 = 02Ahexu64;
+pub fixed uint64:LANG_C_PLUS_PLUS_20 = 02Bhexu64;
+pub fixed uint64:LANG_C17            = 02Chexu64;
+pub fixed uint64:LANG_FORTRAN18      = 02Dhexu64;
+pub fixed uint64:LANG_ADA2005        = 02Ehexu64;
+pub fixed uint64:LANG_ADA2012        = 02Fhexu64;
+pub fixed uint64:LANG_ASSEMBLY       = 031hexu64;
+pub fixed uint64:LANG_C_SHARP        = 032hexu64;
+pub fixed uint64:LANG_MOJO           = 033hexu64;
+pub fixed uint64:LANG_GLSL           = 034hexu64;
+pub fixed uint64:LANG_GLSL_ES        = 035hexu64;
+pub fixed uint64:LANG_HLSL           = 036hexu64;
+pub fixed uint64:LANG_OPENCL_CPP     = 037hexu64;
+pub fixed uint64:LANG_CPP_FOR_OPENCL = 038hexu64;
+pub fixed uint64:LANG_SYCL           = 039hexu64;
+pub fixed uint64:LANG_METAL          = 03Dhexu64;
+pub fixed uint64:LANG_RUBY           = 040hexu64;
+pub fixed uint64:LANG_MOVE           = 041hexu64;
+pub fixed uint64:LANG_HYLO           = 042hexu64;
+pub fixed uint64:LANG_MIPS_ASSEMBLER = 08001hexu64;
+
+// --- operations of expressions; LIT0, REG0 and BREG0 are the first of 32 each ------------------------
+pub fixed uint64:OP_ADDR                      = 3u64;
+pub fixed uint64:OP_DEREF                     = 6u64;
+pub fixed uint64:OP_CONST1U                   = 8u64;
+pub fixed uint64:OP_CONST1S                   = 9u64;
+pub fixed uint64:OP_CONST2U                   = 00Ahexu64;
+pub fixed uint64:OP_CONST2S                   = 00Bhexu64;
+pub fixed uint64:OP_CONST4U                   = 00Chexu64;
+pub fixed uint64:OP_CONST4S                   = 00Dhexu64;
+pub fixed uint64:OP_CONST8U                   = 00Ehexu64;
+pub fixed uint64:OP_CONST8S                   = 00Fhexu64;
+pub fixed uint64:OP_CONSTU                    = 010hexu64;
+pub fixed uint64:OP_CONSTS                    = 011hexu64;
+pub fixed uint64:OP_DUP                       = 012hexu64;
+pub fixed uint64:OP_DROP                      = 013hexu64;
+pub fixed uint64:OP_OVER                      = 014hexu64;
+pub fixed uint64:OP_PICK                      = 015hexu64;
+pub fixed uint64:OP_SWAP                      = 016hexu64;
+pub fixed uint64:OP_ROT                       = 017hexu64;
+pub fixed uint64:OP_XDEREF                    = 018hexu64;
+pub fixed uint64:OP_ABS                       = 019hexu64;
+pub fixed uint64:OP_AND                       = 01Ahexu64;
+pub fixed uint64:OP_DIV                       = 01Bhexu64;
+pub fixed uint64:OP_MINUS                     = 01Chexu64;
+pub fixed uint64:OP_MOD                       = 01Dhexu64;
+pub fixed uint64:OP_MUL                       = 01Ehexu64;
+pub fixed uint64:OP_NEG                       = 01Fhexu64;
+pub fixed uint64:OP_NOT                       = 020hexu64;
+pub fixed uint64:OP_OR                        = 021hexu64;
+pub fixed uint64:OP_PLUS                      = 022hexu64;
+pub fixed uint64:OP_PLUS_UCONST               = 023hexu64;
+pub fixed uint64:OP_SHL                       = 024hexu64;
+pub fixed uint64:OP_SHR                       = 025hexu64;
+pub fixed uint64:OP_SHRA                      = 026hexu64;
+pub fixed uint64:OP_XOR                       = 027hexu64;
+pub fixed uint64:OP_BRA                       = 028hexu64;
+pub fixed uint64:OP_EQ                        = 029hexu64;
+pub fixed uint64:OP_GE                        = 02Ahexu64;
+pub fixed uint64:OP_GT                        = 02Bhexu64;
+pub fixed uint64:OP_LE                        = 02Chexu64;
+pub fixed uint64:OP_LT                        = 02Dhexu64;
+pub fixed uint64:OP_NE                        = 02Ehexu64;
+pub fixed uint64:OP_SKIP                      = 02Fhexu64;
+pub fixed uint64:OP_LIT0                      = 030hexu64;
+pub fixed uint64:OP_REG0                      = 050hexu64;
+pub fixed uint64:OP_BREG0                     = 070hexu64;
+pub fixed uint64:OP_REGX                      = 090hexu64;
+pub fixed uint64:OP_FBREG                     = 091hexu64;
+pub fixed uint64:OP_BREGX                     = 092hexu64;
+pub fixed uint64:OP_PIECE                     = 093hexu64;
+pub fixed uint64:OP_DEREF_SIZE                = 094hexu64;
+pub fixed uint64:OP_XDEREF_SIZE               = 095hexu64;
+pub fixed uint64:OP_NOP                       = 096hexu64;
+pub fixed uint64:OP_PUSH_OBJECT_ADDRESS       = 097hexu64;
+pub fixed uint64:OP_CALL2                     = 098hexu64;
+pub fixed uint64:OP_CALL4                     = 099hexu64;
+pub fixed uint64:OP_CALL_REF                  = 09Ahexu64;
+pub fixed uint64:OP_FORM_TLS_ADDRESS          = 09Bhexu64;
+pub fixed uint64:OP_CALL_FRAME_CFA            = 09Chexu64;
+pub fixed uint64:OP_BIT_PIECE                 = 09Dhexu64;
+pub fixed uint64:OP_IMPLICIT_VALUE            = 09Ehexu64;
+pub fixed uint64:OP_STACK_VALUE               = 09Fhexu64;
+pub fixed uint64:OP_IMPLICIT_POINTER          = 0A0hexu64;
+pub fixed uint64:OP_ADDRX                     = 0A1hexu64;
+pub fixed uint64:OP_CONSTX                    = 0A2hexu64;
+pub fixed uint64:OP_ENTRY_VALUE               = 0A3hexu64;
+pub fixed uint64:OP_CONST_TYPE                = 0A4hexu64;
+pub fixed uint64:OP_REGVAL_TYPE               = 0A5hexu64;
+pub fixed uint64:OP_DEREF_TYPE                = 0A6hexu64;
+pub fixed uint64:OP_XDEREF_TYPE               = 0A7hexu64;
+pub fixed uint64:OP_CONVERT                   = 0A8hexu64;
+pub fixed uint64:OP_REINTERPRET               = 0A9hexu64;
+pub fixed uint64:OP_GNU_PUSH_TLS_ADDRESS      = 0E0hexu64;
+pub fixed uint64:OP_GNU_UNINIT                = 0F0hexu64;
+pub fixed uint64:OP_GNU_IMPLICIT_POINTER      = 0F2hexu64;
+pub fixed uint64:OP_GNU_ENTRY_VALUE           = 0F3hexu64;
+pub fixed uint64:OP_GNU_CONST_TYPE            = 0F4hexu64;
+pub fixed uint64:OP_GNU_REGVAL_TYPE           = 0F5hexu64;
+pub fixed uint64:OP_GNU_DEREF_TYPE            = 0F6hexu64;
+pub fixed uint64:OP_GNU_CONVERT               = 0F7hexu64;
+pub fixed uint64:OP_GNU_REINTERPRET           = 0F9hexu64;
+pub fixed uint64:OP_GNU_PARAMETER_REF         = 0FAhexu64;
+pub fixed uint64:OP_GNU_ADDR_INDEX            = 0FBhexu64;
+pub fixed uint64:OP_GNU_CONST_INDEX           = 0FChexu64;
+pub fixed uint64:OP_GNU_VARIABLE_VALUE        = 0FDhexu64;
+
+// --- line tables: standard opcodes, extended ones, and what's said of a file -------------------------
+pub fixed uint64:LNS_COPY               = 1u64;
+pub fixed uint64:LNS_ADVANCE_PC         = 2u64;
+pub fixed uint64:LNS_ADVANCE_LINE       = 3u64;
+pub fixed uint64:LNS_SET_FILE           = 4u64;
+pub fixed uint64:LNS_SET_COLUMN         = 5u64;
+pub fixed uint64:LNS_NEGATE_STMT        = 6u64;
+pub fixed uint64:LNS_SET_BASIC_BLOCK    = 7u64;
+pub fixed uint64:LNS_CONST_ADD_PC       = 8u64;
+pub fixed uint64:LNS_FIXED_ADVANCE_PC   = 9u64;
+pub fixed uint64:LNS_SET_PROLOGUE_END   = 00Ahexu64;
+pub fixed uint64:LNS_SET_EPILOGUE_BEGIN = 00Bhexu64;
+pub fixed uint64:LNS_SET_ISA            = 00Chexu64;
+
+pub fixed uint64:LNE_END_SEQUENCE      = 1u64;
+pub fixed uint64:LNE_SET_ADDRESS       = 2u64;
+pub fixed uint64:LNE_DEFINE_FILE       = 3u64;
+pub fixed uint64:LNE_SET_DISCRIMINATOR = 4u64;
+
+pub fixed uint64:LNCT_PATH            = 1u64;
+pub fixed uint64:LNCT_DIRECTORY_INDEX = 2u64;
+pub fixed uint64:LNCT_TIMESTAMP       = 3u64;
+pub fixed uint64:LNCT_SIZE            = 4u64;
+pub fixed uint64:LNCT_MD5             = 5u64;
+
+// --- lists of ranges and of places -------------------------------------------------------------------
+pub fixed uint64:RLE_END_OF_LIST   = 0u64;
+pub fixed uint64:RLE_BASE_ADDRESSX = 1u64;
+pub fixed uint64:RLE_STARTX_ENDX   = 2u64;
+pub fixed uint64:RLE_STARTX_LENGTH = 3u64;
+pub fixed uint64:RLE_OFFSET_PAIR   = 4u64;
+pub fixed uint64:RLE_BASE_ADDRESS  = 5u64;
+pub fixed uint64:RLE_START_END     = 6u64;
+pub fixed uint64:RLE_START_LENGTH  = 7u64;
+
+pub fixed uint64:LLE_END_OF_LIST      = 0u64;
+pub fixed uint64:LLE_BASE_ADDRESSX    = 1u64;
+pub fixed uint64:LLE_STARTX_ENDX      = 2u64;
+pub fixed uint64:LLE_STARTX_LENGTH    = 3u64;
+pub fixed uint64:LLE_OFFSET_PAIR      = 4u64;
+pub fixed uint64:LLE_DEFAULT_LOCATION = 5u64;
+pub fixed uint64:LLE_BASE_ADDRESS     = 6u64;
+pub fixed uint64:LLE_START_END        = 7u64;
+pub fixed uint64:LLE_START_LENGTH     = 8u64;
+
+// --- macros ------------------------------------------------------------------------------------------
+pub fixed uint64:MACRO_DEFINE      = 1u64;
+pub fixed uint64:MACRO_UNDEF       = 2u64;
+pub fixed uint64:MACRO_START_FILE  = 3u64;
+pub fixed uint64:MACRO_END_FILE    = 4u64;
+pub fixed uint64:MACRO_DEFINE_STRP = 5u64;
+pub fixed uint64:MACRO_UNDEF_STRP  = 6u64;
+pub fixed uint64:MACRO_IMPORT      = 7u64;
+pub fixed uint64:MACRO_DEFINE_SUP  = 8u64;
+pub fixed uint64:MACRO_UNDEF_SUP   = 9u64;
+pub fixed uint64:MACRO_IMPORT_SUP  = 00Ahexu64;
+pub fixed uint64:MACRO_DEFINE_STRX = 00Bhexu64;
+pub fixed uint64:MACRO_UNDEF_STRX  = 00Chexu64;
+
+// --- the index of names, and what a folded function says ---------------------------------------------
+pub fixed uint64:IDX_COMPILE_UNIT = 1u64;
+pub fixed uint64:IDX_TYPE_UNIT    = 2u64;
+pub fixed uint64:IDX_DIE_OFFSET   = 3u64;
+pub fixed uint64:IDX_PARENT       = 4u64;
+pub fixed uint64:IDX_TYPE_HASH    = 5u64;
+
+pub fixed uint64:INL_NOT_INLINED          = 0u64;
+pub fixed uint64:INL_INLINED              = 1u64;
+pub fixed uint64:INL_DECLARED_NOT_INLINED = 2u64;
+pub fixed uint64:INL_DECLARED_INLINED     = 3u64;
+
+// --- rules for the way back up the stack; the first three have their number in the low six bits ------
+pub fixed uint64:CFA_ADVANCE_LOC                  = 040hexu64;
+pub fixed uint64:CFA_OFFSET                       = 080hexu64;
+pub fixed uint64:CFA_RESTORE                      = 0C0hexu64;
+pub fixed uint64:CFA_NOP                          = 0u64;
+pub fixed uint64:CFA_SET_LOC                      = 1u64;
+pub fixed uint64:CFA_ADVANCE_LOC1                 = 2u64;
+pub fixed uint64:CFA_ADVANCE_LOC2                 = 3u64;
+pub fixed uint64:CFA_ADVANCE_LOC4                 = 4u64;
+pub fixed uint64:CFA_OFFSET_EXTENDED              = 5u64;
+pub fixed uint64:CFA_RESTORE_EXTENDED             = 6u64;
+pub fixed uint64:CFA_UNDEFINED                    = 7u64;
+pub fixed uint64:CFA_SAME_VALUE                   = 8u64;
+pub fixed uint64:CFA_REGISTER                     = 9u64;
+pub fixed uint64:CFA_REMEMBER_STATE               = 00Ahexu64;
+pub fixed uint64:CFA_RESTORE_STATE                = 00Bhexu64;
+pub fixed uint64:CFA_DEF_CFA                      = 00Chexu64;
+pub fixed uint64:CFA_DEF_CFA_REGISTER             = 00Dhexu64;
+pub fixed uint64:CFA_DEF_CFA_OFFSET               = 00Ehexu64;
+pub fixed uint64:CFA_DEF_CFA_EXPRESSION           = 00Fhexu64;
+pub fixed uint64:CFA_EXPRESSION                   = 010hexu64;
+pub fixed uint64:CFA_OFFSET_EXTENDED_SF           = 011hexu64;
+pub fixed uint64:CFA_DEF_CFA_SF                   = 012hexu64;
+pub fixed uint64:CFA_DEF_CFA_OFFSET_SF            = 013hexu64;
+pub fixed uint64:CFA_VAL_OFFSET                   = 014hexu64;
+pub fixed uint64:CFA_VAL_OFFSET_SF                = 015hexu64;
+pub fixed uint64:CFA_VAL_EXPRESSION               = 016hexu64;
+pub fixed uint64:CFA_GNU_ARGS_SIZE                = 02Ehexu64;
+pub fixed uint64:CFA_GNU_NEGATIVE_OFFSET_EXTENDED = 02Fhexu64;
+
+// --- addresses in .eh_frame: a size, what it counts from, and whether it's a pointer to the pointer ---
+pub fixed uint64:EH_PE_ABSPTR   = 0u64;
+pub fixed uint64:EH_PE_ULEB128  = 1u64;
+pub fixed uint64:EH_PE_UDATA2   = 2u64;
+pub fixed uint64:EH_PE_UDATA4   = 3u64;
+pub fixed uint64:EH_PE_UDATA8   = 4u64;
+pub fixed uint64:EH_PE_SLEB128  = 9u64;
+pub fixed uint64:EH_PE_SDATA2   = 00Ahexu64;
+pub fixed uint64:EH_PE_SDATA4   = 00Bhexu64;
+pub fixed uint64:EH_PE_SDATA8   = 00Chexu64;
+pub fixed uint64:EH_PE_PCREL    = 010hexu64;
+pub fixed uint64:EH_PE_TEXTREL  = 020hexu64;
+pub fixed uint64:EH_PE_DATAREL  = 030hexu64;
+pub fixed uint64:EH_PE_FUNCREL  = 040hexu64;
+pub fixed uint64:EH_PE_ALIGNED  = 050hexu64;
+pub fixed uint64:EH_PE_INDIRECT = 080hexu64;
+pub fixed uint64:EH_PE_OMIT     = 0FFhexu64;
+
+// --- numbers of variable length ----------------------------------------------------------------------------
+
+pub fixed int64:LEB_MOST = 10i64;            // bytes in a number of 64 bits
+
+#[derive(Copy)]
+pub struct:Leb = { uint64:value; int64:len; };      // `len` is 0 if the number doesn't end or doesn't fit
+
+// Reads the number at the start of `b`, of which `have` bytes are there. The seven low bits of a byte count, and the
+// eighth says that there's more. Zeros in front of its end are allowed up to ten bytes, as compilers write them.
+pub func:uleb = Leb(uint8[10]:b, int64:have) pure never fails
+    requires (have >= 0i64 && have <= LEB_MOST)
+    ensures (result.len >= 0i64 && result.len <= have) {
+    // The loop goes over all ten in any case, and nothing in it is added to `i`: NIKOS can follow that.
+    uint64:value = 0u64;
+    uint64:shift = 0u64;
+    int64:last = 0i64 - 1i64;                 // the byte that ends the number
+    bool:open = true;
+    for (int64:i in 0i64...10i64) {
+        uint8:c = b[i];
+        if (i >= have) { open = false; }
+        if (open && shift < 64u64) {
+            value = value | (((c & 127u8) => uint64) << shift);
+            if (c < 128u8) {
+                open = false;
+                if (shift < 63u64 || c < 2u8) { last = i; }
+            }
+        }
+        shift = shift +% 7u64;
+    }
+    if (last < 0i64 || last >= have) { pass Leb{ value: 0u64, len: 0i64 }; }
+    pass Leb{ value: value, len: last + 1i64 };
+};
+
+// The same number with a sign: what's above its last byte is filled with the sign.
+pub func:with_sign = int64(Leb:n) pure never fails requires (n.len >= 0i64 && n.len <= LEB_MOST) {
+    int64:len = n.len;
+    if (len < 1i64 || len > 9i64) { pass n.value =>! int64; }     // none, or all 64 bits are there
+    uint64:bits = (len =>! uint64) * 7u64;
+    if (bits < 1u64 || bits > 63u64) { pass n.value =>! int64; }  // it's 7 to 63
+    if (((n.value >> (bits - 1u64)) & 1u64) == 0u64) { pass n.value =>! int64; }
+    pass (n.value | (~0u64 << bits)) =>! int64;
+};
+
+// Byte `i` of a number as it's written, in as few bytes as it needs.
+pub func:uleb_byte = uint8(uint64:value, uint64:i) pure never fails requires i < 10u64 {
+    uint64:shift = i * 7u64;
+    if (shift > 63u64) { pass 0u8; }          // it's at most 63
+    uint64:rest = value >> shift;
+    if (rest > 127u64) { pass ((rest & 127u64) =>! uint8) | 128u8; }
+    pass rest =>! uint8;
+};
+
+// --- line tables ---------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:LineStep = { int64:address; int64:line; };
+
+// How far a special opcode goes in addresses and in lines, with the numbers of the table's head.
+pub func:line_step = LineStep(int64:opcode, int64:opcode_base, int64:line_base, int64:line_range) pure never fails
+    requires (opcode_base >= 1i64 && opcode_base <= opcode && opcode <= 255i64 && line_range >= 1i64 && line_range <= 255i64
+              && line_base >= 0i64 - 128i64 && line_base <= 127i64)
+    ensures (result.address >= 0i64 && result.address <= 254i64 && result.line >= line_base && result.line < line_base + line_range) {
+    int64:adjusted = opcode - opcode_base;
+    pass LineStep{ address: adjusted / line_range, line: line_base + (adjusted % line_range) };
+};

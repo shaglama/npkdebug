@@ -33,8 +33,8 @@ Linux on x86-64 with the tools of [`tests/tools.toml`](../tests/tools.toml). Ubu
 
 | What | Needed for | Where it's looked for |
 | :--- | :--- | :--- |
-| LLVM 20.1.8: `llc`, `opt`, `ld.lld`, `llvm-as`, `clang` | the compiler, one of the programs | `LLVM_BIN`, else `/usr/lib/llvm-20/bin` |
-| gdb 17.1 | `cases-gdb`, `self-test`, `plan` | `PATH` |
+| LLVM 20.1.8: `llc`, `opt`, `ld.lld`, `llvm-as`, `clang`, `llvm-dwarfdump` | the compiler, one of the programs, `contracts` | `LLVM_BIN`, else `/usr/lib/llvm-20/bin` |
+| gdb 17.1 | `cases-gdb`, `self-test`, `plan`, `contracts` | `PATH` |
 | GCC 15.2 with C++ (`g++`) and binutils | the programs that are debugged | `PATH` |
 | Python 3.12 or later | all | `PATH` |
 | NIKOS 2.5.2 | `nikos` | `NIKOS_BIN`, else `~/.local/nikos/bin` |
@@ -55,6 +55,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 | `self-test` | AT-03 | The cases notice 15 debuggers that do something wrong. |
 | `plan` | AT-04 | The plan, the list of commands, the cases, the scripts and all documents agree with each other. |
 | `tracer` | AT-05 | A small program in Nitpick traces others, and lets one go that lives on. |
+| `contracts` | AT-06 | The numbers of registers, DWARF, ELF and Linux are those of gdb, LLVM, binutils, the C headers and the processor. |
 
 ## The cases
 

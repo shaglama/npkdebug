@@ -1,0 +1,127 @@
+// Gate AT-06, first half: the contracts can be used together, and what they say of the registers goes to standard
+// output, where check_headers.py compares it with gdb, the kernel's headers, llvm-dwarfdump and the processor.
+//
+//   contracts YMM K ZMM_LOW ZMM_HIGH PKRU     where the processor puts these
+
+mod:contracts;
+
+use "../../.nitpick/lib/nio.npk".*;
+use "../../src/contracts/handles.npk".*;
+use "../../src/contracts/x64_spec.npk".*;
+use "../../src/contracts/dwarf_spec.npk".*;
+use "../../src/contracts/elf_spec.npk".*;
+use "../../src/contracts/linux_spec.npk".*;
+use "../../src/contracts/rows.npk".*;
+use "../../src/contracts/diag_catalog.npk".*;
+use "../../src/contracts/session.npk".*;
+
+error:E9;
+
+func:number = int64(cstring:text) never fails {
+    int64:n = 0i64;
+    for (int64:i in 0i64...text.len) {
+        uint8:c = text.ptr[i];
+        if (c < 48u8 || c > 57u8 || n > 100000i64) { pass 0i64; }
+        n = (n * 10i64) + ((c - 48u8) => int64);
+    }
+    pass n;
+};
+
+func:handles_are_empty = bool() never fails {
+    pass NO_IMAGE.i == 0i64 && NO_SYMBOL.i == 0i64 && NO_UNIT.i == 0i64 && NO_TYPE.i == 0i64 && NO_VALUE.i == 0i64 && NO_FRAME.i == 0i64
+         && NO_THREAD.i == 0i64 && NO_PROC.i == 0i64 && NO_STOP.i == 0i64 && NO_LOCATION.i == 0i64 && NO_NAME.i == 0i64 && NO_DIAG.i == 0i64
+         && NO_DIE.of.i == 0i64 && NO_DIE.at == 0i64;
+};
+
+// Every table begins with the row that nobody means.
+func:tables_begin = bool(Session->:s) never fails {
+    if (s.names.count != 1i64 || s.images.count != 1i64 || s.symbols.count != 1i64 || s.units.count != 1i64) { pass false; }
+    if (s.types.count != 1i64 || s.type_parts.count != 1i64 || s.values.count != 1i64 || s.frames.count != 1i64) { pass false; }
+    if (s.threads.count != 1i64 || s.processes.count != 1i64 || s.stops.count != 1i64 || s.locations.count != 1i64) { pass false; }
+    if (s.types[NO_TYPE.i].kind != TypeKind.Unknown || s.values[NO_VALUE.i].whereabouts != Whereabouts.Gone) { pass false; }
+    pass s.threads[NO_THREAD.i].state == RunState.Gone && s.here_process.i == 0i64 && s.last_result == EXIT_OK;
+};
+
+func:is_told = bool(int64:word, Told:told, int64:code, int64:event) never fails {
+    Status:s = raw status_of(word);
+    pass s.told == told && s.code == code && s.event == event;
+};
+
+func:statuses_are_told_apart = bool() never fails {
+    if (!(raw is_told(1792i64, Told.Exited, 7i64, 0i64)) || !(raw is_told(11i64, Told.Killed, SIGSEGV, 0i64))) { pass false; }
+    if (!(raw is_told(139i64, Told.Killed, SIGSEGV, 0i64))) { pass false; }                              // and it left a core file
+    if (!(raw is_told(1407i64, Told.Stopped, SIGTRAP, 0i64)) || !(raw is_told(34175i64, Told.SystemCall, SIGTRAP, 0i64))) { pass false; }
+    if (!(raw is_told(263551i64, Told.Event, SIGTRAP, PTRACE_EVENT_EXEC))) { pass false; }
+    if (!(raw is_told(8388991i64, Told.Event, 1i64, PTRACE_EVENT_STOP))) { pass false; }
+    pass raw is_told(65535i64, Told.Continued, 0i64, 0i64);
+};
+
+func:numbers_come_back = bool() never fails {
+    uint64[6]:tried = [0u64, 127u64, 128u64, 624485u64, 9223372036854775807u64, ~0u64];
+    for (int64:t in 0i64...6i64) {
+        uint8[10]:b = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+        for (int64:i in 0i64...10i64) { b[i] = raw uleb_byte(tried[t], i =>! uint64); }
+        if ((raw uleb(b, 10i64)).value != tried[t]) { pass false; }
+    }
+    pass true;
+};
+
+func:show = NIL(NioW->:out, XLayout:x) {
+    for (int64:r in 0i64...REG_COUNT) {
+        RegPlace:p = raw x_place(r, x);
+        string:name = string_from_bytes(REG_NAMES[r].ptr, REG_NAMES[r].len);
+        int64:word = raw user_word(r);
+        relay nio_line(out, `reg &{r} user &{word} at &{p.at} len &{p.len} name &{name}`);
+    }
+    for (int64:d in 0i64...130i64) {
+        int64:r = raw reg_from_dwarf(d =>! uint64);
+        relay nio_line(out, `dwarf &{d} reg &{r}`);
+    }
+    for (int64:n in 0i64...16i64) {
+        int64:r = raw reg_from_insn(n =>! uint64);
+        relay nio_line(out, `insn &{n} reg &{r}`);
+    }
+    relay nio_line(out, `user_regs &{USER_REGS_LEN} debug_regs &{DEBUG_REGS_AT}`);
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len != 6i64) { exit 2i32; }
+    if (!(raw handles_are_empty())) { exit 11i32; }
+    Session:s = raw session_init();
+    if (!(raw tables_begin(@s))) { exit 12i32; }
+    if (!(raw statuses_are_told_apart())) { exit 13i32; }
+    if (!(raw numbers_come_back())) { exit 14i32; }
+    Message:m = raw message_of(Code.TapeAstray);
+    if (m.severity != Severity.Fatal || m.name.len != 17i64) { exit 15i32; }
+    if ((raw reg_from_dwarf(~0u64)) != NO_REG || TAG_COMPILE_UNIT != 17u64 || PT_LOAD != 1u64) { exit 16i32; }
+    XLayout:x = XLayout{ ymm: raw number(argv[1i64]), k: raw number(argv[2i64]), zmm_low: raw number(argv[3i64]),
+                         zmm_high: raw number(argv[4i64]), pkru: raw number(argv[5i64]) };
+    NioW:out = raw nio_stdout();
+    show(@out, x) ?! E9;
+    nio_end(@out) ?! E9;
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (E9)                { exit 85i32; },
+        (RequiresViolated)  { exit 86i32; },
+        (EnsuresViolated)   { exit 87i32; },
+        (IntOverflow)       { exit 88i32; },
+        (OutOfBounds)       { exit 89i32; },
+        (LimitViolated)     { exit 90i32; },
+        (DecreasesViolated) { exit 91i32; },
+        (ShiftRange)        { exit 92i32; },
+        (DivByZero)         { exit 93i32; },
+        (DivOverflow)       { exit 93i32; },
+        (HeapOom)           { exit 94i32; },
+        (HeapBadRequest)    { exit 94i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (StackExhausted)    { exit 97i32; },
+        (MachineFault)      { exit 98i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 99i32;
+};

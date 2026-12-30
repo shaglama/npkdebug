@@ -28,15 +28,17 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Read.** Doc 00 §3, §4; doc 01 §5, §10; doc 02 §10. `../npkld/src/contracts/` for the style, above all `elf64_spec.npk`, `diag_catalog.npk` and `session.npk`. `tests/seed/seed.npk`.
 
 **Do.**
-1. `handles.npk`: the typed numbers of doc 00 §3, each `{ int64:i; }`, with a constant for none (0).
-2. `x64_spec.npk` (`PORT-01`): registers with their places in `user_regs_struct`, in the XSAVE area, in DWARF's counting, in gdb's, and in an instruction. Move the seed's functions for traps and watches here and let the seed `use` them.
-3. `dwarf_spec.npk`, `elf_spec.npk`: constants, and the seed's numbers of variable length and steps of a line table. Each function has `requires` for its domain and `ensures` for what doc 05 §8 lists.
+1. `handles.npk`: the typed numbers of doc 00 §3, each `{ int64:i; }`, with a constant for none (0). `DieRef` has a unit and a place in it.
+2. `x64_spec.npk` (`PORT-01`): registers with their places in `user_regs_struct`, in the XSAVE area as the processor lays it out, in DWARF's counting, in gdb's, and in an instruction. Move the seed's functions for traps and watches here and let the seed `use` them.
+3. `dwarf_spec.npk`, `elf_spec.npk`, `linux_spec.npk`: constants, what a word of `waitpid` says, and the seed's numbers of variable length and steps of a line table. Each function has `requires` for its domain and `ensures` for what doc 05 §8 lists.
 4. `rows.npk`: `Image`, `Symbol`, `Unit`, `Type`, `Value`, `Frame`, `Thread`, `Process`, `Stop`, `Location`.
 5. `diag_catalog.npk`: one row for each code of doc 02 §10. `session.npk` (`PORT-02`): `Options` for doc 02 §1, and `Session` with the tables.
-6. `tests/contracts/`: a program that checks the packing and the empty handles, and `check_headers.py`, which compares constants with `<sys/user.h>`, `<sys/ptrace.h>`, `<elf.h>` and `<dwarf.h>` as far as they're there. Gate `contracts`.
+6. `tests/contracts/`: a program that checks the packing and the empty handles, and `check_headers.py`, which compares constants with the C headers and, for DWARF, with the names that `llvm-dwarfdump` and `readelf` give them. Gate `contracts`.
 7. `tests/check_plan.py`: compare the catalog with doc 02 §10.
 
 **Done when** the seed prints the same line as before and NIKOS still finds nothing.
+
+**As built.** The names of DWARF's numbers were taken from `llvm-dwarfdump`, by asking it for each number, and compared once with a second library. No tool names 82 of them; 65 of these agree with that library. The other 17, those of macros and of `.debug_names`, nobody has compared yet: `WP-13` and `WP-09` are the first to use them. Where the wide registers are isn't in the contracts: Intel and AMD differ, so `x_place` is told the processor's layout, and `WP-03` has to find it out (doc 03 §3). A register has gdb's number, which is what the remote protocol needs. Nitpick has keywords where a debugger wants names: `unit`, `stack`, `pid`, `tid`, `thread`, `where`, `limit`, `old`. So a row says `of`, `sp`, `id`, `task`, `only_thread`, `place`.
 
 ### WP-02 — System calls, files, text
 
@@ -59,7 +61,7 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 1. `target.npk` (`PORT-04`): the questions of doc 03 §1, and `pick` over the five kinds, of which four answer "not yet".
 2. `start.npk`: both sides of doc 03 §2, with the pipe that carries a failure back.
 3. `trace.npk`: options, going on, one step, events. `wait.npk`: the loop of doc 03 §3 for one thread, with the terminal.
-4. `registers.npk`: general and extended ones by `GETREGSET`, kept until the program goes on. `memory.npk`: reading in pages, writing, what's hidden.
+4. `registers.npk`: general and extended ones by `GETREGSET`, kept until the program goes on; the layout of the wide ones by `cpuid` in a child of our own. `memory.npk`: reading in pages, writing, what's hidden.
 5. `traps.npk`: put in, take out, step over, `rip` back by one, a foreign `int3`.
 
 **Done when** the unit tests start a program with arguments, stop it at a place, read and change a register and memory, let it go on, and see it end; one that can't be started says why; and nothing is left of any of them.

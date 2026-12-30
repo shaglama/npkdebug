@@ -1,0 +1,154 @@
+// The options, and the one session that everything works on (PORT-02, plan doc 00 §3 and doc 02 §1, WP-01).
+
+mod:session;
+
+use "./handles.npk".*;
+use "./rows.npk".*;
+use "./diag_catalog.npk".*;
+
+#[derive(Copy)]
+pub enum:Interface = { Text; Screen; Mi; Dap; Serve; Report; };
+
+#[derive(Copy)]
+pub enum:AtStart = { Execute; Source; };             // a command, or a file with commands
+
+pub struct:StartWork = {
+    AtStart:kind;
+    bool:early;                  // before the program is loaded: -iex and -ix
+    string:text;
+};
+
+// The command line (plan doc 02 §1).
+pub struct:Options = {
+    Interface:interface;
+    int64:mi_version;            // 2 to 4
+    string:program;
+    List<string>:arguments;      // the program's
+    bool:has_arguments;          // --args was given
+    string:symbols;              // -s
+    string:core;                 // -c
+    int64:attach_to;             // -p, or 0
+    string:tape;                 // --tape
+    string:serve_at;             // --serve
+    string:terminal;             // -tty
+    string:folder;               // -cd
+    List<string>:source_folders; // -d
+    List<StartWork>:work;        // -ex, -x, -iex, -ix in their order
+    bool:batch;
+    bool:silent;                 // -batch-silent
+    bool:quiet;
+    bool:no_settings;            // -nx
+    bool:no_home_settings;       // -nh
+    bool:write;                  // -w
+    bool:child_result;           // --return-child-result
+    bool:json;                   // --report=json
+    int64:remote_seconds;        // -l
+};
+
+// A message that was given, and what it's about.
+pub struct:Diag = { Code:code; string:about; };
+
+pub struct:Session = {
+    Options:options;
+    List<Diag>:diags;
+    // Index 0 of each table is a row that nobody means, so that a number is an index.
+    List<string>:names;
+    List<Image>:images;
+    List<Symbol>:symbols;
+    List<Unit>:units;
+    List<Type>:types;
+    List<TypePart>:type_parts;
+    List<Value>:values;
+    List<Frame>:frames;
+    List<Thread>:threads;
+    List<Process>:processes;
+    List<Stop>:stops;
+    List<Location>:locations;
+    // Who's meant when nobody is named
+    ProcId:here_process;
+    ThreadId:here_thread;
+    FrameId:here_frame;
+    int64:last_stop_number;
+    int64:last_thread_number;
+    int32:last_result;           // what -batch ends with
+};
+
+pub func:options_default = Options() never fails {
+    pass Options{
+        interface: Interface.Text, mi_version: 4i64, program: "", arguments: raw list_init::<string>(4i64), has_arguments: false,
+        symbols: "", core: "", attach_to: 0i64, tape: "", serve_at: "", terminal: "", folder: "",
+        source_folders: raw list_init::<string>(2i64), work: raw list_init::<StartWork>(4i64),
+        batch: false, silent: false, quiet: false, no_settings: false, no_home_settings: false, write: false,
+        child_result: false, json: false, remote_seconds: 2i64
+    };
+};
+
+// --- the rows that nobody means -----------------------------------------------------------------------------------------
+
+func:no_image = Image() pure never fails {
+    pass Image{ kind: ImageKind.Program, path: NO_NAME, bias: 0u64, low: 0u64, high: 0u64, debug: NO_IMAGE, file: 0i64 - 1i64,
+                first_symbol: 0i64, symbol_count: 0i64, first_unit: 0i64, unit_count: 0i64, nitpick: false };
+};
+func:no_symbol = Symbol() pure never fails {
+    pass Symbol{ address: 0u64, size: 0u64, name_at: 0i64, section: 0i32, kind: SymbolKind.Other, rank: 2u8 };
+};
+func:no_unit = Unit() pure never fails {
+    pass Unit{ image: NO_IMAGE, at: 0i64, ends: 0i64, first_entry: 0i64, version: 0u8, offset_len: 4u8, kind: 0u8, in_types: false,
+               language: 0u64, abbrevs_at: 0i64, lines_at: 0i64 - 1i64, str_offsets_at: 0i64, addresses_at: 0i64, ranges_at: 0i64,
+               places_at: 0i64, low: 0u64, split_id: 0u64, other: NO_UNIT };
+};
+func:no_type = Type() pure never fails {
+    pass Type{ kind: TypeKind.Unknown, has_sign: false, declared_only: true, name: NO_NAME, size: 0i64, target: NO_TYPE,
+               first_part: 0i64, part_count: 0i64, entry: NO_DIE };
+};
+func:no_part = TypePart() pure never fails {
+    pass TypePart{ name: NO_NAME, type: NO_TYPE, at: 0i64, len: 0i64, bit_at: 0i32, bit_len: 0i32, access: 0u8, base: false,
+                   shared: false, virtual_base: false };
+};
+func:no_value = Value() pure never fails {
+    pass Value{ type: NO_TYPE, whereabouts: Whereabouts.Gone, address: 0u64, bit_at: 0i32, bit_len: 0i32, frame: NO_FRAME,
+                bytes_at: 0i64 - 1i64, len: 0i64 };
+};
+func:no_frame = Frame() pure never fails {
+    pass Frame{ level: 0i64 - 1i64, kind: FrameKind.Normal, pc: 0u64, sp: 0u64, function: 0u64, entry: NO_DIE, saved_at: 0i64 - 1i64 };
+};
+func:no_thread = Thread() pure never fails {
+    pass Thread{ number: 0i64, task: 0i64, process: NO_PROC, state: RunState.Gone, status: 0i64 - 1i64, signal: 0i64, in_call: false,
+                 asked_to_stop: false };
+};
+func:no_process = Process() pure never fails {
+    pass Process{ number: 0i64, id: 0i64, program: NO_IMAGE, ours: false, exit_code: 0i64 - 1i64, exit_signal: 0i64 };
+};
+func:no_stop = Stop() pure never fails {
+    pass Stop{ number: 0i64, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: false, waits: false, place: NO_NAME,
+               condition: NO_NAME, commands: NO_NAME, only_thread: 0i64, ignore: 0i64, enable_count: 0i64, hits: 0i64,
+               first_location: NO_LOCATION, location_count: 0i64 };
+};
+func:no_location = Location() pure never fails {
+    pass Location{ stop: NO_STOP, address: 0u64, enabled: false, inserted: false, covered: 0u8, slot: 0i8 - 1i8, process: NO_PROC,
+                   line: 0i64, file: NO_NAME, function: NO_DIE };
+};
+
+pub func:session_init = Session() never fails {
+    Session:s = Session{
+        options: raw options_default(), diags: raw list_init::<Diag>(8i64), names: raw list_init::<string>(256i64),
+        images: raw list_init::<Image>(16i64), symbols: raw list_init::<Symbol>(1024i64), units: raw list_init::<Unit>(64i64),
+        types: raw list_init::<Type>(256i64), type_parts: raw list_init::<TypePart>(256i64), values: raw list_init::<Value>(64i64),
+        frames: raw list_init::<Frame>(64i64), threads: raw list_init::<Thread>(16i64), processes: raw list_init::<Process>(4i64),
+        stops: raw list_init::<Stop>(16i64), locations: raw list_init::<Location>(16i64),
+        here_process: NO_PROC, here_thread: NO_THREAD, here_frame: NO_FRAME, last_stop_number: 0i64, last_thread_number: 0i64, last_result: EXIT_OK
+    };
+    drop list_push(@s.names, "");
+    drop list_push(@s.images, raw no_image());
+    drop list_push(@s.symbols, raw no_symbol());
+    drop list_push(@s.units, raw no_unit());
+    drop list_push(@s.types, raw no_type());
+    drop list_push(@s.type_parts, raw no_part());
+    drop list_push(@s.values, raw no_value());
+    drop list_push(@s.frames, raw no_frame());
+    drop list_push(@s.threads, raw no_thread());
+    drop list_push(@s.processes, raw no_process());
+    drop list_push(@s.stops, raw no_stop());
+    drop list_push(@s.locations, raw no_location());
+    pass s;
+};

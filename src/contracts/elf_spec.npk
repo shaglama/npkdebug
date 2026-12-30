@@ -1,0 +1,131 @@
+// ELF's numbers: programs, libraries, objects and core files (PORT-01, plan doc 01 §1 and doc 03 §10, WP-01).
+//
+// A constant is called as in <elf.h>, and tests/contracts/check_headers.py compares them. What the kernel tells a
+// program at its start is AUX_ here, for AT_ means an attribute of DWARF.
+
+mod:elf_spec;
+
+// --- the head of a file, and the sizes and places of what's in it ------------------------------------------------
+pub fixed uint64:ELF_MAGIC      = 0464C457Fhexu64;      // the first four bytes, as a number
+pub fixed int64:EHDR_LEN        = 64i64;
+pub fixed int64:PHDR_LEN        = 56i64;
+pub fixed int64:SHDR_LEN        = 64i64;
+pub fixed int64:SYM_LEN         = 24i64;
+pub fixed int64:DYN_LEN         = 16i64;
+pub fixed int64:NHDR_LEN        = 12i64;
+
+// --- kinds of files ----------------------------------------------------------------------------------
+pub fixed uint64:ELFCLASS64  = 2u64;
+pub fixed uint64:ELFDATA2LSB = 1u64;
+pub fixed uint64:EM_X86_64   = 03Ehexu64;
+pub fixed uint64:EM_386      = 3u64;
+pub fixed uint64:ET_REL      = 1u64;
+pub fixed uint64:ET_EXEC     = 2u64;
+pub fixed uint64:ET_DYN      = 3u64;
+pub fixed uint64:ET_CORE     = 4u64;
+pub fixed uint64:PN_XNUM     = 0FFFFhexu64;
+
+// --- program heads -----------------------------------------------------------------------------------
+pub fixed uint64:PT_NULL         = 0u64;
+pub fixed uint64:PT_LOAD         = 1u64;
+pub fixed uint64:PT_DYNAMIC      = 2u64;
+pub fixed uint64:PT_INTERP       = 3u64;
+pub fixed uint64:PT_NOTE         = 4u64;
+pub fixed uint64:PT_PHDR         = 6u64;
+pub fixed uint64:PT_TLS          = 7u64;
+pub fixed uint64:PT_GNU_EH_FRAME = 06474E550hexu64;
+pub fixed uint64:PT_GNU_STACK    = 06474E551hexu64;
+pub fixed uint64:PT_GNU_RELRO    = 06474E552hexu64;
+pub fixed uint64:PT_GNU_PROPERTY = 06474E553hexu64;
+pub fixed uint64:PF_X            = 1u64;
+pub fixed uint64:PF_W            = 2u64;
+pub fixed uint64:PF_R            = 4u64;
+
+// --- sections ----------------------------------------------------------------------------------------
+pub fixed uint64:SHT_NULL         = 0u64;
+pub fixed uint64:SHT_PROGBITS     = 1u64;
+pub fixed uint64:SHT_SYMTAB       = 2u64;
+pub fixed uint64:SHT_STRTAB       = 3u64;
+pub fixed uint64:SHT_RELA         = 4u64;
+pub fixed uint64:SHT_DYNAMIC      = 6u64;
+pub fixed uint64:SHT_NOTE         = 7u64;
+pub fixed uint64:SHT_NOBITS       = 8u64;
+pub fixed uint64:SHT_DYNSYM       = 00Bhexu64;
+pub fixed uint64:SHT_SYMTAB_SHNDX = 012hexu64;
+pub fixed uint64:SHF_WRITE        = 1u64;
+pub fixed uint64:SHF_ALLOC        = 2u64;
+pub fixed uint64:SHF_EXECINSTR    = 4u64;
+pub fixed uint64:SHF_MERGE        = 010hexu64;
+pub fixed uint64:SHF_STRINGS      = 020hexu64;
+pub fixed uint64:SHF_TLS          = 0400hexu64;
+pub fixed uint64:SHF_COMPRESSED   = 0800hexu64;
+pub fixed uint64:SHN_UNDEF        = 0u64;
+pub fixed uint64:SHN_LORESERVE    = 0FF00hexu64;
+pub fixed uint64:SHN_ABS          = 0FFF1hexu64;
+pub fixed uint64:SHN_COMMON       = 0FFF2hexu64;
+pub fixed uint64:SHN_XINDEX       = 0FFFFhexu64;
+pub fixed uint64:ELFCOMPRESS_ZLIB = 1u64;
+pub fixed uint64:ELFCOMPRESS_ZSTD = 2u64;
+
+// --- symbols -----------------------------------------------------------------------------------------
+pub fixed uint64:STB_LOCAL      = 0u64;
+pub fixed uint64:STB_GLOBAL     = 1u64;
+pub fixed uint64:STB_WEAK       = 2u64;
+pub fixed uint64:STB_GNU_UNIQUE = 00Ahexu64;
+pub fixed uint64:STT_NOTYPE     = 0u64;
+pub fixed uint64:STT_OBJECT     = 1u64;
+pub fixed uint64:STT_FUNC       = 2u64;
+pub fixed uint64:STT_SECTION    = 3u64;
+pub fixed uint64:STT_FILE       = 4u64;
+pub fixed uint64:STT_COMMON     = 5u64;
+pub fixed uint64:STT_TLS        = 6u64;
+pub fixed uint64:STT_GNU_IFUNC  = 00Ahexu64;
+
+// --- the dynamic table -------------------------------------------------------------------------------
+pub fixed uint64:DT_NULL     = 0u64;
+pub fixed uint64:DT_NEEDED   = 1u64;
+pub fixed uint64:DT_PLTGOT   = 3u64;
+pub fixed uint64:DT_STRTAB   = 5u64;
+pub fixed uint64:DT_SYMTAB   = 6u64;
+pub fixed uint64:DT_STRSZ    = 00Ahexu64;
+pub fixed uint64:DT_SONAME   = 00Ehexu64;
+pub fixed uint64:DT_RPATH    = 00Fhexu64;
+pub fixed uint64:DT_RUNPATH  = 01Dhexu64;
+pub fixed uint64:DT_DEBUG    = 015hexu64;
+pub fixed uint64:DT_JMPREL   = 017hexu64;
+pub fixed uint64:DT_FLAGS_1  = 06FFFFFFBhexu64;
+pub fixed uint64:DT_GNU_HASH = 06FFFFEF5hexu64;
+pub fixed uint64:DF_1_PIE    = 08000000hexu64;
+
+// --- notes, most of them of core files ---------------------------------------------------------------
+pub fixed uint64:NT_GNU_BUILD_ID     = 3u64;
+pub fixed uint64:NT_PRSTATUS         = 1u64;
+pub fixed uint64:NT_FPREGSET         = 2u64;
+pub fixed uint64:NT_PRPSINFO         = 3u64;
+pub fixed uint64:NT_AUXV             = 6u64;
+pub fixed uint64:NT_SIGINFO          = 053494749hexu64;
+pub fixed uint64:NT_FILE             = 046494C45hexu64;
+pub fixed uint64:NT_X86_XSTATE       = 0202hexu64;
+pub fixed uint64:NT_X86_XSAVE_LAYOUT = 0205hexu64;
+
+// --- what the kernel tells a program -----------------------------------------------------------------
+pub fixed uint64:AUX_NULL         = 0u64;
+pub fixed uint64:AUX_PHDR         = 3u64;
+pub fixed uint64:AUX_PHENT        = 4u64;
+pub fixed uint64:AUX_PHNUM        = 5u64;
+pub fixed uint64:AUX_PAGESZ       = 6u64;
+pub fixed uint64:AUX_BASE         = 7u64;
+pub fixed uint64:AUX_ENTRY        = 9u64;
+pub fixed uint64:AUX_UID          = 00Bhexu64;
+pub fixed uint64:AUX_EUID         = 00Chexu64;
+pub fixed uint64:AUX_GID          = 00Dhexu64;
+pub fixed uint64:AUX_EGID         = 00Ehexu64;
+pub fixed uint64:AUX_PLATFORM     = 00Fhexu64;
+pub fixed uint64:AUX_HWCAP        = 010hexu64;
+pub fixed uint64:AUX_CLKTCK       = 011hexu64;
+pub fixed uint64:AUX_SECURE       = 017hexu64;
+pub fixed uint64:AUX_RANDOM       = 019hexu64;
+pub fixed uint64:AUX_HWCAP2       = 01Ahexu64;
+pub fixed uint64:AUX_EXECFN       = 01Fhexu64;
+pub fixed uint64:AUX_SYSINFO_EHDR = 021hexu64;
+pub fixed uint64:AUX_MINSIGSTKSZ  = 033hexu64;

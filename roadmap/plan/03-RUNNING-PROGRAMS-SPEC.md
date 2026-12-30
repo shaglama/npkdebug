@@ -27,6 +27,7 @@ One loop waits with `poll` for `SIGCHLD` (through `signalfd`), the terminal, a f
 - A stop is one of: a trap of ours, a step, a watch, a signal, the start or end of a system call, a new thread, a fork, a new program, an end. It's told apart by the status, the event number, `si_code` and `dr6`, in this order.
 - **All stop**: when one thread stops, the others are stopped with `PTRACE_INTERRUPT` (they were taken with `PTRACE_SEIZE`), and everything that arrives in between is kept, not lost.
 - Of several stops at once one is reported, and the others wait for the next `continue`. A breakpoint that was taken out meanwhile isn't reported any more.
+- **Registers** are read by `PTRACE_GETREGSET`: the general ones, and the area of XSAVE with the wide ones. Where in it `k`, `zmm` and `pkru` are, only the processor says, and Intel's and AMD's differ. Nitpick can't run `cpuid`. So at the first need `npkdebug` starts a child of its own, puts a `cpuid` into it, and lets it run that one instruction. A core file has the layout in `NT_X86_XSAVE_LAYOUT`.
 - A thread that's killed at any moment gives `ESRCH`. That's an end that's still to come, never a failure.
 
 ## 4. Traps

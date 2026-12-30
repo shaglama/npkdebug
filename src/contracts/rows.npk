@@ -1,0 +1,209 @@
+// The rows of the session's tables (PORT-02, plan doc 00 §3, WP-01).
+//
+// Rows are small, are copied, and name each other by the typed numbers of handles.npk. A row says what's known and
+// where it was read; it doesn't hold bytes of a file or of the program.
+
+mod:rows;
+
+use "./handles.npk".*;
+
+// --- what's read from files (plan doc 01) --------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:ImageKind = { Program; Library; Debug; Core; Kernel; };      // Kernel: the library that the kernel itself brings
+
+#[derive(Copy)]
+pub struct:Image = {
+    ImageKind:kind;
+    NameId:path;
+    uint64:bias;                 // added to an address in the file, it's the one in memory
+    uint64:low;                  // what it takes up in memory: from `low` to in front of `high`
+    uint64:high;
+    ImageId:debug;               // the file with its debug information, if that's another one
+    int64:file;                  // its place in the table of mapped files, or -1
+    int64:first_symbol; int64:symbol_count;
+    int64:first_unit;   int64:unit_count;
+    bool:nitpick;                // made by Nitpick's compiler (plan doc 04 §6)
+};
+
+#[derive(Copy)]
+pub enum:SymbolKind = { Other; Function; Object; ThreadLocal; Resolver; };      // Resolver: it chooses a function at the start
+
+#[derive(Copy)]
+pub struct:Symbol = {
+    uint64:address;              // in the file; for ThreadLocal, in its block
+    uint64:size;
+    int64:name_at;               // where the name begins in the file
+    int32:section;
+    SymbolKind:kind;
+    uint8:rank;                  // 0 for a global one, 1 for a weak and 2 for a local one: the lowest wins
+};
+
+#[derive(Copy)]
+pub struct:Unit = {
+    ImageId:image;
+    int64:at;                    // in its section, and behind its last byte
+    int64:ends;
+    int64:first_entry;
+    uint8:version;
+    uint8:offset_len;            // 4 or 8
+    uint8:kind;                  // UT_
+    bool:in_types;               // in .debug_types
+    uint64:language;             // LANG_
+    int64:abbrevs_at;
+    int64:lines_at;              // or -1
+    int64:str_offsets_at;        // these are bases for the forms that count
+    int64:addresses_at;
+    int64:ranges_at;
+    int64:places_at;
+    uint64:low;                  // what its addresses count from
+    uint64:split_id;             // what ties a skeleton to its split unit
+    UnitId:other;                // that one
+};
+
+// --- types and values (plan doc 01 §5, doc 02 §4) ------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:TypeKind = {
+    Void; Integer; Character; Boolean; Float; Decimal; Complex;
+    Enumeration; Flags;
+    Pointer; Reference; RvalueReference; MemberPointer;
+    Array; Function; Structure; Class; Union; Variant;
+    Named;                       // typedef
+    Const; Volatile; Restrict; Atomic;
+    Unknown;                     // a symbol without debug information has it
+};
+
+#[derive(Copy)]
+pub struct:Type = {
+    TypeKind:kind;
+    bool:has_sign;
+    bool:declared_only;          // the definition is somewhere else, or nowhere
+    NameId:name;
+    int64:size;                  // in bytes; -1 if only a running program knows
+    TypeId:target;               // what it points to, is made of, returns, or is another name for
+    int64:first_part;            // fields, parameters, values of an enum, or dimensions
+    int64:part_count;
+    DieRef:entry;
+};
+
+#[derive(Copy)]
+pub struct:TypePart = {
+    NameId:name;
+    TypeId:type;
+    int64:at;                    // a field's place in bytes; an enum's value; an array's lower bound
+    int64:len;                   // an array's number of elements, or -1
+    int32:bit_at;                // of a bit field, counted from the lowest bit of the byte at `at`
+    int32:bit_len;               // 0 for one that's no bit field
+    uint8:access;                // 1 public, 2 protected, 3 private, 0 not said
+    bool:base;                   // a base class
+    bool:shared;                 // a static member
+    bool:virtual_base;
+};
+
+#[derive(Copy)]
+pub enum:Whereabouts = {
+    Nowhere;                     // worked out, so its bytes are all there is
+    Memory;                      // at `address`
+    Register;                    // number `address` of the frame
+    Pieces;                      // here and there
+    Gone;                        // the compiler didn't keep it
+};
+
+#[derive(Copy)]
+pub struct:Value = {
+    TypeId:type;
+    Whereabouts:whereabouts;
+    uint64:address;
+    int32:bit_at;
+    int32:bit_len;               // 0 for one that's no bit field
+    FrameId:frame;               // whose registers count
+    int64:bytes_at;              // its bytes in the session's store, or -1 as long as nobody has asked
+    int64:len;
+};
+
+// --- the program that runs (plan doc 02 §6, doc 03) ------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:FrameKind = { Normal; Folded; Handler; Called; Jumped; };
+// Folded: the function was put into the one below it. Handler: the kernel called it for a signal. Called: we did.
+// Jumped: it isn't on the stack any more, for its last call was a jump.
+
+#[derive(Copy)]
+pub struct:Frame = {
+    int64:level;
+    FrameKind:kind;
+    uint64:pc;
+    uint64:sp;                   // the stack pointer in front of the call: with `function` it tells frames apart
+    uint64:function;             // where the function begins, or 0
+    DieRef:entry;                // the function's, if it has debug information
+    int64:saved_at;              // its registers in the session's store
+};
+
+#[derive(Copy)]
+pub enum:RunState = { Running; Stopped; Leaving; Gone; };      // Leaving: its end was told, and it's still to be waited for
+
+#[derive(Copy)]
+pub struct:Thread = {
+    int64:number;                // as the user knows it
+    int64:task;                  // as the kernel knows it
+    ProcId:process;
+    RunState:state;
+    int64:status;                // what `waitpid` said last and nobody has been told yet, or -1
+    int64:signal;                // to be given to it when it goes on
+    bool:in_call;                // between the start and the end of a system call
+    bool:asked_to_stop;          // by us, so that the stop isn't news
+};
+
+#[derive(Copy)]
+pub struct:Process = {
+    int64:number;                // of the inferior
+    int64:id;                    // as the kernel knows it; 0 if it doesn't run
+    ImageId:program;
+    bool:ours;                   // we started it, so we end it too
+    int64:exit_code;             // -1 if it has none
+    int64:exit_signal;           // 0 if none ended it
+};
+
+#[derive(Copy)]
+pub enum:StopKind = {
+    Break; HardBreak; Watch; WatchRead; WatchAccess; Print;
+    CatchSignal; CatchCall; CatchFork; CatchVfork; CatchExec; CatchLoad; CatchUnload;
+    CatchThrow; CatchRethrow; CatchCatch; CatchTrap;
+};
+
+#[derive(Copy)]
+pub enum:Afterwards = { Keep; Delete; Disable; };
+
+// What stops the program: a row of `info breakpoints`.
+#[derive(Copy)]
+pub struct:Stop = {
+    int64:number;                // below 0 for our own
+    StopKind:kind;
+    Afterwards:afterwards;
+    bool:enabled;
+    bool:waits;                  // for a library that has the place
+    NameId:place;                // as it was written
+    NameId:condition;
+    NameId:commands;
+    int64:only_thread;           // the only one that it's for, or 0
+    int64:ignore;                // so many more hits don't count
+    int64:enable_count;          // disabled after so many, or 0
+    int64:hits;
+    LocationId:first_location;
+    int64:location_count;
+};
+
+#[derive(Copy)]
+pub struct:Location = {
+    StopId:stop;
+    uint64:address;
+    bool:enabled;
+    bool:inserted;               // the trap is in memory now
+    uint8:covered;               // the byte that was there
+    int8:slot;                   // the debug register, or -1
+    ProcId:process;
+    int64:line;
+    NameId:file;
+    DieRef:function;
+};
