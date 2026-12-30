@@ -113,6 +113,16 @@ func:try_calls = NIL(Checks->:c, string:program, uint64:leaf, uint64:total) neve
         drop ok(c, "and holds that", u.first == 7u64 && u.second == 8u64 && y.first == x.first && y.second == x.second);
     }
     drop ok(c, "the processor said where they are", g.live.layout_known);
+    // The kernel names the parts that the processor has, and for each of them there's a place
+    RegStore:kept = g.live.stores[r.thread_.i];
+    drop ok(c, "the wide ones were read", kept.has_wide);
+    uint64:mask = raw get64(kept.held, WIDE_AT + X_MASK_AT);
+    XLayout:where_ = g.live.layout;
+    drop ok(c, "ymm has a place if it's there", ((mask & 4u64) != 0u64) == (where_.ymm > 0i64));
+    drop ok(c, "and so have the masks", ((mask & 32u64) != 0u64) == (where_.k > 0i64));
+    drop ok(c, "the lower half of zmm", ((mask & 64u64) != 0u64) == (where_.zmm_low > 0i64));
+    drop ok(c, "the upper half", ((mask & 128u64) != 0u64) == (where_.zmm_high > 0i64));
+    drop ok(c, "and pkru", ((mask & 512u64) != 0u64) == (where_.pkru > 0i64));
     drop same_number(c, "a register that this one doesn't have", (raw t_register(@s, @g, r.thread_, 73i64)).len, 0i64);
 
     News:last = n;

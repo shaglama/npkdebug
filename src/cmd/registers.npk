@@ -35,7 +35,7 @@ func:show_register = bool(Desk->:d, string:name, Face:f) never fails {
     Look:l = raw look_now(d);
     l.quiet_address = true;
     TypeKind:k = raw value_kind(d, v);
-    if (d.s.values[v.i].whereabouts == Whereabouts.Gone) { drop put(@d.out, "<not saved>"); }
+    if (d.s.values[v.i].whereabouts == Whereabouts.Gone) { drop put(@d.out, is (d.vals.more[v.i].missing) : "<unavailable>" : "<not saved>"); }
     else if (!(raw fetched(d, v))) { drop put(@d.out, "*value not available*"); d.failed = false; }
     else if (k == TypeKind.Float) {
         drop put_inner(d, @d.out, v, @l, 0i64);
@@ -84,11 +84,11 @@ func:in_group = bool(int64:r, int64:group) pure never fails {
     bool:plain = r <= GS || (r >= K0 && r < ZMM0H) || r == FS_BASE || r == GS_BASE;
     bool:real = r >= ST0 && r < XMM0;
     bool:other = (r >= XMM0 && r < K0 && r != MXCSR) || (r >= ZMM0H && r < PKRU);            // the wide ones have names of their own
-    if (group == 0i64) { pass plain; }
+    if (group == 0i64) { pass plain || r == PL3_SSP; }
     if (group == 1i64) { pass real; }
-    if (group == 2i64) { pass r == ORIG_RAX || r == PL3_SSP; }
+    if (group == 2i64) { pass r == ORIG_RAX; }
     if (group == 3i64) { pass r == MXCSR; }
-    if (group == ALL) { pass !other && r != ORIG_RAX && r != PL3_SSP; }
+    if (group == ALL) { pass !other && r != ORIG_RAX; }
     if (group == 7i64) { pass (r >= XMM0 && r <= MXCSR) || (r >= XMM16 && r < YMM16H); }
     pass group < 7i64;
 };

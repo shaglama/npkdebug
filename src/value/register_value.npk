@@ -190,7 +190,16 @@ pub func:register_value = ValueId(Desk->:d, Face:f, FrameId:frame, bool:type_onl
     if (!(raw runs(d)) && (f.reg > MXCSR && f.reg < FS_BASE || f.type == FaceType.Wide || f.type == FaceType.Widest)) { pass NO_VALUE; }
     if (type_only && !(raw runs(d))) { pass raw zero_value(d, t); }
     if (!(raw runs(d))) { drop wrong(d, Code.RunRegister, "No registers."); pass NO_VALUE; }
-    if (f.reg > RIP && (raw frame_bytes(d, frame, f.reg)).len == 0i64) { pass NO_VALUE; }
+    if (f.reg > RIP && (raw frame_bytes(d, frame, f.reg)).len == 0i64) {
+        if (f.reg != PL3_SSP || !d.g.live.has_shadow) { pass NO_VALUE; }
+        // The program hasn't asked for a shadow stack
+        ValueId:none = raw gone_value(d, t);
+        ValueMore:x = d.vals.more[none.i];
+        x.missing = true;
+        x.register = f.reg;
+        d.vals.more[none.i] = x;
+        pass none;
+    }
     Value:v = Value{ type: t, whereabouts: Whereabouts.Register, address: f.reg =>! uint64, bit_at: 0i32, bit_len: 0i32, frame: frame, bytes_at: 0i64 - 1i64, len: f.len };
     ValueMore:m = NOTHING_MORE;
     m.register = f.reg;

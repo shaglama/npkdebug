@@ -198,7 +198,7 @@ func:most_bytes = bool(Desk->:d, Value->:x) never fails {
 pub func:fetched = bool(Desk->:d, ValueId:v) never fails {
     Value:x = d.s.values[v.i];
     if (x.bytes_at >= 0i64) { pass true; }
-    if (x.whereabouts == Whereabouts.Gone) { drop optimized_out(d); pass false; }
+    if (x.whereabouts == Whereabouts.Gone) { if (d.vals.more[v.i].missing) { drop wrong(d, Code.RunRegister, "value is not available"); } else { drop optimized_out(d); } pass false; }
     if (!(raw most_bytes(d, @x))) { pass false; }
     ValueMore:m = d.vals.more[v.i];
     if (x.bit_len > 0i32) {
@@ -764,6 +764,7 @@ pub func:assigned = ValueId(Desk->:d, ValueId:to, ValueId:from_) never fails {
         pass raw variable_value(d, name);
     }
     if (x.type.i != 0i64 && x.type.i == d.vals.helper_type.i) { drop wrong_name(d, Code.ExprNoPlace, "Cannot overwrite convenience function ", raw helper_name(m.inside), ""); pass NO_VALUE; }
+    if (m.missing) { drop wrong(d, Code.RunRegister, "value is not available"); pass NO_VALUE; }
     if (m.variable < 0i64 && !m.signal && (x.whereabouts == Whereabouts.Nowhere || x.whereabouts == Whereabouts.Gone)) { drop wrong(d, Code.ExprNoPlace, "Left operand of assignment is not an lvalue."); pass NO_VALUE; }
     TypeKind:k = raw value_kind(d, to);
     ValueId:v = from_;

@@ -220,7 +220,7 @@ PLANTED = [
     ("src/run/stops.npk", "            t.enabled = false;\n            d.s.stops[i] = t;\n            lost = true;", "            lost = true;", "talks"),
     # WP-20 and WP-29
     ("src/live/registers.npk", "tag = is (power == 32767u64) : 2u64", "tag = is (power == 32767u64) : 1u64", "talks registers", FEW),
-    ("src/cmd/registers.npk", "if (group == 2i64) { pass r == ORIG_RAX || r == PL3_SSP; }", "", "talks"),
+    ("src/cmd/registers.npk", "if (group == 2i64) { pass r == ORIG_RAX; }", "", "talks"),
     ("src/value/signal_value.npk", "drop part_at(d, @p, \"si_utime\", clock, 12i64);", "drop part_at(d, @p, \"si_utime\", clock, 16i64);", "talks"),
     ("src/run/going.npk", "            drop let_go(d, t, how);", "            drop let_go(d, t, Going.On);", "threads", FEW),
     ("src/run/going.npk", "if (raw has_ended(d, process)) { pass raw t_news_now(@d.g, process); }", "if (false) { pass raw t_news_now(@d.g, process); }", "threads"),

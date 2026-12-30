@@ -270,6 +270,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** every form of npkasm's table goes from bytes back to the same instruction and operands.
 
+**As built so far.** Only the commands about registers are there (`src/cmd/registers.npk`), with gdb's groups. GitHub's machine has a smaller processor than this one, and there npkdebug saw no `ymm`. The likely reason, which couldn't be tried here: `cpuid` was stepped over, and in a virtual machine the trap of such a step may get lost. Now a trap stands behind it, and the unit test compares the answer with the parts that the kernel names. A register that the processor has and the program doesn't use, such as `pl3_ssp`, is `<unavailable>`.
+
 ### WP-21 — The text of instructions
 
 **Read.** `code.talk`. `objdump --help` on the ways of writing.
