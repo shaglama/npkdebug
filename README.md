@@ -24,7 +24,7 @@ It's one of a family: the C compiler [npkcee](https://github.com/shaglama/npkcee
 | [The plan](roadmap/plan/README.md) | what npkdebug does, and 58 packages of work with 11 checkpoints |
 | [The cases](docs/TESTING.md#the-cases) | 214 cases: small talks with a debugger, with every answer known and tried with gdb. Ten of them show where npkdebug does better, or will, [each with its reason](roadmap/plan/02-COMMANDS-AND-ANSWERS-SPEC.md#9-where-npkdebug-differs-from-gdb-171) |
 | [The long talks](docs/TESTING.md#the-long-talks) | over 29,000 answers of gdb about 30 programs, compared word for word |
-| [The instructions](docs/TESTING.md#the-gates) | 13,763 forms of x86-64 instructions with gdb's text in both ways of writing, and all code of the C library read the same way as gdb does, in a third of its time |
+| [The instructions](docs/TESTING.md#the-gates) | 13,764 forms of x86-64 instructions with gdb's text in both ways of writing, and all code of the C library read the same way as gdb does, in a third of its time |
 | [A tracer](tests/seed/tracer.npk) | 178 lines of Nitpick that start a program, stop it at a place, and let it go: the smallest debugger, and the proof that it can be done |
 | [Findings](docs/FINDINGS.md) | what npkdebug learned about Nitpick |
 | [Measurements](research/2026-12-30-gdb-and-the-machine.md) | how long gdb takes, and what Linux and Nitpick offer |

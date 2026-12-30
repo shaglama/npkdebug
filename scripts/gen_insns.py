@@ -360,9 +360,9 @@ def main():
     forms = [form(t, "w" in free[k], "l" in free[k])._replace(masks=m) for (k, t), m in zip(first.items(), masked(first.values()))] + list(extra.values())
     # What gdb calls bad in one place only
     forms += [form(t)._replace(shift=1 << NOT_TAKEN + len(t[0].imms), imms=()) for t in misplaced([(r, m) for r in table if in_rm(r) is not None and r.enc == LEGACY for m in (False, True) if encoded(r, m) is None])]
-    others = [(code, field) for code in (0xA6, 0xA7) for field in range(8)]
-    forms += [Form(1, code, False, 2 + field, -1, -1, 0, 0, 0, 0, ANY, ANY, 0, -1, False, a.split()[0], a.split()[0], (((PLACES.index("fixed"), "(bad)"),),) * 2, True, (), 1 << NOT_TAKEN, 0, False, False, False, False)
-              for (code, field), a in zip(others, ask([bytes([0x0F, code, 0xC1 | field << 3]) for code, field in others], "att")) if a.endswith(" (bad)")]
+    others = [(code, field, pp) for code in (0xA6, 0xA7) for field in range(8) for pp in (0, 2, 3)]
+    forms += [Form(1, code, False, 2 + field, -1, -1, 0, pp, 0, 0, ANY, ANY, 0, -1, False, a.split()[0], a.split()[0], (((PLACES.index("fixed"), "(bad)"),),) * 2, True, (), 1 << NOT_TAKEN, 0, False, False, False, False)
+              for (code, field, pp), a in zip(others, ask([b"  \xf3\xf2"[pp:pp + (pp > 0)] + bytes([0x0F, code, 0xC1 | field << 3]) for code, field, pp in others], "att")) if re.fullmatch(r"[a-z0-9-]+ +\(bad\)", a)]
     # `inc` and `dec` were REX prefixes for so long that only REX2 finds them again
     forms += [Form(0, code, True, 0, -1, -1, 0, 0, 0, size, ANY, ANY, 0, -1, False, name, name, (((PLACES.index("low"), CLASSES.index(kind)),),) * 2, True, (), 1, 0, False, False, False, False)
               for name, code in (("inc", 0x40), ("dec", 0x48)) for size, kind in ((1, "w"), (2, "d"), (3, "q"))]

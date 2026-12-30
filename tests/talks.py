@@ -509,7 +509,7 @@ def no_memory():
     # An address in a library, which isn't there yet when the program starts again
     out = subprocess.run(["gdb", "-q", "-nx", "-batch", "-iex", "set debug-file-directory /nonexistent", "-ex", "break main", "-ex", "run", "-ex", "print (long)puts", harness.build("calls")], capture_output=True, text=True, check=True).stdout
     at = re.search(r"\$1 = (\d+)", out)[1]
-    yield from ("break leaf", "run", f"break *{at}", "info breakpoints", "run", "info breakpoints", "continue", "kill", "starti", "info breakpoints", "continue")
+    yield from ("break leaf", "run", f"break *{at}", "info breakpoints", "continue", "run", "info breakpoints", "continue", "kill", "starti", "info breakpoints", "continue")
 
 
 def script(name):

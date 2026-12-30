@@ -251,7 +251,7 @@ PLANTED = [
     ("src/insn/decode.npk", "y.disp = y.disp * (1i64 << (raw form_cell(x.line, row, F_SHIFT)));", "", "insns forms"),
     ("src/insn/decode.npk", "x.vvvv = 15i64 - ((third >> 3i64) & 15i64);", "x.vvvv = 7i64 - ((third >> 3i64) & 7i64);", "insns forms"),
     ("src/insn/decode.npk", "if ((flags & FLAG_ADDRESS32) != 0i64 && !x.address32) { pass false; }", "", "insns forms"),
-    ("src/insn/decode.npk", "if (!has_v && x.vvvv != 0i64 && x.line != (MAPS_VEX * 256i64) + 77hexi64) { pass true; }", "", "insns random"),
+    ("src/insn/decode.npk", "if (!has_v && x.vvvv != 0i64) { pass true; }", "", "insns random"),
     ("src/insn/decode.npk", "pass is ((raw cell(x, F_IMMS)) % 5i64 == 2i64) : to & 65535u64 : to;", "pass to;", "insns forms"),
     ("src/insn/table.npk", "|ord|eq_uq|nge|ngt|", "|ord|nge|eq_uq|ngt|", "insns forms"),
     # WP-21
