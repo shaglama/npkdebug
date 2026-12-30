@@ -307,7 +307,8 @@ func:fits_form = bool(Insn->:x, int64:at, int64:modrm, int64:apx, bool:loose) ne
         }
         pass true;
     }
-    if (pp != x.last) { pass false; }
+    // `vzeroall` doesn't look at these bits
+    if (pp != x.last && x.line != (MAPS_VEX * 256i64) + 77hexi64) { pass false; }
     int64:wl = raw form_cell(x.line, at, F_WL);
     if (wl / 5i64 != 4i64) { if ((wl / 5i64 == 1i64) != x.wide) { pass false; } }
     if (wl % 5i64 != 4i64) { if (wl % 5i64 != x.length) { pass false; } }
@@ -445,7 +446,7 @@ func:says_too_much = bool(Insn->:x) never fails {
         if (place == IN_VVVV || place == IN_FLAGS) { has_v = true; }
         if (k == 0i64 && (place == IN_MEMORY || (raw cell(x, F_OPERANDS + 1i64)) == CLASS_MASK)) { to_mask = true; }
     }
-    if (!has_v && x.vvvv != 0i64 && x.line != (MAPS_VEX * 256i64) + 77hexi64) { pass true; }
+    if (!has_v && x.vvvv != 0i64) { pass true; }
     // PUSH2 and POP2 of APX don't take the top of the stack, nor does the latter write to one register twice
     bool:pops = x.line == (MAP_APX * 256i64) + 8Fhexi64;
     if (pops || x.line == (MAP_APX * 256i64) + 0FFhexi64 && (raw cell(x, F_MODRM)) == 8i64) { if (x.rm == 4i64 || x.vvvv == 4i64 || (pops && x.rm == x.vvvv)) { pass true; } }

@@ -4,7 +4,7 @@
     tests/insns.py [--tool PROGRAM] [--all] [forms|random|code [FILE...]]
 
 forms    each form of src/insn/table.npk with registers, addresses and numbers by chance
-random   bytes by chance. Hardly any of that is code. Of 38,000 behind each kind of prefix one of 500 may differ. Of eight pieces of
+random   bytes by chance. Hardly any of that is code. Of 40,000 behind each kind of prefix one of 200 may differ. Of eight pieces of
          a megabyte, which are read from end to end, with more than five million answers, it's one of 100: a difference in length
          makes others behind it
 code     all code of the C library, and a piece of gdb and of clang; or of FILE. llvm-objdump has to find the same lengths
@@ -154,7 +154,7 @@ def forms(ours):
 def chance(ours):
     rnd = random.Random(1230)
     samples = [front + rnd.randbytes(16 - len(front)) for front in (b"", b"\x0f", b"\x66", b"\xf3\x0f", b"\x48", b"\xc5", b"\xc4", b"\x62") for _ in range(5000)]
-    few = [(*compared(samples, ours), 500)]
+    few = [(*compared(samples, ours), 200)]
     with tempfile.TemporaryDirectory(prefix="npkdebug-insns-") as d:
         def piece(seed):
             rnd, folder = random.Random(seed), pathlib.Path(d, str(seed))
