@@ -1,0 +1,703 @@
+// Commands for places to stop: break and its kin, condition, ignore, enable, disable, delete, clear, info breakpoints (PORT-13,
+// plan doc 02 §7, WP-24).
+
+mod:breaks;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../base/pattern.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/index.npk".*;
+use "../source/files.npk".*;
+use "../source/spots.npk".*;
+use "../stack/frames.npk".*;
+use "../value/value.npk".*;
+use "../value/print_type.npk".*;
+use "../value/print_value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "../run/run_store.npk".*;
+use "../run/stops.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./typed.npk".*;
+use "./framing.npk".*;
+use "./running.npk".*;
+
+// --- break -----------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// What the words behind `break` say, taken apart.
+struct:Order = { string:place; string:condition; int64:only_thread; bool:force; bool:good; };
+
+func:is_option = bool(string:w) never fails {
+    pass (raw byte_at(w, 0i64)) == 45u8 && w.len > 1i64 && !(raw is_digit(raw byte_at(w, 1i64)));
+};
+
+// `-function leaf -line 9` and the like become the place that they mean.
+func:read_order = Order(Desk->:d, string:words) never fails {
+    Order:o = Order{ place: "", condition: "", only_thread: 0i64, force: false, good: false };
+    string:source = "";
+    string:function = "";
+    string:line = "";
+    string:label = "";
+    string:rest = "";
+    int64:at = 0i64;
+    while (at < words.len) unbounded {                         // each round takes a word
+        int64:i = at;
+        string:w = raw copy_of(raw next_word(words, @i));
+        if (!(raw is_option(w))) { break; }
+        string:n = raw copy_of(raw from(w, 1i64));
+        if (n.len >= 2i64 && (raw begins("force-condition", n))) { o.force = true; at = i; continue; }
+        if ((raw begins("qualified", n))) { at = i; continue; }
+        bool:takes = (raw begins("source", n)) || (raw begins("function", n)) || (raw begins("line", n)) || (raw begins("label", n));
+        if (!takes) { drop wrong_name(d, Code.NamePlace, "invalid explicit argument, \"", w, "\""); pass o; }
+        string:v = raw copy_of(raw next_word(words, @i));
+        if (v.len == 0i64) { drop wrong_name(d, Code.NamePlace, "missing argument for \"", w, "\""); pass o; }
+        if (raw begins("source", n)) { source = raw copy_of(v); }
+        else if (raw begins("function", n)) { function = raw copy_of(v); }
+        else if ((raw begins("line", n)) && n.len > 1i64) { line = raw copy_of(v); }
+        else { label = raw copy_of(v); }
+        at = i;
+    }
+    if (source.len > 0i64 && function.len == 0i64 && line.len == 0i64) { drop wrong(d, Code.NamePlace, "Source filename requires function, label, or line offset."); pass o; }
+    if (label.len > 0i64) { drop wrong_name(d, Code.NamePlace, "No label \"", label, "\" defined in function \""); drop put(@d.said, function); drop put(@d.said, "\"."); pass o; }
+    if (function.len > 0i64 || line.len > 0i64) {
+        string:inner = raw either(function.len > 0i64, function, line);
+        if (function.len > 0i64 && line.len > 0i64) { inner = string_concat(string_concat(function, ":"), line); }
+        o.place = is (source.len > 0i64) : string_concat(string_concat(source, ":"), inner) : string_concat(inner, "");
+        rest = raw copy_of(raw from(words, at));
+    }
+    else {
+        // The place goes up to `if` or `thread`
+        string:own = raw copy_of(raw from(words, at));
+        int64:ends = raw order_ends(own);
+        o.place = raw copy_of(raw trim(raw part(own, 0i64, ends)));
+        rest = raw copy_of(raw from(own, ends));
+    }
+    // Behind the place
+    int64:k = 0i64;
+    while (k < rest.len) unbounded {                           // each round takes a word
+        int64:i = k;
+        string:w = raw copy_of(raw next_word(rest, @i));
+        if (raw begins(w, "if")) {
+            int64:from_ = raw find(rest, "if", k);
+            string:c = raw copy_of(raw trim(raw from(rest, from_ + 2i64)));
+            // `thread 2` may stand behind the condition too
+            int64:words_from = raw find(c, " thread ", 0i64);
+            if (words_from > 0i64) {
+                Number:n = raw digits(c, words_from + 8i64, 10u64);
+                if (n.good && words_from + 8i64 + n.len == c.len) { rest = raw copy_of(raw from(c, words_from + 1i64)); c = raw copy_of(raw part(c, 0i64, words_from)); o.condition = move(c); k = 0i64; continue; }
+            }
+            o.condition = move(c);
+            break;
+        }
+        if (raw same(w, "-force-condition")) { o.force = true; k = i; continue; }
+        if ((raw same(w, "thread")) || (raw same(w, "inferior")) || (raw same(w, "task"))) {
+            string:v = raw copy_of(raw next_word(rest, @i));
+            Number:n = raw digits(v, 0i64, 10u64);
+            if (raw same(w, "thread")) {
+                if (!n.good) { drop wrong_name(d, Code.RunNoProgram, "Invalid thread ID: ", raw from(rest, raw find(rest, v, k)), ""); pass o; }
+                bool:there = false;
+                for (int64:t in 1i64...d.s.threads.count) { if (d.s.threads[t].number == (n.value =>! int64) && d.s.threads[t].state != RunState.Gone) { there = true; } }
+                if (!there) { drop wrong_name(d, Code.RunNoProgram, "Unknown thread ", v, "."); pass o; }
+                o.only_thread = n.value =>! int64;
+            }
+            k = i;
+            continue;
+        }
+        drop place_junk(d, raw copy_of(raw from(rest, k)));
+        pass o;
+    }
+    o.good = true;
+    pass o;
+};
+// Where the place ends and `if` and the like begin.
+func:order_ends = int64(string:t) never fails {
+    int64:depth = 0i64;
+    uint8:quote = 0u8;
+    int64:i = 0i64;
+    while (i < t.len) decreases t.len - i {
+        uint8:c = raw byte_at(t, i);
+        if (quote != 0u8) { if (c == quote) { quote = 0u8; } }
+        else if (c == 34u8 || c == 39u8) { quote = c; }
+        else if (c == 40u8) { depth = depth + 1i64; }
+        else if (c == 41u8) { depth = depth - 1i64; }
+        else if (depth == 0i64 && (i == 0i64 || (raw is_blank(raw byte_at(t, i - 1i64))))) {
+            int64:k = i;
+            string:w = raw next_word(t, @k);
+            if (((raw same(w, "if")) && k < t.len) || (raw same(w, "-force-condition")) || (((raw same(w, "thread")) || (raw same(w, "task")) || (raw same(w, "inferior"))) && k < t.len)) { pass i; }
+        }
+        i = i + 1i64;
+    }
+    pass t.len;
+};
+
+func:stop_word = string(StopKind:k, bool:temporary) pure never fails {
+    if (k == StopKind.HardBreak) { pass "Hardware assisted breakpoint"; }
+    if (k == StopKind.Print) { pass "Dprintf"; }
+    pass is (temporary) : "Temporary breakpoint" : "Breakpoint";
+};
+pub func:say_stop = NIL(Desk->:d, int64:row) never fails {
+    Stop:t = d.s.stops[row];
+    drop say(d, raw stop_word(t.kind, t.afterwards == Afterwards.Delete));
+    drop say(d, " ");
+    drop say_number(d, t.number);
+    if (t.location_count == 0i64) { drop say(d, " ("); drop say(d, raw stop_text(d, t.place)); drop say_line(d, ") pending."); pass NIL; }
+    Location:l = d.s.locations[t.first_location.i];
+    drop say(d, " at ");
+    drop say_hex(d, l.address);
+    if (t.location_count > 1i64) { drop say(d, ": "); drop say(d, raw stop_text(d, t.place)); drop say(d, ". ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
+    if (l.line > 0i64 && l.file.i != 0i64) { drop say(d, ": file "); drop say(d, raw name_text(@d.s, l.file)); drop say(d, ", line "); drop say_number(d, l.line); drop say(d, "."); }
+    drop say_line(d, "");
+    pass NIL;
+};
+
+// The place as it's kept, so that it means the same later: a line without a file gets its file.
+func:whole_place = string(Desk->:d, string:place, List<Spot>->:spots, int64:line) never fails {
+    uint8:c = raw byte_at(place, 0i64);
+    if (((raw is_digit(c)) || c == 43u8 || c == 45u8) && (<-spots).count > 0i64) {
+        Spot:x = (<-spots)[0i64];
+        if (x.file > 0i64) {
+            Buf:o = raw buf_new();
+            drop put(@o, raw shown_name(d, x.file));
+            drop put_byte(@o, 58u8);
+            drop put_signed(@o, is (line > 0i64) : line : x.line);
+            pass raw buf_take(@o);
+        }
+    }
+    pass raw copy_of(place);
+};
+
+// Whether a condition can be worked out at a place. If not, it's said why.
+func:condition_fits = bool(Desk->:d, string:condition, Spot:at) never fails {
+    if (condition.len == 0i64) { pass true; }
+    Here:h = raw here_at(d, at.address);
+    Scene:s = NO_SCENE;
+    s.in_unit = h.in_unit;
+    s.debug = h.debug;
+    s.address = h.address;
+    s.function = (raw function_here(d, h)).entry;
+    Tree:t = raw read_expression(d, condition, 0i64, s, true);
+    pass !d.failed;
+};
+
+// Makes a breakpoint. The answer is its row, or 0.
+pub func:make_break = int64(Desk->:d, string:words, StopKind:kind, bool:temporary, bool:quiet) never fails {
+    Order:o = raw read_order(d, words);
+    if (!o.good) { pass 0i64; }
+    List<Spot>:places = raw list_init::<Spot>(2i64);
+    string:place = raw copy_of(o.place);
+    if (kind == StopKind.HardBreak && !(raw runs(d))) { drop wrong(d, Code.NamePlace, "No hardware breakpoint support in the target."); pass 0i64; }
+    if (o.place.len == 0i64) {
+        // Right here
+        if (!(raw runs(d))) { drop wrong(d, Code.NamePlace, "No default breakpoint address now."); pass 0i64; }
+        FrameId:f = raw chosen_frame(d);
+        uint64:pc = d.s.frames[f.i].pc;
+        Buf:b = raw buf_new();
+        drop put_byte(@b, 42u8);
+        drop put_hex(@b, pc);
+        place = raw buf_take(@b);
+        Spot:x = NO_SPOT;
+        x.address = pc;
+        x.by_address = true;
+        drop list_push(@places, x);
+        places = raw stop_places(d, @places, 0i64);
+    }
+    else {
+        Where:w = raw read_where(d, o.place, 0i64, false);
+        if (w.good && w.next < o.place.len) { if ((raw trim(raw from(o.place, w.next))).len > 0i64) { drop place_junk(d, raw copy_of(raw trim(raw from(o.place, w.next)))); pass 0i64; } }
+        if (w.good) {
+            places = raw stop_places(d, @w.spots, w.line);
+            if (places.count == 0i64) {
+                int64:line = w.line;
+                drop wrong(d, Code.NamePlace, "No compiled code for line ");
+                drop put_signed(@d.said, line);
+                int64:colon = raw find_byte(o.place, 58u8, 0i64);
+                if (colon > 0i64) { drop put(@d.said, " in file \""); drop put(@d.said, raw part(o.place, 0i64, colon)); drop put(@d.said, "\"."); } else { drop put(@d.said, " in the current file."); }
+            }
+            else { place = raw whole_place(d, o.place, @places, w.line); }
+        }
+        if (d.failed) {
+            // Only what may come with a library can wait for one
+            uint8:first = raw byte_at(o.place, 0i64);
+            bool:by_number = (raw is_digit(first)) || first == 43u8 || first == 45u8;
+            if (d.code != Code.NameUnknown && d.code != Code.NamePlace || (raw begins(raw buf_view(@d.said), "malformed")) || first == 42u8) { pass 0i64; }
+            if (by_number && (raw begins(raw buf_view(@d.said), "No symbol table"))) { pass 0i64; }
+            string:how = raw text_value(d, S_BREAKPOINT_PENDING);
+            if (raw same(how, "off")) { pass 0i64; }
+            d.failed = false;
+            drop write_out(d);
+            Buf:e = raw buf_new();
+            drop put(@e, raw buf_view(@d.said));
+            drop put_byte(@e, 10u8);
+            discard(raw flush_to(@e, 2i64));
+            drop buf_free(@e);
+            if (raw same(how, "auto")) {
+                string:what = is (kind == StopKind.HardBreak) : "Make hw breakpoint" : is (kind == StopKind.Print) : "Make dprintf" : "Make breakpoint";
+                if (!(raw no_unless_typed(d, string_concat(what, " pending on future shared library load? ")))) { pass 0i64; }
+            }
+            drop list_clear(@places);
+        }
+    }
+    bool:doubtful = false;
+    if (o.condition.len > 0i64 && places.count > 0i64) {
+        if (!(raw condition_fits(d, o.condition, places[0i64]))) {
+            if (!o.force) { pass 0i64; }
+            d.failed = false;
+            doubtful = true;
+            drop write_out(d);
+            Buf:e = raw buf_new();
+            drop put(@e, "warning: failed to validate condition at location 1, disabling:\n  ");
+            drop put(@e, raw buf_view(@d.said));
+            drop put_byte(@e, 10u8);
+            discard(raw flush_to(@e, 2i64));
+            drop buf_free(@e);
+        }
+    }
+    int64:row = raw new_stop(d, kind, place, @places);
+    Stop:t = d.s.stops[row];
+    if (temporary) { t.afterwards = Afterwards.Delete; }
+    t.only_thread = o.only_thread;
+    NameId:condition = raw set_stop_text(d, o.condition);
+    t.condition = condition;
+    d.s.stops[row] = t;
+    // Where the condition says nothing, the program doesn't stop
+    if (doubtful) { for (int64:i in 0i64...t.location_count) { d.s.locations[t.first_location.i + i].enabled = false; } }
+    if (!quiet) { drop say_stop(d, row); }
+    pass row;
+};
+
+// --- numbers of breakpoints ---------------------------------------------------------------------------------------------------------------------------------------------
+
+// Reads `3`, `2-5`, `2.1` and `$n` from a list. What isn't good says how: gdb has other words for that in each command.
+#[derive(Copy)]
+pub enum:Flaw = { None; Empty; Word; Zero; Variable; Backward; Negative; };
+pub struct:Span = { Flaw:flaw; int64:first; int64:last; int64:place; string:word; };        // `place` of 2.1, or 0
+func:flawed = Span(Flaw:f, string:word) never fails { pass Span{ flaw: f, first: 0i64, last: 0i64 - 1i64, place: 0i64, word: raw copy_of(word) }; };
+pub func:next_span = Span(Desk->:d, string:words, int64->:at) never fails {
+    string:w = raw copy_of(raw next_word(words, at));
+    if (w.len == 0i64) { pass raw flawed(Flaw.Empty, w); }
+    if ((raw byte_at(w, 0i64)) == 36u8) {
+        ValueId:v = raw value_of_words(d, w);
+        if (d.failed) { pass raw flawed(Flaw.Word, w); }
+        if (!(raw is_number_kind(raw value_kind(d, v)))) { drop say_line(d, "Convenience variable must have integer value."); pass raw flawed(Flaw.Variable, w); }
+        int64:n = (raw number_in(d, v)) =>! int64;
+        pass is (n <= 0i64) : raw flawed(is (n < 0i64) : Flaw.Negative : Flaw.Zero, w) : Span{ flaw: Flaw.None, first: n, last: n, place: 0i64, word: raw copy_of(w) };
+    }
+    if ((raw byte_at(w, 0i64)) == 45u8) { pass raw flawed(Flaw.Negative, w); }
+    Number:n = raw digits(w, 0i64, 10u64);
+    if (!n.good) { pass raw flawed(Flaw.Word, w); }
+    int64:first = n.value =>! int64;
+    if (n.len == w.len) { pass is (first == 0i64) : raw flawed(Flaw.Zero, w) : Span{ flaw: Flaw.None, first: first, last: first, place: 0i64, word: raw copy_of(w) }; }
+    uint8:c = raw byte_at(w, n.len);
+    Number:m = raw digits(w, n.len + 1i64, 10u64);
+    if (c == 45u8 && m.good && n.len + 1i64 + m.len == w.len) {
+        if ((m.value =>! int64) < first) { pass raw flawed(Flaw.Backward, w); }
+        pass Span{ flaw: Flaw.None, first: first, last: m.value =>! int64, place: 0i64, word: raw copy_of(w) };
+    }
+    if (c == 46u8 && m.good) { pass Span{ flaw: Flaw.None, first: first, last: first, place: m.value =>! int64, word: raw copy_of(w) }; }
+    pass raw flawed(Flaw.Zero, w);
+};
+// What a list of numbers says of a word that's no number.
+func:say_flaw = NIL(Desk->:d, Span->:x) never fails { drop say_flaw_of(d, x, "breakpoint"); pass NIL; };
+pub func:say_flaw_of = NIL(Desk->:d, Span->:x, string:what) never fails {
+    if (x.flaw == Flaw.Negative) { drop wrong(d, Code.CliWords, "negative value"); }
+    else if (x.flaw == Flaw.Backward) { drop wrong(d, Code.CliWords, "inverted range"); }
+    else if (x.flaw == Flaw.Zero || x.flaw == Flaw.Variable) { drop warn(d, string_concat(string_concat("bad ", what), string_concat(string_concat(" number at or near '", is (x.flaw == Flaw.Variable && !(raw same(what, "breakpoint"))) : raw copy_of(x.word) : "0"), "'"))); }
+    pass NIL;
+};
+func:no_such = NIL(Desk->:d, int64:n) never fails { drop say(d, "No breakpoint number "); drop say_number(d, n); drop say_line(d, "."); pass NIL; };
+func:has_stops = bool(Desk->:d) never fails { for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { pass true; } } pass false; };
+
+func:delete = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) {
+        if (raw has_stops(d)) { if (!(raw yes_if_typed(d, "Delete all breakpoints, watchpoints, tracepoints, and catchpoints? "))) { pass NIL; } }
+        for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { drop delete_stop(d, i); } }
+        pass NIL;
+    }
+    int64:at = 0i64;
+    while (at < words.len && !d.failed) unbounded {            // each round takes a word
+        Span:x = raw next_span(d, words, @at);
+        if (x.flaw != Flaw.None) { drop say_flaw(d, @x); if (x.flaw == Flaw.Empty) { break; } continue; }
+        for (int64:n in x.first...(x.last + 1i64)) { int64:row = raw stop_with(d, n); if (row == 0i64) { drop no_such(d, n); } else { drop delete_stop(d, row); } }
+    }
+    pass NIL;
+};
+
+#[derive(Copy)]
+enum:How = { On; Off; Once; ThenDelete; Counted; };
+func:switch_one = NIL(Desk->:d, int64:row, How:how, int64:count) never fails {
+    Stop:t = d.s.stops[row];
+    t.enabled = how != How.Off;
+    if (how == How.Once) { t.afterwards = Afterwards.Disable; }
+    if (how == How.ThenDelete) { t.afterwards = Afterwards.Delete; }
+    if (how == How.Counted) { t.enable_count = count; t.afterwards = Afterwards.Disable; }
+    d.s.stops[row] = t;
+    pass NIL;
+};
+func:switch = NIL(Desk->:d, string:words, How:how) never fails {
+    int64:at = 0i64;
+    int64:count = 0i64;
+    if (how == How.Counted) {
+        string:w = raw copy_of(raw next_word(words, @at));
+        if (w.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (hit count)."); pass NIL; }
+        Number:n = raw digits(w, 0i64, 10u64);
+        count = is (n.good) : n.value =>! int64 : 0i64;
+    }
+    if (at >= words.len) {
+        if (how == How.On || how == How.Off) {
+            for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { drop switch_one(d, i, how, 0i64); } }
+            pass NIL;
+        }
+        drop wrong(d, Code.CliWords, "Argument required (one or more breakpoint numbers).");
+        pass NIL;
+    }
+    while (at < words.len && !d.failed) unbounded {            // each round takes a word
+        Span:x = raw next_span(d, words, @at);
+        if (x.flaw == Flaw.Zero) { drop wrong_name(d, Code.CliWords, "Bad breakpoint number '", x.word, "'"); break; }
+        if (x.flaw != Flaw.None) { drop say_flaw(d, @x); if (x.flaw == Flaw.Empty) { break; } continue; }
+        for (int64:n in x.first...(x.last + 1i64)) {
+            int64:row = raw stop_with(d, n);
+            if (row == 0i64) { drop no_such(d, n); continue; }
+            if (x.place > 0i64) {
+                Stop:t = d.s.stops[row];
+                if (x.place > t.location_count) { drop wrong(d, Code.CliWords, "Bad breakpoint location number '"); drop put_signed(@d.said, x.place); drop put_byte(@d.said, 39u8); pass NIL; }
+                Location:l = d.s.locations[t.first_location.i + x.place - 1i64];
+                l.enabled = how != How.Off;
+                d.s.locations[t.first_location.i + x.place - 1i64] = l;
+                continue;
+            }
+            drop switch_one(d, row, how, count);
+        }
+    }
+    pass NIL;
+};
+
+func:condition = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (breakpoint number)."); pass NIL; }
+    int64:at = 0i64;
+    bool:force = false;
+    string:first = raw next_word(words, @at);
+    if ((raw begins("-force", first)) && first.len > 1i64) { force = true; } else { at = 0i64; }
+    Span:x = raw next_span(d, words, @at);
+    if (d.failed) { pass NIL; }
+    if (x.flaw != Flaw.None) { drop wrong_name(d, Code.CliWords, "Bad breakpoint argument: '", words, "'"); pass NIL; }
+    int64:row = raw stop_with(d, x.first);
+    if (row == 0i64) { drop wrong(d, Code.CliWords, "No breakpoint number "); drop put_signed(@d.said, x.first); drop put_byte(@d.said, 46u8); pass NIL; }
+    string:c = raw copy_of(raw from(words, at));
+    Stop:t = d.s.stops[row];
+    if (c.len == 0i64) {
+        t.condition = NO_NAME;
+        d.s.stops[row] = t;
+        if (!d.s.options.batch) { drop say(d, "Breakpoint "); drop say_number(d, t.number); drop say_line(d, " now unconditional."); }
+        pass NIL;
+    }
+    if (t.location_count > 0i64) {
+        Spot:s = NO_SPOT;
+        s.address = d.s.locations[t.first_location.i].address;
+        if (!(raw condition_fits(d, c, s)) && !force) { pass NIL; }
+        d.failed = false;
+    }
+    NameId:own = raw set_stop_text(d, c);
+    t.condition = own;
+    d.s.stops[row] = t;
+    pass NIL;
+};
+
+func:ignore = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (a breakpoint number)."); pass NIL; }
+    int64:at = 0i64;
+    Span:x = raw next_span(d, words, @at);
+    if (d.failed) { pass NIL; }
+    if (x.flaw != Flaw.None) { drop wrong_name(d, Code.CliWords, "bad breakpoint number: '", words, "'"); pass NIL; }
+    if (at >= words.len) { drop wrong(d, Code.CliWords, "Second argument (specified ignore-count) is missing."); pass NIL; }
+    ValueId:v = raw value_of_words(d, raw copy_of(raw from(words, at)));
+    if (d.failed) { pass NIL; }
+    int64:n = (raw number_in(d, v)) =>! int64;
+    if (n < 0i64) { n = 0i64; }
+    int64:row = raw stop_with(d, x.first);
+    if (row == 0i64) { drop wrong(d, Code.CliWords, "No breakpoint number "); drop put_signed(@d.said, x.first); drop put_byte(@d.said, 46u8); pass NIL; }
+    Stop:t = d.s.stops[row];
+    t.ignore = n;
+    d.s.stops[row] = t;
+    if (d.s.options.batch) { pass NIL; }
+    if (n == 0i64) { drop say(d, "Will stop next time breakpoint "); drop say_number(d, t.number); drop say(d, " is reached."); }
+    else if (n == 1i64) { drop say(d, "Will ignore next crossing of breakpoint "); drop say_number(d, t.number); drop say(d, "."); }
+    else { drop say(d, "Will ignore next "); drop say_number(d, n); drop say(d, " crossings of breakpoint "); drop say_number(d, t.number); drop say(d, "."); }
+    drop say_line(d, "");
+    pass NIL;
+};
+
+func:clear = NIL(Desk->:d, string:words) never fails {
+    List<uint64>:at = raw list_init::<uint64>(4i64);
+    List<int64>:gone = raw list_init::<int64>(4i64);
+    int64:file = 0i64;
+    int64:line = 0i64;
+    if (words.len == 0i64) {
+        if (!(raw runs(d))) { drop wrong(d, Code.NamePlace, "No source file specified."); pass NIL; }
+        FrameId:f = raw chosen_frame(d);
+        FrameLine:l = raw frame_line(d, f);
+        file = l.file;
+        line = l.line;
+        drop list_push(@at, d.s.frames[f.i].pc);
+    }
+    else {
+        Where:w = raw read_where(d, words, 0i64, false);
+        if (!w.good) { pass NIL; }
+        List<Spot>:places = raw stop_places(d, @w.spots, w.line);
+        for (int64:i in 0i64...places.count) { drop list_push(@at, places[i].address); if (places[i].by_line) { file = places[i].file; line = places[i].line; } }
+    }
+    for (int64:i in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[i];
+        if (t.number <= 0i64 || !(raw is_break(t.kind))) { continue; }
+        bool:hit = false;
+        for (int64:k in 0i64...t.location_count) {
+            Location:l = d.s.locations[t.first_location.i + k];
+            for (int64:m in 0i64...at.count) { if (at[m] == l.address) { hit = true; } }
+            if (line > 0i64 && l.line == line && file > 0i64) { if (l.file.i == d.src.files[file].shown.i) { hit = true; } }
+        }
+        if (hit) { drop list_push(@gone, i); }
+    }
+    if (gone.count == 0i64) { if (words.len > 0i64) { drop wrong_name(d, Code.NamePlace, "No breakpoint at ", words, "."); } else { drop wrong(d, Code.NamePlace, "No breakpoint at this line."); } pass NIL; }
+    if (!d.s.options.batch || gone.count > 1i64) {
+        drop say(d, is (gone.count > 1i64) : "Deleted breakpoints " : "Deleted breakpoint ");
+        for (int64:i in 0i64...gone.count) { drop say_number(d, d.s.stops[gone[i]].number); drop say(d, " "); }
+        drop say_line(d, "");
+    }
+    for (int64:i in 0i64...gone.count) { drop delete_stop(d, gone[i]); }
+    pass NIL;
+};
+
+// --- info breakpoints ------------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:kind_word = string(StopKind:k) pure never fails {
+    if (k == StopKind.Break) { pass "breakpoint"; }
+    if (k == StopKind.HardBreak) { pass "hw breakpoint"; }
+    if (k == StopKind.Print) { pass "dprintf"; }
+    if (k == StopKind.Watch) { pass "hw watchpoint"; }
+    if (k == StopKind.WatchRead) { pass "read watchpoint"; }
+    if (k == StopKind.WatchAccess) { pass "acc watchpoint"; }
+    pass "catchpoint";
+};
+func:put_location = NIL(Desk->:d, Location:l) never fails {
+    drop put_address(@d.out, l.address);
+    drop put_byte(@d.out, 32u8);
+    if (l.line > 0i64 && l.file.i != 0i64) {
+        string:name = is (l.function.of.i != 0i64) : raw name_at(d, l.function) : "";
+        if (name.len > 0i64) { drop say(d, "in "); drop say(d, name); drop say(d, " "); }
+        drop say(d, "at ");
+        drop say(d, raw name_text(@d.s, l.file));
+        drop say(d, ":");
+        drop say_number(d, l.line);
+        pass NIL;
+    }
+    discard(raw put_symbol(d, @d.out, l.address, false));
+    pass NIL;
+};
+// What a stop that has no address is about.
+func:say_what = NIL(Desk->:d, Stop:t) never fails {
+    string:words = raw stop_text(d, t.place);
+    if (t.kind == StopKind.CatchLoad || t.kind == StopKind.CatchUnload) {
+        drop say(d, is (t.kind == StopKind.CatchLoad) : "load of library" : "unload of library");
+        if (words.len > 0i64) { drop say(d, " matching "); drop say(d, words); }
+        pass NIL;
+    }
+    drop say(d, words);
+    pass NIL;
+};
+func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide) never fails {
+    Stop:t = d.s.stops[row];
+    int64:from_ = d.out.len;
+    drop say_number(d, t.number);
+    drop pad(@d.out, from_, 8i64);
+    from_ = d.out.len;
+    drop say(d, raw kind_word(t.kind));
+    drop pad(@d.out, from_, 15i64);
+    drop say(d, is (t.afterwards == Afterwards.Keep) : "keep " : is (t.afterwards == Afterwards.Delete) : "del  " : "dis  ");
+    bool:on_ = t.enabled && (t.location_count != 1i64 || d.s.locations[t.first_location.i].enabled);
+    drop say(d, is (on_) : "y   " : "n   ");
+    if (raw is_break(t.kind)) {
+        if (t.location_count == 0i64) { from_ = d.out.len; drop say(d, "<PENDING>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say(d, raw stop_text(d, t.place)); }
+        else if (t.location_count == 1i64) { drop put_location(d, d.s.locations[t.first_location.i]); }
+        else { from_ = d.out.len; drop say(d, "<MULTIPLE>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); }
+    }
+    else { from_ = d.out.len; drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say_what(d, t); }
+    drop say_line(d, "");
+    if (t.condition.i != 0i64) { drop say(d, "\tstop only if "); drop say_line(d, raw stop_text(d, t.condition)); }
+    if (t.only_thread != 0i64) { drop say(d, "\tstop only in thread "); drop say_number(d, t.only_thread); drop say_line(d, ""); }
+    if (t.hits > 0i64) {
+        drop say(d, is (raw is_break(t.kind)) : "\tbreakpoint" : is (t.kind == StopKind.Watch || t.kind == StopKind.WatchRead || t.kind == StopKind.WatchAccess) : "\tbreakpoint" : "\tcatchpoint");
+        drop say(d, " already hit ");
+        drop say_number(d, t.hits);
+        drop say_line(d, is (t.hits == 1i64) : " time" : " times");
+    }
+    if (t.enable_count > 0i64) { drop say(d, "\tdisable after "); drop say_number(d, t.enable_count); drop say_line(d, is (t.enable_count == 1i64) : " more hit" : " more hits"); }
+    if (t.ignore > 0i64) { drop say(d, "\tignore next "); drop say_number(d, t.ignore); drop say_line(d, " hits"); }
+    if (t.kind == StopKind.Print) { drop say(d, "        printf "); drop say_line(d, raw stop_text(d, t.commands)); }
+    else if (t.commands.i != 0i64) { drop say_commands(d, raw stop_text(d, t.commands)); }
+    if (t.location_count > 1i64) {
+        for (int64:i in 0i64...t.location_count) {
+            Location:l = d.s.locations[t.first_location.i + i];
+            from_ = d.out.len;
+            drop say_number(d, t.number);
+            drop say(d, ".");
+            drop say_number(d, i + 1i64);
+            drop pad(@d.out, from_, 28i64);
+            drop say(d, is (l.enabled) : "y   " : "n   ");
+            drop put_location(d, l);
+            drop say_line(d, "");
+        }
+    }
+    pass NIL;
+};
+// The commands of a breakpoint, each eight blanks in, and those between `if` and `end` some more.
+func:say_commands = NIL(Desk->:d, string:all) never fails {
+    int64:at = 0i64;
+    int64:depth = 0i64;
+    while (at < all.len) decreases all.len - at {
+        int64:ends = raw find_byte(all, 10u8, at);
+        if (ends < 0i64) { ends = all.len; }
+        string:line = raw copy_of(raw trim(raw part(all, at, ends)));
+        int64:k = 0i64;
+        string:w = raw next_word(line, @k);
+        if (((raw same(w, "end")) || (raw same(w, "else"))) && depth > 0i64) { depth = depth - 1i64; }
+        drop put_times(@d.out, 32u8, 8i64 + (2i64 * depth));
+        drop say_line(d, line);
+        if ((raw same(w, "if")) || (raw same(w, "while")) || (raw same(w, "else"))) { depth = depth + 1i64; }
+        at = ends + 1i64;
+    }
+    pass NIL;
+};
+func:info_breakpoints = NIL(Desk->:d, string:words) never fails {
+    List<int64>:rows = raw list_init::<int64>(8i64);
+    if (words.len == 0i64) { for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { drop list_push(@rows, i); } } }
+    else {
+        int64:at = 0i64;
+        while (at < words.len && !d.failed) unbounded {        // each round takes a word
+            Span:x = raw next_span(d, words, @at);
+            if (x.flaw != Flaw.None || x.place != 0i64) { drop wrong(d, Code.CliWords, "Arguments must be numbers or '$' variables."); break; }
+            for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number >= x.first && d.s.stops[i].number <= x.last && d.s.stops[i].number > 0i64) { drop list_push(@rows, i); } }
+        }
+        if (d.failed) { pass NIL; }
+    }
+    if (rows.count == 0i64) {
+        if (words.len > 0i64) { drop say(d, "No breakpoint, watchpoint, tracepoint, or catchpoint matching '"); drop say(d, words); drop say(d, "'.\n"); }
+        else { drop say(d, "No breakpoints, watchpoints, tracepoints, or catchpoints.\n"); }
+        pass NIL;
+    }
+    bool:wide = false;
+    for (int64:i in 0i64...rows.count) {
+        if (d.s.stops[rows[i]].location_count > 0i64) { wide = true; }
+        for (int64:k in 0i64...d.run.lost.count) { if (d.run.lost[k] == rows[i]) { wide = true; } }
+    }
+    drop say_line(d, is (wide) : "Num     Type           Disp Enb Address            What" : "Num     Type           Disp Enb Address    What");
+    for (int64:i in 0i64...rows.count) { drop row_of_stop(d, rows[i], wide); }
+    pass NIL;
+};
+
+// --- dprintf, rbreak, save -----------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:dprintf = NIL(Desk->:d, string:words) never fails {
+    int64:comma = raw find_byte(words, 44u8, 0i64);
+    string:place = raw copy_of(raw trim(raw part(words, 0i64, is (comma < 0i64) : words.len : comma)));
+    string:format = is (comma < 0i64) : "" : raw copy_of(raw trim(raw from(words, comma + 1i64)));
+    if (format.len == 0i64) { drop wrong(d, Code.CliWords, "Format string required"); pass NIL; }
+    if ((raw byte_at(format, 0i64)) != 34u8) { drop wrong(d, Code.CliWords, "Bad format string, missing '\"'."); pass NIL; }
+    int64:row = raw make_break(d, place, StopKind.Print, false, true);
+    if (row == 0i64) { pass NIL; }
+    NameId:own = raw set_stop_text(d, format);
+    d.s.stops[row].commands = own;
+    drop say_stop(d, row);
+    pass NIL;
+};
+
+func:save = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (file name in which to save)"); pass NIL; }
+    if (!(raw has_stops(d))) { drop say_line(d, "Nothing to save."); pass NIL; }
+    Buf:o = raw buf_new();
+    for (int64:i in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[i];
+        if (t.number <= 0i64) { continue; }
+        bool:temporary = t.afterwards == Afterwards.Delete;
+        string:place = raw stop_text(d, t.place);
+        if (t.kind == StopKind.Print) { drop put(@o, "dprintf "); drop put(@o, place); drop put_byte(@o, 44u8); drop put(@o, raw stop_text(d, t.commands)); }
+        else if (t.kind == StopKind.Break) { drop put(@o, is (temporary) : "tbreak " : "break "); drop put(@o, place); }
+        else if (t.kind == StopKind.HardBreak) { drop put(@o, is (temporary) : "thbreak " : "hbreak "); drop put(@o, place); }
+        else if (t.kind == StopKind.Watch) { drop put(@o, "watch "); drop put(@o, place); }
+        else if (t.kind == StopKind.WatchRead) { drop put(@o, "rwatch "); drop put(@o, place); }
+        else if (t.kind == StopKind.WatchAccess) { drop put(@o, "awatch "); drop put(@o, place); }
+        else { drop put(@o, "catch "); drop put(@o, place); }
+        if (t.only_thread != 0i64) { drop put(@o, " thread "); drop put_signed(@o, t.only_thread); }
+        drop put_byte(@o, 10u8);
+        if (t.condition.i != 0i64) { drop put(@o, "  condition $bpnum "); drop put(@o, raw stop_text(d, t.condition)); drop put_byte(@o, 10u8); }
+        if (t.ignore > 0i64) { drop put(@o, "  ignore $bpnum "); drop put_signed(@o, t.ignore); drop put_byte(@o, 10u8); }
+        if (t.commands.i != 0i64 && t.kind != StopKind.Print) {
+            drop put(@o, "  commands\n");
+            string:all = raw stop_text(d, t.commands);
+            int64:at = 0i64;
+            while (at < all.len) decreases all.len - at { int64:ends = raw find_byte(all, 10u8, at); if (ends < 0i64) { ends = all.len; } drop put(@o, "    "); drop put(@o, raw part(all, at, ends)); drop put_byte(@o, 10u8); at = ends + 1i64; }
+            drop put(@o, "  end\n");
+        }
+        if (!t.enabled) { drop put(@o, "disable $bpnum\n"); }
+    }
+    if (!(raw put_into_file(words, @o))) { drop wrong_name(d, Code.CliWords, "Unable to open file '", words, "' for saving"); pass NIL; }
+    if (!d.s.options.batch) { drop say(d, "Saved to file '"); drop say(d, words); drop say_line(d, "'."); }
+    pass NIL;
+};
+
+// `catch load` and `catch unload`, with a pattern for the library's name or without.
+pub func:catch_library = NIL(Desk->:d, string:words, bool:load, bool:temporary) never fails {
+    if (words.len > 0i64) { Pattern:p = raw pattern_of(words, false); if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; } }
+    List<Spot>:nowhere = raw list_init::<Spot>(1i64);
+    int64:row = raw new_stop(d, is (load) : StopKind.CatchLoad : StopKind.CatchUnload, words, @nowhere);
+    Stop:t = d.s.stops[row];
+    t.waits = false;
+    if (temporary) { t.afterwards = Afterwards.Delete; }
+    d.s.stops[row] = t;
+    drop say(d, is (temporary) : "Temporary catchpoint " : "Catchpoint ");
+    drop say_number(d, t.number);
+    drop say_line(d, is (load) : " (load)" : " (unload)");
+    pass NIL;
+};
+
+// --- the commands ----------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:break_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_BREAK) { discard(raw make_break(d, words, StopKind.Break, false, false)); },
+        (C_TBREAK) { discard(raw make_break(d, words, StopKind.Break, true, false)); },
+        (C_HBREAK) { discard(raw make_break(d, words, StopKind.HardBreak, false, false)); },
+        (C_THBREAK) { discard(raw make_break(d, words, StopKind.HardBreak, true, false)); },
+        (C_DELETE) { drop delete(d, words); },
+        (C_DELETE_BREAKPOINTS) { drop delete(d, words); },
+        (C_ENABLE) { drop switch(d, words, How.On); },
+        (C_ENABLE_BREAKPOINTS) { drop switch(d, words, How.On); },
+        (C_ENABLE_ONCE) { drop switch(d, words, How.Once); },
+        (C_ENABLE_DELETE) { drop switch(d, words, How.ThenDelete); },
+        (C_ENABLE_COUNT) { drop switch(d, words, How.Counted); },
+        (C_ENABLE_BREAKPOINTS_ONCE) { drop switch(d, words, How.Once); },
+        (C_ENABLE_BREAKPOINTS_DELETE) { drop switch(d, words, How.ThenDelete); },
+        (C_ENABLE_BREAKPOINTS_COUNT) { drop switch(d, words, How.Counted); },
+        (C_DISABLE) { drop switch(d, words, How.Off); },
+        (C_DISABLE_BREAKPOINTS) { drop switch(d, words, How.Off); },
+        (C_CONDITION) { drop condition(d, words); },
+        (C_IGNORE) { drop ignore(d, words); },
+        (C_CLEAR) { drop clear(d, words); },
+        (C_DPRINTF) { drop dprintf(d, words); },
+        (C_SAVE_BREAKPOINTS) { drop save(d, words); },
+        (C_INFO_BREAKPOINTS) { drop info_breakpoints(d, words); },
+        (*) { pass false; }
+    }
+    pass true;
+};

@@ -74,6 +74,31 @@ func:word_or_none = uint64(Block:b, int64:at, int64:have, int64:from) never fail
     pass v;
 };
 
+// What the unit for floating point says of its eight places, two bits each: a number, zero, something special, or nothing. The
+// area only has whether there's something.
+func:whole_tags = uint64(Block:held) never fails {
+    uint64:some = (raw get8(held, WIDE_AT + 4i64)) => uint64;
+    int64:top = ((((raw get16(held, WIDE_AT + 2i64)) => uint64) >> 11u64) & 7u64) =>! int64;
+    uint64:tags = 0u64;
+    for (int64:i in 0i64...8i64) {
+        uint64:tag = 3u64;
+        if (((some >> (i =>! uint64)) & 1u64) == 1u64) {
+            // The registers are kept from the top on
+            int64:at = WIDE_AT + 32i64 + (((i + 8i64 - top) & 7i64) * 16i64);
+            uint64:behind = raw get64(held, at);
+            uint64:power = ((raw get16(held, at + 8i64)) => uint64) & 32767u64;
+            tag = is (power == 32767u64) : 2u64 : is (power == 0u64) : (is (behind == 0u64) : 1u64 : 2u64) : is ((behind >> 63u64) == 1u64) : 0u64 : 2u64;
+        }
+        tags = tags | (tag << ((i * 2i64) =>! uint64));
+    }
+    pass tags;
+};
+func:short_tags = uint64(uint64:tags) pure never fails {
+    uint64:some = 0u64;
+    for (int64:i in 0i64...8i64) { if (((tags >> ((i * 2i64) =>! uint64)) & 3u64) != 3u64) { some = some | (1u64 << (i =>! uint64)); } }
+    pass some;
+};
+
 pub func:read_register = RegBytes(Live->:l, ThreadId:t, int64:task, int64:reg) never fails {
     int64:word = raw user_word(reg);
     if (word >= 0i64) {
@@ -90,6 +115,7 @@ pub func:read_register = RegBytes(Live->:l, ThreadId:t, int64:task, int64:reg) n
     if (p.len == 0i64 || !(raw load_wide(l, t, task))) { pass NO_BYTES; }
     RegStore:s = raw store_of(l, t);
     if (p.at + p.len > s.wide_len) { pass NO_BYTES; }
+    if (reg == FTAG) { pass RegBytes{ len: 2i64, first: raw whole_tags(s.held), second: 0u64, third: 0u64, fourth: 0u64 }; }
     if (!(raw part_in_use(s.held, reg))) { pass RegBytes{ len: p.len, first: 0u64, second: 0u64, third: 0u64, fourth: 0u64 }; }
     int64:at = WIDE_AT + p.at;
     pass RegBytes{ len: p.len, first: raw word_or_none(s.held, at, p.len, 0i64), second: raw word_or_none(s.held, at, p.len, 8i64),
@@ -114,7 +140,7 @@ pub func:write_register = bool(Live->:l, ThreadId:t, int64:task, int64:reg, RegB
     if (p.len == 0i64 || !(raw load_wide(l, t, task))) { pass false; }
     RegStore:s = raw store_of(l, t);
     if (p.at + p.len > s.wide_len) { pass false; }
-    uint64[4]:part = [v.first, v.second, v.third, v.fourth];
+    uint64[4]:part = [is (reg == FTAG) : raw short_tags(v.first) : is (reg == FOP) : v.first & 2047u64 : v.first, v.second, v.third, v.fourth];
     for (int64:i in 0i64...p.len) {
         uint64:byte = (part[i / 8i64] >> (((i % 8i64) * 8i64) =>! uint64)) & 255u64;
         drop put8(s.held, WIDE_AT + p.at + i, byte =>! uint8);

@@ -1,7 +1,4 @@
-// Starting the program, letting it go on, and what stops it (plan doc 03 §1 and §3).
-//
-// Breakpoints stand here at functions only, and the stack goes by frame pointers. WP-23 to WP-25 put their own parts in
-// the place of these.
+// What every command asks of the program: its environment, its memory, where it stands, and how it's ended (plan doc 03 §1 and §3).
 
 mod:running;
 
@@ -22,11 +19,15 @@ use "../live/wait.npk".*;
 use "../live/registers.npk".*;
 use "../live/start.npk".*;
 use "../target/target.npk".*;
+use "./regions.npk".*;
 use "./gdb_names.npk".*;
 use "./table.npk".*;
 use "./settings.npk".*;
+use "./framing.npk".*;
 use "./files.npk".*;
 use "./typed.npk".*;
+use "../run/run_store.npk".*;
+use "../run/stops.npk".*;
 
 pub func:runs = bool(Desk->:d) never fails { pass d.s.here_process.i != 0i64; };
 
@@ -70,21 +71,20 @@ pub func:put_place = NIL(Desk->:d, uint64:at) never fails {
     pass NIL;
 };
 
-pub func:memory = int64(Desk->:d, uint64:from_, Block:to, int64:at, int64:n) never fails {
-    if (raw runs(d)) { pass raw t_read(@d.s, @d.g, d.s.here_process, from_, to, at, n); }
+pub func:memory = int64(Desk->:d, uint64:from_, Block:to, int64:at, int64:given) never fails {
+    int64:n = raw allowed(d, from_, given, false);
+    if (n <= 0i64) { pass 0i64; }
+    if (raw runs(d)) {
+        int64:got = raw t_read(@d.s, @d.g, d.s.here_process, from_, to, at, n);
+        // Nobody sees a trap of ours, also while the program runs
+        for (int64:i in 1i64...d.s.locations.count) {
+            if (d.s.locations[i].inserted) { uint64:o = d.s.locations[i].address -% from_; if (o < ((is (got < 0i64) : 0i64 : got) =>! uint64)) { drop put8(to, at + (o =>! int64), d.s.locations[i].covered); } }
+        }
+        pass got;
+    }
     pass raw read_still(@d.s, @d.f, from_, to, at, n);
 };
 
-// Behind what every function begins with: endbr64, push %rbp, mov %rsp,%rbp.
-func:behind_prologue = uint64(Desk->:d, uint64:at) never fails {
-    drop block_clear(d.b, 0i64, 16i64);
-    discard(raw memory(d, at, d.b, 0i64, 12i64));
-    int64:p = is ((raw get32(d.b, 0i64)) == 0FA1E0FF3hexu32) : 4i64 : 0i64;
-    uint32:next = raw get32(d.b, p);
-    if (next == 0E5894855hexu32) { p = p + 4i64; }
-    else if ((next & 255u32) == 55hexu32) { p = p + 1i64; }
-    pass at + (p =>! uint64);
-};
 
 // Where the program stands.
 pub func:program_place = uint64(Desk->:d) never fails { pass raw register(d, RIP); };
@@ -92,122 +92,12 @@ func:register = uint64(Desk->:d, int64:reg) never fails { pass (raw t_register(@
 
 // --- going on --------------------------------------------------------------------------------------------------------------------
 
-func:nobody_here = NIL(Desk->:d) never fails { d.s.here_process = NO_PROC; d.s.here_thread = NO_THREAD; pass NIL; };
-
-func:ended = NIL(Desk->:d, Status:how) never fails {
-    int64:id = d.s.processes[d.s.here_process.i].id;
-    if (how.told == Told.Exited) {
-        drop put(@d.out, "[Inferior 1 (process ");
-        drop put_signed(@d.out, id);
-        if (how.code == 0i64) { drop put(@d.out, ") exited normally]\n"); }
-        else { drop put(@d.out, ") exited with code "); drop put_base(@d.out, how.code =>! uint64, 8u64, 2i64); drop put(@d.out, "]\n"); }
-    } else {
-        drop put(@d.out, "\nProgram terminated with signal ");
-        drop put_signed(@d.out, how.code);
-        drop put(@d.out, ".\nThe program no longer exists.\n");
-    }
-    drop process_ended(@d.s, @d.g, d.s.here_process, how);
-    drop nobody_here(d);
-    pass NIL;
-};
-
-func:set_traps = NIL(Desk->:d, bool:in_) never fails {
-    for (int64:i in 1i64...d.s.locations.count) {
-        Location:l = d.s.locations[i];
-        if (in_ && l.enabled && !l.inserted) {
-            int64:c = raw t_trap(@d.s, @d.g, d.s.here_process, l.address);
-            if (c >= 0i64) { l.covered = c =>! uint8; l.inserted = true; }
-        } else if (!in_ && l.inserted) { discard(raw t_untrap(@d.s, @d.g, d.s.here_process, l.address, l.covered)); l.inserted = false; }
-        d.s.locations[i] = l;
-    }
-    pass NIL;
-};
-
-// Goes on until there's something to tell.
-func:go_on = NIL(Desk->:d) never fails {
-    int64:id = d.s.threads[d.s.here_thread.i].task;
-    int64:signal = 0i64;
-    drop write_out(d);
-    // One step first, so that a trap at this very place doesn't stop it again
-    if ((raw t_go(@d.s, @d.g, d.s.here_thread, Going.Step, 0i64)) >= 0i64) {
-        News:n = raw t_news(@d.g, id);
-        if (n.status.told == Told.Exited || n.status.told == Told.Killed) { drop ended(d, n.status); pass NIL; }
-        if (n.status.told == Told.Stopped && n.status.code != SIGTRAP) { signal = n.status.code; }
-    }
-    drop set_traps(d, true);
-    // ends at a breakpoint of ours, or with the program
-    while (true) unbounded {
-        int64:r = raw t_go(@d.s, @d.g, d.s.here_thread, Going.On, signal);
-        if (r < 0i64) { }                                             // it was killed: that's the next news
-        News:n = raw t_news(@d.g, 0i64 - 1i64);
-        // Threads and children go their way until WP-29 and WP-30 look after them
-        while (n.task > 0i64 && n.task != id) unbounded {              // ends with news of the program itself
-            if (n.status.told != Told.Exited && n.status.told != Told.Killed) {
-                discard(raw k_ptrace(PTRACE_CONT, n.task, 0i64, is (n.status.told == Told.Stopped && n.status.code != SIGSTOP) : n.status.code : 0i64));
-            }
-            n = raw t_news(@d.g, 0i64 - 1i64);
-        }
-        signal = 0i64;
-        if (n.task <= 0i64 || n.status.told == Told.Exited || n.status.told == Told.Killed) {
-            for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; l.inserted = false; d.s.locations[i] = l; }
-            drop ended(d, n.status);
-            pass NIL;
-        }
-        if (n.status.told != Told.Stopped) { continue; }
-        if (n.status.code != SIGTRAP) { signal = n.status.code; continue; }
-        uint64:at = (raw register(d, RIP)) -% 1u64;
-        for (int64:i in 1i64...d.s.locations.count) {
-            Location:l = d.s.locations[i];
-            if (l.inserted && l.address == at) {
-                discard(raw t_set_register(@d.s, @d.g, d.s.here_thread, RIP, RegBytes{ len: 8i64, first: at, second: 0u64, third: 0u64, fourth: 0u64 }));
-                drop set_traps(d, false);
-                drop put(@d.out, "\nBreakpoint ");
-                drop put_signed(@d.out, d.s.stops[l.stop.i].number);
-                drop put(@d.out, ", ");
-                drop put_frame(d, at);
-                pass NIL;
-            }
-        }
-        signal = SIGTRAP;                                             // the program's own
-    }
-    pass NIL;
-};
-
-func:run = NIL(Desk->:d, string:words) never fails {
-    if (d.program.i == 0i64) { drop wrong(d, Code.RunNoProgram, "No executable file specified.\nUse the \"file\" or \"exec-file\" command."); pass NIL; }
-    if (words.len > 0i64) { drop set_value(d, S_ARGS, words); }
-    if (raw runs(d)) {
-        if (!(raw yes_if_typed(d, "The program being debugged has been started already.\nStart it from the beginning? "))) { pass NIL; }
-        drop kill_it(d);
-    }
-    if (!d.s.options.batch) {
-        drop say(d, "Starting program: ");
-        drop say(d, d.program_path);
-        drop say(d, " ");
-        drop say_line(d, raw text_value(d, S_ARGS));
-    }
-    drop write_out(d);
-    List<string>:env = raw list_init::<string>(64i64);
-    for (int64:i in 0i64...d.environment.count) {
-        string:e = raw copy_of(string_from_bytes(d.environment[i].ptr, d.environment[i].len));
-        drop list_push(@env, move(e));
-    }
-    string:folder = raw text_value(d, S_CWD);
-    StartOrder:o = StartOrder{ program: raw copy_of(d.program_path), words: raw copy_of(raw text_value(d, S_ARGS)), environment: move(env),
-                               folder: raw copy_of(folder), shell: is (raw is_on(d, S_STARTUP_WITH_SHELL)) : raw shell_path(d) : "",
-                               wrapper: raw copy_of(raw text_value(d, S_EXEC_WRAPPER)), random_places: !(raw is_on(d, S_DISABLE_RANDOMIZATION)) };
-    Begun:r = raw t_start(@d.s, @d.g, @o, d.program);
-    if (r.process.i == 0i64) { drop wrong(d, Code.RunStart, r.fault); pass NIL; }
-    d.s.here_process = r.process;
-    d.s.here_thread = r.thread_;
-    drop go_on(d);
-    pass NIL;
-};
+pub func:nobody_here = NIL(Desk->:d) never fails { drop forget_frames(d); d.s.here_process = NO_PROC; d.s.here_thread = NO_THREAD; pass NIL; };
 
 pub func:kill_it = NIL(Desk->:d) never fails {
     if (!(raw runs(d))) { pass NIL; }
     drop t_kill(@d.s, @d.g, d.s.here_process);
-    for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; l.inserted = false; d.s.locations[i] = l; }
+    drop traps_are_gone(d);
     drop nobody_here(d);
     pass NIL;
 };
@@ -222,205 +112,9 @@ func:kill = NIL(Desk->:d) never fails {
     pass NIL;
 };
 
-// --- breakpoints ----------------------------------------------------------------------------------------------------------------
-
-func:break_at = NIL(Desk->:d, string:words) never fails {
-    int64:at = 0i64;
-    string:name = raw copy_of(raw next_word(words, @at));
-    Number:lone = raw digits(name, 0i64, 10u64);
-    if (lone.good && lone.len == name.len && at < words.len) {
-        drop wrong_name(d, Code.NamePlace, "malformed linespec error: unexpected number, \"", raw next_word(words, @at), "\"");
-        pass NIL;
-    }
-    Named:n = raw symbol_named(@d.s, @d.f, words);
-    if (n.symbol.i == 0i64) {
-        if (d.program.i == 0i64) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); }
-        else { drop wrong_name(d, Code.NameUnknown, "Function \"", words, "\" not defined."); }
-        pass NIL;
-    }
-    uint64:place = raw behind_prologue(d, n.address);
-    d.s.last_stop_number = d.s.last_stop_number + 1i64;
-    drop list_push(@d.s.stops, Stop{ number: d.s.last_stop_number, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false,
-                                     place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64, ignore: 0i64, enable_count: 0i64,
-                                     hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 1i64 });
-    drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: place, enabled: true, inserted: false, covered: 0u8,
-                                             slot: 0i8 - 1i8, process: NO_PROC, line: 0i64, file: NO_NAME, function: NO_DIE });
-    drop say(d, "Breakpoint ");
-    drop say_number(d, d.s.last_stop_number);
-    drop say(d, " at ");
-    drop say_hex(d, place);
-    drop say(d, "\n");
-    pass NIL;
-};
-
-func:delete = NIL(Desk->:d, string:words) never fails {
-    Number:n = raw digits(words, 0i64, 10u64);
-    bool:some = words.len == 0i64;
-    if (some && d.s.stops.count > 1i64 && !(raw yes_if_typed(d, "Delete all breakpoints, watchpoints, tracepoints, and catchpoints? "))) { pass NIL; }
-    for (int64:i in 1i64...d.s.stops.count) {
-        Stop:t = d.s.stops[i];
-        if (t.number == 0i64 || (words.len > 0i64 && (!n.good || t.number != (n.value =>! int64)))) { continue; }
-        some = true;
-        t.number = 0i64;
-        d.s.stops[i] = t;
-        Location:l = d.s.locations[t.first_location.i];
-        l.enabled = false;
-        d.s.locations[t.first_location.i] = l;
-    }
-    if (!some) { drop say(d, "No breakpoint number "); drop say(d, words); drop say(d, ".\n"); }
-    pass NIL;
-};
-
-func:info_breakpoints = NIL(Desk->:d, string:words) never fails {
-    bool:some = false;
-    for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { some = true; } }
-    if (!some) {
-        if (words.len > 0i64) { drop say(d, "No breakpoint, watchpoint, tracepoint, or catchpoint matching '"); drop say(d, words); drop say(d, "'.\n"); }
-        else { drop say(d, "No breakpoints, watchpoints, tracepoints, or catchpoints.\n"); }
-        pass NIL;
-    }
-    drop refuse_command(d, C_INFO_BREAKPOINTS);
-    pass NIL;
-};
-
-// --- the stack ------------------------------------------------------------------------------------------------------------------
-
-func:put_frame = NIL(Desk->:d, uint64:pc) never fails {
-    drop put_address(@d.out, pc);
-    drop put(@d.out, " in ");
-    Named:n = raw symbol_at(@d.s, @d.f, pc, true);
-    drop put(@d.out, is (n.symbol.i != 0i64) : raw symbol_name(@d.s, @d.f, n.image, n.symbol) : "??");
-    drop put(@d.out, " ()\n");
-    pass NIL;
-};
-
-func:word_at = uint64(Desk->:d, uint64:at) never fails {
-    if ((raw memory(d, at, d.b, 0i64, 8i64)) != 8i64) { pass 0u64; }
-    pass raw get64(d.b, 0i64);
-};
-
-func:backtrace = NIL(Desk->:d) never fails {
-    uint64:pc = raw register(d, RIP);
-    uint64:bp = raw register(d, RBP);
-    uint64:sp = raw register(d, RSP);
-    Named:n = raw symbol_at(@d.s, @d.f, pc, true);
-    bool:at_start = n.symbol.i != 0i64 && n.offset == 0u64;
-    int64:level = 0i64;
-    while (level < 1000i64) decreases 1000i64 - level {
-        drop put_byte(@d.out, 35u8);
-        int64:from_ = d.out.len;
-        drop put_signed(@d.out, level);
-        drop pad(@d.out, from_, 3i64);
-        drop put_frame(d, pc);
-        n = raw symbol_at(@d.s, @d.f, pc, true);
-        if (n.symbol.i == 0i64) { break; }
-        if (raw same(raw symbol_name(@d.s, @d.f, n.image, n.symbol), "main")) { break; }
-        if (at_start) { pc = raw word_at(d, sp); at_start = false; }          // nothing is pushed yet
-        else {
-            pc = raw word_at(d, bp + 8u64);
-            uint64:next = raw word_at(d, bp);
-            if (next <= bp) { break; }
-            bp = next;
-        }
-        if (pc == 0u64) { break; }
-        level = level + 1i64;
-    }
-    pass NIL;
-};
-
-func:info_registers = NIL(Desk->:d, string:words) never fails {
-    if (!(raw runs(d))) { drop wrong(d, Code.RunRegister, "The program has no registers now."); pass NIL; }
-    string:only = raw copy_of(raw from(words, is (raw begins(words, "$")) : 1i64 : 0i64));
-    for (int64:r in 0i64...REG_COUNT) {
-        string:name = string_from_bytes(REG_NAMES[r].ptr, REG_NAMES[r].len);
-        if (name.len == 0i64 || (raw user_word(r)) < 0i64 || r == ORIG_RAX) { continue; }
-        if (only.len > 0i64 && !(raw same(only, name))) { continue; }
-        uint64:v = raw register(d, r);
-        int64:from_ = d.out.len;
-        drop put(@d.out, name);
-        drop pad(@d.out, from_, 15i64);
-        int64:second = d.out.len;
-        drop put_hex(@d.out, v);
-        drop pad(@d.out, second, 20i64);
-        if (r == RIP) { drop put_place(d, v); }
-        else if (r == RSP || r == RBP) { drop put_hex(@d.out, v); }
-        else if (r == EFLAGS) {
-            drop put(@d.out, "[ ");
-            string[18]:flags = ["CF", "", "PF", "", "AF", "", "ZF", "SF", "TF", "IF", "DF", "OF", "", "", "NT", "", "RF", "VM"];
-            for (int64:i in 0i64...18i64) {
-                if (((v >> (i =>! uint64)) & 1u64) == 1u64 && flags[i].len > 0i64) { drop put(@d.out, string_from_bytes(flags[i].ptr, flags[i].len)); drop put_byte(@d.out, 32u8); }
-            }
-            drop put_byte(@d.out, 93u8);
-        }
-        else { drop put_signed(@d.out, v =>! int64); }
-        drop put_byte(@d.out, 10u8);
-    }
-    pass NIL;
-};
-
-// --- memory ----------------------------------------------------------------------------------------------------------------------
-
-#[derive(Copy)]
-pub struct:AddressSaid = { bool:good; uint64:at; };
-// An address: $pc, a name, or a number. Else it's wrong.
-pub func:simple_address = AddressSaid(Desk->:d, string:words) never fails {
-    AddressSaid:none = AddressSaid{ good: false, at: 0u64 };
-    if ((raw same(words, "$pc")) || (raw same(words, "$rip"))) {
-        if (!(raw runs(d))) { drop wrong(d, Code.RunRegister, "No registers."); pass none; }
-        pass AddressSaid{ good: true, at: raw register(d, RIP) };
-    }
-    bool:hex = raw begins(words, "0x");
-    Number:n = raw digits(words, is (hex) : 2i64 : 0i64, is (hex) : 16u64 : 10u64);
-    if (n.good) { pass AddressSaid{ good: true, at: n.value }; }
-    string:name = raw copy_of(raw from(words, is (raw begins(words, "&")) : 1i64 : 0i64));
-    Named:f = raw symbol_named(@d.s, @d.f, name);
-    if (f.symbol.i != 0i64) { pass AddressSaid{ good: true, at: f.address }; }
-    if (!(raw has_debug(@d.s, @d.f))) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); }
-    else { drop wrong_name(d, Code.NameUnknown, "No symbol \"", name, "\" in current context."); }
-    pass none;
-};
-
-// x/NxbPLACE
-func:show_bytes = NIL(Desk->:d, string:words) never fails {
-    string:format = "";
-    string:place = raw copy_of(words);
-    if (raw begins(words, "/")) {
-        int64:at = 0i64;
-        string:w = raw next_word(words, @at);
-        format = raw copy_of(raw from(w, 1i64));
-        place = raw copy_of(raw from(words, at));
-    }
-    if (place.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (starting display address)."); pass NIL; }
-    Number:n = raw digits(format, 0i64, 10u64);
-    int64:count = is (n.good) : n.value =>! int64 : 1i64;
-    string:letters = raw from(format, is (n.good) : n.len : 0i64);
-    if (!(raw same(letters, "xb")) && !(raw same(letters, "bx"))) { drop refuse_command(d, C_X); pass NIL; }
-    AddressSaid:f = raw simple_address(d, place);
-    if (!f.good) { pass NIL; }
-    if (count < 0i64 || count > 4096i64) { drop refuse_command(d, C_X); pass NIL; }
-    int64:got = raw memory(d, f.at, d.b, 0i64, count);
-    for (int64:i in 0i64...count) {
-        if ((i % 8i64) == 0i64) {
-            if (i > 0i64) { drop put_byte(@d.out, 10u8); }
-            drop put_place(d, f.at +% (i =>! uint64));
-            drop put_byte(@d.out, 58u8);
-        }
-        drop put_byte(@d.out, 9u8);
-        if (i >= got) {
-            drop wrong(d, Code.RunMemory, "Cannot access memory at address ");
-            drop put_hex(@d.said, f.at +% (i =>! uint64));
-            pass NIL;
-        }
-        drop put(@d.out, "0x");
-        drop put_base(@d.out, (raw get8(d.b, i)) => uint64, 16u64, 2i64);
-    }
-    drop put_byte(@d.out, 10u8);
-    pass NIL;
-};
-
 // --- commands ----------------------------------------------------------------------------------------------------------------------
 
-func:needs_process = bool(Desk->:d) never fails {
+pub func:needs_process = bool(Desk->:d) never fails {
     if (raw runs(d)) { pass true; }
     drop wrong(d, Code.RunNoProgram, "The program is not being run.");
     pass false;
@@ -428,16 +122,7 @@ func:needs_process = bool(Desk->:d) never fails {
 
 pub func:running_command = bool(Desk->:d, int64:id, string:words) never fails {
     pick (id) {
-        (C_RUN) { drop run(d, words); },
-        (C_CONTINUE) { if (raw needs_process(d)) { drop go_on(d); } },
         (C_KILL) { if (raw needs_process(d)) { drop kill(d); } },
-        (C_BREAK) { drop break_at(d, words); },
-        (C_DELETE) { drop delete(d, words); },
-        (C_DELETE_BREAKPOINTS) { drop delete(d, words); },
-        (C_INFO_BREAKPOINTS) { drop info_breakpoints(d, words); },
-        (C_BACKTRACE) { if (raw runs(d)) { drop backtrace(d); } else { drop wrong(d, Code.RunNoProgram, "No stack."); } },
-        (C_INFO_REGISTERS) { drop info_registers(d, words); },
-        (C_X) { drop show_bytes(d, words); },
         (*) { pass false; }
     }
     pass true;

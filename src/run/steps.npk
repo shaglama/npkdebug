@@ -1,0 +1,317 @@
+// Goes on in small steps: by instructions, by lines, to the end of a function, to a place (plan doc 03 §5, WP-25).
+
+mod:steps;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../base/pattern.npk".*;
+use "../source/files.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/lines.npk".*;
+use "../source/spots.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/framing.npk".*;
+use "./run_store.npk".*;
+use "./stops.npk".*;
+use "./prologue.npk".*;
+use "./going.npk".*;
+
+// Where a step began, so that everybody knows whether it's still there.
+#[derive(Copy)]
+pub struct:Begun_ = {
+    ThreadId:by;
+    uint64:cfa;                  // of the innermost frame of the stack
+    uint64:function;             // where its function begins
+    int64:folded;                // so many functions are folded in around the place
+    uint64:low;                  // the code of the line
+    uint64:high;
+    int64:file;
+    int64:line;                  // 0 if any line that begins ends the step
+    DieRef:within;               // the innermost folded function that it's in
+};
+
+func:rip = uint64(Desk->:d) never fails { pass raw register_of(d, d.s.here_thread, RIP); };
+func:rsp = uint64(Desk->:d) never fails { pass raw register_of(d, d.s.here_thread, RSP); };
+
+func:folded_here = int64(Desk->:d) never fails { discard(raw has_frame(d, 0i64)); pass d.frames[1i64].physical - 1i64; };
+
+// Whether a folded function begins at an address, and the step wasn't in it before.
+func:is_new_here = bool(Desk->:d, DieRef:e, uint64:address) never fails {
+    for (int64:i in 0i64...d.run.inside.count) { if (d.run.inside[i].at == e.at && d.run.inside[i].of.i == e.of.i) { pass false; } }
+    pass raw starts_here(d, e, address);
+};
+// The innermost folded function that has an address and doesn't begin right there, or none.
+func:left_in = DieRef(Desk->:d, uint64:address) never fails {
+    discard(raw has_frame(d, 0i64));
+    for (int64:i in 1i64...d.frames[1i64].physical) { if (!(raw is_new_here(d, d.frames[i].folded_at, address))) { pass d.frames[i].folded_at; } }
+    pass NO_DIE;
+};
+
+pub func:begin_step = Begun_(Desk->:d) never fails {
+    discard(raw has_frame(d, 0i64));
+    int64:row = d.frames[1i64].physical;
+    uint64:pc = raw rip(d);
+    Here:h = raw here_at(d, pc);
+    uint64:bias = pc -% h.address;
+    Begun_:b = Begun_{ by: d.s.here_thread, cfa: d.frames[row].cfa, function: d.s.frames[1i64].function, folded: row - 1i64, low: pc, high: pc, file: 0i64, line: 0i64, within: is (row > 1i64) : d.frames[1i64].folded_at : NO_DIE };
+    if (h.line.good && h.line.line > 0i64) { b.low = h.line.low +% bias; b.high = h.line.high +% bias; b.file = h.line.file; b.line = h.line.line; }
+    if (d.run.hidden_folded > 0i64) { FrameLine:l = raw frame_line(d, FrameId{ i: 1i64 }); if (l.line > 0i64) { b.file = l.file; b.line = l.line; } }
+    pass b;
+};
+
+// Lets the program run to an address, of any frame or of the one with this CFA only. False if something else came first.
+pub func:run_to = bool(Desk->:d, uint64:address, uint64:cfa, bool:any_frame) never fails {
+    drop list_push(@d.run.goals, is (any_frame) : raw goal_anywhere(address, NO_DIE) : raw goal_of_frame(address, cfa));
+    drop let_run(d, false, false);
+    pass d.run.why == Why.Trap && (raw rip(d)) == address;
+};
+
+// Whether the thread has just gone into a function: its return address is on top of the stack, right behind where it was.
+func:has_called = bool(Desk->:d, uint64:pc_before, uint64:sp_before) never fails {
+    uint64:sp = raw rsp(d);
+    if (sp != sp_before -% 8u64) { pass false; }
+    uint64:back = raw word_at(d, sp);
+    pass back > pc_before && back -% pc_before <= 15u64;
+};
+func:word_at = uint64(Desk->:d, uint64:at) never fails {
+    Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+    if ((raw memory(d, at, b, 0i64, 8i64)) != 8i64) { pass 0u64; }
+    pass raw get64(b, 0i64);
+};
+// Whether the source of the code at an address is known.
+func:has_line = bool(Desk->:d, uint64:pc) never fails { Here:h = raw here_at(d, pc); pass h.line.good && h.line.line > 0i64; };
+
+// A stub of the dynamic linker leads to the real function. 0 if it isn't one, or if nobody knows where it leads yet.
+func:behind_stub = uint64(Desk->:d, uint64:pc) never fails {
+    int64:c = raw section_at(@d.s, @d.f, pc);
+    if (c == 0i64) { pass 0u64; }
+    string:name = raw section_name(@d.s, @d.f, c);
+    if (!(raw begins(name, ".plt")) && !(raw begins(name, ".iplt"))) { pass 0u64; }
+    Named:n = raw symbol_at(@d.s, @d.f, pc, true);
+    if (n.symbol.i == 0i64) { pass 0u64; }
+    string:stub = raw symbol_name(@d.s, @d.f, n.image, n.symbol);
+    if (!(raw ends_in(stub, "@plt"))) { pass 0u64; }
+    Named:to = raw symbol_named(@d.s, @d.f, raw copy_of(raw part(stub, 0i64, stub.len - 4i64)));
+    pass is (to.symbol.i == 0i64) : 0u64 : to.address;
+};
+
+// `skip` says that some functions aren't gone into.
+pub func:is_skipped = bool(Desk->:d, uint64:address) never fails {
+    for (int64:i in 0i64...d.run.skip_state.count) {
+        if (d.run.skip_state[i] != 1i64) { continue; }
+        string:file = raw copy_of(string_from_bytes(d.run.skip_files[i].ptr, d.run.skip_files[i].len));
+        string:function = raw copy_of(string_from_bytes(d.run.skip_functions[i].ptr, d.run.skip_functions[i].len));
+        Here:h = raw here_at(d, address);
+        if (function.len > 0i64) {
+            string:name = raw function_name(d, raw function_here(d, h));
+            if (d.run.skip_pattern[i]) { Pattern:p = raw pattern_of(function, false); if (!(raw fits(@p, name))) { continue; } }
+            else if (!(raw same(name, function))) { continue; }
+        }
+        if (file.len > 0i64) {
+            if (h.line.file == 0i64) { continue; }
+            string:own = raw full_name(d, h.line.file);
+            string:short = raw copy_of(raw from(own, raw last_slash(own)));
+            if (d.run.skip_glob[i]) { if (!(raw glob_fits(file, own)) && !(raw glob_fits(file, short))) { continue; } }
+            else if (!(raw same(own, file)) && !(raw ends_in(own, string_concat("/", file)))) { continue; }
+        }
+        pass true;
+    }
+    pass false;
+};
+func:last_slash = int64(string:t) never fails { int64:n = 0i64; for (int64:i in 0i64...t.len) { if ((raw byte_at(t, i)) == 47u8) { n = i + 1i64; } } pass n; };
+// Whether a name fits a pattern of a shell: * for anything, ? for one, [a-z] for one of some.
+func:glob_fits = bool(string:p, string:t) never fails {
+    int64:i = 0i64;
+    int64:k = 0i64;
+    int64:star = 0i64 - 1i64;
+    int64:mark = 0i64;
+    while (k < t.len) unbounded {                              // each round takes a byte, or lets the last star take one more
+        uint8:c = raw byte_at(p, i);
+        if (i < p.len && c == 42u8) { star = i; mark = k; i = i + 1i64; continue; }
+        if (i < p.len && (c == 63u8 || c == (raw byte_at(t, k)))) { i = i + 1i64; k = k + 1i64; continue; }
+        if (i < p.len && c == 91u8) {
+            int64:ends = raw find_byte(p, 93u8, i + 2i64);
+            if (ends > 0i64) {
+                bool:not_ = (raw byte_at(p, i + 1i64)) == 33u8;
+                bool:in_it = false;
+                uint8:x = raw byte_at(t, k);
+                int64:m = i + (is (not_) : 2i64 : 1i64);
+                while (m < ends) decreases ends - m {
+                    if ((raw byte_at(p, m + 1i64)) == 45u8 && m + 2i64 < ends) { if (x >= (raw byte_at(p, m)) && x <= (raw byte_at(p, m + 2i64))) { in_it = true; } m = m + 3i64; continue; }
+                    if ((raw byte_at(p, m)) == x) { in_it = true; }
+                    m = m + 1i64;
+                }
+                if (in_it != not_) { i = ends + 1i64; k = k + 1i64; continue; }
+            }
+        }
+        if (star < 0i64) { pass false; }
+        mark = mark + 1i64;
+        k = mark;
+        i = star + 1i64;
+    }
+    while (i < p.len) decreases p.len - i { if ((raw byte_at(p, i)) != 42u8) { pass false; } i = i + 1i64; }
+    pass true;
+};
+
+#[derive(Copy)]
+pub enum:StepKind = { Into; Over; };
+
+// One line further. `into` goes into functions that have lines. The answer says whether the step came to its end; if not, `why`
+// says what was in the way. `b` is where it began, and moves along when the function returns.
+pub func:step_line = bool(Desk->:d, StepKind:kind, Begun_->:b, bool:until_) never fails {
+    b.by = d.s.here_thread;
+    d.run.went_in = false;
+    bool:lines = b.line > 0i64;
+    if (!lines) {
+        // Without lines it goes on until the function ends
+        Named:n = raw symbol_at(@d.s, @d.f, raw rip(d), true);
+        if (n.symbol.i == 0i64) { drop wrong(d, Code.NamePlace, "Cannot find bounds of current function"); pass false; }
+        int64:size = d.s.symbols[n.symbol.i].size =>! int64;
+        b.low = n.address;
+        b.high = n.address +% ((is (size <= 0i64) : 1i64 : size) =>! uint64);
+        drop say(d, "Single stepping until exit from function ");
+        drop say(d, raw symbol_name(@d.s, @d.f, n.image, n.symbol));
+        drop say_line(d, ",\nwhich has no line number information.");
+    }
+    if (until_ && b.function != 0u64) { b.low = b.function; }           // backwards doesn't count then
+    // Each round does an instruction, or all of a function
+    while (true) unbounded {
+        uint64:pc = raw rip(d);
+        uint64:sp = raw rsp(d);
+        drop let_run(d, true, true);
+        if (d.run.why != Why.Step) { pass false; }
+        uint64:now = raw rip(d);
+        if (d.s.here_thread.i != b.by.i) { pass false; }
+        if (raw has_called(d, pc, sp)) {
+            uint64:back = raw word_at(d, raw rsp(d));
+            uint64:above = (raw rsp(d)) +% 8u64;
+            uint64:target = now;
+            uint64:real_ = raw behind_stub(d, now);
+            if (real_ != 0u64) { target = real_; }
+            if (kind == StepKind.Into && lines && (raw has_line(d, target)) && !(raw is_skipped(d, target))) {
+                uint64:begins_ = raw step_place(d, target);
+                if (begins_ != now) { if (!(raw run_to(d, begins_, 0u64, true))) { pass false; } }
+                d.run.why = Why.Step;
+                pass true;
+            }
+            // Over it: it's done when it has returned to this very frame
+            if (!(raw run_back(d, back, above))) { pass false; }
+            now = raw rip(d);
+        }
+        if (now >= b.low && now < b.high && (raw same_frame(d, b))) { continue; }
+        // A frame further out: the function has returned
+        drop forget_frames(d);
+        discard(raw has_frame(d, 0i64));
+        int64:row = d.frames[1i64].physical;
+        bool:returned = d.frames[row].has_cfa && d.frames[row].cfa > b.cfa;
+        int64:folded = row - 1i64;
+        // What it was in and has left counts as new when it comes back
+        int64:kept = 0i64;
+        for (int64:k in 0i64...d.run.inside.count) {
+            DieRef:e = d.run.inside[k];
+            bool:still = false;
+            for (int64:m in 1i64...row) { if (d.frames[m].folded_at.at == e.at && d.frames[m].folded_at.of.i == e.of.i) { still = true; } }
+            if (still) { d.run.inside[kept] = e; kept = kept + 1i64; }
+        }
+        drop list_truncate(@d.run.inside, kept);
+        if (!returned && d.frames[row].cfa == b.cfa && folded > b.folded) {
+            // Into a function that was folded in here. If another line calls it, that line is where the step ends
+            Here:inside = raw here_at(d, now);
+            DieRef:e = d.frames[row - 1i64 - b.folded].folded_at;
+            if ((raw starts_here(d, e, inside.address)) && lines) {
+                if ((raw called_at(d, e)) != b.line) { pass true; }
+                if (kind == StepKind.Into) { d.run.went_in = true; pass true; }
+            }
+            if (kind == StepKind.Over) { continue; }
+            pass true;
+        }
+        Here:h = raw here_at(d, now);
+        if (!h.line.good || h.line.line == 0i64) {
+            // Back in code without lines, such as what calls `main`: it's left as well
+            if (!lines || !returned || kind == StepKind.Over) { pass true; }
+            if (!(raw has_frame(d, d.s.frames[row].level + 1i64))) { drop let_run(d, false, false); pass false; }
+            FrameId:up = FrameId{ i: row + 1i64 };
+            uint64:cfa = d.frames[d.frames[up.i].physical].cfa;
+            if (!(raw run_to(d, d.s.frames[up.i].pc, cfa, false))) { pass false; }
+            b.cfa = 0u64;
+            d.run.why = Why.Step;
+            if (!(raw has_line(d, raw rip(d)))) { b.cfa = 1u64; b.low = 0u64; b.high = 0u64; continue; }
+            pass true;
+        }
+        // Folded functions that begin right here haven't been gone into
+        while (folded > 0i64) decreases folded { if (!(raw is_new_here(d, d.frames[row - folded].folded_at, h.address))) { break; } folded = folded - 1i64; }
+        bool:at_row = h.address == h.line.low;
+        bool:at_start = at_row && h.line.statement;
+        uint64:bias = now -% h.address;
+        if (returned) {
+            if (at_start || !lines) { pass true; }
+            // Amid the caller's line: it's gone on with up to its end
+            b.cfa = d.frames[row].cfa;
+            b.folded = folded;
+            b.function = d.s.frames[1i64].function;
+            b.low = h.line.low +% bias;
+            b.high = h.line.high +% bias;
+            b.file = h.line.file;
+            b.line = is (at_row) : 0i64 : h.line.line;
+            b.within = raw left_in(d, h.address);
+            continue;
+        }
+        DieRef:within = raw left_in(d, h.address);
+        if (h.line.line == b.line && h.line.file == b.file) {
+            // Another piece of the same line
+            b.folded = folded;
+            b.within = within;
+            b.low = h.line.low +% bias;
+            b.high = h.line.high +% bias;
+            continue;
+        }
+        if (at_start) { pass true; }
+        // A row that's no statement doesn't count at all in the function where the step was
+        if (at_row && within.at == b.within.at && within.of.i == b.within.of.i) { continue; }
+        // Amid another line: up to the next one that begins. In another function that may be the line of such a row
+        b.low = h.line.low +% bias;
+        b.high = h.line.high +% bias;
+        b.folded = folded;
+        b.within = within;
+        b.line = is (at_row) : 0i64 : h.line.line;
+        b.file = h.line.file;
+    }
+    pass true;
+};
+// Runs to where a call comes back to, with the stack as it was in front of it. A deeper call of the same function comes there too.
+func:run_back = bool(Desk->:d, uint64:back, uint64:above) never fails {
+    // Each round comes back once
+    while (true) unbounded {
+        if (!(raw run_to(d, back, 0u64, true))) { pass false; }
+        if ((raw rsp(d)) >= above) { d.run.why = Why.Step; pass true; }
+    }
+    pass false;
+};
+func:same_frame = bool(Desk->:d, Begun_->:b) never fails {
+    // The stack pointer of a function that has returned is above its frame
+    pass b.cfa == 0u64 || (raw rsp(d)) < b.cfa;
+};
+
+// One instruction further, or with `over` all of a function that it calls. False if something else came first.
+pub func:step_insn = bool(Desk->:d, bool:over) never fails {
+    uint64:pc = raw rip(d);
+    uint64:sp = raw rsp(d);
+    drop let_run(d, true, true);
+    if (d.run.why != Why.Step) { pass false; }
+    if (!over || !(raw has_called(d, pc, sp))) { pass true; }
+    uint64:back = raw word_at(d, raw rsp(d));
+    pass raw run_back(d, back, (raw rsp(d)) +% 8u64);
+};

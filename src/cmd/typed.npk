@@ -42,6 +42,19 @@ pub func:yes_to = bool(Desk->:d, string:question) never fails {
     pass answer;
 };
 // For what isn't asked in a batch.
+// The other way round: without somebody to answer, it's no.
+pub func:no_unless_typed = bool(Desk->:d, string:question) never fails {
+    if (!(raw is_on(d, S_CONFIRM))) { pass false; }
+    drop say(d, question);
+    drop say(d, "(y or [n]) ");
+    if (!d.input.terminal || d.s.options.batch) { drop say(d, "[answered N; input not from terminal]\n"); pass false; }
+    drop write_out(d);
+    Buf:line = raw buf_new();
+    defer { drop buf_free(@line); }
+    bool:some = raw read_line(@d.input, @line);
+    uint8:c = raw byte_at(raw trim(raw buf_view(@line)), 0i64);
+    pass some && (c == 121u8 || c == 89u8);
+};
 pub func:yes_if_typed = bool(Desk->:d, string:question) never fails { if (d.s.options.batch) { pass true; } pass raw yes_to(d, question); };
 
 // --- lines from before --------------------------------------------------------------------------------------------------------------

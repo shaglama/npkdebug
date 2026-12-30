@@ -1,0 +1,331 @@
+// Commands that show values and types: print, output, call, x, ptype, whatis and what goes with them (PORT-13, plan doc 02 §4 and
+// §5, WP-15 and WP-18).
+
+mod:values;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../stack/frames.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/arith.npk".*;
+use "../value/floats.npk".*;
+use "../value/print_type.npk".*;
+use "../value/layout.npk".*;
+use "../value/print_value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "../expr/helpers.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./running.npk".*;
+
+// --- options and formats ------------------------------------------------------------------------------------------------------------------------------------------
+
+fixed string[17]:OPTION_NAMES = ["address", "array", "array-indexes", "characters", "elements", "max-depth", "memory-tag-violations", "nibbles", "null-stop", "object", "pretty", "raw-values", "repeats",
+                                 "static-members", "symbol", "union", "vtbl"];
+
+func:is_number_option = bool(int64:n) pure never fails { pass n == 3i64 || n == 4i64 || n == 5i64 || n == 12i64; };
+
+// Reads `-pretty -elements 3 --` and says where the rest begins. With an error `failed` is set.
+pub func:read_look = int64(Desk->:d, string:words, int64:from_, Look->:l) never fails {
+    int64:at = from_;
+    while (at < words.len) unbounded {                         // each round takes a word
+        while (at < words.len) decreases words.len - at { if (!(raw is_blank(raw byte_at(words, at)))) { break; } at = at + 1i64; }
+        if ((raw byte_at(words, at)) != 45u8) { break; }
+        int64:begins_ = at;
+        int64:i = at;
+        string:w = raw copy_of(raw next_word(words, @i));
+        if (raw same(w, "--")) { pass i; }
+        string:name = raw from(w, 1i64);
+        int64:found = 0i64 - 1i64;
+        int64:count = 0i64;
+        for (int64:k in 0i64...17i64) {
+            string:o = string_from_bytes(OPTION_NAMES[k].ptr, OPTION_NAMES[k].len);
+            if (raw same(o, name)) { found = k; count = 1i64; break; }
+            if (name.len > 0i64 && (raw begins(o, name))) { found = k; count = count + 1i64; }
+        }
+        if (count > 1i64) { drop wrong_name(d, Code.CliWords, "Ambiguous option at: ", raw from(words, begins_), ""); pass at; }
+        if (count == 0i64) { drop wrong_name(d, Code.CliWords, "Unrecognized option at: ", raw from(words, begins_), ""); pass at; }
+        int64:j = i;
+        string:value = raw copy_of(raw next_word(words, @j));
+        if (raw is_number_option(found)) {
+            if (value.len == 0i64) { drop wrong_name(d, Code.CliWords, "-", string_from_bytes(OPTION_NAMES[found].ptr, OPTION_NAMES[found].len), " requires an argument"); pass at; }
+            int64:n = 0i64;
+            if ((raw begins("unlimited", value)) && value.len > 0i64) { n = 0i64 - 1i64; }
+            else if (found == 3i64 && (raw begins("elements", value))) { n = l.elements; }
+            else {
+                Number:x = raw digits(value, 0i64, 10u64);
+                if (!x.good || x.len != value.len) { drop wrong_name(d, Code.CliWords, is (x.good) : "Trailing junk at: " : "Expected integer at: ", raw from(words, i + (is (x.good) : x.len : 0i64)), ""); pass at; }
+                n = (x.value & 9223372036854775807u64) =>! int64;
+                if (n == 0i64 && found != 5i64) { n = 0i64 - 1i64; }
+            }
+            if (found == 3i64) { l.characters = n; } else if (found == 4i64) { if (l.characters == l.elements) { l.characters = n; } l.elements = n; } else if (found == 5i64) { l.max_depth = n; } else { l.repeats = n; }
+            i = j;
+        } else {
+            bool:yes = true;
+            if ((raw same(value, "on")) || (raw same(value, "1")) || (raw same(value, "yes")) || (raw same(value, "enable"))) { i = j; }
+            else if ((raw same(value, "off")) || (raw same(value, "0")) || (raw same(value, "no")) || (raw same(value, "disable"))) { yes = false; i = j; }
+            else if (value.len > 0i64 && (raw byte_at(value, 0i64)) != 45u8) { drop wrong_name(d, Code.CliWords, "Value given for `-", string_from_bytes(OPTION_NAMES[found].ptr, OPTION_NAMES[found].len), "' is not a boolean: "); drop put(@d.said, value); pass at; }
+            if (found == 0i64) { l.address = yes; } else if (found == 1i64) { l.array_lines = yes; } else if (found == 2i64) { l.array_indexes = yes; }
+            else if (found == 7i64) { l.nibbles = yes; } else if (found == 8i64) { l.null_stop = yes; } else if (found == 9i64) { l.object = yes; } else if (found == 10i64) { l.pretty = yes; }
+            else if (found == 11i64) { l.raw_values = yes; } else if (found == 13i64) { l.static_members = yes; } else if (found == 14i64) { l.symbol = yes; } else if (found == 15i64) { l.union_ = yes; }
+            else if (found == 16i64) { l.vtbl = yes; }
+        }
+        at = i;
+    }
+    pass at;
+};
+
+#[derive(Copy)]
+pub struct:Asked = { bool:good; int64:count; uint8:format; uint8:size; bool:raw_; bool:counted; int64:next; };      // what stands behind a /
+pub func:is_format = bool(uint8:c) pure never fails {
+    pass c == 120u8 || c == 100u8 || c == 117u8 || c == 111u8 || c == 116u8 || c == 122u8 || c == 97u8 || c == 99u8 || c == 102u8 || c == 115u8 || c == 105u8 || c == 109u8;
+};
+pub func:read_format = Asked(Desk->:d, string:words, int64:at) never fails {
+    Asked:a = Asked{ good: true, count: 1i64, format: 0u8, size: 0u8, raw_: false, counted: false, next: at };
+    int64:i = at;
+    bool:minus = (raw byte_at(words, i)) == 45u8;
+    if (minus) { i = i + 1i64; }
+    Number:n = raw digits(words, i, 10u64);
+    if (n.good) { a.count = (n.value & 2147483647u64) =>! int64; i = i + n.len; a.counted = true; }
+    if (minus) { a.count = 0i64 - a.count; a.counted = true; }
+    while (i < words.len) decreases words.len - i {
+        uint8:c = raw byte_at(words, i);
+        if (raw is_blank(c)) { break; }
+        if (c == 98u8 || c == 104u8 || c == 119u8 || c == 103u8) { a.size = c; }
+        else if (c == 114u8) { a.raw_ = true; }
+        else if (c >= 97u8 && c <= 122u8) { a.format = c; }
+        else { break; }
+        i = i + 1i64;
+    }
+    a.next = i;
+    pass a;
+};
+
+pub func:undefined_format = NIL(Desk->:d, uint8:c) never fails {
+    drop wrong(d, Code.CliWords, "Undefined output format \"");
+    drop put_byte(@d.said, c);
+    drop put(@d.said, "\".");
+    pass NIL;
+};
+
+// `/x` and the like behind the name of a command. `rest` is where the expression begins.
+func:read_letters = int64(Desk->:d, string:words, int64:at, string:command, Look->:l) never fails {
+    if ((raw byte_at(words, at)) != 47u8) { pass at; }
+    Asked:a = raw read_format(d, words, at + 1i64);
+    if (a.format == 105u8 || a.format == 109u8) {
+        drop wrong(d, Code.CliWords, "Format letter \"");
+        drop put_byte(@d.said, a.format);
+        drop put(@d.said, "\" is meaningless in \"");
+        drop put(@d.said, command);
+        drop put(@d.said, "\" command.");
+        pass at;
+    }
+    if (a.size != 0u8) { drop wrong_name(d, Code.CliWords, "Size letters are meaningless in \"", command, "\" command."); pass at; }
+    if (a.count != 1i64) { drop wrong_name(d, Code.CliWords, "Item count other than 1 is meaningless in \"", command, "\" command."); pass at; }
+    if (a.format != 0u8 && !(raw is_format(a.format))) { drop undefined_format(d, a.format); pass at; }
+    l.format = a.format;
+    if (a.raw_) { l.raw_values = true; }
+    int64:i = a.next;
+    while (i < words.len) decreases words.len - i { if (!(raw is_blank(raw byte_at(words, i)))) { break; } i = i + 1i64; }
+    pass i;
+};
+
+// --- print ------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// `print` has options only if `--` ends them, for `-5` is an expression.
+func:has_options = bool(string:words) never fails {
+    if ((raw byte_at(words, 0i64)) != 45u8) { pass false; }
+    int64:at = 0i64;
+    while (at < words.len) unbounded { string:w = raw next_word(words, @at); if (raw same(w, "--")) { pass true; } }       // each round takes a word
+    pass false;
+};
+
+func:print = NIL(Desk->:d, string:words, bool:void_too, string:command) never fails {
+    Look:l = raw look_now(d);
+    int64:at = 0i64;
+    if (raw has_options(words)) { at = raw read_look(d, words, 0i64, @l); }
+    if (d.failed) { pass NIL; }
+    at = raw read_letters(d, words, at, command, @l);
+    if (d.failed) { pass NIL; }
+    string:rest = raw copy_of(raw from(words, at));
+    ValueId:v = NO_VALUE;
+    if (rest.len == 0i64) { v = raw history_value(d, 0i64, true); } else { v = raw value_of_words(d, rest); }
+    if (d.failed) { pass NIL; }
+    if (!void_too && (raw value_kind(d, v)) == TypeKind.Void) { pass NIL; }
+    // An answer is whole or an error (plan doc 02 §9), so its number comes last
+    Buf:o = raw buf_new();
+    drop put_value(d, @o, v, @l);
+    if (d.failed) { drop buf_free(@o); pass NIL; }
+    if (d.s.values[v.i].whereabouts != Whereabouts.Gone && !(raw fetched(d, v))) { drop buf_free(@o); pass NIL; }
+    int64:n = raw put_in_history(d, v);
+    drop put_byte(@d.out, 36u8);
+    drop say_number(d, n);
+    drop say(d, " = ");
+    drop say_line(d, raw buf_take(@o));
+    pass NIL;
+};
+
+func:output = NIL(Desk->:d, string:words) never fails {
+    Look:l = raw look_now(d);
+    int64:at = raw read_letters(d, words, 0i64, "output", @l);
+    if (d.failed) { pass NIL; }
+    ValueId:v = raw value_of_words(d, raw copy_of(raw from(words, at)));
+    if (d.failed) { pass NIL; }
+    Buf:o = raw buf_new();
+    drop put_value(d, @o, v, @l);
+    if (d.failed) { drop buf_free(@o); pass NIL; }
+    drop say(d, raw buf_take(@o));
+    pass NIL;
+};
+
+pub func:set_variable_command = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (expression to compute)."); pass NIL; }
+    ValueId:v = raw value_of_words(d, words);
+    if (!d.failed && v.i != 0i64 && d.s.values[v.i].whereabouts != Whereabouts.Gone) { discard(raw fetched(d, v)); }
+    pass NIL;
+};
+
+func:init_if_undefined = NIL(Desk->:d, string:words) never fails {
+    Scene:s = raw scene_here(d);
+    Tree:t = raw read_expression(d, words, 0i64, s, true);
+    if (d.failed) { pass NIL; }
+    Node:x = t.nodes[t.root];
+    if (x.kind != NodeKind.Assign) { drop wrong(d, Code.CliWords, "Init-if-undefined requires an assignment expression."); pass NIL; }
+    if (t.nodes[x.a].kind != NodeKind.Convenience) { drop wrong(d, Code.CliWords, "The first argument to init-if-undefined should be a GDB variable."); pass NIL; }
+    if (raw has_variable(d, raw copy_of(raw name_text(@d.s, t.nodes[x.a].name)))) { pass NIL; }
+    discard(raw worked(d, @t, t.root, false));
+    pass NIL;
+};
+
+// --- types -------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:show_type = NIL(Desk->:d, string:given, bool:opened) never fails {
+    string:words = raw copy_of(given);
+    bool:places = false;
+    bool:hex = false;
+    if ((raw byte_at(words, 0i64)) == 47u8) {
+        int64:at = 0i64;
+        string:letters = raw copy_of(raw next_word(words, @at));
+        for (int64:i in 1i64...letters.len) {
+            uint8:c = raw byte_at(letters, i);
+            if (c != 114u8 && c != 109u8 && c != 77u8 && c != 116u8 && c != 84u8 && c != 111u8 && c != 120u8 && c != 100u8) { drop wrong(d, Code.CliWords, "unrecognized flag '"); drop put_byte(@d.said, c); drop put(@d.said, "'"); pass NIL; }
+        }
+        places = (raw find_byte(letters, 111u8, 0i64)) > 0i64;
+        // The last one of these two counts
+        for (int64:i in 1i64...letters.len) { uint8:c = raw byte_at(letters, i); if (c == 120u8) { hex = true; } else if (c == 100u8) { hex = false; } }
+        words = raw copy_of(raw from(given, at));
+    }
+    TypeId:t = NO_TYPE;
+    bool:named = false;
+    if (words.len == 0i64) { ValueId:v = raw history_value(d, 0i64, true); if (d.failed) { pass NIL; } t = raw value_type(d, v); }
+    else {
+        Scene:s = raw scene_here(d);
+        if (d.failed) { pass NIL; }
+        Tree:tree = raw read_expression(d, words, 0i64, s, true);
+        if (d.failed) { pass NIL; }
+        t = raw type_of_node(d, @tree, tree.root);
+        if (d.failed) { pass NIL; }
+        named = t.i != 0i64;
+        if (!named) {
+            ValueId:v = raw worked(d, @tree, tree.root, true);
+            if (d.failed) { pass NIL; }
+            t = raw value_type(d, v);
+        }
+    }
+    if (opened && places && (raw has_layout(d, t))) {
+        if (raw is_struct_kind(d.s.types[t.i].kind)) { drop say(d, "/* offset      |    size */  "); }
+        drop say(d, "type = ");
+        drop put_laid_out(d, @d.out, t, "", 0i64, 0i64, hex);
+        drop say_line(d, "");
+        pass NIL;
+    }
+    drop say(d, "type = ");
+    if (opened) { drop put_opened(d, @d.out, t, "", 0i64, 1i64); drop say_line(d, ""); pass NIL; }
+    // The name of a typedef gives way to what it's for, once
+    if (named) { TypeId:own = raw unqualified(d, t); if (d.s.types[own.i].kind == TypeKind.Named) { t = d.s.types[own.i].target; } }
+    drop say_line(d, raw type_text(d, t));
+    pass NIL;
+};
+
+// --- history and variables ----------------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:show_values = NIL(Desk->:d, string:words) never fails {
+    int64:count = d.vals.history.count;
+    int64:first = (count - 10i64) + 1i64;
+    if (words.len > 0i64) {
+        if (raw same(words, "+")) { first = d.vals.shown_values + 1i64; }
+        else { ValueId:v = raw value_of_words(d, words); if (d.failed) { pass NIL; } first = ((raw number_in(d, v)) =>! int64) - 5i64; if (d.failed) { pass NIL; } }
+    }
+    if (first < 1i64) { first = 1i64; }
+    Look:l = raw look_now(d);
+    for (int64:i in first...(first + 10i64)) {
+        if (i > count) { break; }
+        d.vals.shown_values = i;
+        Mark:m = raw values_mark(d);
+        ValueId:v = raw history_value(d, i, false);
+        drop put_byte(@d.out, 36u8);
+        drop say_number(d, i);
+        drop say(d, " = ");
+        drop put_value(d, @d.out, v, @l);
+        drop say_line(d, "");
+        drop values_drop(d, m);
+    }
+    pass NIL;
+};
+
+pub func:show_convenience = NIL(Desk->:d) never fails {
+    Look:l = raw look_now(d);
+    List<string>:names = raw list_init::<string>(32i64);
+    for (int64:i in 0i64...WORKED_OUT.len) { string:n = raw copy_of(string_from_bytes(WORKED_OUT[i].ptr, WORKED_OUT[i].len)); drop list_push(@names, move(n)); }
+    for (int64:i in 0i64...HELPER_COUNT) { string:n = raw copy_of(string_from_bytes(HELPERS[i].ptr, HELPERS[i].len)); drop list_push(@names, move(n)); }
+    for (int64:i in 0i64...d.vals.variables.count) { string:n = raw copy_of(string_from_bytes(d.vals.variable_names[i].ptr, d.vals.variable_names[i].len)); drop list_push(@names, move(n)); }
+    // By their names
+    List<int64>:order = raw list_init::<int64>(32i64);
+    for (int64:i in 0i64...names.count) {
+        int64:k = order.count;
+        drop list_push(@order, i);
+        while (k > 0i64) decreases k { if (!(raw less(names[i], names[order[k - 1i64]]))) { break; } order[k] = order[k - 1i64]; k = k - 1i64; }
+        order[k] = i;
+    }
+    for (int64:i in 0i64...order.count) {
+        Mark:m = raw values_mark(d);
+        string:name = raw copy_of(names[order[i]]);
+        ValueId:v = raw convenience(d, name);
+        drop put_byte(@d.out, 36u8);
+        drop say(d, name);
+        drop say(d, " = ");
+        drop put_value(d, @d.out, v, @l);
+        if (d.failed) { drop put_trouble(d, @d.out); }
+        drop say_line(d, "");
+        drop values_drop(d, m);
+    }
+    pass NIL;
+};
+
+// --- the command -------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:value_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_PRINT) { drop print(d, words, true, "print"); },
+        (C_CALL) { drop print(d, words, false, "call"); },
+        (C_OUTPUT) { drop output(d, words); },
+        (C_PTYPE) { drop show_type(d, words, true); },
+        (C_WHATIS) { drop show_type(d, words, false); },
+        (C_INIT_IF_UNDEFINED) { drop init_if_undefined(d, words); },
+        (*) { pass false; }
+    }
+    pass true;
+};

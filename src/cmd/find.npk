@@ -1,0 +1,194 @@
+// find: looks for values in the program's memory (plan doc 02 §5, WP-18).
+
+mod:find;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/words.npk".*;
+use "../io/text.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/print_value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./running.npk".*;
+
+// Memory is looked through in pieces of this length, and each overlaps the next one by the length of the pattern.
+fixed int64:PIECE = 16000i64;
+
+func:warn_no_access = NIL(Desk->:d, int64:n, uint64:at) never fails {
+    Buf:o = raw buf_new();
+    drop put(@o, "Unable to access ");
+    drop put_signed(@o, n);
+    drop put(@o, " bytes of target memory at ");
+    drop put_hex(@o, at);
+    drop put(@o, ", halting search.");
+    drop warn(d, raw buf_take(@o));
+    pass NIL;
+};
+
+#[derive(Copy)]
+struct:FoundAt = { bool:found; bool:halted; uint64:at; };
+// The first place of the pattern, whose bytes are at the beginning of `p`.
+func:look_for = FoundAt(Desk->:d, uint64:from_, int64:room, Block:p, int64:len, Block:b) never fails {
+    FoundAt:none = FoundAt{ found: false, halted: false, at: 0u64 };
+    FoundAt:halt = FoundAt{ found: false, halted: true, at: 0u64 };
+    int64:whole = (PIECE + len) - 1i64;
+    if (room < whole) { whole = room; }
+    if ((raw memory(d, from_, b, 0i64, whole)) != whole) { drop warn_no_access(d, whole, from_); pass halt; }
+    uint64:start = from_;
+    int64:left_ = room;
+    uint8:first = raw get8(p, 0i64);
+    while (left_ >= len) decreases left_ {
+        int64:n = is (left_ < whole) : left_ : whole;
+        int64:i = 0i64;
+        while (i + len <= n) decreases n - i {
+            if ((raw get8(b, i)) == first) {
+                int64:k = 1i64;
+                while (k < len) decreases len - k { if ((raw get8(b, i + k)) != (raw get8(p, k))) { break; } k = k + 1i64; }
+                if (k == len) { pass FoundAt{ found: true, halted: false, at: start +% (i =>! uint64) }; }
+            }
+            i = i + 1i64;
+        }
+        if (left_ < PIECE) { break; }
+        left_ = left_ - PIECE;
+        if (left_ >= len) {
+            int64:kept = whole - PIECE;
+            drop block_copy(b, 0i64, b, PIECE, kept);
+            int64:more = is (left_ - kept < PIECE) : left_ - kept : PIECE;
+            uint64:next = start +% ((PIECE + kept) =>! uint64);
+            if (more > 0i64) { if ((raw memory(d, next, b, kept, more)) != more) { drop warn_no_access(d, more, next); pass halt; } }
+            start = start +% (PIECE =>! uint64);
+        }
+    }
+    pass none;
+};
+
+// Reads one expression up to a comma. `at` moves behind that.
+func:next_value = ValueId(Desk->:d, string:words, int64->:at) never fails {
+    Scene:s = raw scene_here(d);
+    if (d.failed) { pass NO_VALUE; }
+    Tree:t = raw read_expression(d, words, <-at, s, false);
+    if (d.failed) { pass NO_VALUE; }
+    (<-at) = t.taken;
+    pass raw worked(d, @t, t.root, false);
+};
+
+func:find_values = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Missing search parameters."); pass NIL; }
+    int64:at = 0i64;
+    int64:size = 0i64;
+    int64:most = 9223372036854775807i64;
+    if ((raw byte_at(words, 0i64)) == 47u8) {
+        at = 1i64;
+        while (at < words.len) decreases words.len - at {
+            uint8:c = raw byte_at(words, at);
+            if (raw is_blank(c)) { break; }
+            if (raw is_digit(c)) {
+                Number:n = raw digits(words, at, 10u64);
+                most = (n.value & 9223372036854775807u64) =>! int64;
+                at = at + n.len;
+                continue;
+            }
+            size = is (c == 98u8) : 1i64 : is (c == 104u8) : 2i64 : is (c == 119u8) : 4i64 : is (c == 103u8) : 8i64 : 0i64;
+            if (size == 0i64) { drop wrong(d, Code.CliWords, "Invalid size granularity."); pass NIL; }
+            at = at + 1i64;
+        }
+        while (at < words.len) decreases words.len - at { if (!(raw is_blank(raw byte_at(words, at)))) { break; } at = at + 1i64; }
+    }
+    // Where
+    ValueId:v = raw next_value(d, words, @at);
+    if (d.failed) { pass NIL; }
+    v = raw decayed(d, v);
+    if (d.failed) { pass NIL; }
+    uint64:from_ = raw address_in(d, v);
+    if (d.failed) { pass NIL; }
+    if ((raw byte_at(words, at)) == 44u8) { at = at + 1i64; }
+    while (at < words.len) decreases words.len - at { if (!(raw is_blank(raw byte_at(words, at)))) { break; } at = at + 1i64; }
+    if (at >= words.len) { drop wrong(d, Code.CliWords, "Argument required (expression to compute)."); pass NIL; }
+    uint64:room = 0u64;
+    if ((raw byte_at(words, at)) == 43u8) {
+        at = at + 1i64;
+        v = raw next_value(d, words, @at);
+        if (d.failed) { pass NIL; }
+        room = raw address_in(d, v);
+        if (d.failed) { pass NIL; }
+        if (room == 0u64) { drop say_line(d, "Empty search range."); drop say_line(d, "Pattern not found."); pass NIL; }
+        if (from_ +% (room -% 1u64) < from_) { drop wrong(d, Code.CliWords, "Invalid length."); pass NIL; }
+    } else {
+        v = raw next_value(d, words, @at);
+        if (d.failed) { pass NIL; }
+        v = raw decayed(d, v);
+        if (d.failed) { pass NIL; }
+        uint64:last = raw address_in(d, v);
+        if (d.failed) { pass NIL; }
+        if (last < from_) { drop wrong(d, Code.CliWords, "Invalid search space, end precedes start."); pass NIL; }
+        room = (last -% from_) +% 1u64;
+    }
+    if (room > 4611686018427387904u64) { drop wrong(d, Code.CliWords, "Search space too large."); pass NIL; }
+    if ((raw byte_at(words, at)) == 44u8) { at = at + 1i64; }
+    // What
+    Block:p = raw block_new(65536i64);
+    defer { drop block_free(@p); }
+    int64:len = 0i64;
+    bool:some = false;
+    while (true) unbounded {                                    // each round takes an expression
+        while (at < words.len) decreases words.len - at { if (!(raw is_blank(raw byte_at(words, at)))) { break; } at = at + 1i64; }
+        if (at >= words.len) { break; }
+        v = raw next_value(d, words, @at);
+        if (d.failed) { pass NIL; }
+        if (!(raw fetched(d, v))) { pass NIL; }
+        some = true;
+        int64:n = d.s.values[v.i].len;
+        TypeKind:k = raw value_kind(d, v);
+        // A text is looked for without its zero
+        if (k == TypeKind.Array && d.s.values[v.i].whereabouts != Whereabouts.Memory && n > 1i64 && (raw is_text_type(d, raw value_type(d, v), 0u8))) {
+            n = n - (raw type_size(d, d.s.types[(raw plain_type(d, raw value_type(d, v))).i].target));
+        }
+        if (size > 0i64 && k != TypeKind.Array && !(raw is_struct_kind(k))) { v = raw cast_to(d, raw known_type(d, is (size == 1i64) : T_INT8 : is (size == 2i64) : T_INT16 : is (size == 4i64) : T_INT32 : T_INT64), v); if (d.failed) { pass NIL; } if (!(raw fetched(d, v))) { pass NIL; } n = size; }
+        if (len + n > p.len) { drop wrong(d, Code.CliWords, "Search pattern too large."); pass NIL; }
+        drop block_copy(p, len, d.vals.room, d.s.values[v.i].bytes_at, n);
+        len = len + n;
+        if ((raw byte_at(words, at)) == 44u8) { at = at + 1i64; if ((raw trim(raw from(words, at))).len == 0i64) { break; } } else { break; }
+    }
+    if (!some || len == 0i64) { drop wrong(d, Code.CliWords, "Missing search pattern."); pass NIL; }
+    if (room < (len =>! uint64)) { drop wrong(d, Code.CliWords, "Search space too small to contain pattern."); pass NIL; }
+    Block:b = raw block_new(PIECE + len + 8i64);
+    defer { drop block_free(@b); }
+    int64:count = 0i64;
+    uint64:here_ = from_;
+    int64:left_ = room =>! int64;
+    uint64:last_found = 0u64;
+    while (count < most && left_ >= len) decreases left_ {
+        FoundAt:x = raw look_for(d, here_, left_, p, len, b);
+        if (!x.found) { break; }
+        count = count + 1i64;
+        last_found = x.at;
+        drop put_hex(@d.out, x.at);
+        discard(raw put_symbol(d, @d.out, x.at, true));
+        drop say_line(d, "");
+        int64:done = ((x.at -% here_) =>! int64) + 1i64;
+        here_ = here_ +% (done =>! uint64);
+        left_ = left_ - done;
+    }
+    drop set_variable_int(d, "numfound", count);
+    if (count > 0i64) { drop set_variable(d, "_", raw value_of_address(d, raw pointer_to(d, raw known_type(d, T_VOID)), last_found)); }
+    if (count == 0i64) { drop say_line(d, "Pattern not found."); }
+    else { drop say_number(d, count); drop say_line(d, is (count == 1i64) : " pattern found." : " patterns found."); }
+    pass NIL;
+};
+
+pub func:find_in_memory = bool(Desk->:d, int64:id, string:words) never fails {
+    if (id != C_FIND) { pass false; }
+    drop find_values(d, words);
+    pass true;
+};

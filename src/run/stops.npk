@@ -1,0 +1,421 @@
+// Places to stop: where they are, putting traps there and taking them away, and what a hit means (PORT-12, plan doc 02 §7 and
+// doc 03 §4, WP-24).
+
+mod:stops;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/ranges.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/lines.npk".*;
+use "../source/spots.npk".*;
+use "../target/target.npk".*;
+use "../stack/frames.npk".*;
+use "../value/value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/printing.npk".*;
+use "./run_store.npk".*;
+use "../live/libraries.npk".*;
+use "./prologue.npk".*;
+
+// --- where a place is -------------------------------------------------------------------------------------------------------------------------------------------
+
+// The innermost block with an address, also one of a folded function.
+func:innermost = int64(Desk->:d, Walk->:w, Entry:e, uint64:address, int64:found, int64:depth) never fails {
+    if (depth > 100i64) { pass found; }
+    List<Range>:pieces = raw list_init::<Range>(4i64);
+    Entry:c = raw first_child(@d.dw.abbrevs, w, e);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        if (c.tag == TAG_LEXICAL_BLOCK || c.tag == TAG_INLINED_SUBROUTINE) {
+            drop list_clear(@pieces);
+            drop ranges_of(@d.dw.abbrevs, w, c, @pieces);
+            for (int64:i in 0i64...pieces.count) { if (address >= pieces[i].low && address < pieces[i].high) { pass raw innermost(d, w, c, address, c.at, depth + 1i64); } }
+        }
+        c = raw next_sibling(@d.dw.abbrevs, w, c);
+    }
+    pass found;
+};
+func:block_with = int64(Desk->:d, Here:h, FunctionRow:f) never fails {
+    if (f.entry.of.i == 0i64) { pass 0i64; }
+    Place:p = raw place_of(@d.s, @d.dw, f.entry);
+    Walk:w = p.walk;
+    pass raw innermost(d, @w, p.entry, h.address, p.entry.at, 0i64);
+};
+
+// The first instruction of a folded function, in its file.
+pub func:folded_begins = uint64(Desk->:d, DieRef:e) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    pass raw function_start(@d.dw, @w, p.entry);
+};
+// Whether the code in front of an address isn't in a folded function, but the code at the address is.
+pub func:starts_here = bool(Desk->:d, DieRef:e, uint64:address) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    List<Range>:pieces = raw list_init::<Range>(4i64);
+    drop ranges_of(@d.dw.abbrevs, @w, p.entry, @pieces);
+    for (int64:i in 0i64...pieces.count) { if (address -% 1u64 >= pieces[i].low && address -% 1u64 < pieces[i].high) { pass false; } }
+    pass true;
+};
+pub func:called_at = int64(Desk->:d, DieRef:e) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    pass (raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CALL_LINE)).number =>! int64;
+};
+// `named` is the function that was asked for, or the copy of it. Without that, it's the innermost one that has the address.
+func:add_place = NIL(Desk->:d, List<Spot>->:out, Spot:given, uint64:address, DieRef:named) never fails {
+    for (int64:i in 0i64...(<-out).count) { if ((<-out)[i].address == address) { pass NIL; } }
+    Spot:x = given;
+    x.address = address;
+    Here:h = raw here_at(d, address);
+    x.debug = h.debug;
+    x.in_unit = h.in_unit;
+    x.entry = (raw function_here(d, h)).entry;
+    if (h.line.good && h.line.line > 0i64 && !(given.by_line && given.address == address)) { x.file = h.line.file; x.line = h.line.line; }
+    // A function that begins with another one folded into it: what counts is the line that calls that
+    if (!given.by_address && given.address != address && x.entry.of.i != 0i64) {
+        DieRef:outer = raw outermost_folded(d, x.entry, h.address);
+        if (outer.of.i != 0i64) { int64:called = raw called_at(d, outer); if (called > 0i64) { x.line = called; } }
+    }
+    else if (named.of.i != 0i64) { x.entry = named; }
+    else if (x.entry.of.i != 0i64) { DieRef:inner = raw folded_function_at(d, x.entry, h.address); if (inner.of.i != 0i64) { x.entry = inner; } }
+    // In the order of their addresses
+    int64:i = (<-out).count;
+    drop list_push(out, x);
+    while (i > 0i64) decreases i { if ((<-out)[i - 1i64].address <= address) { break; } (<-out)[i] = (<-out)[i - 1i64]; i = i - 1i64; }
+    (<-out)[i] = x;
+    pass NIL;
+};
+
+// The addresses that a breakpoint at these spots means: behind what functions begin with, and one for each block.
+pub func:stop_places = List<Spot>(Desk->:d, List<Spot>->:spots, int64:line) never fails {
+    List<Spot>:out = raw list_init::<Spot>(2i64);
+    List<int64>:blocks = raw list_init::<int64>(4i64);
+    for (int64:i in 0i64...(<-spots).count) {
+        Spot:x = (<-spots)[i];
+        if (x.by_address) { drop add_place(d, @out, x, x.address, NO_DIE); continue; }
+        if (!x.by_line) {
+            if (x.folded) { drop add_place(d, @out, x, x.address, x.entry); continue; }
+            if (x.address != 0u64) { drop add_place(d, @out, x, raw after_prologue(d, x.address), (raw function_here(d, raw here_at(d, x.address))).entry); }
+            continue;
+        }
+        if (x.address == 0u64) { continue; }                    // only its text is known
+        Here:h = raw here_at(d, x.address);
+        FunctionRow:f = raw function_here(d, h);
+        int64:block = raw block_with(d, h, f);
+        bool:seen = false;
+        for (int64:k in 0i64...blocks.count) { if (blocks[k] == block && block != 0i64) { seen = true; } }
+        if (seen) { continue; }
+        drop list_push(@blocks, block);
+        // The next line that has code doesn't count where a folded function begins: nobody meant that by a line above its call
+        if (line > 0i64 && x.line != line && f.entry.of.i != 0i64) {
+            DieRef:inner = raw folded_function_at(d, f.entry, h.address);
+            if (inner.of.i != 0i64) { if ((raw folded_begins(d, inner)) == h.address && line < (raw called_at(d, inner))) { continue; } }
+        }
+        uint64:address = x.address;
+        if (f.entry.of.i != 0i64 && f.start == h.address) {
+            // Someone who names a line above a function doesn't mean the function
+            Spot:own = raw spot_of_entry(d, x.debug, f.entry);
+            int64:declared_at = raw declared_line(d, f.entry);
+            if (line > 0i64 && x.line != line && line < (is (declared_at > 0i64) : declared_at : own.line)) { continue; }
+            address = raw after_prologue(d, address);
+        }
+        drop add_place(d, @out, x, address, NO_DIE);
+    }
+    pass out;
+};
+
+func:declared_line = int64(Desk->:d, DieRef:e) never fails {
+    DieRef:at = e;
+    for (int64:turn in 0i64...4i64) {
+        if (at.of.i == 0i64) { break; }
+        Place:p = raw place_of(@d.s, @d.dw, at);
+        Walk:w = p.walk;
+        Saying:v = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_DECL_LINE);
+        if (v.what != Said.Nothing) { pass v.number =>! int64; }
+        Saying:o = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_ABSTRACT_ORIGIN);
+        if (o.what == Said.Nothing) { o = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_SPECIFICATION); }
+        if (o.what == Said.Nothing) { break; }
+        at = raw led_to(@d.s, @d.dw, @w, o);
+    }
+    pass 0i64;
+};
+
+// --- rows ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:stop_text = string(Desk->:d, NameId:n) never fails { pass raw copy_of(raw name_text(@d.s, n)); };
+pub func:set_stop_text = NameId(Desk->:d, string:t) never fails { pass is (t.len == 0i64) : NO_NAME : raw name_id(@d.s, @d.names, t); };
+
+// Gives a stop these places instead of those that it had.
+pub func:set_locations = NIL(Desk->:d, int64:row, List<Spot>->:places) never fails {
+    Stop:t = d.s.stops[row];
+    // What the user switched off stays so
+    List<bool>:off = raw list_init::<bool>(2i64);
+    for (int64:i in 0i64...t.location_count) { drop list_push(@off, !d.s.locations[t.first_location.i + i].enabled); Location:o = d.s.locations[t.first_location.i + i]; o.enabled = false; o.stop = NO_STOP; d.s.locations[t.first_location.i + i] = o; }
+    t.first_location = LocationId{ i: d.s.locations.count };
+    t.location_count = (<-places).count;
+    for (int64:i in 0i64...(<-places).count) {
+        Spot:x = (<-places)[i];
+        bool:on_ = is (i < off.count) : !off[i] : true;
+        NameId:file = is (x.file > 0i64) : d.src.files[x.file].shown : NO_NAME;
+        drop list_push(@d.s.locations, Location{ stop: StopId{ i: row }, address: x.address, enabled: on_, inserted: false, covered: 0u8, slot: 0i8 - 1i8, process: d.s.here_process,
+                                                 line: x.line, file: file, function: x.entry });
+    }
+    t.waits = t.location_count == 0i64;
+    d.s.stops[row] = t;
+    pass NIL;
+};
+
+pub func:new_stop = int64(Desk->:d, StopKind:kind, string:place, List<Spot>->:places) never fails {
+    d.s.last_stop_number = d.s.last_stop_number + 1i64;
+    NameId:own = raw set_stop_text(d, place);
+    drop list_push(@d.s.stops, Stop{ number: d.s.last_stop_number, kind: kind, afterwards: Afterwards.Keep, enabled: true, waits: false, place: own, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64,
+                                     ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 0i64 });
+    int64:row = d.s.stops.count - 1i64;
+    drop set_locations(d, row, places);
+    drop set_variable_int(d, "bpnum", d.s.last_stop_number);
+    pass row;
+};
+pub func:delete_stop = NIL(Desk->:d, int64:row) never fails {
+    Stop:t = d.s.stops[row];
+    if (t.number == 0i64) { pass NIL; }
+    for (int64:i in 0i64...t.location_count) {
+        int64:k = t.first_location.i + i;
+        Location:l = d.s.locations[k];
+        if (l.inserted) { discard(raw t_untrap(@d.s, @d.g, d.s.here_process, l.address, l.covered)); l.inserted = false; }
+        l.enabled = false;
+        l.stop = NO_STOP;
+        d.s.locations[k] = l;
+    }
+    t.number = 0i64;
+    t.location_count = 0i64;
+    d.s.stops[row] = t;
+    pass NIL;
+};
+pub func:stop_with = int64(Desk->:d, int64:number) never fails {
+    for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number == number && number != 0i64) { pass i; } }
+    pass 0i64;
+};
+pub func:is_break = bool(StopKind:k) pure never fails { pass k == StopKind.Break || k == StopKind.HardBreak || k == StopKind.Print; };
+
+// Looks all places up again, for files have come or gone or moved.
+pub func:renew_stops = NIL(Desk->:d) never fails {
+    for (int64:i in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[i];
+        if (t.number <= 0i64 || !(raw is_break(t.kind))) { continue; }
+        string:place = raw stop_text(d, t.place);
+        if ((raw byte_at(place, 0i64)) == 42u8 && !t.waits) {
+            // An address stays what it is
+            continue;
+        }
+        bool:was = d.failed;
+        d.failed = false;
+        Shown:shown = d.shown;
+        Where:w = raw read_where(d, place, 0i64, false);
+        d.shown = shown;
+        if (w.good) {
+            List<Spot>:places = raw stop_places(d, @w.spots, w.line);
+            // A place that can't be found any more stays where it was, as long as it was somewhere
+            if (places.count > 0i64) { drop set_locations(d, i, @places); d.failed = was; continue; }
+        }
+        // Its library has gone, so it waits for another one
+        bool:gone = t.location_count > 0i64;
+        for (int64:k in 0i64...t.location_count) { if ((raw image_at(@d.s, d.s.locations[t.first_location.i + k].address)).i != 0i64) { gone = false; } }
+        if (gone) { List<Spot>:nowhere = raw list_init::<Spot>(1i64); drop set_locations(d, i, @nowhere); }
+        d.failed = was;
+    }
+    pass NIL;
+};
+
+// The same after `file` and `symbol-file`, before the program runs. What can't be found any more is switched off, with its reason.
+pub func:renew_for_files = NIL(Desk->:d) never fails {
+    bool:was = d.failed;
+    for (int64:i in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[i];
+        if (t.number <= 0i64 || !(raw is_break(t.kind))) { continue; }
+        string:place = raw stop_text(d, t.place);
+        bool:by_address = (raw byte_at(place, 0i64)) == 42u8;
+        bool:lost = false;
+        if (!by_address) {
+            d.failed = false;
+            Shown:shown = d.shown;
+            Where:w = raw read_where(d, place, 0i64, false);
+            d.shown = shown;
+            if (w.good) {
+                List<Spot>:places = raw stop_places(d, @w.spots, w.line);
+                if (places.count > 0i64) { drop set_locations(d, i, @places); continue; }
+            }
+            if (t.location_count == 0i64) { continue; }         // it waited before
+            drop write_out(d);
+            Buf:e = raw buf_new();
+            drop put(@e, "Error in re-setting breakpoint ");
+            drop put_signed(@e, t.number);
+            drop put(@e, ": ");
+            int64:colon = raw find_byte(place, 58u8, 0i64);
+            string:file = raw copy_of(is (colon > 0i64) : raw part(place, 0i64, colon) : raw name_text(@d.s, d.s.locations[t.first_location.i].file));
+            // A line belongs to the file that it was given for
+            if (colon > 0i64 || (raw is_digit(raw byte_at(place, 0i64)))) { drop put(@e, "No source file named "); drop put(@e, file); drop put_byte(@e, 46u8); }
+            else { drop put(@e, raw buf_view(@d.said)); }
+            drop put_byte(@e, 10u8);
+            discard(raw flush_to(@e, 2i64));
+            drop buf_free(@e);
+            t.enabled = false;
+            d.s.stops[i] = t;
+            lost = true;
+        }
+        // It stays at its addresses, and what's there now is known anew
+        List<Spot>:there = raw list_init::<Spot>(2i64);
+        for (int64:k in 0i64...t.location_count) {
+            Spot:x = NO_SPOT;
+            x.by_address = true;
+            x.address = d.s.locations[t.first_location.i + k].address;
+            if (lost) { drop list_push(@there, x); } else { drop add_place(d, @there, x, x.address, NO_DIE); }
+        }
+        drop set_locations(d, i, @there);
+    }
+    d.failed = was;
+    pass NIL;
+};
+
+// --- traps ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:counts = bool(Desk->:d, Location:l) never fails {
+    if (l.stop.i == 0i64 || !l.enabled) { pass false; }
+    Stop:t = d.s.stops[l.stop.i];
+    pass t.number != 0i64 && t.enabled && (raw is_break(t.kind));
+};
+// Puts all traps in, or takes them out. With `but`, none at this address.
+pub func:put_traps = NIL(Desk->:d, bool:in_, uint64:but) never fails {
+    for (int64:i in 1i64...d.s.locations.count) {
+        Location:l = d.s.locations[i];
+        if (in_ && !l.inserted && l.address != but && (raw counts(d, l))) {
+            if (raw trap_there(d, l.address)) { continue; }     // another place has it already
+            int64:c = raw t_trap(@d.s, @d.g, d.s.here_process, l.address);
+            if (c >= 0i64) { l.covered = c =>! uint8; l.inserted = true; d.s.locations[i] = l; }
+        } else if (l.inserted && (!in_ || l.address == but)) {
+            discard(raw t_untrap(@d.s, @d.g, d.s.here_process, l.address, l.covered));
+            l.inserted = false;
+            d.s.locations[i] = l;
+        }
+    }
+    for (int64:i in 0i64...d.run.goals.count) {
+        Goal:g = d.run.goals[i];
+        if (in_ && !g.inserted && g.address != but) {
+            if (raw trap_there(d, g.address)) { continue; }
+            int64:c = raw t_trap(@d.s, @d.g, d.s.here_process, g.address);
+            if (c >= 0i64) { g.covered = c =>! uint8; g.inserted = true; d.run.goals[i] = g; }
+        } else if (g.inserted && (!in_ || g.address == but)) {
+            discard(raw t_untrap(@d.s, @d.g, d.s.here_process, g.address, g.covered));
+            g.inserted = false;
+            d.run.goals[i] = g;
+        }
+    }
+    pass NIL;
+};
+pub func:trap_there = bool(Desk->:d, uint64:at) never fails {
+    for (int64:i in 1i64...d.s.locations.count) { if (d.s.locations[i].inserted && d.s.locations[i].address == at) { pass true; } }
+    for (int64:i in 0i64...d.run.goals.count) { if (d.run.goals[i].inserted && d.run.goals[i].address == at) { pass true; } }
+    pass false;
+};
+// Whether something of ours wants to stop at an address, with its trap in or not.
+pub func:wants_trap = bool(Desk->:d, uint64:at) never fails {
+    for (int64:i in 1i64...d.s.locations.count) { if (d.s.locations[i].address == at && (raw counts(d, d.s.locations[i]))) { pass true; } }
+    for (int64:i in 0i64...d.run.goals.count) { if (d.run.goals[i].address == at) { pass true; } }
+    pass false;
+};
+// The program and its memory are gone, and the traps with them.
+pub func:traps_are_gone = NIL(Desk->:d) never fails {
+    for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted) { l.inserted = false; d.s.locations[i] = l; } }
+    drop list_clear(@d.run.goals);
+    pass NIL;
+};
+
+// --- hits -----------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// Whether the condition of a stop holds in the innermost frame of the thread that hit it. One that can't be worked out holds.
+func:condition_holds = bool(Desk->:d, int64:row) never fails {
+    string:words = raw stop_text(d, d.s.stops[row].condition);
+    if (words.len == 0i64) { pass true; }
+    Mark:m = raw values_mark(d);
+    d.failed = false;
+    ValueId:v = raw value_of_words(d, words);
+    bool:yes = false;
+    if (!d.failed) { yes = raw is_true(d, v); }
+    if (d.failed) {
+        d.failed = false;
+        d.run.condition_failed = true;
+        drop write_out(d);
+        Buf:o = raw buf_new();
+        drop put(@o, "Error in testing condition for breakpoint ");
+        drop put_signed(@o, d.s.stops[row].number);
+        drop put(@o, ":\n");
+        drop put(@o, raw buf_view(@d.said));
+        drop put_byte(@o, 10u8);
+        discard(raw flush_to(@o, 2i64));
+        drop buf_free(@o);
+        yes = true;
+    }
+    drop values_drop(d, m);
+    pass yes;
+};
+
+// What it means that the chosen thread has come to an address: which stops were hit is in `hits` then, and the answer is
+// whether the program has to stay here for one of them.
+pub func:hit_at = bool(Desk->:d, uint64:address) never fails {
+    bool:stays = false;
+    int64:known = d.s.stops.count;
+    for (int64:i in 1i64...known) {
+        Stop:t = d.s.stops[i];
+        if (t.number == 0i64 || !t.enabled || !(raw is_break(t.kind))) { continue; }
+        int64:place = 0i64;
+        for (int64:k in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + k]; if (l.address == address && l.enabled) { place = k + 1i64; break; } }
+        if (place == 0i64) { continue; }
+        if (t.number < 0i64) { if (raw libraries_changed(d)) { stays = true; } continue; }
+        if (t.only_thread != 0i64 && t.only_thread != d.s.threads[d.s.here_thread.i].number) { continue; }
+        if (!(raw condition_holds(d, i))) { continue; }
+        t = d.s.stops[i];
+        t.hits = t.hits + 1i64;
+        if (t.ignore > 0i64) { t.ignore = t.ignore - 1i64; d.s.stops[i] = t; continue; }
+        if (t.kind == StopKind.Print) {
+            d.s.stops[i] = t;
+            drop print_there(d, i);
+            if (d.failed) { pass true; }                        // the program stays where that went wrong
+            continue;
+        }
+        if (t.enable_count > 0i64) { t.enable_count = t.enable_count - 1i64; if (t.enable_count == 0i64) { t.enabled = false; } }
+        else if (t.afterwards == Afterwards.Disable) { t.enabled = false; }
+        d.s.stops[i] = t;
+        drop list_push(@d.run.hits, i);
+        drop list_push(@d.run.hit_places, place);
+        stays = true;
+    }
+    pass stays;
+};
+// A dprintf says what it has to say, and the program goes on.
+func:print_there = NIL(Desk->:d, int64:row) never fails {
+    string:words = raw stop_text(d, d.s.stops[row].commands);
+    Mark:m = raw values_mark(d);
+    d.failed = false;
+    drop print_formatted(d, words);
+    drop write_out(d);
+    drop values_drop(d, m);
+    pass NIL;
+};

@@ -1,0 +1,436 @@
+// The commands that list names and say where they are: info functions, variables, types, scope and address (plan doc 02 §6, WP-12).
+
+mod:names;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../base/pattern.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/lines.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../dwarf/describe.npk".*;
+use "../dwarf/placed.npk".*;
+use "../source/files.npk".*;
+use "../source/spots.npk".*;
+use "../expr/scene.npk".*;
+use "../stack/frames.npk".*;
+use "../value/value.npk".*;
+use "../value/print_type.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./running.npk".*;
+use "./stepping.npk".*;
+use "../run/stops.npk".*;
+
+// --- lists --------------------------------------------------------------------------------------------------------------------------------
+
+struct:Listing = { List<int64>:files; List<int64>:lines; List<bool>:global_; List<string>:names; List<string>:texts; };       // one row in all of them
+struct:Wanted = { NameKind:kind; bool:quiet; bool:only_debug; bool:has_type; string:type; string:words; };
+
+// -q -n -t TYPE in front of a pattern. What isn't one of these belongs to the pattern.
+func:read_wanted = Wanted(Desk->:d, NameKind:kind, string:words) never fails {
+    Wanted:w = Wanted{ kind: kind, quiet: false, only_debug: false, has_type: false, type: "", words: "" };
+    int64:at = 0i64;
+    while (at < words.len) unbounded {                         // each round takes a word
+        int64:next = at;
+        string:o = raw copy_of(raw next_word(words, @next));
+        if (raw same(o, "--")) { at = next; break; }
+        if (raw same(o, "-q")) { w.quiet = true; }
+        else if (kind != NameKind.Type && (raw same(o, "-n"))) { w.only_debug = true; }
+        else if (kind != NameKind.Type && (raw same(o, "-t"))) {
+            if (next >= words.len) { drop wrong(d, Code.CliWords, "-t requires an argument"); pass w; }
+            uint8:quote = raw byte_at(words, next);
+            int64:ends = is (quote == 34u8 || quote == 39u8) : raw find_byte(words, quote, next + 1i64) : 0i64 - 1i64;
+            if (ends > 0i64) { w.type = raw copy_of(raw part(words, next + 1i64, ends)); next = ends + 1i64; }
+            else { w.type = raw copy_of(raw next_word(words, @next)); }
+            w.has_type = true;
+        }
+        else { break; }
+        at = next;
+    }
+    w.words = raw copy_of(raw trim(raw from(words, at)));
+    pass w;
+};
+
+func:is_listed_kind = bool(NameKind:want, NameRow:r) pure never fails {
+    if (want == NameKind.Type) { pass r.kind == NameKind.Type || r.kind == NameKind.Tag; }
+    pass r.kind == want && (r.flags & (NAME_FOLDED | NAME_DECLARED)) == 0u64;
+};
+func:text_of_row = string(Desk->:d, DieRef:e, NameKind:want, bool:global_, string:name) never fails {
+    if (want != NameKind.Type) {
+        // What a type without a name is made of is worth saying
+        Buf:t = raw buf_new();
+        if (!global_) { drop put(@t, "static "); }
+        drop put_opened(d, @t, raw type_of_entry(d, e), name, 0i64, 0i64);
+        drop put_byte(@t, 59u8);
+        pass raw buf_take(@t);
+    }
+    TypeId:t = raw type_of(d, e);
+    TypeKind:k = d.s.types[t.i].kind;
+    if (k == TypeKind.Named) {
+        // Not by another name of the same kind, but by what that stands for
+        TypeId:to = d.s.types[t.i].target;
+        for (int64:turn in 0i64...40i64) { if (d.s.types[to.i].kind == TypeKind.Named) { to = d.s.types[to.i].target; } }
+        Buf:o = raw buf_new();
+        drop put(@o, "typedef ");
+        drop put(@o, raw type_text(d, to));
+        drop put_byte(@o, 32u8);
+        drop put(@o, name);
+        drop put_byte(@o, 59u8);
+        pass raw buf_take(@o);
+    }
+    bool:tag = k == TypeKind.Structure || k == TypeKind.Class || k == TypeKind.Union || k == TypeKind.Enumeration || k == TypeKind.Variant;
+    pass string_concat(raw type_text(d, t), is (tag) : ";" : "");
+};
+
+// Whether other files see a function: what's said of all its copies may say so.
+func:is_external = bool(Desk->:d, DieRef:e) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    for (int64:turn in 0i64...4i64) {
+        if (raw is_so(@d.dw.abbrevs, @w, p.entry, AT_EXTERNAL)) { pass true; }
+        Saying:to = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_ABSTRACT_ORIGIN);
+        if (to.what == Said.Nothing) { to = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_SPECIFICATION); }
+        DieRef:other = raw led_to(@d.s, @d.dw, @w, to);
+        if (other.of.i == 0i64) { pass false; }
+        p = raw place_of(@d.s, @d.dw, other);
+        w = p.walk;
+    }
+    pass false;
+};
+
+func:gather_names = NIL(Desk->:d, Wanted->:w, Pattern->:p, Pattern->:q, Listing->:out) never fails {
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        NameIndex:x = raw index_of(@d.s, @d.dw, f);
+        for (int64:i in 0i64...x.count) {
+            NameRow:r = raw name_row(x, i);
+            if (!(raw is_listed_kind(w.kind, r))) { continue; }
+            Buf:whole = raw buf_new();
+            drop put_whole_name(@d.s, @d.dw, x, i, @whole);
+            string:name = raw buf_take(@whole);
+            if (name.len == 0i64) { continue; }
+            // `long unsigned int` goes by gdb's shorter name
+            if (r.kind == NameKind.Type) { TypeId:base = raw type_of(d, r.entry); if (d.s.types[base.i].kind != TypeKind.Named) { name = raw copy_of(raw type_name(d, base)); } }
+            if (w.words.len > 0i64) { if (!(raw fits(p, name))) { continue; } }
+            if (w.has_type) { if (!(raw fits(q, raw type_text(d, raw type_of_entry(d, r.entry))))) { continue; } }
+            DeclaredAt:at = raw declared_at(d, r.entry);
+            int64:file = at.file;
+            // What the language brings along belongs to the unit's own file
+            if (file == 0i64) { UnitLines:l = raw files_of(@d.s, @d.names, @d.dw, @d.src, r.entry.of); file = raw file_number(@d.src, l, is (d.s.units[r.entry.of.i].version >= 5u8) : 0i64 : 1i64); }
+            bool:global_ = (r.flags & NAME_GLOBAL) != 0u64 || (raw is_external(d, r.entry));
+            string:text = raw text_of_row(d, r.entry, w.kind, global_, name);
+            drop list_push(@out.files, file);
+            drop list_push(@out.lines, at.line);
+            drop list_push(@out.global_, global_);
+            drop list_push(@out.names, move(name));
+            drop list_push(@out.texts, move(text));
+        }
+    }
+    pass NIL;
+};
+// By the names of their files, those for all files first, and by their own names. -1, 0 or 1.
+func:compared = int64(Desk->:d, Listing->:l, int64:a, int64:b) never fails {
+    if (l.files[a] != l.files[b]) {
+        string:x = raw shown_name(d, l.files[a]);
+        string:y = raw shown_name(d, l.files[b]);
+        if (!(raw same(x, y))) { pass is (raw less(x, y)) : 0i64 - 1i64 : 1i64; }
+    }
+    if (l.global_[a] != l.global_[b]) { pass is (l.global_[a]) : 0i64 - 1i64 : 1i64; }
+    if (raw same(l.names[a], l.names[b])) { pass 0i64; }
+    pass is (raw less(l.names[a], l.names[b])) : 0i64 - 1i64 : 1i64;
+};
+// Rows in order, by merging runs that are in order already.
+func:in_order = List<int64>(Desk->:d, Listing->:l) never fails {
+    int64:n = l.files.count;
+    List<int64>:a = raw list_init::<int64>(n + 1i64);
+    List<int64>:b = raw list_init::<int64>(n + 1i64);
+    for (int64:i in 0i64...n) { drop list_push(@a, i); drop list_push(@b, 0i64); }
+    int64:run = 1i64;
+    while (run < n) decreases n - run {
+        int64:from_ = 0i64;
+        while (from_ < n) decreases n - from_ {
+            int64:middle = is (from_ + run < n) : from_ + run : n;
+            int64:ends = is (middle + run < n) : middle + run : n;
+            int64:i = from_;
+            int64:k = middle;
+            for (int64:to in from_...ends) {
+                bool:left_ = i < middle;
+                if (left_ && k < ends) { left_ = (raw compared(d, l, a[i], a[k])) <= 0i64; }
+                if (left_) { b[to] = a[i]; i = i + 1i64; } else { b[to] = a[k]; k = k + 1i64; }
+            }
+            from_ = ends;
+        }
+        for (int64:i in 0i64...n) { a[i] = b[i]; }
+        run = run * 2i64;
+    }
+    pass a;
+};
+
+func:put_heading = NIL(Desk->:d, Wanted->:w) never fails {
+    string:what = is (w.kind == NameKind.Function) : "functions" : is (w.kind == NameKind.Variable) : "variables" : "types";
+    drop say(d, is (w.words.len > 0i64) : "All " : "All defined ");
+    drop say(d, what);
+    if (w.words.len > 0i64) { drop say(d, " matching regular expression \""); drop say(d, w.words); drop say(d, "\""); }
+    if (w.has_type) { drop say(d, " with type matching regular expression \""); drop say(d, w.type); drop say(d, is (w.words.len > 0i64) : "\"" : "\" "); }
+    drop say_line(d, ":");
+    pass NIL;
+};
+
+// Symbols that no debug information knows, by their addresses, and at one address by their names.
+func:other_symbols = NIL(Desk->:d, Wanted->:w, Pattern->:p) never fails {
+    bool:first = true;
+    for (int64:i in 1i64...d.s.images.count) {
+        Image:m = d.s.images[i];
+        if (m.file < 0i64 || m.kind == ImageKind.Debug) { continue; }
+        List<uint64>:places = raw list_init::<uint64>(64i64);
+        List<string>:names = raw list_init::<string>(64i64);
+        for (int64:turn in 0i64...2i64) {
+            // Those of the file, and those of the one with its debug information
+            ImageId:own = is (turn == 0i64) : ImageId{ i: i } : m.debug;
+            if (own.i == 0i64) { continue; }
+            Image:o = d.s.images[own.i];
+            int64:zero = 1i64;                                 // the row of its section 0
+            while (zero < d.f.sections.count) decreases d.f.sections.count - zero { if (d.f.sections[zero].image.i == own.i) { break; } zero = zero + 1i64; }
+            for (int64:k in o.first_symbol...(o.first_symbol + o.symbol_count)) {
+                Symbol:y = d.s.symbols[k];
+                uint64:at = y.address +% m.bias;
+                // The mark behind the last section belongs to that, though it's not in it
+                int64:c = zero + (y.section => int64);
+                if (y.section <= 0i32 || c >= d.f.sections.count || y.kind == SymbolKind.ThreadLocal) { continue; }
+                if (d.f.sections[c].image.i != own.i || (d.f.sections[c].flags & SHF_ALLOC) == 0u64) { continue; }
+                bool:code = (d.f.sections[c].flags & SHF_EXECINSTR) != 0u64;
+                if (code != (w.kind == NameKind.Function)) { continue; }
+                string:name = raw symbol_name(@d.s, @d.f, own, SymbolId{ i: k });
+                if (name.len == 0i64 || (raw ends_in(name, "@got.plt")) || (raw ends_in(name, "@got"))) { continue; }
+                if (w.words.len > 0i64) { if (!(raw fits(p, name))) { continue; } }
+                if (turn == 1i64) { if ((raw symbol_in(@d.s, @d.f, ImageId{ i: i }, name)).i != 0i64) { continue; } }
+                if (code) { Here:h = raw here_at(d, at); if (h.in_unit.i != 0i64) { continue; } }
+                else if (raw is_known_data(d, name)) { continue; }
+                // They come nearly in order
+                int64:n = places.count;
+                drop list_push(@places, at);
+                drop list_push(@names, raw copy_of(name));
+                while (n > 0i64) decreases n {
+                    if (places[n - 1i64] < at) { break; }
+                    if (places[n - 1i64] == at) { if (!(raw less(name, names[n - 1i64]))) { break; } }
+                    places[n] = places[n - 1i64];
+                    names[n] = raw copy_of(names[n - 1i64]);
+                    n = n - 1i64;
+                }
+                places[n] = at;
+                names[n] = move(name);
+            }
+        }
+        for (int64:k in 0i64...places.count) {
+            if (first && !w.quiet) { drop say_line(d, "\nNon-debugging symbols:"); }
+            first = false;
+            drop put_address(@d.out, places[k]);
+            drop say(d, "  ");
+            drop say_line(d, raw copy_of(names[k]));
+        }
+    }
+    pass NIL;
+};
+func:is_known_data = bool(Desk->:d, string:name) never fails {
+    List<Found>:found = raw list_init::<Found>(2i64);
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        drop find_names(@d.s, @d.dw, f, name, @found);
+        for (int64:i in 0i64...found.count) { if (found[i].kind == NameKind.Variable) { pass true; } }
+        drop list_clear(@found);
+    }
+    pass false;
+};
+
+func:list_names = NIL(Desk->:d, NameKind:kind, string:words) never fails {
+    Wanted:w = raw read_wanted(d, kind, words);
+    if (d.failed) { pass NIL; }
+    Pattern:p = raw pattern_of(w.words, false);
+    Pattern:q = raw pattern_of(w.type, false);
+    if (p.fault.len > 0i64 || q.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", raw either(p.fault.len > 0i64, p.fault, q.fault), ""); pass NIL; }
+    if (!w.quiet) { drop put_heading(d, @w); }
+    Listing:l = Listing{ files: raw list_init::<int64>(16i64), lines: raw list_init::<int64>(16i64), global_: raw list_init::<bool>(16i64), names: raw list_init::<string>(16i64), texts: raw list_init::<string>(16i64) };
+    drop gather_names(d, @w, @p, @q, @l);
+    List<int64>:order = raw in_order(d, @l);
+    string:file = "";
+    for (int64:i in 0i64...order.count) {
+        int64:row = order[i];
+        if (i > 0i64) { if ((raw compared(d, @l, order[i - 1i64], row)) == 0i64) { continue; } }
+        string:own = raw shown_name(d, l.files[row]);
+        if (i == 0i64 || !(raw same(own, file))) { drop say(d, "\nFile "); drop say(d, own); drop say_line(d, ":"); file = raw copy_of(own); }
+        if (l.lines[row] > 0i64) { drop say_number(d, l.lines[row]); drop say(d, ":"); }
+        drop say(d, "\t");
+        drop say_line(d, raw copy_of(l.texts[row]));
+    }
+    if (kind != NameKind.Type && !w.only_debug && !w.has_type) { drop other_symbols(d, @w, @p); }
+    pass NIL;
+};
+
+// --- places -------------------------------------------------------------------------------------------------------------------------------------
+
+// The function whose frame an entry belongs to says where the frame's base is.
+func:base_of_function = Block(Desk->:d, DieRef:function) never fails {
+    if (function.of.i == 0i64) { pass NO_BLOCK; }
+    Place:p = raw place_of(@d.s, @d.dw, function);
+    Walk:w = p.walk;
+    Saying:v = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_FRAME_BASE);
+    pass is (v.what == Said.Bytes) : raw said_bytes(v) : NO_BLOCK;
+};
+enum:Told = { All; Short; };                                   // Short: a sentence that needs no length
+
+// `in static storage at address 0x404034`, and all other ways to be somewhere.
+func:describe = Told(Desk->:d, Buf->:o, DieRef:e, DieRef:function, bool:in_scope) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    uint64:bias = d.s.images[w.dwarf.about.i].bias;
+    uint64:tag = p.entry.tag;
+    if (tag == TAG_TYPEDEF || tag == TAG_ENUMERATION_TYPE || tag == TAG_STRUCTURE_TYPE || tag == TAG_UNION_TYPE || tag == TAG_CLASS_TYPE) { drop put(o, "a typedef"); pass Told.Short; }
+    if (tag == TAG_SUBPROGRAM || tag == TAG_INLINED_SUBROUTINE) {
+        drop put(o, "a function at address ");
+        drop put_hex(o, (raw function_start(@d.dw, @w, p.entry)) +% bias);
+        pass Told.All;
+    }
+    if (tag == TAG_LABEL) { drop put(o, "a label at address "); drop put_hex(o, (raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOW_PC)).number +% bias); pass Told.All; }
+    Saying:fixed_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CONST_VALUE);
+    if (fixed_.what == Said.Bytes) {
+        Block:b = raw said_bytes(fixed_);
+        drop put(o, "constant bytes: ");
+        for (int64:i in 0i64...b.len) { drop put_byte(o, 32u8); drop put_base(o, (raw get8(b, i)) => uint64, 16u64, 2i64); }
+        pass Told.All;
+    }
+    if (fixed_.what != Said.Nothing) {
+        drop put(o, "a constant with value ");
+        drop put_signed(o, fixed_.number =>! int64);
+        drop put(o, " (");
+        drop put_hex(o, fixed_.number);
+        drop put_byte(o, 41u8);
+        pass Told.All;
+    }
+    Saying:v = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOCATION);
+    if (v.what == Said.Nothing && (raw is_so(@d.dw.abbrevs, @w, p.entry, AT_DECLARATION))) {
+        Named:y = raw symbol_named(@d.s, @d.f, raw name_at(d, e));
+        if (y.symbol.i != 0i64) { drop put(o, "static storage at address "); drop put_hex(o, y.address); pass Told.All; }
+    }
+    if (v.what == Said.Nothing) { drop put(o, "optimized out"); pass Told.Short; }
+    if (v.what != Said.Bytes) { drop describe_list(d, o, @w, bias, raw base_of_function(d, function), (v.number & 9223372036854775807u64) =>! int64); pass Told.All; }
+    Block:x = raw said_bytes(v);
+    if (x.len == 0i64) { drop put(o, "optimized out"); pass Told.Short; }
+    // One address and no more
+    Placed:only = NOT_KEPT;
+    uint64:first = (raw get8(x, 0i64)) => uint64;
+    if (first == OP_ADDR && x.len == 9i64) { only.site = Site.Memory; only.number = raw get64(x, 1i64); }
+    else if (first == OP_ADDRX && x.len <= 5i64) {
+        uint8[]:b = raw bytes_in(x);
+        Cur:r = raw cur_of(b, 1i64, x.len);
+        Dwarf:f = w.dwarf;
+        Unit:u = w.head;
+        uint64:n = raw r_uleb(b, @r);
+        if (r.at == x.len) { only.site = Site.Memory; only.number = raw indexed_address(@f, @u, n); }
+    }
+    if (only.site == Site.Memory) {
+        drop put(o, is (in_scope) : "in static storage at address " : "static storage at address ");
+        drop put_hex(o, only.number +% bias);
+        pass Told.All;
+    }
+    drop describe_expression(d, o, @w, bias, raw base_of_function(d, function), x);
+    pass Told.All;
+};
+
+func:info_scope = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "requires an argument (function, line or *addr) to define a scope"); pass NIL; }
+    Where:w = raw read_where(d, words, 0i64, false);
+    if (!w.good) { pass NIL; }
+    // The place is the one where `break` stops
+    List<Spot>:places = raw stop_places(d, @w.spots, w.line);
+    if (places.count == 0i64) { drop no_code(d, w.line); pass NIL; }
+    int64:n = 0i64;
+    // Only one place is described, as in gdb: that of the last function, or the first one for a line
+    for (int64:k in 0i64...1i64) {
+        Spot:x = places[is (w.name.len > 0i64 && !w.spots[0i64].folded) : places.count - 1i64 : 0i64];
+        Here:h = raw here_at(d, x.address);
+        FunctionRow:f = raw function_here(d, h);
+        if (f.entry.of.i == 0i64) { continue; }
+        Scene:s = NO_SCENE;
+        DieRef:inner = raw folded_function_at(d, f.entry, h.address);
+        s.function = is (inner.of.i != 0i64) : inner : f.entry;
+        s.address = h.address;
+        s.in_unit = h.in_unit;
+        List<DieRef>:blocks = raw blocks_of(d, @s);
+        int64:i = blocks.count;
+        while (i > 0i64) decreases i {
+            i = i - 1i64;
+            DieRef:block = blocks[i];
+            List<DieRef>:names = raw list_init::<DieRef>(8i64);
+            drop all_of_block(d, block, @names);
+            for (int64:q in 0i64...names.count) {
+                string:name = raw name_at(d, names[q]);
+                if (name.len == 0i64) { continue; }
+                if (n == 0i64) { drop say(d, "Scope for "); drop say(d, words); drop say(d, ":\nSymbol "); } else { drop say(d, "Symbol "); }
+                n = n + 1i64;
+                drop say(d, name);
+                Buf:o = raw buf_new();
+                Told:told = raw describe(d, @o, names[q], f.entry, true);
+                string:text = raw buf_take(@o);
+                uint64:tag = raw tag_at(d, names[q]);
+                bool:local_thread = raw begins(text, "a thread-local");
+                drop say(d, " is ");
+                drop say(d, text);
+                if (told == Told.Short) { drop say_line(d, "."); continue; }
+                drop say(d, ", length ");
+                int64:size = is (tag == TAG_INLINED_SUBROUTINE) : 1i64 : is (tag == TAG_ENUMERATOR) : raw type_size(d, raw type_of(d, raw parent_of(d, names[q]))) : raw type_size(d, raw type_of_entry(d, names[q]));
+                drop say_number(d, size);
+                drop say_line(d, ".");
+            }
+            uint64:kind = raw tag_at(d, block);
+            if (kind == TAG_SUBPROGRAM || kind == TAG_INLINED_SUBROUTINE) { break; }
+        }
+    }
+    if (n == 0i64) { drop say(d, "Scope for "); drop say(d, words); drop say(d, " contains no locals or arguments.\n"); }
+    pass NIL;
+};
+
+func:info_address = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required."); pass NIL; }
+    Scene:s = raw scene_here(d);
+    Meaning:m = raw look_up(d, @s, words);
+    if (m.kind == MeaningKind.Nothing) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", words, "\" in current context."); pass NIL; }
+    drop say(d, "Symbol \"");
+    drop say(d, words);
+    drop say(d, "\" is ");
+    if (m.kind == MeaningKind.Symbol) { drop say(d, "at "); drop say_hex(d, m.symbol.address); drop say_line(d, " in a file compiled without debugging."); pass NIL; }
+    Buf:o = raw buf_new();
+    if (m.kind == MeaningKind.TypeName) { drop put(@o, "a typedef"); }
+    else { discard(raw describe(d, @o, m.entry, s.function, false)); }
+    drop say(d, raw buf_take(@o));
+    drop say_line(d, ".");
+    pass NIL;
+};
+
+pub func:names_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_INFO_FUNCTIONS) { drop list_names(d, NameKind.Function, words); },
+        (C_INFO_VARIABLES) { drop list_names(d, NameKind.Variable, words); },
+        (C_INFO_TYPES) { drop list_names(d, NameKind.Type, words); },
+        (C_INFO_SCOPE) { drop info_scope(d, words); },
+        (C_INFO_ADDRESS) { drop info_address(d, words); },
+        (*) { pass false; }
+    }
+    pass true;
+};
