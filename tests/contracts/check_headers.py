@@ -9,6 +9,9 @@
   with gdb, the places with <sys/user.h> and with what the processor says of itself, DWARF's counting with
   readelf, and that of instructions with objdump.
 
+gdb shows only the registers of the machine that it runs on. So it's asked for the machine's description, gets back one
+with everything that's missing there, and numbers the registers of that.
+
 The program is built at -O0 and at -O2, checks its own part, and has to print the same both times.
 """
 import concurrent.futures
@@ -164,10 +167,30 @@ def ask_dwarfdump(folder):
 # --- the registers -------------------------------------------------------------------------------------------------------
 
 
-def ask_gdb(folder):
+# What a processor can have beyond the first ones: feature, then registers with their bits and types
+FEATURES = {
+    "avx": [(f"ymm{n}h", 128, "uint128") for n in range(16)],
+    "avx512": [(f"k{n}", 64, "uint64") for n in range(8)] + [(f"zmm{n}h", 256, "two") for n in range(32)]
+    + [(f"{r}", 128, "uint128") for n in range(16, 32) for r in (f"xmm{n}", f"ymm{n}h")],
+    "pkeys": [("pkru", 32, "uint32")],
+    "pl3_ssp": [("pl3_ssp", 64, "data_ptr")],
+}
+OWN_SET = {"pl3_ssp"}         # neither in user_regs_struct nor in the area of XSAVE
+
+
+def ask_gdb(folder, without=()):
     pathlib.Path(folder, "one.s").write_text(".globl _start\n_start: nop\nnop\n")
     out_of(["gcc", "-nostdlib", "-static", f"{folder}/one.s", "-o", f"{folder}/one"])
-    said = out_of([*run.GDB, "-q", "-nx", "-batch", "-ex", "starti", "-ex", "maint print registers", f"{folder}/one"])
+    gdb = [*run.GDB, "-q", "-nx", "-batch"]
+    said = out_of([*gdb, "-ex", "starti", "-ex", "maint print xml-tdesc", f"{folder}/one"])
+    machine = said[said.index("<?xml"):]
+    for name in without:                                    # to try what a smaller machine would give
+        machine = re.sub(rf'  <feature name="org.gnu.gdb.i386.{name}">.*?</feature>\n', "", machine, flags=re.S)
+    more = "".join(f'<feature name="org.gnu.gdb.i386.{name}"><vector id="two" type="uint128" count="2"/>'
+                   + "".join(f'<reg name="{r}" bitsize="{bits}" type="{kind}"/>' for r, bits, kind in registers) + "</feature>\n"
+                   for name, registers in FEATURES.items() if f"i386.{name}\"" not in machine)
+    pathlib.Path(folder, "all.xml").write_text(machine.replace("</target>", more + "</target>"))
+    said = out_of([*gdb, "-ex", f"set tdesc filename {folder}/all.xml", "-ex", "maint print registers"])
     rows = [line.split() for line in said.splitlines()]
     return {int(r[1]): (r[0], int(r[4])) for r in rows if len(r) > 5 and r[1].isdigit() and r[4].isdigit() and int(r[1]) < 156 and int(r[4])}
 
@@ -193,11 +216,12 @@ def check_registers(c, dwarf, gdb, insns):
     if len(regs) != 156:
         bad.append(f"contracts.npk names {len(regs)} registers, and there are 156")
     number = {r["name"]: n for n, r in regs.items() if r["name"]}
-    # gdb leaves out what this processor doesn't have
+    if set(number) != {name for name, _ in gdb.values()}:
+        bad.append(f"only here or only for gdb: {sorted(set(number) ^ {name for name, _ in gdb.values()})}")
     for n, (name, size) in gdb.items():
         if regs[n]["name"] != name:
             bad.append(f"register {n} is {name} for gdb, and {regs[n]['name']!r} here")
-        elif regs[n]["user"] < 0 and not regs[n]["len"]:
+        elif regs[n]["user"] < 0 and not regs[n]["len"] and name not in OWN_SET and (n < 57 or layout[0 if n < 73 else 4 if name == "pkru" else 1] != "0"):
             bad.append(f"gdb has {name}, and nothing says where it is")
         elif regs[n]["len"] > size:
             bad.append(f"{name} has {size} bytes for gdb, and {regs[n]['len']} here")
@@ -232,7 +256,7 @@ def check_registers(c, dwarf, gdb, insns):
     for n, name in enumerate(insns):
         if regs[mine[n]]["name"] != name:
             bad.append(f"register {n} of an instruction is {name}, and here it's {regs[mine[n]]['name']}")
-    if len(insns) != 16 or len(gdb) < 50 or sum(name in number for name in dwarf) < 50:
+    if len(insns) != 16 or len(gdb) != 150 or sum(name in number for name in dwarf) < 50:
         bad.append("a source of the registers' names says too little")
     return layout, len(gdb)
 
