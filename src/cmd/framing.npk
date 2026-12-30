@@ -95,7 +95,7 @@ fixed string[4]:ARGUMENT_WAYS = ["all", "scalars", "none", "presence"];
 fixed string[7]:ENTRY_WAYS = ["no", "only", "preferred", "if-needed", "both", "compact", "default"];
 fixed string[6]:INFO_WAYS = ["auto", "source-line", "location", "source-and-location", "location-and-address", "short-location"];
 
-func:way = string(Desk->:d, int64:setting) never fails { pass raw copy_of(raw text_value(d, setting)); };
+pub func:way = string(Desk->:d, int64:setting) never fails { pass raw copy_of(raw text_value(d, setting)); };
 
 // What's in front of a value of an argument or a variable: errors are said where the value would be.
 func:put_shown = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
@@ -494,7 +494,7 @@ func:choose = NIL(Desk->:d, int64:level, bool:quiet) never fails {
     if (!quiet) { drop show_frame(d, d.s.here_frame, SAY_LINE | SAY_PLACE); }
     pass NIL;
 };
-func:needs_frame = bool(Desk->:d) never fails {
+pub func:needs_frame = bool(Desk->:d) never fails {
     if (raw runs(d)) { if ((raw chosen_frame(d)).i != 0i64) { pass true; } }
     drop wrong(d, Code.RunNoProgram, "No stack.");
     pass false;
@@ -557,12 +557,12 @@ func:frame_meant = int64(Desk->:d, string:words, int64:way_) never fails {
     if (n < 0i64 || !(raw has_frame(d, n))) { drop wrong(d, Code.RunNoProgram, "No frame at level "); drop put(@d.said, words); drop put_byte(@d.said, 46u8); pass 0i64 - 1i64; }
     pass n;
 };
-func:frame_command = NIL(Desk->:d, string:words, int64:way_, bool:info) never fails {
+func:frame_command = NIL(Desk->:d, string:words, int64:way_, bool:info, bool:quiet) never fails {
     if (!(raw needs_frame(d))) { pass NIL; }
     int64:level = d.s.frames[d.s.here_frame.i].level;
     if (words.len > 0i64 || way_ != 0i64) { level = raw frame_meant(d, words, way_); }
     if (level < 0i64 || d.failed) { pass NIL; }
-    if (info) { drop info_frame(d, level); } else { drop choose(d, level, false); }
+    if (info) { drop info_frame(d, level); } else { drop choose(d, level, quiet); }
     pass NIL;
 };
 
@@ -681,14 +681,19 @@ func:language_word = string(uint64:n) pure never fails {
 pub func:stack_command = bool(Desk->:d, int64:id, string:words) never fails {
     pick (id) {
         (C_BACKTRACE) { drop backtrace(d, words); },
-        (C_FRAME) { drop frame_command(d, words, 0i64, false); },
-        (C_FRAME_LEVEL) { drop frame_command(d, words, 3i64, false); },
-        (C_FRAME_FUNCTION) { drop frame_command(d, words, 1i64, false); },
-        (C_FRAME_ADDRESS) { drop frame_command(d, words, 2i64, false); },
-        (C_INFO_FRAME) { drop frame_command(d, words, 0i64, true); },
-        (C_INFO_FRAME_LEVEL) { drop frame_command(d, words, 3i64, true); },
-        (C_INFO_FRAME_FUNCTION) { drop frame_command(d, words, 1i64, true); },
-        (C_INFO_FRAME_ADDRESS) { drop frame_command(d, words, 2i64, true); },
+        (C_FRAME) { drop frame_command(d, words, 0i64, false, false); },
+        (C_FRAME_LEVEL) { drop frame_command(d, words, 3i64, false, false); },
+        (C_FRAME_FUNCTION) { drop frame_command(d, words, 1i64, false, false); },
+        (C_FRAME_ADDRESS) { drop frame_command(d, words, 2i64, false, false); },
+        (C_INFO_FRAME) { drop frame_command(d, words, 0i64, true, false); },
+        (C_INFO_FRAME_LEVEL) { drop frame_command(d, words, 3i64, true, false); },
+        (C_INFO_FRAME_FUNCTION) { drop frame_command(d, words, 1i64, true, false); },
+        (C_INFO_FRAME_ADDRESS) { drop frame_command(d, words, 2i64, true, false); },
+        (C_SELECT_FRAME) { drop frame_command(d, words, 0i64, false, true); },
+        (C_SELECT_FRAME_LEVEL) { drop frame_command(d, words, 3i64, false, true); },
+        (C_SELECT_FRAME_FUNCTION) { drop frame_command(d, words, 1i64, false, true); },
+        (C_SELECT_FRAME_ADDRESS) { drop frame_command(d, words, 2i64, false, true); },
+        (C_INFO_STACK) { drop backtrace(d, words); },
         (C_UP) { drop up_by(d, words, false, false); },
         (C_UP_SILENTLY) { drop up_by(d, words, false, true); },
         (C_DOWN) { drop up_by(d, words, true, false); },

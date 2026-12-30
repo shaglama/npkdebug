@@ -32,6 +32,7 @@ use "../cmd/table.npk".*;
 use "../cmd/settings.npk".*;
 use "../cmd/running.npk".*;
 use "../cmd/printing.npk".*;
+use "../cmd/interp.npk".*;
 use "./run_store.npk".*;
 use "../live/libraries.npk".*;
 use "./prologue.npk".*;
@@ -186,6 +187,7 @@ pub func:set_locations = NIL(Desk->:d, int64:row, List<Spot>->:places) never fai
 
 pub func:new_stop = int64(Desk->:d, StopKind:kind, string:place, List<Spot>->:places) never fails {
     d.s.last_stop_number = d.s.last_stop_number + 1i64;
+    if (!d.run.in_batch) { d.run.first_of_batch = d.s.last_stop_number; }
     NameId:own = raw set_stop_text(d, place);
     drop list_push(@d.s.stops, Stop{ number: d.s.last_stop_number, kind: kind, afterwards: Afterwards.Keep, enabled: true, waits: false, place: own, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64,
                                      ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 0i64 });
@@ -414,7 +416,13 @@ func:print_there = NIL(Desk->:d, int64:row) never fails {
     string:words = raw stop_text(d, d.s.stops[row].commands);
     Mark:m = raw values_mark(d);
     d.failed = false;
-    drop print_formatted(d, words);
+    // Its own words are done at once. `commands` can have put others there
+    if ((raw begins(words, "printf ")) && (raw find_byte(words, 10u8, 0i64)) == words.len - 1i64) { drop print_formatted(d, raw copy_of(raw trim(raw from(words, 7i64)))); }
+    else {
+        int64:base = d.lines.count;
+        drop do_text(d, LineKind.Inner, words, 0i64);
+        drop do_lines(d, base);
+    }
     drop write_out(d);
     drop values_drop(d, m);
     pass NIL;

@@ -302,7 +302,7 @@ pub func:binary = ValueId(Desk->:d, Op:op, ValueId:ga, ValueId:gb, bool:cpp) nev
     }
     if ((raw has_operators(ka)) || (raw has_operators(kb))) { pass raw user_operator(d, op); }
     bool:compares = raw is_comparison(op);
-    if (compares && (raw has_vector(d, a)) != (raw has_vector(d, b))) { pass raw not_these(d, "Invalid type combination in equality test."); }
+    if (compares && (raw has_vector(d, a)) != (raw has_vector(d, b))) { pass raw not_these(d, is (op == Op.Same || op == Op.Other) : "Invalid type combination in equality test." : "Invalid type combination in ordering comparison."); }
     if ((raw has_vector(d, a)) || (raw has_vector(d, b))) { pass raw vector_binary(d, op, a, b, cpp); }
     // Text that was written here is compared by its characters
     if (compares && ka == TypeKind.Array && kb == TypeKind.Array && (d.s.values[a.i].whereabouts != Whereabouts.Memory || d.s.values[b.i].whereabouts != Whereabouts.Memory)) {
@@ -316,13 +316,15 @@ pub func:binary = ValueId(Desk->:d, Op:op, ValueId:ga, ValueId:gb, bool:cpp) nev
     if (d.failed) { pass NO_VALUE; }
     ka = raw value_kind(d, a);
     kb = raw value_kind(d, b);
-    if (compares && (ka == TypeKind.Complex) != (kb == TypeKind.Complex)) { pass raw not_these(d, "Invalid type combination in equality test."); }
+    if (compares && (ka == TypeKind.Complex) != (kb == TypeKind.Complex)) { pass raw not_these(d, is (op == Op.Same || op == Op.Other) : "Invalid type combination in equality test." : "Invalid type combination in ordering comparison."); }
     if (ka == TypeKind.Complex || kb == TypeKind.Complex) { pass raw complex_binary(d, op, a, b, cpp); }
     bool:na = (raw whole_kind(ka)) || (raw is_float(ka));
     bool:nb = (raw whole_kind(kb)) || (raw is_float(kb));
+    // Two that say nothing are the same
+    if ((op == Op.Same || op == Op.Other) && ka == TypeKind.Void && kb == TypeKind.Void) { pass raw truth(d, op == Op.Same, cpp); }
     if (compares) {
         bool:real_and_pointer = ((raw is_float(ka)) && kb == TypeKind.Pointer) || ((raw is_float(kb)) && ka == TypeKind.Pointer);
-        if (real_and_pointer || !(na || ka == TypeKind.Pointer || ka == TypeKind.MemberPointer) || !(nb || kb == TypeKind.Pointer || kb == TypeKind.MemberPointer)) { pass raw not_these(d, "Invalid type combination in equality test."); }
+        if (real_and_pointer || !(na || ka == TypeKind.Pointer || ka == TypeKind.MemberPointer) || !(nb || kb == TypeKind.Pointer || kb == TypeKind.MemberPointer)) { pass raw not_these(d, is (op == Op.Same || op == Op.Other) : "Invalid type combination in equality test." : "Invalid type combination in ordering comparison."); }
         int64:o = raw order(d, a, b);
         if (d.failed) { pass NO_VALUE; }
         bool:yes = false;

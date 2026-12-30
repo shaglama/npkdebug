@@ -87,8 +87,22 @@ pub func:put_thread = NIL(Desk->:d, Buf->:o, ThreadId:t) never fails {
     drop put_byte(o, 41u8);
     pass NIL;
 };
-// The name that the kernel has for a thread.
+// The name that somebody gave a thread, or an empty one.
+pub func:given_name = string(Desk->:d, ThreadId:t) never fails {
+    if (t.i >= d.run.thread_names.count) { pass ""; }
+    pass raw copy_of(string_from_bytes(d.run.thread_names[t.i].ptr, d.run.thread_names[t.i].len));
+};
+pub func:name_thread_as = NIL(Desk->:d, ThreadId:t, string:name) never fails {
+    while (d.run.thread_names.count <= t.i) decreases (t.i - d.run.thread_names.count) + 1i64 { drop list_push(@d.run.thread_names, ""); }
+    d.run.thread_names[t.i] = raw copy_of(name);
+    pass NIL;
+};
 pub func:thread_name = string(Desk->:d, ThreadId:t) never fails {
+    string:given = raw given_name(d, t);
+    pass raw either(given.len > 0i64, given, raw system_name(d, t));
+};
+// The name that the kernel has for it.
+pub func:system_name = string(Desk->:d, ThreadId:t) never fails {
     Buf:p = raw buf_new();
     drop put(@p, "/proc/");
     drop put_signed(@p, d.s.processes[d.s.threads[t.i].process.i].id);

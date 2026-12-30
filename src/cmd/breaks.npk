@@ -34,6 +34,8 @@ use "./settings.npk".*;
 use "./typed.npk".*;
 use "./framing.npk".*;
 use "./running.npk".*;
+use "./script.npk".*;
+use "../dwarf/types.npk".*;
 
 // --- break -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -544,8 +546,7 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide) never fails {
     }
     if (t.enable_count > 0i64) { drop say(d, "\tdisable after "); drop say_number(d, t.enable_count); drop say_line(d, is (t.enable_count == 1i64) : " more hit" : " more hits"); }
     if (t.ignore > 0i64) { drop say(d, "\tignore next "); drop say_number(d, t.ignore); drop say_line(d, " hits"); }
-    if (t.kind == StopKind.Print) { drop say(d, "        printf "); drop say_line(d, raw stop_text(d, t.commands)); }
-    else if (t.commands.i != 0i64) { drop say_commands(d, raw stop_text(d, t.commands)); }
+    if (t.commands.i != 0i64) { drop say_lines(d, raw stop_text(d, t.commands), 8i64); }
     if (t.location_count > 1i64) {
         for (int64:i in 0i64...t.location_count) {
             Location:l = d.s.locations[t.first_location.i + i];
@@ -558,24 +559,6 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide) never fails {
             drop put_location(d, l);
             drop say_line(d, "");
         }
-    }
-    pass NIL;
-};
-// The commands of a breakpoint, each eight blanks in, and those between `if` and `end` some more.
-func:say_commands = NIL(Desk->:d, string:all) never fails {
-    int64:at = 0i64;
-    int64:depth = 0i64;
-    while (at < all.len) decreases all.len - at {
-        int64:ends = raw find_byte(all, 10u8, at);
-        if (ends < 0i64) { ends = all.len; }
-        string:line = raw copy_of(raw trim(raw part(all, at, ends)));
-        int64:k = 0i64;
-        string:w = raw next_word(line, @k);
-        if (((raw same(w, "end")) || (raw same(w, "else"))) && depth > 0i64) { depth = depth - 1i64; }
-        drop put_times(@d.out, 32u8, 8i64 + (2i64 * depth));
-        drop say_line(d, line);
-        if ((raw same(w, "if")) || (raw same(w, "while")) || (raw same(w, "else"))) { depth = depth + 1i64; }
-        at = ends + 1i64;
     }
     pass NIL;
 };
@@ -602,7 +585,15 @@ func:info_breakpoints = NIL(Desk->:d, string:words) never fails {
         for (int64:k in 0i64...d.run.lost.count) { if (d.run.lost[k] == rows[i]) { wide = true; } }
     }
     drop say_line(d, is (wide) : "Num     Type           Disp Enb Address            What" : "Num     Type           Disp Enb Address    What");
-    for (int64:i in 0i64...rows.count) { drop row_of_stop(d, rows[i], wide); }
+    uint64:last = 0u64;
+    bool:some = false;
+    for (int64:i in 0i64...rows.count) {
+        drop row_of_stop(d, rows[i], wide);
+        Stop:t = d.s.stops[rows[i]];
+        if (t.location_count > 0i64) { last = d.s.locations[t.first_location.i + t.location_count - 1i64].address; some = true; }
+    }
+    // The last one's address is there for `x`
+    if (some) { drop set_variable(d, "_", raw value_of_address(d, raw pointer_to(d, raw known_type(d, T_VOID)), last)); }
     pass NIL;
 };
 
@@ -616,10 +607,16 @@ func:dprintf = NIL(Desk->:d, string:words) never fails {
     if ((raw byte_at(format, 0i64)) != 34u8) { drop wrong(d, Code.CliWords, "Bad format string, missing '\"'."); pass NIL; }
     int64:row = raw make_break(d, place, StopKind.Print, false, true);
     if (row == 0i64) { pass NIL; }
-    NameId:own = raw set_stop_text(d, format);
+    NameId:own = raw set_stop_text(d, string_concat(string_concat("printf ", format), "\n"));
     d.s.stops[row].commands = own;
     drop say_stop(d, row);
     pass NIL;
+};
+
+// What stands behind `printf ` in the first line.
+func:format_of_print = string(string:all) never fails {
+    int64:ends = raw find_byte(all, 10u8, 0i64);
+    pass raw copy_of(raw part(all, is (raw begins(all, "printf ")) : 7i64 : 0i64, is (ends < 0i64) : all.len : ends));
 };
 
 func:save = NIL(Desk->:d, string:words) never fails {
@@ -631,7 +628,7 @@ func:save = NIL(Desk->:d, string:words) never fails {
         if (t.number <= 0i64) { continue; }
         bool:temporary = t.afterwards == Afterwards.Delete;
         string:place = raw stop_text(d, t.place);
-        if (t.kind == StopKind.Print) { drop put(@o, "dprintf "); drop put(@o, place); drop put_byte(@o, 44u8); drop put(@o, raw stop_text(d, t.commands)); }
+        if (t.kind == StopKind.Print) { drop put(@o, "dprintf "); drop put(@o, place); drop put_byte(@o, 44u8); drop put(@o, raw format_of_print(raw stop_text(d, t.commands))); }
         else if (t.kind == StopKind.Break) { drop put(@o, is (temporary) : "tbreak " : "break "); drop put(@o, place); }
         else if (t.kind == StopKind.HardBreak) { drop put(@o, is (temporary) : "thbreak " : "hbreak "); drop put(@o, place); }
         else if (t.kind == StopKind.Watch) { drop put(@o, "watch "); drop put(@o, place); }

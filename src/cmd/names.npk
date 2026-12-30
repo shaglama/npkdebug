@@ -37,6 +37,7 @@ use "./settings.npk".*;
 use "./running.npk".*;
 use "./stepping.npk".*;
 use "../run/stops.npk".*;
+use "./breaks.npk".*;
 
 // --- lists --------------------------------------------------------------------------------------------------------------------------------
 
@@ -194,7 +195,8 @@ func:put_heading = NIL(Desk->:d, Wanted->:w) never fails {
 };
 
 // Symbols that no debug information knows, by their addresses, and at one address by their names.
-func:other_symbols = NIL(Desk->:d, Wanted->:w, Pattern->:p) never fails {
+// They go into `out`, or are said if it doesn't collect.
+func:other_symbols = NIL(Desk->:d, Wanted->:w, Pattern->:p, bool:collects, List<string>->:out) never fails {
     bool:first = true;
     for (int64:i in 1i64...d.s.images.count) {
         Image:m = d.s.images[i];
@@ -239,6 +241,7 @@ func:other_symbols = NIL(Desk->:d, Wanted->:w, Pattern->:p) never fails {
             }
         }
         for (int64:k in 0i64...places.count) {
+            if (collects) { string:own = raw copy_of(names[k]); drop list_push(out, move(own)); continue; }
             if (first && !w.quiet) { drop say_line(d, "\nNon-debugging symbols:"); }
             first = false;
             drop put_address(@d.out, places[k]);
@@ -279,8 +282,63 @@ func:list_names = NIL(Desk->:d, NameKind:kind, string:words) never fails {
         drop say(d, "\t");
         drop say_line(d, raw copy_of(l.texts[row]));
     }
-    if (kind != NameKind.Type && !w.only_debug && !w.has_type) { drop other_symbols(d, @w, @p); }
+    if (kind != NameKind.Type && !w.only_debug && !w.has_type) { List<string>:none = raw list_init::<string>(1i64); drop other_symbols(d, @w, @p, false, @none); }
     pass NIL;
+};
+
+// `rbreak [FILE:]PATTERN`: a breakpoint in each function whose name fits.
+pub func:break_at_all = NIL(Desk->:d, string:words) never fails {
+    // A single colon stands behind a file, two are part of a name
+    int64:cut = 0i64 - 1i64;
+    for (int64:i in 0i64...words.len) {
+        if ((raw byte_at(words, i)) != 58u8) { continue; }
+        if ((raw byte_at(words, i + 1i64)) != 58u8 && (i == 0i64 || (raw byte_at(words, i - 1i64)) != 58u8)) { cut = i; }
+        break;
+    }
+    string:file = raw copy_of(raw trim(raw part(words, 0i64, is (cut < 0i64) : 0i64 : cut)));
+    string:name_words = raw copy_of(raw trim(raw from(words, cut + 1i64)));
+    Pattern:p = raw pattern_of(name_words, false);
+    Pattern:q = raw pattern_of("", false);
+    if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; }
+    Wanted:w = Wanted{ kind: NameKind.Function, quiet: true, only_debug: false, has_type: false, type: "", words: move(name_words) };
+    Listing:l = Listing{ files: raw list_init::<int64>(16i64), lines: raw list_init::<int64>(16i64), global_: raw list_init::<bool>(16i64), names: raw list_init::<string>(16i64), texts: raw list_init::<string>(16i64) };
+    drop gather_names(d, @w, @p, @q, @l);
+    List<int64>:order = raw in_order(d, @l);
+    List<string>:others = raw list_init::<string>(4i64);
+    if (file.len == 0i64) { drop other_symbols(d, @w, @p, true, @others); }
+    int64:first = 0i64;
+    for (int64:i in 0i64...(order.count + others.count)) {
+        string:place = "";
+        string:text = "";
+        if (i < order.count) {
+            int64:row = order[i];
+            if (i > 0i64) { if ((raw compared(d, @l, order[i - 1i64], row)) == 0i64) { continue; } }
+            string:own = raw shown_name(d, l.files[row]);
+            if (file.len > 0i64) { if (!(raw is_file_named(own, file))) { continue; } }
+            place = string_concat(string_concat(own, ":"), string_from_bytes(l.names[row].ptr, l.names[row].len));
+            text = raw copy_of(string_from_bytes(l.texts[row].ptr, l.texts[row].len));
+        }
+        else {
+            int64:k = i - order.count;
+            place = raw copy_of(string_from_bytes(others[k].ptr, others[k].len));
+            text = string_concat(string_concat("<function, no debug info> ", place), ";");
+        }
+        if ((raw make_break(d, place, StopKind.Break, false, false)) == 0i64) { d.failed = false; continue; }
+        if (first == 0i64) { first = d.s.last_stop_number; d.run.in_batch = true; }
+        drop say_line(d, text);
+    }
+    d.run.in_batch = false;
+    if (first == 0i64) { drop say_line(d, "No breakpoints made."); pass NIL; }
+    drop say(d, is (first == d.s.last_stop_number) : "Successfully created breakpoint " : "Successfully created breakpoints ");
+    drop say_number(d, first);
+    if (first != d.s.last_stop_number) { drop say(d, "-"); drop say_number(d, d.s.last_stop_number); }
+    drop say_line(d, ".");
+    pass NIL;
+};
+// Whether a file is meant by this name: in full, or by its last parts.
+func:is_file_named = bool(string:own, string:name) never fails {
+    if (!(raw ends_in(own, name))) { pass false; }
+    pass own.len == name.len || (raw byte_at(own, own.len - name.len - 1i64)) == 47u8;
 };
 
 // --- places -------------------------------------------------------------------------------------------------------------------------------------
@@ -425,6 +483,7 @@ func:info_address = NIL(Desk->:d, string:words) never fails {
 
 pub func:names_command = bool(Desk->:d, int64:id, string:words) never fails {
     pick (id) {
+        (C_RBREAK) { drop break_at_all(d, words); },
         (C_INFO_FUNCTIONS) { drop list_names(d, NameKind.Function, words); },
         (C_INFO_VARIABLES) { drop list_names(d, NameKind.Variable, words); },
         (C_INFO_TYPES) { drop list_names(d, NameKind.Type, words); },

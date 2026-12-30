@@ -38,6 +38,8 @@ use "./printing.npk".*;
 use "./going_commands.npk".*;
 use "./stepping.npk".*;
 use "../live/libraries.npk".*;
+use "./script.npk".*;
+use "./threads.npk".*;
 
 // Commands that have parts, but mean something with other words behind them too.
 func:takes_words = bool(int64:id) pure never fails {
@@ -68,12 +70,13 @@ pub func:command_of = Meant(Desk->:d, string:line) never fails {
         if (next < 0i64) {
             // A command that has parts, and other words behind it
             if (next != NOT_CLEAR && id >= 0i64 && (raw takes_words(id))) { pass Meant{ id: id, at: at }; }
+            if (next != NOT_CLEAR && id >= COMMAND_COUNT) { if (d.own[id - COMMAND_COUNT].text.len > 0i64) { pass Meant{ id: id, at: at }; } }
             string:of = raw copy_of(prefix);
             if (next == NOT_CLEAR) {
                 drop wrong(d, Code.CliCommand, "Ambiguous ");
                 drop put(@d.said, of);
                 drop put(@d.said, "command \"");
-                drop put(@d.said, word);
+                drop put(@d.said, raw from(line, at));
                 drop put(@d.said, "\": ");
                 drop put(@d.said, raw buf_view(@list));
                 drop put_byte(@d.said, 46u8);
@@ -92,7 +95,9 @@ pub func:command_of = Meant(Desk->:d, string:line) never fails {
         at = ends;
         if (id >= COMMAND_COUNT) {
             while (at < line.len) decreases line.len - at { if (!(raw is_blank(raw byte_at(line, at)))) { break; } at = at + 1i64; }
-            break;
+            if (!d.own[id - COMMAND_COUNT].prefix) { break; }
+            prefix = string_concat(string_from_bytes(d.own[id - COMMAND_COUNT].name.ptr, d.own[id - COMMAND_COUNT].name.len), " ");
+            continue;
         }
         while (at < line.len) decreases line.len - at { if (!(raw is_blank(raw byte_at(line, at)))) { break; } at = at + 1i64; }
         if (!(raw has_parts(id))) { break; }
@@ -133,6 +138,7 @@ func:help_words = NIL(Desk->:d, string:words) never fails {
         drop put(@d.said, "\".");
         pass NIL;
     }
+    if (m.id >= COMMAND_COUNT) { if (d.own[m.id - COMMAND_COUNT].defined) { drop help_own(d, m.id - COMMAND_COUNT); pass NIL; } }
     drop help_command(d, m.id);
     pass NIL;
 };
@@ -204,28 +210,63 @@ func:alias = NIL(Desk->:d, string:words) never fails {
             pass NIL;
         }
     }
-    drop list_push(@d.own, Own{ name: move(name), text: move(text), target: target, unlisted: unlisted });
+    drop list_push(@d.own, Own{ name: move(name), text: move(text), target: target, unlisted: unlisted, defined: false, prefix: false, help: "", busy: false });
+    pass NIL;
+};
+
+// The name that hooks are looked up by: that of a setting has `set ` or `show ` in front.
+func:hookable_name = string(Desk->:d, Meant:m, string:line) never fails {
+    if (m.id != C_SET && m.id != C_SHOW) { pass raw full_name_of(d, m.id); }
+    Buf:so_far = raw buf_new();
+    defer { drop buf_free(@so_far); }
+    SettingAt:s = raw find_setting(raw from(line, m.at), @so_far);
+    if (s.id < 0i64) { pass raw full_name_of(d, m.id); }
+    pass string_concat(string_concat(raw full_name_of(d, m.id), " "), raw setting_name(s.id));
+};
+// Shows a command before it's done, with a + for each block that it's in.
+func:trace_line = NIL(Desk->:d, string:line) never fails {
+    drop put_byte(@d.out, 43u8);
+    for (int64:i in 0i64...d.lines.count) {
+        LineKind:k = d.lines[i].kind;
+        if (k == LineKind.EndOfIf || k == LineKind.Loop || k == LineKind.EndOfCall) { drop put_byte(@d.out, 43u8); }
+    }
+    drop say_line(d, line);
     pass NIL;
 };
 
 // Does one line. What it leads to is on the list of lines then.
-pub func:execute = NIL(Desk->:d, string:text, string:file, int64:number) never fails {
+func:execute = NIL(Desk->:d, Line->:l) never fails {
     int64:first = 0i64;
-    while (first < text.len) decreases text.len - first { if (!(raw is_blank(raw byte_at(text, first)))) { break; } first = first + 1i64; }
-    string:line = raw copy_of(raw from(text, first));
+    while (first < l.text.len) decreases l.text.len - first { if (!(raw is_blank(raw byte_at(l.text, first)))) { break; } first = first + 1i64; }
+    string:line = raw copy_of(raw from(l.text, first));
     d.failed = false;
-    drop values_drop(d, Mark{ values: 1i64, used: 0i64, pieces: 0i64 });
     if (line.len == 0i64 || (raw byte_at(line, 0i64)) == 35u8) { pass NIL; }
+    if (!l.hooked && (raw is_on(d, S_TRACE_COMMANDS))) { drop trace_line(d, line); }
+    if (l.kind == LineKind.Inner) { if (raw lacks_argument(d, line)) { pass NIL; } }
     if ((raw byte_at(line, 0i64)) == 33u8) { drop shell(d, raw trim(raw from(line, 1i64))); pass NIL; }
-    if ((raw byte_at(line, 0i64)) == 124u8) { drop refuse_command(d, C_PIPE); pass NIL; }
+    // `| COMMAND | …` is `pipe COMMAND | …`
+    if ((raw byte_at(line, 0i64)) == 124u8) { line = string_concat("pipe ", raw from(line, 1i64)); }
+    if ((raw begins(line, "loop_break")) || (raw begins(line, "loop_continue"))) {
+        string:word = raw copy_of(raw trim(line));
+        if ((raw same(word, "loop_break")) || (raw same(word, "loop_continue"))) { if (raw leave(d, raw same(word, "loop_continue"))) { pass NIL; } }
+    }
     Meant:m = raw command_of(d, line);
     // An alias gives its text, which can't be another alias: that was looked up when it was made
     if (m.id >= COMMAND_COUNT) {
-        string:text_ = raw copy_of(string_from_bytes(d.own[m.id - COMMAND_COUNT].text.ptr, d.own[m.id - COMMAND_COUNT].text.len));
-        line = string_concat(string_concat(text_, " "), raw from(line, m.at));
-        m = raw command_of(d, line);
+        if (!d.own[m.id - COMMAND_COUNT].defined) {
+            string:text_ = raw copy_of(string_from_bytes(d.own[m.id - COMMAND_COUNT].text.ptr, d.own[m.id - COMMAND_COUNT].text.len));
+            line = string_concat(string_concat(text_, " "), raw from(line, m.at));
+            m = raw command_of(d, line);
+        }
     }
-    if (m.id < 0i64 || m.id >= COMMAND_COUNT) { pass NIL; }
+    if (m.id < 0i64) { pass NIL; }
+    if (d.hooks > 0i64 && !l.hooked) { if (raw hooked(d, raw hookable_name(d, m, line), l, line)) { pass NIL; } }
+    if (m.id >= COMMAND_COUNT) {
+        int64:own = m.id - COMMAND_COUNT;
+        if (d.own[own].prefix && d.own[own].text.len == 0i64) { drop say_prefix(d, own); pass NIL; }
+        drop do_own(d, own, raw copy_of(raw trim(raw from(line, m.at))));
+        pass NIL;
+    }
     // Blanks at the end go, but one stays behind a backslash
     string:words = raw copy_of(raw trim(raw from(line, m.at)));
     if ((raw ends_in(words, "\\")) && m.at + words.len < line.len) { words = string_concat(words, " "); }
@@ -244,8 +285,10 @@ pub func:execute = NIL(Desk->:d, string:text, string:file, int64:number) never f
         if (first.len >= 3i64 && (raw begins("values", first))) { drop show_values(d, raw copy_of(raw from(words, at))); pass NIL; }
         if (first.len >= 4i64 && (raw begins("convenience", first))) { drop show_convenience(d); pass NIL; }
     }
+    if (raw script_command(d, m.id, words, l)) { pass NIL; }
     if (raw value_command(d, m.id, words)) { pass NIL; }
     if (raw stack_command(d, m.id, words)) { pass NIL; }
+    if (raw thread_command(d, m.id, words)) { pass NIL; }
     if (raw break_command(d, m.id, words)) { pass NIL; }
     if (raw register_command(d, m.id, words)) { pass NIL; }
     if (raw names_command(d, m.id, words)) { pass NIL; }
@@ -260,7 +303,7 @@ pub func:execute = NIL(Desk->:d, string:text, string:file, int64:number) never f
     if (m.id == C_CATCH_UNLOAD || m.id == C_TCATCH_UNLOAD) { drop catch_library(d, words, false, m.id == C_TCATCH_UNLOAD); pass NIL; }
     if (m.id == C_X) { drop examine(d, words); pass NIL; }
     if (m.id == C_PRINTF) { drop print_formatted(d, words); pass NIL; }
-    if (raw plain_command(d, m.id, words, file, number)) { pass NIL; }
+    if (raw plain_command(d, m.id, words)) { pass NIL; }
     if (raw files_command(d, m.id, words)) { pass NIL; }
     if (raw source_command_of(d, m.id, words)) { pass NIL; }
     if (raw running_command(d, m.id, words)) { pass NIL; }
@@ -291,39 +334,59 @@ func:in_file = NIL(Desk->:d, string:file, int64:number) never fails {
     pass NIL;
 };
 
-// Does everything that's on the list. An error takes the rest of it away, but settings get their values back.
-pub func:do_lines = NIL(Desk->:d) never fails {
+// Does everything that was put on the list since it had `base` lines. An error takes the rest of that away, but settings get
+// their values back.
+pub func:do_lines = NIL(Desk->:d, int64:base) never fails {
     d.failed = false;
     bool:bad = false;
+    Mark:m = raw values_mark(d);
     // Each round takes a line away; how many come instead, the user decides
-    while (d.lines.count > 0i64 && !d.quit) unbounded {
+    while (d.lines.count > base && !d.quit) unbounded {
         Line:l = raw list_pop(@d.lines);
-        if (l.kind == LineKind.Restore) {
-            drop set_value(d, l.number, l.text);
-            continue;
-        }
+        if (l.kind == LineKind.Restore) { drop set_value(d, l.number, l.text); continue; }
+        if (l.kind == LineKind.EndOfCall) { d.depth = d.depth - 1i64; continue; }
+        if (l.kind == LineKind.HookDone) { d.own[l.number].busy = false; continue; }
         if (bad) {
-            if (l.kind == LineKind.EndOfFile) { drop in_file(d, l.file, l.number); }
+            if (l.kind == LineKind.AfterCommand) { drop in_file(d, l.file, l.number); }
             continue;
         }
-        if (l.kind != LineKind.Command) { continue; }
-        drop execute(d, l.text, l.file, l.number);
-        if (d.failed) { bad = true; drop in_file(d, l.file, l.number); }
+        if (l.kind == LineKind.EndOfFile || l.kind == LineKind.EndOfIf) { continue; }
+        if (l.kind == LineKind.AtStop && l.number != d.goings) { continue; }
+        drop values_drop(d, m);
+        d.failed = false;
+        if (l.kind == LineKind.AfterCommand) {
+            // The commands of the breakpoints where it led to, and then those of where they lead to
+            if (d.after_stop.len > 0i64) {
+                string:all = raw copy_of(string_from_bytes(d.after_stop.ptr, d.after_stop.len));
+                d.after_stop = "";
+                drop list_push(@d.lines, move(l));
+                drop do_text(d, LineKind.AtStop, all, d.goings);
+            }
+            continue;
+        }
+        if (l.kind == LineKind.Loop) { drop next_round(d, l.text); }
+        else if (l.kind == LineKind.AfterHook) { drop begin_hook(d, l.number); }
+        else {
+            if (l.kind == LineKind.Command && !l.hooked) { d.after_stop = ""; drop do_next(d, LineKind.AfterCommand, "", l.file, l.number); }
+            drop execute(d, @l);
+        }
+        if (d.failed) { bad = true; d.after_stop = ""; }
     }
+    drop values_drop(d, m);
     d.failed = bad;
     pass NIL;
 };
 
 pub func:say_error = NIL(Desk->:d) never fails {
     drop write_out(d);
-    if (d.failed) { drop put_byte(@d.said, 10u8); discard(raw flush_to(@d.said, 2i64)); }
+    if (d.failed) { drop put_byte(@d.said, 10u8); drop write_wrong(d, @d.said); }
     pass NIL;
 };
 
 // One line of the user's, with all that comes of it.
 pub func:do_line = NIL(Desk->:d, string:text) never fails {
     drop do_next(d, LineKind.Command, text, "", 0i64);
-    drop do_lines(d);
+    drop do_lines(d, 0i64);
     drop say_error(d);
     pass NIL;
 };
