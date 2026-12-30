@@ -85,8 +85,12 @@ func:try_calls = NIL(Checks->:c, string:program, uint64:leaf, uint64:total) neve
     drop ok(c, "its code begins a function", (raw get32(b, (leaf & 4095u64) =>! int64)) == 0FA1E0FF3hexu32);
 
     // Change a variable and a wide register, and find them changed
+    drop same_number(c, "a variable is read", raw t_read(@s, @g, r.process, total, b, 8i64, 4i64), 4i64);
+    drop same_number(c, "and is 0", raw int32_at(b, 8i64), 0i64);
     drop put32(b, 0i64, 1000u32);
     drop same_number(c, "a variable is written", raw t_write(@s, @g, r.process, total, b, 0i64, 4i64), 4i64);
+    drop same_number(c, "and read at once", raw t_read(@s, @g, r.process, total, b, 8i64, 4i64), 4i64);
+    drop same_number(c, "it's the new one", raw int32_at(b, 8i64), 1000i64);
     RegBytes:x = RegBytes{ len: 16i64, first: 01122334455667788hexu64, second: 099AABBCCDDEEFFhexu64, third: 0u64, fourth: 0u64 };
     drop ok(c, "xmm5 is set", raw t_set_register(@s, @g, r.thread_, XMM0 + 5i64, x));
     drop same_number(c, "a step", raw t_go(@s, @g, r.thread_, Going.Step, 0i64), 0i64);
@@ -199,6 +203,12 @@ func:try_ends = NIL(Checks->:c, string:program, string:bare, string:folder) neve
     drop same_text(c, "one more starts", r.fault, "");
     drop same_number(c, "and is let go", raw t_let_go(@s, @g, r.thread_, 0i64), 0i64);
     drop let_go_of(@s, @g, r.process);
+    // And one that's still there when we aren't any more
+    y = raw order("/bin/sh", "-c 'sleep 1; echo late >late'", "/bin/sh");
+    y.folder = raw copy_of(folder);
+    r = raw t_start(@s, @g, @y, NO_IMAGE);
+    drop same_number(c, "one that takes longer is let go", raw t_let_go(@s, @g, r.thread_, 0i64), 0i64);
+    drop let_go_of(@s, @g, r.process);
     pass NIL;
 };
 
@@ -241,8 +251,9 @@ func:main = int32(cstring[]:argv) {
     drop try_quoted(@c);
     drop try_calls(@c, raw words_of(argv[1i64]), raw address_of(argv[2i64]), raw address_of(argv[3i64]));
     drop try_bare(@c, raw words_of(argv[4i64]), raw address_of(argv[5i64]));
-    drop try_ends(@c, raw words_of(argv[1i64]), raw words_of(argv[4i64]), raw words_of(argv[6i64]));
     drop try_threads(@c, raw words_of(argv[7i64]), raw address_of(argv[8i64]));
+    // The last one lets programs go. They're still our children, so the end of one may be news at any time after it
+    drop try_ends(@c, raw words_of(argv[1i64]), raw words_of(argv[4i64]), raw words_of(argv[6i64]));
     exit (raw checks_end(@c, "live"));
 };
 func:failsafe = int32(Error:e) {

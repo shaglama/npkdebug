@@ -26,6 +26,8 @@ gates=(
     "cases-gdb|tests/cases/run.py --tool gdb|AT-03: what the cases say of gdb is so"
     "cases-dirty|tests/cases/run.py --tool gdb --dirty|AT-03: no case shows a variable without a value"
     "self-test|tests/cases/self_test.py|AT-03: the cases notice a faulty debugger"
+    "planted|tests/planted.py --few|AT-10: a gate finds each of a few planted faults; tests/planted.py tries all"
+    "proofs|tests/proofs.py|AT-09: Z3 decides the contracts, and refuses each changed one"
     "cases|tests/cases/run.py --pending tests/cases/pending.txt|AT-08: npkdebug passes the cases that it has to by now"
     "cases-O0|tests/cases/run.py --tool build/npkdebug-O0 --pending tests/cases/pending.txt|AT-08: and so it does when it is built at -O0"
     "plan|python3 tests/check_plan.py --self-test|AT-04: plan, ledger, cases, scripts and documents agree"
@@ -35,7 +37,7 @@ gates=(
     "seed|tests/at01_seed.sh|AT-01: the compiler makes a program that works"
     "nikos|tests/at02_nikos.sh|AT-02: no overflow in the arithmetic of a debugger"
 )
-long=(self-test)
+long=(self-test planted)
 
 list=0 only=() skip=()
 while [ $# -gt 0 ]; do
@@ -69,6 +71,8 @@ done
 
 rm -rf "$LOGS"
 mkdir -p "$LOGS"
+# The gates' small jobs take turns with each other (tests/turns.py).
+export TURNS=$PWD/build/turns
 # The compiler first, once: several gates want it, and they'd all build it.
 scripts/toolchain.sh >"$LOGS/toolchain.log" 2>&1 || { tail -n 5 "$LOGS/toolchain.log"; echo "there's no compiler" >&2; exit 1; }
 

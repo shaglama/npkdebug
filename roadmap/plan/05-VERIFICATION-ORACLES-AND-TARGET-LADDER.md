@@ -74,7 +74,7 @@ If a limit can't be kept, `docs/PERFORMANCE.md` says by how much and why, and th
 
 ## 8. Proofs and planted faults
 
-**Proofs.** `AT-02`: NIKOS finds nothing in the arithmetic of the contracts that could overflow, shift too far, divide by zero or reach outside an array. `AT-09`: Z3 decides the contracts there for every input: a trap that's put in and taken out leaves the word as it was; the bits for a watch are those of its place alone; a number of variable length that's written is read as itself; a moved instruction's `rip` leads to the same address; a jump of 5 bytes reaches where it should or is refused. Each contract is then changed, one at a time, and the proof has to fail.
+**Proofs.** `AT-02`: NIKOS finds nothing in the arithmetic of the contracts that could overflow, shift too far, divide by zero or reach outside an array. `AT-09`: Z3 decides the contracts there for every input: every register is one that there is, and its place is inside its area; a number of variable length never takes more bytes than there are; a line table's step stays in its range; a moved instruction's `rip` leads to the same address; a jump of 5 bytes reaches where it should or is refused. Each contract is then changed, one at a time, and the proof has to fail. What only moves bits is run over everything that it can be given (`AT-06`): a trap that's put in and taken out leaves the word as it was, and the bits for a watch are those of its place alone.
 
 **Planted faults** (`tests/planted.py`, `AT-10`). A list of small changes to the source, each with the gate that finds it. Every package adds at least five for what it wrote. All are tried before a checkpoint, on one's own machine.
 

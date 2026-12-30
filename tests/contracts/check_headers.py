@@ -55,7 +55,7 @@ def constants(name):
 HEADERS = "elf.h sys/ptrace.h sys/wait.h signal.h sys/personality.h sys/prctl.h errno.h sys/user.h cpuid.h stddef.h stdio.h".split()
 OTHER = {"WALL": "__WALL", "ELF_MAGIC": "0x464C457F", "EHDR_LEN": "sizeof(Elf64_Ehdr)", "PHDR_LEN": "sizeof(Elf64_Phdr)", "SHDR_LEN": "sizeof(Elf64_Shdr)",
          "SYM_LEN": "sizeof(Elf64_Sym)", "DYN_LEN": "sizeof(Elf64_Dyn)", "NHDR_LEN": "sizeof(Elf64_Nhdr)"}
-FLOATS = dict(fctrl="cwd", fstat="swd", ftag="ftw", fop="fop", fioff="rip", fooff="rdp", mxcsr="mxcsr", st0="st_space", xmm0="xmm_space")
+FLOATS = dict(fctrl="cwd", fstat="swd", ftag="ftw", fop="fop", fioff="rip", fooff="rdp", mxcsr="mxcsr", **{f"st{n}": f"st_space[{4 * n}]" for n in range(8)}, **{f"xmm{n}": f"xmm_space[{4 * n}]" for n in range(16)})
 USER = "rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 rip eflags cs ss ds es fs gs fs_base gs_base orig_rax".split()
 
 

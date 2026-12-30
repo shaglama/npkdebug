@@ -66,6 +66,40 @@ func:numbers_come_back = bool() never fails {
     pass true;
 };
 
+// The functions that only move bits, over everything that they can be given. Each bit of a word that comes out depends
+// on the bits at the same place that go in, so words of zeros and of ones stand for all words. What has to hold is
+// written at the functions as `ensures`, and is checked on the way (plan doc 05 §8).
+func:bits_are_right = bool() never fails {
+    uint64[2]:all = [0u64, ~0u64];
+    for (int64:i in 0i64...8i64) {
+        uint64:at = i =>! uint64;
+        for (int64:w in 0i64...2i64) {
+            uint64:changed = raw trap_in(all[w], at);
+            for (int64:b in 0i64...2i64) {
+                uint64:back = raw trap_out(changed, all[b], at);
+                if (((back ^ all[b]) & (255u64 << (at * 8u64))) != 0u64) { pass false; }
+                if (b == w && back != all[w]) { pass false; }
+            }
+        }
+    }
+    uint64[4]:lens = [1u64, 2u64, 4u64, 8u64];
+    uint64:seen = 0u64;
+    for (int64:slot in 0i64...4i64) {
+        for (int64:kind in 0i64...4i64) {
+            for (int64:l in 0i64...4i64) {
+                uint64:bits = raw watch_bits(slot =>! uint64, kind =>! uint64, lens[l]);
+                uint64:place = (bits >> ((16i64 + (slot * 4i64)) =>! uint64)) & 15u64;
+                // Intel's manual, volume 3, on debug registers: 0 for one byte, 1 for two, 3 for four, 2 for eight
+                uint64[4]:code = [0u64, 1u64, 3u64, 2u64];
+                if ((place & 3u64) != (kind =>! uint64) || (place >> 2u64) != code[l]) { pass false; }
+                if (((bits >> ((slot * 2i64) =>! uint64)) & 3u64) != 1u64) { pass false; }
+                seen = seen + 1u64;
+            }
+        }
+    }
+    pass seen == 64u64;
+};
+
 func:show = NIL(NioW->:out, XLayout:x) {
     for (int64:r in 0i64...REG_COUNT) {
         RegPlace:p = raw x_place(r, x);
@@ -92,6 +126,7 @@ func:main = int32(cstring[]:argv) {
     if (!(raw tables_begin(@s))) { exit 12i32; }
     if (!(raw statuses_are_told_apart())) { exit 13i32; }
     if (!(raw numbers_come_back())) { exit 14i32; }
+    if (!(raw bits_are_right())) { exit 17i32; }
     Message:m = raw message_of(Code.TapeAstray);
     if (m.severity != Severity.Fatal || m.name.len != 17i64) { exit 15i32; }
     if ((raw reg_from_dwarf(~0u64)) != NO_REG || TAG_COMPILE_UNIT != 17u64 || PT_LOAD != 1u64) { exit 16i32; }
