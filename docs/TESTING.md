@@ -99,7 +99,7 @@ A case asks one question; its name says what's right.
 | `! words` | it has to report an error here. The words are gdb's, and only explain |
 | `> source {script}`, then lines with <code>&#124;</code> in front | a file with these commands |
 
-In an answer, `{addr}` is an address, `{n}` a number, `{*}` anything up to the next word or the end of the line, `{dir}` the folder of the sources, `{built}` the folder of the programs, and a line `{...}` any number of lines. Empty lines around an answer don't count, and several blanks inside a line are as good as any other number of them, for the columns of a table.
+In an answer, `{addr}` is an address, `{n}` a number, `{*}` anything up to the next word or the end of the line, `{dir}` the folder of the sources, `{built}` the folder of the programs, and a line `{...}` any number of lines. Empty lines around an answer don't count. In a line with a process's number several blanks are as good as any other number of them, for the number decides how wide a column is.
 
 **The easy way**: write only the commands, let gdb fill in the answers, and **read each one** before it goes in:
 

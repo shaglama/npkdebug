@@ -83,7 +83,8 @@ def main():
         (["a {addr} b"], ["a 0x4011a6 b"], True), (["a {addr} b"], ["a 4011a6 b"], False), (["{n}"], ["12"], True), (["{n}"], ["x"], False),
         (["{...}", "end"], ["1", "2", "end"], True), (["{...}", "end"], ["end"], True), (["{...}", "end"], ["1", "2"], False),
         (["a{*}"], ["a b c"], True), (["a{*}"], ["a", "b"], False), (["a.c"], ["abc"], False),
-        (["a {n}    b"], ["a 12 b"], True), (["a b"], ["a  b"], False), (["  a"], [" a"], False), (["{n}\t{n}"], ["1\t2"], True), (["{n}\t{n}"], ["1 2"], False), ([], ["a"], False), (["a"], [], False),
+        (["a {n}    b"], ["a 12 b"], True), (["a b"], ["a  b"], False), (["a   {addr}"], ["a  0x1"], False), (["  Id   Target Id     Frame"], ["  Id   Target Id  Frame"], True),
+        (["  a"], [" a"], False), (["{n}\t{n}"], ["1\t2"], True), (["{n}\t{n}"], ["1 2"], False), ([], ["a"], False), (["a"], [], False),
     ]:
         if harness.fits(want, got) != right:
             bad.append(f"{want} and {got} should {'' if right else 'not '}fit")

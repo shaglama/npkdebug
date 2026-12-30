@@ -16,8 +16,8 @@ A file NAME.talk has any number of them:
 
 In an answer {addr} is a number such as 0x4011a6, {n} one such as 1234, {*} the rest of a word or line,
 {dir} the folder of the sources, and a line {...} any number of lines. Empty lines around an answer don't count.
-Several blanks inside a line are as good as any other number of them: how wide a column of a table is depends on the
-numbers of the processes in it.
+In a line with a process's number, and in the head of a table of such lines, several blanks are as good as any other
+number of them: how wide a column is depends on the numbers in it. Everywhere else each blank counts.
 """
 import concurrent.futures
 import dataclasses
@@ -233,14 +233,18 @@ HOLES = {"{addr}": r"0x[0-9a-f]+", "{n}": r"\d+", "{*}": r".*", "{dir}": re.esca
 PARTS = re.compile(r"(\{(?:addr|n|\*|dir|built)\}|(?<=\S)  +(?=\S))")
 
 
+TABLE = re.compile(r"\{n\}|^\s*(?:Id|Num) +(?:Active +)?(?:Target Id|Description) ")
+
+
 def fits(want, got):
     """Whether the lines `got` are what `want` says."""
     pattern = ""
     for line in want:
+        loose = TABLE.search(line) is not None
         if line == "{...}":
             pattern += r"(?:.*\n)*?"
         else:
-            pattern += "".join(HOLES.get(p) or (" +" if len(p) > 1 and not p.strip(" ") else re.escape(p)) for p in PARTS.split(line)) + r"\n"
+            pattern += "".join(HOLES.get(p) or (" +" if loose and len(p) > 1 and not p.strip(" ") else re.escape(p)) for p in PARTS.split(line)) + r"\n"
     return re.fullmatch(pattern, "".join(line + "\n" for line in got)) is not None
 
 
