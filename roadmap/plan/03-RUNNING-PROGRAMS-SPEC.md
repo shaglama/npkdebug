@@ -16,7 +16,7 @@ The runtime can only start a child that becomes a program at once (research, "A 
 
 The tracer goes on until the last `execve` that belongs to the start, the shell's. If one of these steps fails, the child says over the socket which one and why. The socket closes by itself at the first `execve`. `set exec-wrapper` puts one more program in between.
 
-`run` stops at the first breakpoint, `start` at `main`, `starti` at the first instruction. The options are `EXITKILL`, `TRACEFORK`, `TRACEVFORK`, `TRACEVFORKDONE`, `TRACECLONE`, `TRACEEXEC` and `TRACESYSGOOD`. `EXITKILL` is taken off before anything is let go.
+`run` stops at the first breakpoint, `start` at `main`, `starti` at the first instruction. The options are `EXITKILL`, `TRACEFORK`, `TRACEVFORK`, `TRACEVFORKDONE`, `TRACECLONE`, `TRACEEXEC` and `TRACESYSGOOD`. `EXITKILL` is taken off before anything is let go. What was let go stays our child as long as we're there, so its end is told to us, and nobody has to know of it.
 
 **The terminal** is the program's while it runs and ours while it stands. Ctrl-C goes to the program's group and stops it as `SIGINT`; a program that blocks `SIGINT` is stopped with `PTRACE_INTERRUPT` instead.
 

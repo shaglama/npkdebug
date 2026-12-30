@@ -19,6 +19,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/cases"))
 import harness  # noqa: E402
+import turns  # noqa: E402
 
 LEVELS = ("-O0", "-O2")
 FAULT = 95          # what `failsafe` of these programs answers to a bus error
@@ -44,7 +45,7 @@ def run(program, *args, folder, want=0, env=None):
     if code != want:
         return f"exit code {code}, and it should be {want}\n{said[-3000:]}"
     # What was let go may still be there for a moment. It isn't in this session's group any more.
-    return f"it leaves {len(left)} processes behind" if code == 0 and len(left) > 1 else ""
+    return f"it leaves {len(left)} processes behind" if code == 0 and len(left) > 2 else ""
 
 
 def io(program, folder):
@@ -64,14 +65,15 @@ def live(program, folder):
 
     wrong = [run(program, calls, address(calls, "leaf"), address(calls, "total"), bare, address(bare, "again"), folder,
                  threads, address(threads, "meet"), folder=folder)]
-    # The program that was let go writes this after its debugger has ended
-    written = pathlib.Path(folder, "written")
-    for _ in range(50):
-        if written.exists() and written.stat().st_size:
-            break
-        time.sleep(0.1)
-    if not written.exists() or written.read_text() != "sum 139, 6, 7, 2.5, alone\n":
-        wrong.append("the program that was let go didn't go on")
+    # Two programs were let go, and one of them writes its line when its debugger has ended long ago
+    for name, line in (("written", "sum 139, 6, 7, 2.5, alone\n"), ("late", "late\n")):
+        path = pathlib.Path(folder, name)
+        for _ in range(100):
+            if path.exists() and path.stat().st_size:
+                break
+            time.sleep(0.05)
+        if not path.exists() or path.read_text() != line:
+            wrong.append(f"the program that was let go, and was to write '{name}', didn't go on")
     return wrong
 
 
@@ -81,11 +83,12 @@ RUNS = {"io": io, "live": live}
 def one(job):
     name, level = job
     program = ROOT / f"build/units/{name}{level}"
-    r = subprocess.run([ROOT / "scripts/build.sh", level, f"tests/units/{name}.npk", program.relative_to(ROOT)], cwd=ROOT, capture_output=True, text=True,
+    with turns.turn():
+        r = subprocess.run([ROOT / "scripts/build.sh", level, f"tests/units/{name}.npk", program.relative_to(ROOT)], cwd=ROOT, capture_output=True, text=True,
                        env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ})
     if r.returncode:
         return f"{name} can't be built at {level}:\n{(r.stdout + r.stderr)[-3000:]}"
-    with tempfile.TemporaryDirectory(prefix="npkdebug-units-") as folder:
+    with turns.turn(), tempfile.TemporaryDirectory(prefix="npkdebug-units-") as folder:
         wrong = [w for w in RUNS[name](program, folder) if w]
         said = pathlib.Path(folder, "said").read_text(errors="replace").splitlines()
     return f"{name} {level}: " + "\n".join(wrong) if wrong else next((line for line in said if "checks hold" in line), name) + f" at {level}"
@@ -97,6 +100,8 @@ def main():
     if there != set(RUNS):
         print(f"programs without a run, or runs without a program: {sorted(there ^ set(RUNS))}")
         return 1
+    # Before anybody has a turn: who has one mustn't wait for another
+    harness.build_all(("calls", "bare", "threads"))
     with concurrent.futures.ThreadPoolExecutor() as pool:
         said = list(pool.map(one, [(n, level) for n in names for level in LEVELS]))
     print("\n".join(said))

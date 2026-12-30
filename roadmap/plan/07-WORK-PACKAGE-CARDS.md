@@ -90,11 +90,13 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Read.** Doc 05 §8. `../npkmake/tests/proofs.py` and `planted.py`. `npkc --obligations` in `.nitpick/meta/specs/VERIFICATION_REFERENCE.md`.
 
 **Do.**
-1. `tests/proofs.py`: let the compiler write down what has to hold in `x64_spec.npk` and `dwarf_spec.npk`, let Z3 decide it, and count what was decided. Then change each contract, and one line of each function, and see the proof fail. Z3 goes into `.github/ci/requirements.txt` with its checksum. Gate `proofs`.
+1. `tests/proofs.py`: let the compiler write down what has to hold in `x64_spec.npk` and `dwarf_spec.npk`, let Z3 decide it, and count what was decided. Then change each contract, and one line of each function, and see the proof fail. Gate `proofs`.
 2. `tests/planted.py`: copies the source, puts one change in, runs the gate that should find it. At least 25 for Stage 1. In CI ten of them run.
 3. `docs/FINDINGS.md`: the compiler's points from research and doc 06 §8, each with a small program.
 
 **Done when** both gates have been red for a contract that was weakened by hand.
+
+**As built.** Z3 comes as a program, with its checksum in `tests/tools.toml`. 81 statements about 11 functions are proved. Z3 can't settle shifts by a variable amount among whole numbers, so the three functions that only move bits run over all that they can be given, in `tests/contracts/contracts.npk`: each bit that comes out depends on those at the same place, so words of zeros and of ones stand for all. The compiler takes over four seconds to write down what it always does, so all changed versions go into one run, each as a module of its own. Of the first 30 planted faults six weren't found. Two changed nothing, and four were gaps in the tests, among them that nobody noticed whether a program that's let go outlives its debugger.
 
 **Checkpoint CP-1.** Follow doc 06 §5.5.
 

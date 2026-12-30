@@ -47,7 +47,6 @@ sys.exit(r.returncode if code is None else code)
 
 
 def main():
-    harness.LIMIT = 8
     cases = harness.load()
     used = [cases[name] for _, _, name in FAULTS]
     harness.build_all({c.program for c in used if c.program})
@@ -64,7 +63,7 @@ def main():
         plain = [("", name, wrapper("none-" + name, "pass")) for name in sorted({name for _, _, name in FAULTS})]
         faulty = [(what, name, wrapper(i, change)) for i, (what, change, name) in enumerate(FAULTS)]
         with concurrent.futures.ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
-            for (what, name, _), wrong in zip(plain + faulty, pool.map(lambda t: harness.try_case(t[2], cases[t[1]])[0], plain + faulty)):
+            for (what, name, _), wrong in zip(plain + faulty, pool.map(lambda t: harness.try_case(t[2], cases[t[1]], 10 if t[0] == "it doesn't end" else harness.LIMIT)[0], plain + faulty)):
                 if wrong and not what:
                     bad.append(f"{name} should hold when nothing is changed: {wrong}")
                 elif what and not wrong:

@@ -38,6 +38,7 @@ Linux on x86-64 with the tools of [`tests/tools.toml`](../tests/tools.toml). Ubu
 | gdb 17.1 | `cases-gdb`, `cases-dirty`, `self-test`, `plan`, `contracts` | `PATH` |
 | GCC 15.2 with C++ (`g++`) and binutils | the programs that are debugged | `PATH` |
 | Python 3.12 or later | all | `PATH` |
+| Z3 4.16.0 | `proofs` | `Z3_BIN`, else `.tools/`, where `scripts/z3.sh` puts it the first time |
 | NIKOS 2.5.2 | `nikos` | `NIKOS_BIN`, else `~/.local/nikos/bin` |
 
 A process has to be allowed to trace its own children. That's so everywhere but in some containers, which need `--cap-add=SYS_PTRACE`.
@@ -59,6 +60,8 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 | `plan` | AT-04 | The plan, the list of commands, the cases, the scripts and all documents agree with each other. |
 | `tracer` | AT-05 | A small program in Nitpick traces others, and lets one go that lives on. |
 | `contracts` | AT-06 | The numbers of registers, DWARF, ELF and Linux are those of gdb, LLVM, binutils, the C headers and the processor. |
+| `proofs` | AT-09 | Z3 finds no numbers for which a contract doesn't hold, and finds some for each contract that's changed. |
+| `planted` | AT-10 | Small faults that are put into the source are found by the gates that are named for them. Here a few of them; `tests/planted.py` tries all. |
 | `units` | AT-07 | The parts of the program that can be called alone give the answers that are known, at `-O0` and at `-O2`. |
 
 ## The cases

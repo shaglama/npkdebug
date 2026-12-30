@@ -28,12 +28,16 @@ import pathlib
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+import turns  # noqa: E402
+
 SOURCES = ROOT / "tests/programs"
 BUILT = ROOT / "build/programs"
-LIMIT = 15          # seconds for one talk; none needs more than two
+LIMIT = 40          # seconds for one talk. None needs more than two, but the machine may have other work
 
 # --- the programs --------------------------------------------------------------------------------------
 
@@ -82,7 +86,8 @@ def build(name):
         stamp.unlink(missing_ok=True)
         # The compiler runs beside the source, so that the debug information has the short name.
         words = [w.format(src=path if nitpick else source, out=out) for w in command.split()]
-        r = subprocess.run(words, cwd=ROOT if nitpick else SOURCES, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ}, capture_output=True, text=True)
+        with turns.turn():
+            r = subprocess.run(words, cwd=ROOT if nitpick else SOURCES, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ}, capture_output=True, text=True)
         if r.returncode:
             raise SystemExit(f"tests/programs/{source} can't be compiled for {name}:\n{r.stdout}{r.stderr}")
         stamp.write_text(mark)
@@ -181,7 +186,7 @@ OF_ITSELF = re.compile(r"\[Thread debugging using libthread_db enabled\]|Using h
                        r"warning: Error disabling address space randomization: .*|warning: could not find '\.gnu_debugaltlink' file.*")
 
 
-def talk(tool, case, folder):
+def talk(tool, case, folder, limit):
     """What the debugger says to each command: a list of (output, errors), and how it ended."""
     words = [*tool, "-q", "-nx", "-batch"]
     for command in SETTINGS:
@@ -199,9 +204,9 @@ def talk(tool, case, folder):
         # reason, and opened for appending: a checkpoint of gdb sets back the position in what its program has open.
         p = subprocess.Popen(words, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
         try:
-            ended = f"exit code {p.wait(LIMIT)}"
+            ended = f"exit code {p.wait(limit)}"
         except subprocess.TimeoutExpired:
-            ended = f"no end after {LIMIT} seconds"
+            ended = f"no end after {limit} seconds"
         try:
             os.killpg(p.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -272,7 +277,7 @@ def judge(case, said, ended):
     return "" if ended == "exit code 0" or case.steps[-1].error is not None else ended
 
 
-def try_case(tool, case):
-    with tempfile.TemporaryDirectory(prefix="npkdebug-case-") as folder:
-        said, ended = talk(tool, case, folder)
+def try_case(tool, case, limit=LIMIT):
+    with turns.turn(), tempfile.TemporaryDirectory(prefix="npkdebug-case-") as folder:
+        said, ended = talk(tool, case, folder, limit)
         return judge(case, said, ended), said

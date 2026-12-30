@@ -111,7 +111,7 @@ def main():
                 bad.append(f"{case.file}:{case.line}: {name}: {wrong}")
             elif not wrong and should_fail:
                 bad.append(f"{case.file}:{case.line}: {name} passes, and it's said to fail" + (f" ({case.differs})" if want.tool == "gdb" else f": take it off {want.pending}"))
-    print("\n".join(bad + [f"{name} takes {t:.1f} seconds" for t, name in sorted(slow, reverse=True)[:3] if t > 5]))
+    print("\n".join(bad + [f"{name} takes {t:.1f} seconds" for t, name in sorted(slow, reverse=True)[:3] if t > 10]))
     differ = sum(bool(case.differs) for case in cases.values())
     note = f", {differ} of them by failing as they say" if want.tool == "gdb" and differ else f", {len(pending)} of them pending" if pending else ""
     print(f"{len(cases) - len(bad)} of {len(cases)} cases hold{note}")

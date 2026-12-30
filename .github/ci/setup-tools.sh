@@ -74,3 +74,6 @@ scripts/toolchain.sh # which checks the commit, the compiler's code and the runt
 got=$(sha256_of .nitpick/build/npkc)
 [ "$got" = "$NPKC_SHA256" ] || die ".nitpick/build/npkc has digest $got, and $NPKC_SHA256 is pinned"
 echo "the compiler is as pinned"
+
+# 4. Z3, which the script fetches and checks unless the cache had it
+scripts/z3.sh
