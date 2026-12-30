@@ -1,0 +1,64 @@
+// Names as numbers (PORT-03, plan doc 00 §3, WP-02).
+//
+// The session keeps every name once. Two names are the same if their numbers are, and 0 is the empty one.
+
+mod:names;
+
+use "../contracts/handles.npk".*;
+use "../contracts/session.npk".*;
+use "./text.npk".*;
+
+// Slots of a hash table: a name's number, or 0. Its length is a power of two.
+pub struct:NameTable = { List<int64>:slots; int64:used; };
+
+pub func:name_table = NameTable() never fails {
+    List<int64>:s = raw list_init::<int64>(1024i64);
+    for (int64:i in 0i64...1024i64) { drop list_push(@s, 0i64); }
+    pass NameTable{ slots: move(s), used: 0i64 };
+};
+
+// FNV-1a, which is quick for short texts.
+pub func:hash_of = uint64(string:s) never fails {
+    uint64:h = 04BF29CE484222325hexu64;
+    for (int64:i in 0i64...s.len) { h = (h ^ (s.ptr[i] => uint64)) *% 1099511628211u64; }
+    pass h;
+};
+
+func:place_for = int64(Session->:s, NameTable->:t, string:name) never fails {
+    int64:mask = t.slots.count - 1i64;
+    int64:i = ((raw hash_of(name)) =>! int64) & mask;
+    for (int64:turn in 0i64...t.slots.count) {
+        int64:n = t.slots[i];
+        if (n == 0i64) { pass i; }
+        if (raw same(string_from_bytes(s.names[n].ptr, s.names[n].len), name)) { pass i; }
+        i = (i + 1i64) & mask;
+    }
+    pass i;
+};
+
+pub func:name_id = NameId(Session->:s, NameTable->:t, string:name) never fails {
+    if (name.len == 0i64) { pass NO_NAME; }
+    int64:i = raw place_for(s, t, name);
+    if (t.slots[i] != 0i64) { pass NameId{ i: t.slots[i] }; }
+    string:own = raw copy_of(name);
+    drop list_push(@s.names, move(own));
+    int64:n = s.names.count - 1i64;
+    t.slots[i] = n;
+    t.used = t.used + 1i64;
+    if ((t.used * 2i64) > t.slots.count) {
+        int64:size = t.slots.count * 2i64;
+        List<int64>:more = raw list_init::<int64>(size);
+        for (int64:k in 0i64...size) { drop list_push(@more, 0i64); }
+        t.slots = move(more);
+        for (int64:k in 1i64...s.names.count) {
+            int64:at = raw place_for(s, t, string_from_bytes(s.names[k].ptr, s.names[k].len));
+            t.slots[at] = k;
+        }
+    }
+    pass NameId{ i: n };
+};
+
+pub func:name_text = string(Session->:s, NameId:n) never fails {
+    if (n.i <= 0i64 || n.i >= s.names.count) { pass ""; }
+    pass string_from_bytes(s.names[n.i].ptr, s.names[n.i].len);
+};

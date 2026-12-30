@@ -1,0 +1,139 @@
+// Reading numbers and texts out of bytes that nobody trusts (PORT-03, plan doc 01, WP-02).
+//
+// A `Cur` (a cursor) stands at a place and has an end. Each read checks that all of it is in front of the end. If it isn't,
+// the reader is `bad` from there on, gives zeros and stays where it is. So a loop over a table reads on without a
+// question at every step, asks `bad` where it matters, and never reads outside.
+
+mod:bytes;
+
+use "../contracts/dwarf_spec.npk".*;
+
+#[derive(Copy)]
+pub struct:Cur = { int64:at; int64:ends; bool:bad; };
+
+// From `at` up to `ends`, cut to what's there.
+pub func:cur_of = Cur(uint8[]:b, int64:at, int64:ends) never fails {
+    if (at < 0i64 || ends > b.len || at > ends) { pass Cur{ at: 0i64, ends: 0i64, bad: true }; }
+    pass Cur{ at: at, ends: ends, bad: false };
+};
+
+pub func:left = int64(Cur->:r) never fails { if (r.bad) { pass 0i64; } pass r.ends - r.at; };
+
+// Whether `n` more bytes are there. If not, that's the end of reading.
+pub func:has = bool(Cur->:r, int64:n) never fails {
+    if (r.bad || n < 0i64 || n > (r.ends - r.at)) { r.bad = true; pass false; }
+    pass true;
+};
+
+pub func:skip = NIL(Cur->:r, int64:n) never fails {
+    if (raw has(r, n)) { r.at = r.at + n; }
+    pass NIL;
+};
+
+pub func:r8 = uint8(uint8[]:b, Cur->:r) never fails {
+    if (r.bad || r.at >= r.ends) { r.bad = true; pass 0u8; }
+    uint8:v = b[r.at];
+    r.at = r.at + 1i64;
+    pass v;
+};
+pub func:r16 = uint16(uint8[]:b, Cur->:r) never fails {
+    if (!(raw has(r, 2i64))) { pass 0u16; }
+    wild uint16->:p = (@b[r.at]) =>! wild uint16->;
+    r.at = r.at + 2i64;
+    pass <-p;
+};
+pub func:r32 = uint32(uint8[]:b, Cur->:r) never fails {
+    if (!(raw has(r, 4i64))) { pass 0u32; }
+    wild uint32->:p = (@b[r.at]) =>! wild uint32->;
+    r.at = r.at + 4i64;
+    pass <-p;
+};
+pub func:r64 = uint64(uint8[]:b, Cur->:r) never fails {
+    if (!(raw has(r, 8i64))) { pass 0u64; }
+    wild uint64->:p = (@b[r.at]) =>! wild uint64->;
+    r.at = r.at + 8i64;
+    pass <-p;
+};
+pub func:r24 = uint32(uint8[]:b, Cur->:r) never fails {
+    if (!(raw has(r, 3i64))) { pass 0u32; }
+    uint32:low = raw r16(b, r) => uint32;
+    uint32:high = raw r8(b, r) => uint32;
+    pass low | (high << 16u32);
+};
+
+// A number of `n` bytes, 1, 2, 4 or 8.
+pub func:r_sized = uint64(uint8[]:b, Cur->:r, int64:n) never fails {
+    if (n == 8i64) { pass raw r64(b, r); }
+    if (n == 4i64) { pass (raw r32(b, r)) => uint64; }
+    if (n == 2i64) { pass (raw r16(b, r)) => uint64; }
+    if (n == 1i64) { pass (raw r8(b, r)) => uint64; }
+    r.bad = true;
+    pass 0u64;
+};
+pub func:r_signed = int64(uint8[]:b, Cur->:r, int64:n) never fails {
+    uint64:v = raw r_sized(b, r, n);
+    if (n == 4i64) { pass ((v =>! uint32) =>! int32) => int64; }
+    if (n == 2i64) { pass ((v =>! uint16) =>! int16) => int64; }
+    if (n == 1i64) { pass ((v =>! uint8) =>! int8) => int64; }
+    pass v =>! int64;
+};
+
+// Numbers of variable length. Most have one byte.
+func:r_leb = Leb(uint8[]:b, Cur->:r) never fails {
+    uint8[10]:part = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    int64:have = raw left(r);
+    if (have > 10i64) { have = 10i64; }
+    for (int64:i in 0i64...10i64) { if (i < have) { part[i] = b[r.at + i]; } }
+    Leb:n = raw uleb(part, have);
+    if (n.len == 0i64) { r.bad = true; } else { r.at = r.at + n.len; }
+    pass n;
+};
+pub func:r_uleb = uint64(uint8[]:b, Cur->:r) never fails {
+    if (!r.bad && r.at < r.ends) {
+        uint8:first = b[r.at];
+        if (first < 128u8) { r.at = r.at + 1i64; pass first => uint64; }
+    }
+    pass (raw r_leb(b, r)).value;
+};
+pub func:r_sleb = int64(uint8[]:b, Cur->:r) never fails {
+    Leb:n = raw r_leb(b, r);
+    pass raw with_sign(n);
+};
+
+// A text that ends in a zero. The answer is where it begins, and `len` how long it is.
+#[derive(Copy)]
+pub struct:TextAt = { int64:at; int64:len; };
+
+pub func:r_text = TextAt(uint8[]:b, Cur->:r) never fails {
+    int64:from = r.at;
+    if (r.bad) { pass TextAt{ at: 0i64, len: 0i64 }; }
+    int64:i = from;
+    while (i < r.ends) decreases r.ends - i {
+        if (b[i] == 0u8) {
+            r.at = i + 1i64;
+            pass TextAt{ at: from, len: i - from };
+        }
+        i = i + 1i64;
+    }
+    r.bad = true;
+    pass TextAt{ at: 0i64, len: 0i64 };
+};
+
+// The text at a place of a table of texts, or an empty one.
+pub func:text_of = TextAt(uint8[]:b, int64:at, int64:ends) never fails {
+    Cur:r = raw cur_of(b, at, ends);
+    pass raw r_text(b, @r);
+};
+
+// A view, as long as the bytes are there.
+pub func:view = string(uint8[]:b, TextAt:t) never fails {
+    if (t.len <= 0i64 || t.at < 0i64 || t.at > (b.len - t.len)) { pass ""; }
+    uint8[]:v = b[t.at...(t.at + t.len)];
+    pass string_from_bytes(v.ptr, v.len);
+};
+
+// --- at any place, where a wrong one gives 0 ---------------------------------------------------------------------------
+
+pub func:u32_at = uint32(uint8[]:b, int64:at) never fails { Cur:r = raw cur_of(b, at, b.len); pass raw r32(b, @r); };
+pub func:u64_at = uint64(uint8[]:b, int64:at) never fails { Cur:r = raw cur_of(b, at, b.len); pass raw r64(b, @r); };
+pub func:u16_at = uint16(uint8[]:b, int64:at) never fails { Cur:r = raw cur_of(b, at, b.len); pass raw r16(b, @r); };

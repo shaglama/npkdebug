@@ -28,6 +28,7 @@ gates=(
     "self-test|tests/cases/self_test.py|AT-03: the cases notice a faulty debugger"
     "plan|python3 tests/check_plan.py --self-test|AT-04: plan, ledger, cases, scripts and documents agree"
     "tracer|tests/at05_tracer.sh|AT-05: a program in Nitpick traces others"
+    "units|tests/units/run.py|AT-07: the parts of the program do what their tables say"
     "contracts|tests/contracts/check_headers.py|AT-06: the numbers of the contracts are those of the world"
     "seed|tests/at01_seed.sh|AT-01: the compiler makes a program that works"
     "nikos|tests/at02_nikos.sh|AT-02: no overflow in the arithmetic of a debugger"

@@ -1,0 +1,206 @@
+// Text that's put together and written in large pieces (PORT-03, plan doc 00 §3, WP-02).
+//
+// Texts are bytes: a name in a file may have any but zero. The first part and the buffer are npkmake's
+// (src/base/text.npk, commit f06cb05), with ways to write numbers.
+
+mod:text;
+
+use "./calls.npk".*;
+use "./block.npk".*;
+
+pub func:same = bool(string:a, string:b) never fails {
+    if (a.len != b.len) { pass false; }
+    for (int64:i in 0i64...a.len) { if (a.ptr[i] != b.ptr[i]) { pass false; } }
+    pass true;
+};
+
+// Unsigned bytes, and the shorter one first when one begins the other.
+pub func:less = bool(string:a, string:b) never fails {
+    int64:n = is (b.len < a.len) : b.len : a.len;
+    for (int64:i in 0i64...n) { if (a.ptr[i] != b.ptr[i]) { pass a.ptr[i] < b.ptr[i]; } }
+    pass a.len < b.len;
+};
+
+pub func:copy_of = string(string:s) never fails { pass string_concat(s, ""); };
+
+// A view of the bytes from `lo` up to `hi`, cut to what's there.
+pub func:part = string(string:s, int64:lo, int64:hi) never fails {
+    int64:a = is (lo < 0i64) : 0i64 : lo;
+    int64:b = is (hi > s.len) : s.len : hi;
+    if (a >= b) { pass ""; }
+    fixed uint8[]:v = string_bytes(s)[a...b];
+    pass string_from_bytes(v.ptr, v.len);
+};
+pub func:from = string(string:s, int64:lo) never fails { pass raw part(s, lo, s.len); };
+
+pub func:begins = bool(string:s, string:p) never fails {
+    if (p.len > s.len) { pass false; }
+    for (int64:i in 0i64...p.len) { if (s.ptr[i] != p.ptr[i]) { pass false; } }
+    pass true;
+};
+pub func:ends_in = bool(string:s, string:p) never fails {
+    if (p.len > s.len) { pass false; }
+    int64:d = s.len - p.len;
+    for (int64:i in 0i64...p.len) { if (s.ptr[d + i] != p.ptr[i]) { pass false; } }
+    pass true;
+};
+
+// The byte at `i`, or 0 where there's none.
+pub func:byte_at = uint8(string:s, int64:i) never fails {
+    if (i < 0i64 || i >= s.len) { pass 0u8; }
+    pass s.ptr[i];
+};
+
+// Where `p` begins in `s` from `lo` on, or -1.
+pub func:find = int64(string:s, string:p, int64:lo) never fails {
+    int64:i = is (lo < 0i64) : 0i64 : lo;
+    if (p.len == 0i64) { pass is (i <= s.len) : i : 0i64 - 1i64; }
+    int64:last = s.len - p.len;
+    while (i <= last) decreases (last - i) + 1i64 {
+        if (s.ptr[i] == p.ptr[0i64]) {
+            bool:all = true;
+            for (int64:k in 1i64...p.len) { if (s.ptr[i + k] != p.ptr[k]) { all = false; break; } }
+            if (all) { pass i; }
+        }
+        i = i + 1i64;
+    }
+    pass 0i64 - 1i64;
+};
+pub func:find_byte = int64(string:s, uint8:c, int64:lo) never fails {
+    int64:i = is (lo < 0i64) : 0i64 : lo;
+    while (i < s.len) decreases s.len - i { if (s.ptr[i] == c) { pass i; } i = i + 1i64; }
+    pass 0i64 - 1i64;
+};
+
+pub func:is_blank = bool(uint8:c) pure never fails { pass c == 32u8 || (c >= 9u8 && c <= 13u8); };
+pub func:is_digit = bool(uint8:c) pure never fails { pass c >= 48u8 && c <= 57u8; };
+pub func:is_letter = bool(uint8:c) pure never fails { pass (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8); };
+pub func:is_word = bool(uint8:c) pure never fails { pass (raw is_letter(c)) || (raw is_digit(c)) || c == 95u8 || c >= 128u8; };
+
+// Without the blanks around it.
+pub func:trim = string(string:s) never fails {
+    int64:a = 0i64;
+    int64:b = s.len;
+    while (a < b) decreases b - a { if (!(raw is_blank(s.ptr[a]))) { break; } a = a + 1i64; }
+    while (b > a) decreases b - a { if (!(raw is_blank(s.ptr[b - 1i64]))) { break; } b = b - 1i64; }
+    pass raw part(s, a, b);
+};
+
+#[derive(Copy)]
+pub struct:Number = { bool:good; uint64:value; int64:len; };      // `len` is how many bytes it took
+
+// Digits in a base from 2 to 16, from `lo` on. Too large a number isn't good.
+pub func:digits = Number(string:s, int64:lo, uint64:base) never fails requires (base >= 2u64 && base <= 16u64) {
+    uint64:v = 0u64;
+    int64:i = is (lo < 0i64) : 0i64 : lo;
+    int64:began = i;
+    bool:fits = true;
+    while (i < s.len) decreases s.len - i {
+        uint8:c = s.ptr[i];
+        uint64:d = 99u64;
+        if (raw is_digit(c)) { d = (c - 48u8) => uint64; }
+        else if (c >= 97u8 && c <= 102u8) { d = (c - 87u8) => uint64; }
+        else if (c >= 65u8 && c <= 70u8) { d = (c - 55u8) => uint64; }
+        if (d >= base) { break; }
+        if (v > ((~0u64 - d) / base)) { fits = false; } else { v = (v * base) + d; }
+        i = i + 1i64;
+    }
+    pass Number{ good: fits && i > began, value: v, len: i - began };
+};
+
+// --- a buffer that grows -----------------------------------------------------------------------------------------------
+
+pub struct:Buf = { wild int8->:ptr; int64:len; int64:cap; };
+
+pub func:buf_new = Buf() never fails { pass Buf{ ptr: alloc(256i64), len: 0i64, cap: 256i64 }; };
+
+func:buf_room = NIL(Buf->:b, int64:n) never fails {
+    int64:want = b.len + n;
+    if (want <= b.cap) { pass NIL; }
+    int64:cap = is (b.cap < 256i64) : 256i64 : b.cap;
+    while (cap < want) decreases want - cap { cap = cap * 2i64; }
+    if (b.cap == 0i64) { b.ptr = alloc(cap); } else { b.ptr = ralloc(b.ptr, cap); }
+    b.cap = cap;
+    pass NIL;
+};
+
+pub func:put_byte = NIL(Buf->:b, uint8:c) never fails {
+    if (b.len >= b.cap) { drop buf_room(b, 1i64); }
+    b.ptr[b.len] = c =>! int8;
+    b.len = b.len + 1i64;
+    pass NIL;
+};
+pub func:put = NIL(Buf->:b, string:s) never fails {
+    if (s.len <= 0i64) { pass NIL; }
+    drop buf_room(b, s.len);
+    discard(mcpy(#ptr_add<int8>(b.ptr, b.len), s.ptr, s.len));
+    b.len = b.len + s.len;
+    pass NIL;
+};
+pub func:put_times = NIL(Buf->:b, uint8:c, int64:n) never fails {
+    for (int64:i in 0i64...n) { drop put_byte(b, c); }
+    pass NIL;
+};
+
+// In a base from 2 to 16, with zeros in front up to `width`.
+pub func:put_base = NIL(Buf->:b, uint64:n, uint64:base, int64:width) never fails requires (base >= 2u64 && base <= 16u64) {
+    uint8[64]:d = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                   0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                   0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    int64:at = 64i64;
+    uint64:rest = n;
+    while (at > 0i64) decreases at {
+        at = at - 1i64;
+        uint8:x = (rest % base) =>! uint8;
+        d[at] = is (x < 10u8) : 48u8 + x : 87u8 + x;
+        rest = rest / base;
+        if (rest == 0u64) { break; }
+    }
+    drop put_times(b, 48u8, width - (64i64 - at));
+    for (int64:i in at...64i64) { drop put_byte(b, d[i]); }
+    pass NIL;
+};
+pub func:put_unsigned = NIL(Buf->:b, uint64:n) never fails { drop put_base(b, n, 10u64, 0i64); pass NIL; };
+pub func:put_signed = NIL(Buf->:b, int64:n) never fails {
+    if (n < 0i64) { drop put_byte(b, 45u8); drop put_unsigned(b, 0u64 -% (n =>! uint64)); }
+    else { drop put_unsigned(b, n =>! uint64); }
+    pass NIL;
+};
+// With 0x in front, as addresses are written.
+pub func:put_hex = NIL(Buf->:b, uint64:n) never fails { drop put(b, "0x"); drop put_base(b, n, 16u64, 0i64); pass NIL; };
+pub func:put_address = NIL(Buf->:b, uint64:n) never fails { drop put(b, "0x"); drop put_base(b, n, 16u64, 16i64); pass NIL; };
+
+// Blanks until the text that began at `from` has `width`.
+pub func:pad = NIL(Buf->:b, int64:from, int64:width) never fails { drop put_times(b, 32u8, width - (b.len - from)); pass NIL; };
+
+pub func:buf_view = string(Buf->:b) never fails { pass string_from_bytes(b.ptr, b.len); };
+pub func:buf_copy = string(Buf->:b) never fails { pass string_concat(string_from_bytes(b.ptr, b.len), ""); };
+pub func:buf_clear = NIL(Buf->:b) never fails { b.len = 0i64; pass NIL; };
+pub func:buf_free = NIL(Buf->:b) never fails {
+    if (b.cap > 0i64) { dalloc(b.ptr); b.ptr = NULL; b.cap = 0i64; }
+    b.len = 0i64;
+    pass NIL;
+};
+pub func:buf_take = string(Buf->:b) never fails {
+    string:s = string_concat(string_from_bytes(b.ptr, b.len), "");
+    drop buf_free(b);
+    pass s;
+};
+
+// Writes what's there, and leaves it empty. False if it can't be written.
+pub func:flush_to = bool(Buf->:b, int64:file) never fails {
+    int64:done = 0i64;
+    bool:good = true;
+    Block:piece = NO_BLOCK;
+    if (b.len > 0i64) { piece = raw block_new(b.len); drop put_text_bytes(piece, b); }
+    if (b.len > 0i64) { done = raw k_write_all(file, piece.at, b.len); good = done >= 0i64; }
+    drop block_free(@piece);
+    b.len = 0i64;
+    pass good;
+};
+
+func:put_text_bytes = NIL(Block:to, Buf->:b) never fails {
+    if (b.len > to.len) { !!! OutOfBounds; }
+    discard(mcpy(#wild_ptr<int8>(to.at), b.ptr, b.len));
+    pass NIL;
+};

@@ -1,0 +1,253 @@
+// System calls, each with the kernel's own answer (PORT-03, plan doc 00 §5 and doc 03, WP-02).
+//
+// Every function here gives what the kernel gives: 0 or more if it worked, and the error's number, negative, if it
+// didn't. So a caller sees `-ESRCH` as such, and nothing of the kernel's words is lost on the way. What was only
+// interrupted is asked again, but for waiting, where the interruption is news.
+
+mod:calls;
+
+use "../contracts/linux_spec.npk".*;
+use "./errors.npk".*;
+use "./block.npk".*;
+
+fixed int64:NR_READ        = 0i64;
+fixed int64:NR_WRITE       = 1i64;
+fixed int64:NR_CLOSE       = 3i64;
+fixed int64:NR_POLL        = 7i64;
+fixed int64:NR_LSEEK       = 8i64;
+fixed int64:NR_SIGACTION   = 13i64;
+fixed int64:NR_SIGPROCMASK = 14i64;
+fixed int64:NR_IOCTL       = 16i64;
+fixed int64:NR_PREAD       = 17i64;
+fixed int64:NR_PWRITE      = 18i64;
+fixed int64:NR_ACCESS      = 21i64;
+fixed int64:NR_NANOSLEEP   = 35i64;
+fixed int64:NR_GETPID      = 39i64;
+fixed int64:NR_SOCKET      = 41i64;
+fixed int64:NR_CONNECT     = 42i64;
+fixed int64:NR_BIND        = 49i64;
+fixed int64:NR_LISTEN      = 50i64;
+fixed int64:NR_SETSOCKOPT  = 54i64;
+fixed int64:NR_EXECVE      = 59i64;
+fixed int64:NR_EXIT        = 60i64;
+fixed int64:NR_WAIT4       = 61i64;
+fixed int64:NR_KILL        = 62i64;
+fixed int64:NR_FCNTL       = 72i64;
+fixed int64:NR_CHDIR       = 80i64;
+fixed int64:NR_RENAME      = 82i64;
+fixed int64:NR_MKDIR       = 83i64;
+fixed int64:NR_UNLINK      = 87i64;
+fixed int64:NR_READLINK    = 89i64;
+fixed int64:NR_PTRACE      = 101i64;
+fixed int64:NR_SETPGID     = 109i64;
+fixed int64:NR_GETPGID     = 121i64;
+fixed int64:NR_PERSONALITY = 135i64;
+fixed int64:NR_PRCTL       = 157i64;
+fixed int64:NR_GETDENTS64  = 217i64;
+fixed int64:NR_TGKILL      = 234i64;
+fixed int64:NR_OPENAT      = 257i64;
+fixed int64:NR_ACCEPT4     = 288i64;
+fixed int64:NR_SIGNALFD4   = 289i64;
+fixed int64:NR_DUP3        = 292i64;
+fixed int64:NR_PIPE2       = 293i64;
+fixed int64:NR_VM_READV    = 310i64;
+fixed int64:NR_VM_WRITEV   = 311i64;
+fixed int64:NR_STATX       = 332i64;
+
+pub fixed int64:AT_CWD = 0i64 - 100i64;
+pub fixed int64:OPEN_READ = 524288i64;                 // and closed when we become another program
+pub fixed int64:OPEN_READ_WRITE = 524290i64;
+pub fixed int64:OPEN_NEW = 524865i64;                  // to write; made if it isn't there, emptied if it is
+pub fixed int64:OPEN_BEHIND = 525377i64;               // to write behind what's there
+
+func:said = int64(Result<int64>:r) never fails {
+    if (r.is_error) { pass 0i64 - (raw errno_of(r.err)); }
+    pass r.value;
+};
+
+// With numbers only. An interrupted call is made again.
+func:ask = int64(int64:nr, int64:a, int64:b, int64:c, int64:d, int64:e) never fails {
+    // ends when no signal comes in between
+    while (true) unbounded {
+        Result<int64>:r = sys(nr, a, b, c, d, e);
+        int64:n = raw said(r);
+        if (n != 0i64 - EINTR) { pass n; }
+    }
+    pass 0i64 - EINTR;
+};
+
+// With a path in the second register, or in the first if there's no folder.
+func:ask_path = int64(int64:nr, string:path, int64:b, int64:c) never fails {
+    Result<cstring>:z = to_cstring(path);
+    if (z.is_error) { pass 0i64 - EINVAL; }                                    // a zero inside it
+    Result<int64>:r = sys(nr, z.value.ptr, b, c);
+    pass raw said(r);
+};
+
+// --- files ---------------------------------------------------------------------------------------------------------
+
+pub func:k_open = int64(string:path, int64:how) never fails {
+    Result<cstring>:z = to_cstring(path);
+    if (z.is_error) { pass 0i64 - EINVAL; }
+    // ends when no signal comes in between
+    while (true) unbounded {
+        Result<int64>:r = sys(NR_OPENAT, AT_CWD, z.value.ptr, how, 438i64);
+        int64:n = raw said(r);
+        if (n != 0i64 - EINTR) { pass n; }
+    }
+    pass 0i64 - EINTR;
+};
+pub func:k_close = NIL(int64:file) never fails {
+    if (file >= 0i64) { Result<int64>:r = sys(NR_CLOSE, file); if (r.is_error) { } }
+    pass NIL;
+};
+pub func:k_read = int64(int64:file, int64:at, int64:n) never fails { pass raw ask(NR_READ, file, at, n, 0i64, 0i64); };
+pub func:k_write = int64(int64:file, int64:at, int64:n) never fails { pass raw ask(NR_WRITE, file, at, n, 0i64, 0i64); };
+pub func:k_pread = int64(int64:file, int64:at, int64:n, int64:from) never fails { pass raw ask(NR_PREAD, file, at, n, from, 0i64); };
+pub func:k_pwrite = int64(int64:file, int64:at, int64:n, int64:to) never fails { pass raw ask(NR_PWRITE, file, at, n, to, 0i64); };
+pub func:k_seek_end = int64(int64:file) never fails { pass raw ask(NR_LSEEK, file, 0i64, 2i64, 0i64, 0i64); };
+pub func:k_access = int64(string:path, int64:how) never fails { pass raw ask_path(NR_ACCESS, path, how, 0i64); };
+pub func:k_unlink = int64(string:path) never fails { pass raw ask_path(NR_UNLINK, path, 0i64, 0i64); };
+pub func:k_mkdir = int64(string:path, int64:mode) never fails { pass raw ask_path(NR_MKDIR, path, mode, 0i64); };
+pub func:k_chdir = int64(string:path) never fails { pass raw ask_path(NR_CHDIR, path, 0i64, 0i64); };
+pub func:k_dup_to = int64(int64:file, int64:number) never fails { pass raw ask(NR_DUP3, file, number, 0i64, 0i64, 0i64); };
+pub func:k_names = int64(int64:folder, Block:b) never fails { pass raw ask(NR_GETDENTS64, folder, b.at, b.len, 0i64, 0i64); };
+
+pub func:k_rename = int64(string:from, string:to) never fails {
+    Result<cstring>:a = to_cstring(from);
+    if (a.is_error) { pass 0i64 - EINVAL; }
+    Result<cstring>:b = to_cstring(to);
+    if (b.is_error) { pass 0i64 - EINVAL; }
+    Result<int64>:r = sys(NR_RENAME, a.value.ptr, b.value.ptr);
+    pass raw said(r);
+};
+
+// Where a link leads goes into `b`. The answer is how long it is.
+pub func:k_readlink = int64(string:path, Block:b) never fails { pass raw ask_path(NR_READLINK, path, b.at, b.len); };
+
+#[derive(Copy)]
+pub struct:FileFacts = { int64:fault; int64:mode; int64:size; int64:changed; int64:owner; };     // fault is 0, or the error, negative
+
+// `b` has room for 256 bytes. A link is followed.
+pub func:k_facts = FileFacts(string:path, Block:b) never fails {
+    Result<cstring>:z = to_cstring(path);
+    if (z.is_error) { pass FileFacts{ fault: 0i64 - EINVAL, mode: 0i64, size: 0i64, changed: 0i64, owner: 0i64 }; }
+    Result<int64>:r = sys(NR_STATX, AT_CWD, z.value.ptr, 0i64, 2047i64, b.at);
+    int64:n = raw said(r);
+    if (n < 0i64) { pass FileFacts{ fault: n, mode: 0i64, size: 0i64, changed: 0i64, owner: 0i64 }; }
+    pass FileFacts{ fault: 0i64, mode: (raw get16(b, 28i64)) => int64, size: raw int64_at(b, 40i64), changed: raw int64_at(b, 112i64),
+                    owner: raw int32_at(b, 20i64) };
+};
+pub func:is_regular = bool(FileFacts:f) never fails { pass f.fault == 0i64 && (f.mode & 61440i64) == 32768i64; };
+pub func:is_folder = bool(FileFacts:f) never fails { pass f.fault == 0i64 && (f.mode & 61440i64) == 16384i64; };
+
+// All of a text, in as many pieces as it takes.
+pub func:k_write_all = int64(int64:file, int64:at, int64:n) never fails {
+    int64:done = 0i64;
+    while (done < n) decreases n - done {
+        int64:w = raw k_write(file, at + done, n - done);
+        if (w < 0i64) { pass w; }
+        if (w == 0i64) { pass 0i64 - EIO; }
+        done = done + w;
+    }
+    pass n;
+};
+
+// --- tracing ---------------------------------------------------------------------------------------------------------
+
+// Only the thread that began to trace may ask, and any answer may be -ESRCH: somebody killed the thread just now.
+pub func:k_ptrace = int64(int64:request, int64:task, int64:address, int64:data) never fails {
+    Result<int64>:r = sys(NR_PTRACE, request, task, address, data);
+    pass raw said(r);
+};
+
+// `b` gets the word that status_of reads. The answer is who it was, 0 if nobody has news (WNOHANG), or -ECHILD.
+pub func:k_wait = int64(int64:task, Block:b, int64:how) never fails {
+    Result<int64>:r = sys(NR_WAIT4, task, b.at, how, 0i64);
+    pass raw said(r);
+};
+pub func:wait_word = int64(Block:b) never fails { pass (raw get32(b, 0i64)) => int64; };
+
+// From the memory of a process that we may trace. `pair` has room for both of the kernel's structures.
+pub func:k_peek = int64(int64:process, uint64:from, int64:at, int64:n, Block:pair) never fails {
+    drop put_int(pair, 0i64, at);
+    drop put_int(pair, 8i64, n);
+    drop put64(pair, 16i64, from);
+    drop put_int(pair, 24i64, n);
+    Result<int64>:r = sys(NR_VM_READV, process, pair.at, 1i64, pair.at + 16i64, 1i64, 0i64);
+    pass raw said(r);
+};
+
+pub func:k_kill = int64(int64:process, int64:signal) never fails { pass raw ask(NR_KILL, process, signal, 0i64, 0i64, 0i64); };
+pub func:k_tgkill = int64(int64:process, int64:task, int64:signal) never fails { pass raw ask(NR_TGKILL, process, task, signal, 0i64, 0i64); };
+
+// --- ourselves, and what we become -----------------------------------------------------------------------------------
+
+pub func:k_getpid = int64() never fails { pass raw ask(NR_GETPID, 0i64, 0i64, 0i64, 0i64, 0i64); };
+pub func:k_prctl = int64(int64:what, int64:value) never fails { pass raw ask(NR_PRCTL, what, value, 0i64, 0i64, 0i64); };
+pub func:k_personality = int64(int64:how) never fails { pass raw ask(NR_PERSONALITY, how, 0i64, 0i64, 0i64, 0i64); };
+pub func:k_setpgid = int64(int64:process, int64:group) never fails { pass raw ask(NR_SETPGID, process, group, 0i64, 0i64, 0i64); };
+pub func:k_getpgid = int64(int64:process) never fails { pass raw ask(NR_GETPGID, process, 0i64, 0i64, 0i64, 0i64); };
+pub func:k_ioctl = int64(int64:file, int64:what, int64:at) never fails { pass raw ask(NR_IOCTL, file, what, at, 0i64, 0i64); };
+
+// The words and the environment are addresses of lists of addresses, with a 0 at the end. It comes back only if it fails.
+pub func:k_execve = int64(string:path, int64:words, int64:environment) never fails { pass raw ask_path(NR_EXECVE, path, words, environment); };
+
+// Ends us without another word: for the child that couldn't become a program.
+pub func:k_exit = NIL(int64:code) never fails { Result<int64>:r = sys(NR_EXIT, code); if (r.is_error) { } pass NIL; };
+
+// --- waiting for several things --------------------------------------------------------------------------------------
+
+// Signals as a set: bit n - 1 is signal n. How they were before goes into `b` behind the first 8 bytes.
+pub func:k_block_signals = int64(uint64:set, Block:b) never fails {
+    drop put64(b, 0i64, set);
+    pass raw ask(NR_SIGPROCMASK, 2i64, b.at, b.at + 8i64, 8i64, 0i64);
+};
+pub func:k_signal_default = int64(int64:signal, Block:b) never fails {
+    drop block_clear(b, 0i64, 32i64);
+    pass raw ask(NR_SIGACTION, signal, b.at, 0i64, 8i64, 0i64);
+};
+pub func:k_signal_ignore = int64(int64:signal, Block:b) never fails {
+    drop block_clear(b, 0i64, 32i64);
+    drop put64(b, 0i64, 1u64);
+    pass raw ask(NR_SIGACTION, signal, b.at, 0i64, 8i64, 0i64);
+};
+// A file that can be read when one of the set has come. They have to be blocked as well.
+pub func:k_signal_file = int64(uint64:set, Block:b) never fails {
+    drop put64(b, 0i64, set);
+    pass raw ask(NR_SIGNALFD4, 0i64 - 1i64, b.at, 8i64, 526336i64, 0i64);
+};
+
+// Row `i` of what `k_poll` waits for: a file, and 1 to read or 4 to write.
+pub func:poll_row = NIL(Block:b, int64:i, int64:file, uint16:what) never fails {
+    drop put32(b, i * 8i64, file =>! uint32);
+    drop put16(b, (i * 8i64) + 4i64, what);
+    drop put16(b, (i * 8i64) + 6i64, 0u16);
+    pass NIL;
+};
+pub func:poll_news = uint16(Block:b, int64:i) never fails { pass raw get16(b, (i * 8i64) + 6i64); };
+// The answer is how many have news, 0 after `ms`, or -EINTR. -1 waits for ever.
+pub func:k_poll = int64(Block:b, int64:rows, int64:ms) never fails {
+    Result<int64>:r = sys(NR_POLL, b.at, rows, ms);
+    pass raw said(r);
+};
+pub func:k_sleep = NIL(int64:ms, Block:b) never fails {
+    drop put_int(b, 0i64, ms / 1000i64);
+    drop put_int(b, 8i64, (ms % 1000i64) * 1000000i64);
+    Result<int64>:r = sys(NR_NANOSLEEP, b.at, 0i64);
+    if (r.is_error) { }
+    pass NIL;
+};
+
+// Two ends in the first two words of `b`: read, write.
+pub func:k_pipe = int64(Block:b) never fails { pass raw ask(NR_PIPE2, b.at, 524288i64, 0i64, 0i64, 0i64); };
+pub func:k_above = int64(int64:file, int64:least) never fails { pass raw ask(NR_FCNTL, file, 1030i64, least, 0i64, 0i64); };
+
+// --- the network ---------------------------------------------------------------------------------------------------------
+
+pub func:k_socket = int64(int64:family, int64:kind) never fails { pass raw ask(NR_SOCKET, family, kind | 524288i64, 0i64, 0i64, 0i64); };
+pub func:k_connect = int64(int64:file, Block:address, int64:n) never fails { pass raw ask(NR_CONNECT, file, address.at, n, 0i64, 0i64); };
+pub func:k_bind = int64(int64:file, Block:address, int64:n) never fails { pass raw ask(NR_BIND, file, address.at, n, 0i64, 0i64); };
+pub func:k_listen = int64(int64:file) never fails { pass raw ask(NR_LISTEN, file, 1i64, 0i64, 0i64, 0i64); };
+pub func:k_accept = int64(int64:file) never fails { pass raw ask(NR_ACCEPT4, file, 0i64, 0i64, 524288i64, 0i64); };
+pub func:k_option = int64(int64:file, int64:level, int64:name, Block:b, int64:n) never fails { pass raw ask(NR_SETSOCKOPT, file, level, name, b.at, n); };

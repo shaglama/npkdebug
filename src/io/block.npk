@@ -1,0 +1,90 @@
+// Memory whose address is a number (plan doc 00 §5, WP-02).
+//
+// The kernel wants addresses in registers and in structures, and `ptrace` wants them as numbers. So what's handed to
+// it lies in blocks: pages from the kernel, whose bytes are reached through one checked slice. A number becomes a
+// pointer here and in region.npk, and nowhere else.
+
+mod:block;
+
+#[derive(Copy)]
+pub struct:Block = { int64:at; int64:len; };
+
+pub fixed Block:NO_BLOCK = Block{ at: 0i64, len: 0i64 };
+
+fixed int64:PAGE = 4096i64;
+
+// Zeros. Without memory nothing goes on, as with every other table.
+pub func:block_new = Block(int64:len) never fails requires (len > 0i64 && len <= 1099511627776i64) {
+    int64:pages = (len + (PAGE - 1i64)) & ~(PAGE - 1i64);
+    Result<int64>:r = sys(9i64, 0i64, pages, 3i64, 34i64, 0i64 - 1i64, 0i64);      // private and anonymous
+    if (r.is_error) { !!! HeapOom; }
+    pass Block{ at: r.value, len: pages };
+};
+
+pub func:block_free = NIL(Block->:b) never fails {
+    if (b.len > 0i64) {
+        Result<int64>:r = sys(11i64, b.at, b.len);
+        if (r.is_error) { }
+    }
+    b.at = 0i64;
+    b.len = 0i64;
+    pass NIL;
+};
+
+pub func:block_bytes = uint8[](Block:b) never fails {
+    pass #wild_slice<uint8>(#wild_ptr<uint8>(b.at), b.len);
+};
+
+// Traps, as an index does, if `n` bytes at `at` aren't inside.
+func:inside = NIL(Block:b, int64:at, int64:n) never fails {
+    if (at < 0i64 || n < 0i64 || n > b.len || at > (b.len - n)) { !!! OutOfBounds; }
+    pass NIL;
+};
+
+pub func:get8 = uint8(Block:b, int64:at) never fails { drop inside(b, at, 1i64); pass <-(#wild_ptr<uint8>(b.at + at)); };
+pub func:get16 = uint16(Block:b, int64:at) never fails { drop inside(b, at, 2i64); pass <-(#wild_ptr<uint16>(b.at + at)); };
+pub func:get32 = uint32(Block:b, int64:at) never fails { drop inside(b, at, 4i64); pass <-(#wild_ptr<uint32>(b.at + at)); };
+pub func:get64 = uint64(Block:b, int64:at) never fails { drop inside(b, at, 8i64); pass <-(#wild_ptr<uint64>(b.at + at)); };
+pub func:int32_at = int64(Block:b, int64:at) never fails { drop inside(b, at, 4i64); pass (<-(#wild_ptr<int32>(b.at + at))) => int64; };
+pub func:int64_at = int64(Block:b, int64:at) never fails { drop inside(b, at, 8i64); pass <-(#wild_ptr<int64>(b.at + at)); };
+
+pub func:put8 = NIL(Block:b, int64:at, uint8:v) never fails {
+    drop inside(b, at, 1i64); wild uint8->:p = #wild_ptr<uint8>(b.at + at); (<-p) = v; pass NIL;
+};
+pub func:put16 = NIL(Block:b, int64:at, uint16:v) never fails {
+    drop inside(b, at, 2i64); wild uint16->:p = #wild_ptr<uint16>(b.at + at); (<-p) = v; pass NIL;
+};
+pub func:put32 = NIL(Block:b, int64:at, uint32:v) never fails {
+    drop inside(b, at, 4i64); wild uint32->:p = #wild_ptr<uint32>(b.at + at); (<-p) = v; pass NIL;
+};
+pub func:put64 = NIL(Block:b, int64:at, uint64:v) never fails {
+    drop inside(b, at, 8i64); wild uint64->:p = #wild_ptr<uint64>(b.at + at); (<-p) = v; pass NIL;
+};
+pub func:put_int = NIL(Block:b, int64:at, int64:v) never fails { drop put64(b, at, v =>! uint64); pass NIL; };
+
+pub func:block_clear = NIL(Block:b, int64:at, int64:n) never fails {
+    drop inside(b, at, n);
+    if (n > 0i64) { discard(memset(#wild_ptr<int8>(b.at + at), 0i64, n)); }
+    pass NIL;
+};
+
+pub func:block_copy = NIL(Block:to, int64:at, Block:from, int64:from_at, int64:n) never fails {
+    drop inside(to, at, n);
+    drop inside(from, from_at, n);
+    if (n > 0i64) { discard(mmov(#wild_ptr<int8>(to.at + at), #wild_ptr<int8>(from.at + from_at), n)); }
+    pass NIL;
+};
+
+// The text's bytes, and a zero behind them. False if there's no room for it.
+pub func:put_text = bool(Block:b, int64:at, string:s) never fails {
+    if (at < 0i64 || at >= b.len || s.len >= (b.len - at)) { pass false; }
+    if (s.len > 0i64) { discard(mcpy(#wild_ptr<int8>(b.at + at), s.ptr, s.len)); }
+    drop put8(b, at + s.len, 0u8);
+    pass true;
+};
+
+// A copy of `n` bytes as text.
+pub func:text_at = string(Block:b, int64:at, int64:n) never fails {
+    drop inside(b, at, n);
+    pass string_concat(string_from_bytes(#wild_ptr<int8>(b.at + at), n), "");
+};

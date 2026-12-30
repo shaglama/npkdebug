@@ -1,0 +1,58 @@
+// What the unit tests have in common: count checks, and name those that fail (docs/TESTING.md, gate AT-07).
+
+mod:check;
+
+use "../../src/io/text.npk".*;
+
+pub struct:Checks = { int64:done; int64:failed; Buf:words; };
+
+pub func:checks_new = Checks() never fails { pass Checks{ done: 0i64, failed: 0i64, words: raw buf_new() }; };
+
+pub func:ok = NIL(Checks->:c, string:what, bool:holds) never fails {
+    c.done = c.done + 1i64;
+    if (!holds) {
+        c.failed = c.failed + 1i64;
+        drop put(@c.words, "wrong: ");
+        drop put(@c.words, what);
+        drop put_byte(@c.words, 10u8);
+    }
+    pass NIL;
+};
+
+pub func:same_number = NIL(Checks->:c, string:what, int64:got, int64:want) never fails {
+    drop ok(c, what, got == want);
+    if (got != want) {
+        drop put(@c.words, "       it's ");
+        drop put_signed(@c.words, got);
+        drop put(@c.words, " and should be ");
+        drop put_signed(@c.words, want);
+        drop put_byte(@c.words, 10u8);
+    }
+    pass NIL;
+};
+
+pub func:same_text = NIL(Checks->:c, string:what, string:got, string:want) never fails {
+    bool:holds = raw same(got, want);
+    drop ok(c, what, holds);
+    if (!holds) {
+        drop put(@c.words, "       it's [");
+        drop put(@c.words, got);
+        drop put(@c.words, "] and should be [");
+        drop put(@c.words, want);
+        drop put(@c.words, "]\n");
+    }
+    pass NIL;
+};
+
+// Writes what went wrong and how many were tried. The answer is the exit code.
+pub func:checks_end = int32(Checks->:c, string:name) never fails {
+    drop put(@c.words, name);
+    drop put(@c.words, ": ");
+    drop put_signed(@c.words, c.done - c.failed);
+    drop put(@c.words, " of ");
+    drop put_signed(@c.words, c.done);
+    drop put(@c.words, " checks hold\n");
+    bool:written = raw flush_to(@c.words, 1i64);
+    drop buf_free(@c.words);
+    pass is (c.failed == 0i64 && written) : 0i32 : 1i32;
+};

@@ -1,0 +1,79 @@
+// Files as ranges of bytes (PORT-03, plan doc 00 §5, WP-02).
+//
+// A regular file is mapped, so what nobody reads costs nothing. Everything else, such as a pipe, is read. The bytes are
+// one slice, and nobody gets at them but through bytes.npk, which checks each access.
+
+mod:region;
+
+use "../contracts/linux_spec.npk".*;
+use "./block.npk".*;
+use "./calls.npk".*;
+
+fixed int64:FILE_MOST = 1099511627776i64;       // a file of a terabyte is refused
+
+#[derive(Copy)]
+pub struct:FileBytes = {
+    int64:fault;                 // 0, or the kernel's error, negative
+    Block:held;                  // where it is
+    int64:len;
+    bool:mapped;
+    int64:changed;               // when, in seconds
+};
+
+func:no_file = FileBytes(int64:fault) never fails {
+    pass FileBytes{ fault: fault, held: NO_BLOCK, len: 0i64, mapped: false, changed: 0i64 };
+};
+
+// Reads what can't be mapped: to its end, and at most 256 MiB.
+func:read_through = FileBytes(int64:file) never fails {
+    int64:room = 1048576i64;
+    Block:b = raw block_new(room);
+    int64:len = 0i64;
+    // ends at the file's end, at an error, or when it's too much
+    while (true) unbounded {
+        if (len == room) {
+            if (room >= 268435456i64) { drop block_free(@b); pass raw no_file(0i64 - ENOMEM); }
+            Block:more = raw block_new(room * 2i64);
+            drop block_copy(more, 0i64, b, 0i64, len);
+            drop block_free(@b);
+            b = more;
+            room = room * 2i64;
+        }
+        int64:n = raw k_read(file, b.at + len, room - len);
+        if (n < 0i64) { drop block_free(@b); pass raw no_file(n); }
+        if (n == 0i64) { break; }
+        len = len + n;
+    }
+    pass FileBytes{ fault: 0i64, held: b, len: len, mapped: false, changed: 0i64 };
+};
+
+pub func:file_bytes = FileBytes(string:path) never fails {
+    Block:facts = raw block_new(256i64);
+    defer { drop block_free(@facts); }
+    int64:file = raw k_open(path, OPEN_READ);
+    if (file < 0i64) { pass raw no_file(file); }
+    defer { drop k_close(file); }
+    FileFacts:f = raw k_facts(path, facts);
+    if (raw is_folder(f)) { pass raw no_file(0i64 - EISDIR); }
+    if (!(raw is_regular(f)) || f.size == 0i64) {
+        FileBytes:r = raw read_through(file);
+        r.changed = f.changed;
+        pass r;
+    }
+    if (f.size < 0i64 || f.size > FILE_MOST) { pass raw no_file(0i64 - ENOMEM); }
+    Result<int64>:at = sys(9i64, 0i64, f.size, 1i64, 2i64, file, 0i64);              // mmap: to read, private
+    if (at.is_error) { pass raw read_through(file); }
+    pass FileBytes{ fault: 0i64, held: Block{ at: at.value, len: f.size }, len: f.size, mapped: true, changed: f.changed };
+};
+
+pub func:file_free = NIL(FileBytes->:f) never fails {
+    Block:b = f.held;
+    drop block_free(@b);
+    f.held = NO_BLOCK;
+    f.len = 0i64;
+    pass NIL;
+};
+
+pub func:file_view = uint8[](FileBytes:f) never fails {
+    pass #wild_slice<uint8>(#wild_ptr<uint8>(f.held.at), f.len);
+};

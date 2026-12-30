@@ -57,6 +57,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 | `plan` | AT-04 | The plan, the list of commands, the cases, the scripts and all documents agree with each other. |
 | `tracer` | AT-05 | A small program in Nitpick traces others, and lets one go that lives on. |
 | `contracts` | AT-06 | The numbers of registers, DWARF, ELF and Linux are those of gdb, LLVM, binutils, the C headers and the processor. |
+| `units` | AT-07 | The parts of the program that can be called alone give the answers that are known, at `-O0` and at `-O2`. |
 
 ## The cases
 
