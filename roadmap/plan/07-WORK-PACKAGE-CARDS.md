@@ -337,9 +337,13 @@ The talks for this package go through whole programs by instructions, and most o
 
 **Read.** Doc 03 §6. `watching.talk`. Intel's manual, volume 3, on debug registers.
 
-**Do.** `watch.npk` deals the four registers out over all threads; `watched.npk` takes an expression apart, compares, and ends with a frame; stepping as the last resort until `WP-51`.
+**Do.** `watched.npk` takes an expression apart, compares, ends with a frame, and deals the four registers out over all threads; stepping as the last resort until `WP-51`.
 
 **Done when** `watching.talk` passes, but for the kernel's writes.
+
+**As built.** What an expression depends on isn't worked out from its words: the values that are read while it's evaluated are noted, and looked after from then on. So `*p` goes along with `p`, and `a > 1 && b > 2` looks at `b` once that matters. `hbreak` has the same registers. While something is watched, the program stops at the start and end of each system call, and what the kernel wrote is found there. When a thread's system call ends, another one may have written a moment ago and its trap is still on the way: debug register 6 of that thread says so, and the stop is its own.
+
+Without the processor, each instruction is a step. That takes 5 µs, about half of gdb's time. The talks are in `tests/questions/`, where a talk is a file with a command on each line.
 
 ### WP-27 — Signals and system calls
 

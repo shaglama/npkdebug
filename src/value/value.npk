@@ -201,6 +201,14 @@ pub func:fetched = bool(Desk->:d, ValueId:v) never fails {
     if (x.whereabouts == Whereabouts.Gone) { if (d.vals.more[v.i].missing) { drop wrong(d, Code.RunRegister, "value is not available"); } else { drop optimized_out(d); } pass false; }
     if (!(raw most_bytes(d, @x))) { pass false; }
     ValueMore:m = d.vals.more[v.i];
+    if (d.vals.notes) {
+        if (x.whereabouts == Whereabouts.Memory) {
+            int64:skips = is (x.bit_len > 0i32) : (x.bit_at => int64) / 8i64 : 0i64;
+            int64:bytes = is (x.bit_len > 0i32) : (((x.bit_at => int64) % 8i64) + (x.bit_len => int64) + 7i64) / 8i64 : x.len;
+            if (bytes > 0i64) { drop list_push(@d.vals.places, WatchPlace{ at: x.address +% (skips =>! uint64), len: bytes }); }
+        }
+        else { d.vals.elsewhere = true; }
+    }
     if (x.bit_len > 0i32) {
         int64:first = (x.bit_at => int64) / 8i64;
         int64:low = (x.bit_at => int64) % 8i64;

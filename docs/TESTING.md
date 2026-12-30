@@ -128,6 +128,8 @@ tests/commands.py talks                    # all of them, the first twelve diffe
 tests/commands.py --all talks calls        # these two parts, with every difference
 ```
 
+A talk that needs no loop is a file in [`tests/questions`](../tests/questions): a command on each line, and a line of dashes where the next part begins without breakpoints and without a program.
+
 Scripts are tested with files: [`tests/scripts`](../tests/scripts) has one for each part of the language, in pieces with a line of dashes between them. Both debuggers read piece after piece in one run, so an error ends only the piece that it's in.
 
 `ALLOWED` lists the few answers that differ on purpose, each with its reason, and `even()` takes gdb's own mistakes out. What a new talk finds is repaired, or gets a reason there.

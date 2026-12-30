@@ -181,6 +181,13 @@ pub func:t_trap = int64(Session->:s, Target->:g, ProcId:p, uint64:at) never fail
     if (g.kind != TargetKind.Living) { pass 0i64 - 1i64; }
     pass raw trap_put(@g.live, s.processes[p.i].id, at);
 };
+// The debug registers of a thread, 0 to 7.
+pub func:t_debug = uint64(Session->:s, Target->:g, ThreadId:t, int64:n) never fails { pass is (g.kind == TargetKind.Living) : raw debug_register(@g.live, s.threads[t.i].task, n) : 0u64; };
+pub func:t_set_debug = bool(Session->:s, Target->:g, ThreadId:t, int64:n, uint64:v) never fails {
+    if (g.kind != TargetKind.Living) { pass false; }
+    pass (raw set_debug_register(s.threads[t.i].task, n, v)) >= 0i64;
+};
+
 pub func:t_untrap = bool(Session->:s, Target->:g, ProcId:p, uint64:at, uint8:covered) never fails {
     if (g.kind != TargetKind.Living) { pass false; }
     pass raw trap_take(@g.live, s.processes[p.i].id, at, covered);

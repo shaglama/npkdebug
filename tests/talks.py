@@ -512,6 +512,15 @@ def no_memory():
     yield from ("break leaf", "run", f"break *{at}", "info breakpoints", "continue", "run", "info breakpoints", "continue", "kill", "starti", "info breakpoints", "continue")
 
 
+def questions(name):
+    """The lines of tests/questions/NAME.txt, one after the other. Each part begins without breakpoints and without a program that runs."""
+    def talk():
+        for part in (harness.ROOT / "tests/questions" / f"{name}.txt").read_text().split("---\n"):
+            yield from part.strip().split("\n")
+            yield from ["kill", "delete", "set can-use-hw-watchpoints 1", "set disassemble-next-line off"]
+    return talk
+
+
 def script(name):
     """The parts of tests/scripts/NAME.gdb, each read from a file of its own, so that an error ends only one of them."""
     def talk():
@@ -596,6 +605,7 @@ TALKS = {
     "stubs": ("calls", stubs), "chosen": ("chosen", chosen), "spaces": ("spaces", spaces), "probes": ("calls", probes), "patterns": ("calls", patterns), "logging": ("calls", logging), "odd signs": ("calls", odd_signs),
     **{f"lists {p}": (p, lists(p)) for p in ("calls", "values", "values-clang", "kinds", "scopes", "scopes-fast", "scopes-clang", "fast", "pieces", "pieces-clang", "parts", "folded-2", "folded-clang", "threads", "values-dwarf4", "values-dwarf3", "calls-symbols", "registers")},
     "instructions": ("calls", instructions), **{f"disassembled {p}": (p, disassembled(p)) for p in ("calls", "values-clang", "fast", "folded-2", "folded-clang", "pieces", "pieces-clang", "scopes-fast", "parts", "bare", "beginnings")},
+    **{f"watching {p}": (p, questions(f"watching-{p}")) for p in ("watched", "pointed", "calls", "fast", "folded-2", "values", "signals")},
     "handlers": ("handled", handlers), "by signal": ("signals", by_signal), "no memory": ("calls", no_memory), "moved": ("calls-pie", moved), "tails": ("tails", tails), "doubles": ("doubles", doubles),
     "files": ("calls", files), "broken calls": ("signals", broken_calls),
     "names parts": ("parts", names), "libraries": ("loads", libraries), "red zone": ("calls", red_zone), "layouts": ("layouts", layouts), "texts": ("values", texts), "regions": ("values", regions), "files of memory": ("values", files_of_memory), "displays": ("calls", displays), "elsewhere": ("calls", elsewhere), "next folded": ("folded", by_lines("again", 14, "next")), "next folded-2": ("folded-2", by_lines("again", 14, "next")),

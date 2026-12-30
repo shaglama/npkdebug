@@ -1,0 +1,413 @@
+// Watches values for changes: what an expression depends on, what it was, and which debug registers look after it (plan doc 03 §6,
+// WP-26). stops.npk decides what a change means, and going.npk lets the program run.
+
+mod:watched;
+
+use "../contracts/handles.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../target/target.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/types.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/print_value.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/running.npk".*;
+use "./run_store.npk".*;
+use "../io/names.npk".*;
+
+pub fixed int64:SLOTS = 4i64;                                  // debug registers that the processor has
+
+pub func:is_watch = bool(StopKind:k) pure never fails { pass k == StopKind.Watch || k == StopKind.WatchRead || k == StopKind.WatchAccess || k == StopKind.WatchSteps; };
+// The row of what a stop watches, or -1.
+pub func:watched_by = int64(Desk->:d, int64:row) never fails {
+    for (int64:i in 0i64...d.run.watches.count) { if (d.run.watches[i].stop == row) { pass i; } }
+    pass 0i64 - 1i64;
+};
+
+// --- the value ---------------------------------------------------------------------------------------------------------------------------------
+
+// The frame whose variables a watched expression has, or none if the function has gone back.
+func:frame_of_watch = FrameId(Desk->:d, Watched:w) never fails {
+    int64:level = 0i64;
+    while (raw has_frame(d, level)) unbounded {                // the stack has an end, and frames further out lie higher
+        FrameId:f = FrameId{ i: level + 1i64 };
+        uint64:cfa = d.frames[d.frames[f.i].physical].cfa;
+        if (cfa == w.cfa && d.s.frames[f.i].function == w.function) {
+            DieRef:e = d.s.frames[f.i].entry;
+            if (e.at == w.within.at && e.of.i == w.within.of.i) { pass f; }
+        }
+        if (cfa > w.cfa) { break; }
+        level = level + 1i64;
+    }
+    pass NO_FRAME;
+};
+// Works a watched expression out, and notes in `d.vals.places` what it looked at. NO_VALUE with d.failed says that it can't be read.
+pub func:work_watched = ValueId(Desk->:d, Watched:w) never fails {
+    if (w.fixed_at) { pass raw value_at(d, w.type, w.address); }
+    Scene:s = Scene{ frame: NO_FRAME, in_unit: w.in_unit, debug: w.debug, function: w.within, address: w.code_at };
+    if (w.local) { s.frame = raw frame_of_watch(d, w); if (s.frame.i == 0i64) { drop wrong(d, Code.ExprNoPlace, "its frame has gone"); pass NO_VALUE; } }
+    else if (raw runs(d)) { if (raw has_frame(d, 0i64)) { s.frame = FrameId{ i: 1i64 }; } }
+    Tree:t = raw read_expression(d, raw copy_of(raw name_text(@d.s, d.s.stops[w.stop].place)), w.skip, s, false);
+    if (d.failed) { pass NO_VALUE; }
+    pass raw worked(d, @t, t.root, false);
+};
+// The value now: its bytes are in the room of values from the answer on, or -1 if there are none.
+func:bytes_now = int64(Desk->:d, Watched:w, TypeId->:type, int64->:len) never fails {
+    ValueId:v = raw work_watched(d, w);
+    if (d.failed || v.i == 0i64) { pass 0i64 - 1i64; }
+    if (!(raw fetched(d, v))) { pass 0i64 - 1i64; }
+    (<-type) = raw value_type(d, v);
+    (<-len) = d.s.values[v.i].len;
+    pass d.s.values[v.i].bytes_at;
+};
+func:keep_value = NIL(Desk->:d, int64:i, int64:at, TypeId:type, int64:len) never fails {
+    Watched:w = d.run.watches[i];
+    w.readable = at >= 0i64;
+    if (at >= 0i64) {
+        if (w.bytes.len < len || w.bytes.len == 0i64) { if (w.bytes.len > 0i64) { drop block_free(@w.bytes); } w.bytes = raw block_new(is (len < 16i64) : 16i64 : len); }
+        drop block_copy(w.bytes, 0i64, d.vals.room, at, len);
+        w.type = type;
+        w.len = len;
+    }
+    d.run.watches[i] = w;
+    pass NIL;
+};
+// Looks the value up without comparing it: at the beginning, and when the program starts anew.
+pub func:learn_value = NIL(Desk->:d, int64:i) never fails {
+    bool:was = d.failed;
+    d.failed = false;
+    Mark:m = raw values_mark(d);
+    TypeId:t = NO_TYPE;
+    int64:n = 0i64;
+    drop note_places(d, true);
+    int64:at = raw bytes_now(d, d.run.watches[i], @t, @n);
+    drop note_places(d, false);
+    drop keep_value(d, i, at, t, n);
+    drop take_places(d, i);
+    drop values_drop(d, m);
+    d.failed = was;
+    pass NIL;
+};
+pub func:note_places = NIL(Desk->:d, bool:yes) never fails {
+    d.vals.notes = yes;
+    if (yes) { drop list_clear(@d.vals.places); d.vals.elsewhere = false; }
+    pass NIL;
+};
+// The places that were noted belong to a watched expression from now on.
+func:take_places = NIL(Desk->:d, int64:i) never fails {
+    Watched:w = d.run.watches[i];
+    // As long as there are no more of them than before, their rows are used again
+    if (d.vals.places.count > w.place_count) { w.first_place = d.run.watch_places.count; }
+    for (int64:k in 0i64...d.vals.places.count) {
+        if (w.first_place + k < d.run.watch_places.count) { d.run.watch_places[w.first_place + k] = d.vals.places[k]; } else { drop list_push(@d.run.watch_places, d.vals.places[k]); }
+    }
+    w.place_count = d.vals.places.count;
+    d.run.watches[i] = w;
+    pass NIL;
+};
+
+// --- what it says -------------------------------------------------------------------------------------------------------------------------------
+
+func:put_kept = NIL(Desk->:d, Buf->:o, Watched:w) never fails {
+    if (!w.readable) { drop put(o, "<unreadable>"); pass NIL; }
+    Mark:m = raw values_mark(d);
+    ValueId:v = raw value_of_bytes(d, w.type, w.bytes, 0i64, w.len);
+    Look:l = raw look_now(d);
+    drop put_value(d, o, v, @l);
+    if (d.failed) { d.failed = false; drop put(o, "<error: "); drop put(o, raw buf_view(@d.said)); drop put_byte(o, 62u8); }
+    drop values_drop(d, m);
+    pass NIL;
+};
+pub func:watch_word = string(StopKind:k) pure never fails {
+    if (k == StopKind.Watch) { pass "Hardware watchpoint"; }
+    if (k == StopKind.WatchRead) { pass "Hardware read watchpoint"; }
+    if (k == StopKind.WatchAccess) { pass "Hardware access (read/write) watchpoint"; }
+    pass "Watchpoint";
+};
+
+#[derive(Copy)]
+pub enum:Seen = { Same; Changed; Gone; };
+// Whether a watched value is another one than before. `o` gets both then, and the new one is kept. `touched` says that the
+// processor has seen somebody at it, so an equal value may be news as well.
+pub func:look_again = Seen(Desk->:d, int64:i, bool:touched, Buf->:o) never fails {
+    Watched:w = d.run.watches[i];
+    StopKind:kind = d.s.stops[w.stop].kind;
+    if (w.local) { if (d.s.here_thread.i != w.by.i || (raw frame_of_watch(d, w)).i == 0i64) { pass Seen.Same; } }
+    bool:was = d.failed;
+    d.failed = false;
+    Mark:m = raw values_mark(d);
+    TypeId:t = NO_TYPE;
+    int64:n = 0i64;
+    drop note_places(d, true);
+    int64:at = raw bytes_now(d, w, @t, @n);
+    drop note_places(d, false);
+    bool:same_ = (at >= 0i64) == w.readable && (at < 0i64 || n == w.len);
+    if (same_ && at >= 0i64) { for (int64:k in 0i64...n) { if ((raw get8(d.vals.room, at + k)) != (raw get8(w.bytes, k))) { same_ = false; break; } } }
+    d.failed = false;
+    // What it depends on may lie elsewhere now, also if it's the same: `a > 1 && b > 2` looks at `b` only sometimes
+    if (at >= 0i64) { drop take_places(d, i); }
+    Seen:how = Seen.Same;
+    if (!same_) {
+        if (kind != StopKind.WatchRead) {
+            how = Seen.Changed;
+            drop put(o, "\nOld value = ");
+            drop put_kept(d, o, w);
+        }
+        drop keep_value(d, i, at, t, n);
+        if (kind != StopKind.WatchRead) {
+            drop put(o, "\nNew value = ");
+            drop put_kept(d, o, d.run.watches[i]);
+            drop put_byte(o, 10u8);
+        }
+    }
+    else if (touched && (kind == StopKind.WatchRead || kind == StopKind.WatchAccess)) {
+        how = Seen.Changed;
+        drop put(o, "\nValue = ");
+        drop put_kept(d, o, w);
+        drop put_byte(o, 10u8);
+    }
+    drop values_drop(d, m);
+    d.failed = was;
+    pass how;
+};
+
+// --- the debug registers ------------------------------------------------------------------------------------------------------------------------
+
+func:bits_for = uint64(StopKind:k) pure never fails { pass is (k == StopKind.HardBreak) : WATCH_RUN : is (k == StopKind.Watch) : WATCH_WRITE : WATCH_ACCESS; };
+// The length of the first piece that one register can look after.
+func:piece_length = int64(uint64:at, int64:len) pure never fails {
+    int64:n = 8i64;
+    while (n > 1i64) decreases n { if (n <= len && (at % (n =>! uint64)) == 0u64) { break; } n = n / 2i64; }
+    pass n;
+};
+pub func:slots_for = int64(uint64:at, int64:len) pure never fails {
+    int64:n = 0i64;
+    int64:done = 0i64;
+    while (done < len) decreases len - done { done = done + raw piece_length(at +% (done =>! uint64), len - done); n = n + 1i64; if (n > 64i64) { break; } }
+    pass n;
+};
+// Has one more place looked after. False if all registers are taken.
+func:take_slots = bool(Desk->:d, uint64:at, int64:len, uint64:bits) never fails {
+    int64:done = 0i64;
+    int64:before = d.run.slots.count;
+    while (done < len) decreases len - done {
+        uint64:from_ = at +% (done =>! uint64);
+        int64:n = raw piece_length(from_, len - done);
+        bool:there = false;
+        for (int64:i in 0i64...d.run.slots.count) { if (d.run.slots[i].at == from_ && d.run.slots[i].len == n && d.run.slots[i].bits == bits) { there = true; } }
+        if (!there) {
+            if (d.run.slots.count >= SLOTS) { drop list_truncate(@d.run.slots, before); pass false; }          // a part of it is no use
+            drop list_push(@d.run.slots, DebugSlot{ at: from_, len: n, bits: bits });
+        }
+        done = done + n;
+    }
+    pass true;
+};
+#[derive(Copy)]
+struct:Wish = { int64:stop; uint64:at; int64:len; bool:done; };
+
+// Shares the four registers among all that wants one, by address. Those that get none are named in the answer, as an error has it.
+pub func:share_slots = string(Desk->:d) never fails {
+    if (d.run.watches.count == 0i64 && d.run.slots.count == 0i64) {
+        bool:some_ = false;
+        for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].kind == StopKind.HardBreak && d.s.stops[i].number > 0i64) { some_ = true; } }
+        if (!some_) { pass ""; }
+    }
+    List<DebugSlot>:were = raw list_init::<DebugSlot>(4i64);
+    for (int64:i in 0i64...d.run.slots.count) { drop list_push(@were, d.run.slots[i]); }
+    drop list_clear(@d.run.slots);
+    List<Wish>:all = raw list_init::<Wish>(4i64);
+    for (int64:i in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[i];
+        if (t.number <= 0i64 || !t.enabled) { continue; }
+        if (t.kind == StopKind.HardBreak) {
+            for (int64:k in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + k]; if (l.enabled) { drop list_push(@all, Wish{ stop: i, at: l.address, len: 1i64, done: false }); } }
+            continue;
+        }
+        if (!(raw is_watch(t.kind)) || t.kind == StopKind.WatchSteps) { continue; }
+        int64:w = raw watched_by(d, i);
+        if (w < 0i64) { continue; }
+        for (int64:k in 0i64...d.run.watches[w].place_count) { WatchPlace:p = d.run.watch_places[d.run.watches[w].first_place + k]; drop list_push(@all, Wish{ stop: i, at: p.at, len: p.len, done: false }); }
+    }
+    List<bool>:lacks = raw list_init::<bool>(8i64);
+    for (int64:i in 0i64...d.s.stops.count) { drop list_push(@lacks, false); }
+    List<Wish>:failed = raw list_init::<Wish>(4i64);
+    bool:some = false;
+    for (int64:round in 0i64...all.count) {
+        int64:next = 0i64 - 1i64;
+        for (int64:i in 0i64...all.count) { if (all[i].done) { continue; } if (next < 0i64) { next = i; } else if (all[i].at < all[next].at) { next = i; } }
+        if (next < 0i64) { break; }
+        Wish:x = all[next];
+        x.done = true;
+        all[next] = x;
+        if (raw take_slots(d, x.at, x.len, raw bits_for(d.s.stops[x.stop].kind))) { continue; }
+        // Of several that lack the same place, the first one is named
+        some = true;
+        bool:named = false;
+        for (int64:i in 0i64...failed.count) { if (failed[i].at == x.at && failed[i].len == x.len && d.s.stops[failed[i].stop].kind == d.s.stops[x.stop].kind) { named = true; } }
+        if (!named) { lacks[x.stop] = true; drop list_push(@failed, x); }
+    }
+    bool:other = were.count != d.run.slots.count;
+    for (int64:i in 0i64...were.count) { if (!other) { DebugSlot:x = were[i]; DebugSlot:y = d.run.slots[i]; other = x.at != y.at || x.len != y.len || x.bits != y.bits; } }
+    if (other) { d.run.sharing = d.run.sharing + 1i64; }
+    if (!some) { pass ""; }
+    Buf:o = raw buf_new();
+    for (int64:i in 1i64...d.s.stops.count) {
+        if (!lacks[i]) { continue; }
+        drop put(@o, is (d.s.stops[i].kind == StopKind.HardBreak) : "Cannot insert hardware breakpoint " : "Could not insert hardware watchpoint ");
+        drop put_signed(@o, d.s.stops[i].number);
+        drop put(@o, ".\n");
+    }
+    drop put(@o, "Could not insert hardware breakpoints:\nYou may have requested too many hardware breakpoints/watchpoints.\n");
+    pass raw buf_take(@o);
+};
+
+func:control_word = uint64(Desk->:d, bool:without_code) never fails {
+    uint64:c = 0u64;
+    for (int64:i in 0i64...d.run.slots.count) {
+        DebugSlot:x = d.run.slots[i];
+        if (without_code && x.bits == WATCH_RUN) { continue; }
+        c = c | raw watch_bits(i =>! uint64, x.bits, x.len =>! uint64);
+    }
+    pass c;
+};
+// Gives a thread the registers as they were shared. A thread that has just been made has none. `without_code` leaves out those that
+// stop in front of an instruction, for the thread is to get over it.
+pub func:arm_thread = NIL(Desk->:d, ThreadId:t, bool:without_code) never fails {
+    while (d.run.armed.count <= t.i) decreases (t.i - d.run.armed.count) + 1i64 { drop list_push(@d.run.armed, 0u64); drop list_push(@d.run.armed_for, 0i64); }
+    uint64:control = raw control_word(d, without_code);
+    if (control == d.run.armed[t.i] && (control == 0u64 || d.run.armed_for[t.i] == d.run.sharing)) { pass NIL; }
+    // Switched off first, for the kernel checks each address with the bits that are there
+    if (d.run.armed[t.i] != 0u64) { discard(raw t_set_debug(@d.s, @d.g, t, 7i64, 0u64)); }
+    if (control != 0u64) {
+        for (int64:i in 0i64...d.run.slots.count) { discard(raw t_set_debug(@d.s, @d.g, t, i, d.run.slots[i].at)); }
+        discard(raw t_set_debug(@d.s, @d.g, t, 7i64, control));
+    }
+    d.run.armed[t.i] = control;
+    d.run.armed_for[t.i] = d.run.sharing;
+    pass NIL;
+};
+// Which registers have seen something, a bit for each, and none of them any more.
+pub func:seen_slots = uint64(Desk->:d, ThreadId:t) never fails {
+    if (t.i >= d.run.armed.count) { pass 0u64; }
+    if (d.run.armed[t.i] == 0u64) { pass 0u64; }
+    uint64:s = (raw t_debug(@d.s, @d.g, t, 6i64)) & 15u64;
+    if (s != 0u64) { discard(raw t_set_debug(@d.s, @d.g, t, 6i64, 0u64)); }
+    pass s;
+};
+// The same without looking away.
+pub func:has_seen = bool(Desk->:d, ThreadId:t) never fails {
+    if (t.i >= d.run.armed.count) { pass false; }
+    pass d.run.armed[t.i] != 0u64 && ((raw t_debug(@d.s, @d.g, t, 6i64)) & 15u64) != 0u64;
+};
+// Whether one of them belongs to a watched expression.
+pub func:is_seen = bool(Desk->:d, int64:i, uint64:slots) never fails {
+    Watched:w = d.run.watches[i];
+    uint64:bits = raw bits_for(d.s.stops[w.stop].kind);
+    for (int64:k in 0i64...d.run.slots.count) {
+        if (((slots >> (k =>! uint64)) & 1u64) == 0u64 || d.run.slots[k].bits != bits) { continue; }
+        for (int64:p in 0i64...w.place_count) {
+            WatchPlace:x = d.run.watch_places[w.first_place + p];
+            if (d.run.slots[k].at -% x.at < (x.len =>! uint64)) { pass true; }
+        }
+    }
+    pass false;
+};
+pub func:sees_code = bool(Desk->:d, uint64:slots) never fails {
+    for (int64:k in 0i64...d.run.slots.count) { if (((slots >> (k =>! uint64)) & 1u64) != 0u64 && d.run.slots[k].bits == WATCH_RUN) { pass true; } }
+    pass false;
+};
+// Whether something is watched that only single steps can notice.
+pub func:needs_steps = bool(Desk->:d) never fails {
+    for (int64:i in 0i64...d.run.watches.count) { Stop:t = d.s.stops[d.run.watches[i].stop]; if (t.kind == StopKind.WatchSteps && t.enabled && t.number > 0i64) { pass true; } }
+    pass false;
+};
+// Whether the kernel may write to something that's watched, which the processor doesn't notice.
+pub func:watches_memory = bool(Desk->:d) never fails {
+    for (int64:i in 0i64...d.run.watches.count) { Stop:t = d.s.stops[d.run.watches[i].stop]; if (t.number > 0i64 && t.enabled && t.kind != StopKind.WatchRead && t.kind != StopKind.WatchSteps) { pass true; } }
+    pass false;
+};
+// Whether the memory below a watched value has other bytes than the value that's kept, as far as that's simply one place.
+pub func:differs_now = bool(Desk->:d, int64:i) never fails {
+    Watched:w = d.run.watches[i];
+    if (!w.readable || w.place_count != 1i64) { pass true; }
+    WatchPlace:p = d.run.watch_places[w.first_place];
+    if (p.len != w.len || w.len > 64i64) { pass true; }
+    Block:b = Block{ at: d.b.at + 64720i64, len: 64i64 };
+    if ((raw memory(d, p.at, b, 0i64, w.len)) != w.len) { pass true; }
+    for (int64:k in 0i64...w.len) { if ((raw get8(b, k)) != (raw get8(w.bytes, k))) { pass true; } }
+    pass false;
+};
+
+pub func:no_watched = Watched() pure never fails {
+    pass Watched{ stop: 0i64, skip: 0i64, fixed_at: false, address: 0u64, in_unit: NO_UNIT, debug: 0i64, within: NO_DIE, code_at: 0u64, local: false, by: NO_THREAD, cfa: 0u64, function: 0u64, ends_with: 0i64, readable: false, type: NO_TYPE, bytes: NO_BLOCK, len: 0i64, first_place: 0i64, place_count: 0i64 };
+};
+
+// --- making one ---------------------------------------------------------------------------------------------------------------------------------
+
+// Whether an expression has nothing in it that could change.
+func:is_constant = bool(Tree->:t) never fails {
+    for (int64:i in 1i64...t.nodes.count) {
+        Node:x = t.nodes[i];
+        if (x.kind == NodeKind.Name) { if (x.meaning.kind != MeaningKind.Function && x.meaning.kind != MeaningKind.Constant) { pass false; } }
+        else if (x.kind != NodeKind.Constant && x.kind != NodeKind.Unary && x.kind != NodeKind.Binary && x.kind != NodeKind.Cast && x.kind != NodeKind.TypeName) { pass false; }
+    }
+    pass true;
+};
+#[derive(Copy)]
+pub enum:WatchHow = { Refused; ByProcessor; BySteps; };
+// Reads what's to be watched, from `skip` on in the words, and fills a row for it. `by_place` is what -location asks for: the memory
+// that the expression means now. `block` is the innermost block of its variables, if they belong to a frame.
+pub func:prepare_watch = WatchHow(Desk->:d, string:words, int64:skip, bool:by_place, DieRef:block, Watched->:w) never fails {
+    Scene:s = raw scene_here(d);
+    if (d.failed) { pass WatchHow.Refused; }
+    (<-w) = Watched{ stop: 0i64, skip: skip, fixed_at: false, address: 0u64, in_unit: s.in_unit, debug: s.debug, within: s.function, code_at: s.address, local: false, by: d.s.here_thread, cfa: 0u64, function: 0u64, ends_with: 0i64,
+                     readable: false, type: NO_TYPE, bytes: NO_BLOCK, len: 0i64, first_place: 0i64, place_count: 0i64 };
+    Mark:m = raw values_mark(d);
+    Tree:t = raw read_expression(d, words, skip, s, false);
+    if (d.failed) { pass WatchHow.Refused; }
+    if (raw is_constant(@t)) { drop wrong_name(d, Code.ExprTypes, "Cannot watch constant value `", raw copy_of(raw trim(raw from(words, skip))), "'."); pass WatchHow.Refused; }
+    drop note_places(d, true);
+    ValueId:v = raw worked(d, @t, t.root, false);
+    if (!d.failed && by_place) {
+        d.vals.elsewhere = false;
+        drop list_clear(@d.vals.places);
+        Value:x = d.s.values[v.i];
+        if (x.whereabouts != Whereabouts.Memory || x.bit_len > 0i32) { drop note_places(d, false); drop wrong(d, Code.ExprNoPlace, "Attempt to take address of value not located in memory."); pass WatchHow.Refused; }
+        w.fixed_at = true;
+        w.address = x.address;
+        w.type = x.type;
+    }
+    if (!d.failed) { discard(raw fetched(d, v)); }
+    bool:elsewhere = d.vals.elsewhere;
+    drop note_places(d, false);
+    // What can't be read now may be there later, but words that mean nothing never will
+    if (d.failed && d.code != Code.RunMemory) { pass WatchHow.Refused; }
+    d.failed = false;
+    for (int64:i in 1i64...t.nodes.count) { NodeKind:k = t.nodes[i].kind; if (k == NodeKind.Register || k == NodeKind.Convenience || k == NodeKind.Assign || k == NodeKind.AssignWith || k == NodeKind.Before || k == NodeKind.After || k == NodeKind.Call) { elsewhere = true; } }
+    int64:most = 0i64;
+    for (int64:i in 0i64...d.vals.places.count) { int64:n = raw slots_for(d.vals.places[i].at, d.vals.places[i].len); if (n > most) { most = n; } }
+    if (block.of.i != 0i64 && !by_place && s.frame.i != 0i64) {
+        int64:row = d.frames[s.frame.i].physical;
+        w.local = true;
+        w.cfa = d.frames[row].cfa;
+        w.function = d.s.frames[s.frame.i].function;
+    }
+    drop values_drop(d, m);
+    pass is (elsewhere || d.vals.places.count == 0i64 || most > SLOTS) : WatchHow.BySteps : WatchHow.ByProcessor;
+};

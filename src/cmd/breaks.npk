@@ -37,6 +37,8 @@ use "./running.npk".*;
 use "./script.npk".*;
 use "../dwarf/types.npk".*;
 use "../image/image.npk".*;
+use "../run/watched.npk".*;
+use "./display.npk".*;
 
 // --- break -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -203,7 +205,6 @@ pub func:make_break = int64(Desk->:d, string:words, StopKind:kind, bool:temporar
     if (!o.good) { pass 0i64; }
     List<Spot>:places = raw list_init::<Spot>(2i64);
     string:place = raw copy_of(o.place);
-    if (kind == StopKind.HardBreak && !(raw runs(d))) { drop wrong(d, Code.NamePlace, "No hardware breakpoint support in the target."); pass 0i64; }
     if (o.place.len == 0i64) {
         // Right here
         if (!(raw runs(d))) { drop wrong(d, Code.NamePlace, "No default breakpoint address now."); pass 0i64; }
@@ -233,6 +234,8 @@ pub func:make_break = int64(Desk->:d, string:words, StopKind:kind, bool:temporar
             }
             else { place = raw whole_place(d, o.place, @places, w.line); }
         }
+        // Only a program that runs has debug registers
+        if (!d.failed && kind == StopKind.HardBreak && !(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "No hardware breakpoint support in the target."); pass 0i64; }
         if (d.failed) {
             // Only what may come with a library can wait for one
             uint8:first = raw byte_at(o.place, 0i64);
@@ -486,6 +489,101 @@ func:clear = NIL(Desk->:d, string:words) never fails {
 
 // --- info breakpoints ------------------------------------------------------------------------------------------------------------------------------------------------------
 
+// `info watchpoints`: the same with only these.
+func:info_watchpoints = NIL(Desk->:d, string:words) never fails {
+    Buf:o = raw buf_new();
+    if (words.len > 0i64) { drop put(@o, words); }
+    else { for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64 && (raw is_watch(d.s.stops[i].kind))) { if (o.len > 0i64) { drop put_byte(@o, 32u8); } drop put_signed(@o, d.s.stops[i].number); } } }
+    if (o.len == 0i64) { drop buf_free(@o); drop say_line(d, "No watchpoints."); pass NIL; }
+    drop info_breakpoints(d, raw buf_take(@o));
+    pass NIL;
+};
+
+// `watch`, `rwatch` and `awatch`
+func:watch = NIL(Desk->:d, string:words, StopKind:asked) never fails {
+    int64:at = 0i64;
+    bool:by_place = false;
+    int64:i = 0i64;
+    string:w = raw copy_of(raw next_word(words, @i));
+    if ((raw same(w, "-l")) || (raw same(w, "-location"))) { by_place = true; at = i; while (at < words.len) decreases words.len - at { if (!(raw is_blank(raw byte_at(words, at)))) { break; } at = at + 1i64; } }
+    if (at >= words.len) { drop wrong(d, Code.CliWords, "Argument required (expression to compute)."); pass NIL; }
+    // Behind the expression: `if CONDITION`, or `thread N` as the last words
+    int64:ends = words.len;
+    int64:only = 0i64;
+    string:condition = "";
+    int64:mask = raw find(words, " mask ", at);
+    if (mask >= 0i64) { drop wrong(d, Code.StopWatch, "This target does not support masked watchpoints."); pass NIL; }
+    int64:by = raw find(words, " thread ", at);
+    while (by >= 0i64) unbounded { int64:next = raw find(words, " thread ", by + 1i64); if (next < 0i64) { break; } by = next; }        // each round goes on to the next one
+    if (by >= 0i64) {
+        Number:n = raw digits(words, by + 8i64, 10u64);
+        if (n.good && by + 8i64 + n.len == words.len) {
+            bool:there = false;
+            for (int64:t in 1i64...d.s.threads.count) { if (d.s.threads[t].number == (n.value =>! int64) && d.s.threads[t].state != RunState.Gone) { there = true; } }
+            if (!there) { drop wrong_name(d, Code.RunNoProgram, "Unknown thread ", raw copy_of(raw from(words, by + 8i64)), "."); pass NIL; }
+            only = n.value =>! int64;
+            ends = by;
+        }
+    }
+    int64:depth = raw condition_at(raw part(words, 0i64, ends), at);
+    if (depth >= 0i64) { condition = raw copy_of(raw trim(raw part(words, depth + 2i64, ends))); ends = depth; }
+    string:own = raw copy_of(raw trim(raw part(words, at, ends)));
+    if (own.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (expression to compute)."); pass NIL; }
+    string:place = is (by_place) : string_concat("-location ", own) : string_concat(own, "");
+    int64:skip = is (by_place) : 10i64 : 0i64;
+    if (asked != StopKind.Watch && (raw number_of(d, S_CAN_USE_HW_WATCHPOINTS)) == 0i64) { drop wrong(d, Code.StopWatch, "Can't set read/access watchpoint when hardware watchpoints are disabled."); pass NIL; }
+    DieRef:block = raw block_of_words(d, place, skip);
+    if (d.failed) { pass NIL; }
+    Watched:x = raw no_watched();
+    WatchHow:how = raw prepare_watch(d, place, skip, by_place, block, @x);
+    if (how == WatchHow.Refused) { pass NIL; }
+    if (condition.len > 0i64) { discard(raw read_expression(d, condition, 0i64, raw scene_here(d), false)); if (d.failed) { pass NIL; } }
+    else if (depth >= 0i64) { drop wrong(d, Code.CliWords, "Argument required (expression to compute)."); pass NIL; }
+    StopKind:kind = asked;
+    if (how == WatchHow.BySteps || (raw number_of(d, S_CAN_USE_HW_WATCHPOINTS)) == 0i64) {
+        if (asked != StopKind.Watch) { drop wrong(d, Code.StopWatch, "Expression cannot be implemented with read/access watchpoint."); pass NIL; }
+        kind = StopKind.WatchSteps;
+    }
+    List<Spot>:nowhere = raw list_init::<Spot>(1i64);
+    int64:row = raw new_stop(d, kind, place, @nowhere);
+    Stop:t = d.s.stops[row];
+    t.waits = false;
+    t.only_thread = only;
+    NameId:text = raw set_stop_text(d, condition);
+    t.condition = text;
+    d.s.stops[row] = t;
+    x.stop = row;
+    drop list_push(@d.run.watches, x);
+    int64:own_row = d.run.watches.count - 1i64;
+    drop learn_value(d, own_row);
+    if (x.local) { drop wait_for_end(d, own_row, raw chosen_frame(d)); }
+    drop say(d, raw watch_word(kind));
+    drop say(d, " ");
+    drop say_number(d, d.s.stops[row].number);
+    drop say(d, ": ");
+    drop say_line(d, place);
+    pass NIL;
+};
+// Where the word `if` stands outside of brackets and quotes, or -1.
+func:condition_at = int64(string:t, int64:from_) never fails {
+    int64:depth = 0i64;
+    uint8:quote = 0u8;
+    int64:i = from_;
+    while (i < t.len) decreases t.len - i {
+        uint8:c = raw byte_at(t, i);
+        if (quote != 0u8) { if (c == quote) { quote = 0u8; } }
+        else if (c == 34u8 || c == 39u8) { quote = c; }
+        else if (c == 40u8 || c == 91u8 || c == 123u8) { depth = depth + 1i64; }
+        else if (c == 41u8 || c == 93u8 || c == 125u8) { depth = depth - 1i64; }
+        else if (depth == 0i64 && c == 105u8 && (raw byte_at(t, i + 1i64)) == 102u8 && i > from_) {
+            uint8:next = raw byte_at(t, i + 2i64);
+            if ((raw is_blank(raw byte_at(t, i - 1i64))) && (i + 2i64 >= t.len || (raw is_blank(next)) || next == 40u8)) { pass i; }
+        }
+        i = i + 1i64;
+    }
+    pass 0i64 - 1i64;
+};
+
 func:kind_word = string(StopKind:k) pure never fails {
     if (k == StopKind.Break) { pass "breakpoint"; }
     if (k == StopKind.HardBreak) { pass "hw breakpoint"; }
@@ -493,6 +591,7 @@ func:kind_word = string(StopKind:k) pure never fails {
     if (k == StopKind.Watch) { pass "hw watchpoint"; }
     if (k == StopKind.WatchRead) { pass "read watchpoint"; }
     if (k == StopKind.WatchAccess) { pass "acc watchpoint"; }
+    if (k == StopKind.WatchSteps) { pass "watchpoint"; }
     pass "catchpoint";
 };
 func:put_location = NIL(Desk->:d, Location:l, string:place) never fails {
@@ -554,7 +653,7 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails 
     if (t.condition.i != 0i64) { drop say(d, "\tstop only if "); drop say_line(d, raw stop_text(d, t.condition)); }
     if (t.only_thread != 0i64) { drop say(d, "\tstop only in thread "); drop say_number(d, t.only_thread); drop say_line(d, ""); }
     if (t.hits > 0i64) {
-        drop say(d, is (raw is_break(t.kind)) : "\tbreakpoint" : is (t.kind == StopKind.Watch || t.kind == StopKind.WatchRead || t.kind == StopKind.WatchAccess) : "\tbreakpoint" : "\tcatchpoint");
+        drop say(d, is ((raw is_break(t.kind)) || (raw is_watch(t.kind))) : "\tbreakpoint" : "\tcatchpoint");
         drop say(d, " already hit ");
         drop say_number(d, t.hits);
         drop say_line(d, is (t.hits == 1i64) : " time" : " times");
@@ -597,9 +696,13 @@ func:info_breakpoints = NIL(Desk->:d, string:words) never fails {
     bool:wide = false;
     for (int64:i in 0i64...rows.count) {
         if (d.s.stops[rows[i]].location_count > 0i64) { wide = true; }
+        // What's watched lies somewhere too, if it's memory
+        int64:w = raw watched_by(d, rows[i]);
+        if (w >= 0i64 && (raw runs(d))) { if (d.run.watches[w].place_count > 0i64) { wide = true; } }
         for (int64:k in 0i64...d.run.lost.count) { if (d.run.lost[k] == rows[i]) { wide = true; } }
     }
     int64:kinds = 15i64;
+    for (int64:i in 0i64...rows.count) { if (d.s.stops[rows[i]].kind == StopKind.WatchRead) { kinds = 16i64; } }
     for (int64:i in 0i64...rows.count) { if (raw is_resolver(d, d.s.stops[rows[i]])) { kinds = 23i64; } }
     drop say(d, "Num     Type");
     drop put_times(@d.out, 32u8, kinds - 4i64);
@@ -654,7 +757,7 @@ func:save = NIL(Desk->:d, string:words) never fails {
         if (t.kind == StopKind.Print) { drop put(@o, "dprintf "); drop put(@o, place); drop put_byte(@o, 44u8); drop put(@o, raw format_of_print(raw stop_text(d, t.commands))); }
         else if (t.kind == StopKind.Break) { drop put(@o, is (temporary) : "tbreak " : "break "); drop put(@o, place); }
         else if (t.kind == StopKind.HardBreak) { drop put(@o, is (temporary) : "thbreak " : "hbreak "); drop put(@o, place); }
-        else if (t.kind == StopKind.Watch) { drop put(@o, "watch "); drop put(@o, place); }
+        else if (t.kind == StopKind.Watch || t.kind == StopKind.WatchSteps) { drop put(@o, "watch "); drop put(@o, place); }
         else if (t.kind == StopKind.WatchRead) { drop put(@o, "rwatch "); drop put(@o, place); }
         else if (t.kind == StopKind.WatchAccess) { drop put(@o, "awatch "); drop put(@o, place); }
         else { drop put(@o, "catch "); drop put(@o, place); }
@@ -714,6 +817,10 @@ pub func:break_command = bool(Desk->:d, int64:id, string:words) never fails {
         (C_CONDITION) { drop condition(d, words); },
         (C_IGNORE) { drop ignore(d, words); },
         (C_CLEAR) { drop clear(d, words); },
+        (C_WATCH) { drop watch(d, words, StopKind.Watch); },
+        (C_RWATCH) { drop watch(d, words, StopKind.WatchRead); },
+        (C_AWATCH) { drop watch(d, words, StopKind.WatchAccess); },
+        (C_INFO_WATCHPOINTS) { drop info_watchpoints(d, words); },
         (C_DPRINTF) { drop dprintf(d, words); },
         (C_SAVE_BREAKPOINTS) { drop save(d, words); },
         (C_INFO_BREAKPOINTS) { drop info_breakpoints(d, words); },

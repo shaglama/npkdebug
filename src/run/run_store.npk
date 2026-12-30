@@ -3,7 +3,10 @@
 mod:run_store;
 
 use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../io/block.npk".*;
 use "../live/registers.npk".*;
+use "../value/value_store.npk".*;
 
 #[derive(Copy)]
 pub struct:SignalWay = { bool:stops; bool:said; bool:passed; };      // what `handle` says of a signal
@@ -36,6 +39,33 @@ pub func:goal_behind = Goal(uint64:address, uint64:sp) pure never fails { pass G
 // A function that we called and that hasn't returned: what the stack looks like there, and where its registers are kept.
 #[derive(Copy)]
 pub struct:OpenCall = { uint64:home; uint64:sp; ThreadId:by; TypeId:type; uint64:memory_at; int64:signal; };
+
+// An expression whose value is watched (watched.npk).
+pub struct:Watched = {
+    int64:stop;                  // the row of Session.stops, whose `place` has the words
+    int64:skip;                  // where the expression begins in there
+    bool:fixed_at;               // with -location only `address` counts, and what's there is a `type`
+    uint64:address;
+    UnitId:in_unit;              // where its names are looked up, as Scene in scene.npk has it
+    int64:debug;
+    DieRef:within;
+    uint64:code_at;
+    bool:local;                  // it has variables of a frame, and goes with that
+    ThreadId:by;
+    uint64:cfa;
+    uint64:function;
+    int64:ends_with;             // the row of the stop where that function goes back to, or 0
+    bool:readable;
+    TypeId:type;                 // the value as it was
+    Block:bytes;
+    int64:len;
+    int64:first_place;           // rows of `watch_places`: what it depends on
+    int64:place_count;
+};
+impl:Watched:Copy = { };
+// What one debug register looks after.
+#[derive(Copy)]
+pub struct:DebugSlot = { uint64:at; int64:len; uint64:bits; };
 
 // An expression that's shown at every stop.
 #[derive(Copy)]
@@ -98,7 +128,8 @@ pub struct:RunStore = {
     int64:spaces;                // so many lists has the linker that aren't empty
     List<int64>:lost;            // rows of Session.stops that had places in a library which has gone
     bool:library_event;          // the stop is because of `set stop-on-solib-events`
-    string:event_words;          // what a catchpoint tells
+    string:event_words;          // what a catchpoint tells, or that a watched variable has gone
+    List<string>:hit_words;      // what each of `hits` has to say, or an empty one for a breakpoint
     List<int64>:left_;           // rows of first threads that have left, while others go on: their process ends later
     List<int64>:early;           // threads and processes that stopped before anybody said that they were made
     List<uint64>:bases;          // fs_base of each thread, for the time when it's gone
@@ -117,10 +148,19 @@ pub struct:RunStore = {
     List<uint64>:resolved_at;
     int64:first_of_batch;        // the number of the first breakpoint that the last command made
     bool:in_batch;               // it makes several
+    List<Watched>:watches;
+    List<WatchPlace>:watch_places;
+    List<DebugSlot>:slots;            // up to four, shared by all threads
+    int64:sharing;               // counts how often `slots` have changed
+    List<uint64>:armed;          // debug register 7 of each thread, by the rows of Session.threads
+    List<int64>:armed_for;       // and for which `sharing`
+    bool:in_condition;           // a condition is worked out, and may call functions of the program
+    bool:watches_are_old;        // their values are those of another run
     int64:reloaded;              // counts how often the program's files came anew, for places that have to be looked up again
 };
 pub func:run_store_new = RunStore() never fails {
     pass RunStore{ regions: raw list_init::<Region_>(2i64), last_region: 0i64, own_regions: false, displays: raw list_init::<Display>(4i64), display_words: raw list_init::<string>(4i64), last_display: 0i64, ways: raw list_init::<SignalWay>(160i64), hits: raw list_init::<int64>(4i64), hit_places: raw list_init::<int64>(4i64), goals: raw list_init::<Goal>(4i64), why: Why.Nothing, signal: 0i64,
                    most_threads: 0i64, condition_failed: false, inside: raw list_init::<DieRef>(4i64), went_in: false, hidden_folded: 0i64, calls: raw list_init::<OpenCall>(2i64), call_regs: raw list_init::<RegBytes>(4i64), skip_files: raw list_init::<string>(2i64), skip_functions: raw list_init::<string>(2i64), skip_glob: raw list_init::<bool>(2i64),
-                   skip_pattern: raw list_init::<bool>(2i64), skip_state: raw list_init::<int64>(2i64), linker: NO_IMAGE, link_list: 0u64, has_probes: false, libraries: raw list_init::<SharedLibrary>(8i64), spaces: 0i64, lost: raw list_init::<int64>(2i64), library_event: false, event_words: "", left_: raw list_init::<int64>(1i64), early: raw list_init::<int64>(4i64), bases: raw list_init::<uint64>(8i64), goal_thread: NO_THREAD, goal_function: NO_DIE, goal_was_return: false, late_trap: 0u64, fresh: false, entered: false, beginning: false, lent: false, thread_names: raw list_init::<string>(2i64), resolvers: raw list_init::<uint64>(2i64), chosen: raw list_init::<uint64>(2i64), resolving: raw list_init::<uint64>(2i64), resolved_at: raw list_init::<uint64>(2i64), first_of_batch: 0i64, in_batch: false, reloaded: 0i64 };
+                   skip_pattern: raw list_init::<bool>(2i64), skip_state: raw list_init::<int64>(2i64), linker: NO_IMAGE, link_list: 0u64, has_probes: false, libraries: raw list_init::<SharedLibrary>(8i64), spaces: 0i64, lost: raw list_init::<int64>(2i64), library_event: false, event_words: "", hit_words: raw list_init::<string>(2i64), left_: raw list_init::<int64>(1i64), early: raw list_init::<int64>(4i64), bases: raw list_init::<uint64>(8i64), goal_thread: NO_THREAD, goal_function: NO_DIE, goal_was_return: false, late_trap: 0u64, fresh: false, entered: false, beginning: false, lent: false, thread_names: raw list_init::<string>(2i64), resolvers: raw list_init::<uint64>(2i64), chosen: raw list_init::<uint64>(2i64), resolving: raw list_init::<uint64>(2i64), resolved_at: raw list_init::<uint64>(2i64), first_of_batch: 0i64, in_batch: false,
+                   watches: raw list_init::<Watched>(2i64), watch_places: raw list_init::<WatchPlace>(4i64), slots: raw list_init::<DebugSlot>(4i64), sharing: 1i64, armed: raw list_init::<uint64>(8i64), armed_for: raw list_init::<int64>(8i64), in_condition: false, watches_are_old: false, reloaded: 0i64 };
 };

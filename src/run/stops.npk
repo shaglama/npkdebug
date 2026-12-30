@@ -37,6 +37,10 @@ use "./run_store.npk".*;
 use "../live/libraries.npk".*;
 use "./prologue.npk".*;
 use "../contracts/x64_spec.npk".*;
+use "./watched.npk".*;
+use "../stack/frame_store.npk".*;
+use "../dwarf/places.npk".*;
+use "./going.npk".*;
 
 // --- where a place is -------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -208,6 +212,17 @@ pub func:delete_stop = NIL(Desk->:d, int64:row) never fails {
         l.stop = NO_STOP;
         d.s.locations[k] = l;
     }
+    if (raw is_watch(t.kind)) {
+        int64:w = raw watched_by(d, row);
+        if (w >= 0i64) {
+            Watched:x = d.run.watches[w];
+            if (x.bytes.len > 0i64) { drop block_free(@x.bytes); }
+            int64:last = d.run.watches.count - 1i64;
+            d.run.watches[w] = d.run.watches[last];
+            drop list_truncate(@d.run.watches, last);
+            if (x.ends_with != 0i64) { drop delete_stop(d, x.ends_with); }
+        }
+    }
     t.number = 0i64;
     t.location_count = 0i64;
     d.s.stops[row] = t;
@@ -315,7 +330,13 @@ pub func:renew_for_files = NIL(Desk->:d) never fails {
 func:counts = bool(Desk->:d, Location:l) never fails {
     if (l.stop.i == 0i64 || !l.enabled) { pass false; }
     Stop:t = d.s.stops[l.stop.i];
-    pass t.number != 0i64 && t.enabled && (raw is_break(t.kind));
+    pass t.number != 0i64 && t.enabled && (raw is_break(t.kind)) && t.kind != StopKind.HardBreak;
+};
+// The same for a place that a debug register looks after.
+func:counts_in_register = bool(Desk->:d, Location:l) never fails {
+    if (l.stop.i == 0i64 || !l.enabled) { pass false; }
+    Stop:t = d.s.stops[l.stop.i];
+    pass t.number > 0i64 && t.enabled && t.kind == StopKind.HardBreak;
 };
 // Puts all traps in, or takes them out. With `but`, none at this address.
 pub func:put_traps = NIL(Desk->:d, bool:in_, uint64:but) never fails {
@@ -357,7 +378,10 @@ pub func:traps_fit = bool(Desk->:d) never fails {
         drop list_push(@bad, raw goal_of_frame(l.address, is (number > 0i64) : number =>! uint64 : 0u64));
     }
     for (int64:i in 0i64...d.run.goals.count) { if (!(raw has_memory_at(d, d.run.goals[i].address))) { drop list_push(@bad, raw goal_of_frame(d.run.goals[i].address, 0u64)); } }
-    if (bad.count == 0i64) { pass true; }
+    // Debug registers are shared anew each time, for what's watched may lie elsewhere by now
+    if (d.run.watches_are_old) { d.run.watches_are_old = false; for (int64:i in 0i64...d.run.watches.count) { if (d.s.stops[d.run.watches[i].stop].number > 0i64) { drop learn_value(d, i); } } }
+    string:lacks = raw share_slots(d);
+    if (bad.count == 0i64 && lacks.len == 0i64) { pass true; }
     // By their addresses
     Buf:o = raw buf_new();
     for (int64:k in 0i64...bad.count) {
@@ -371,6 +395,7 @@ pub func:traps_fit = bool(Desk->:d) never fails {
     }
     drop wrong(d, Code.RunMemory, "Warning:\n");
     drop put(@d.said, raw buf_view(@o));
+    drop put(@d.said, lacks);
     if (!d.run.beginning) { drop put(@d.said, "\nCommand aborted."); }
     drop buf_free(@o);
     pass false;
@@ -391,7 +416,7 @@ pub func:trap_there = bool(Desk->:d, uint64:at) never fails {
 };
 // Whether something of ours wants to stop at an address, with its trap in or not.
 pub func:wants_trap = bool(Desk->:d, uint64:at) never fails {
-    for (int64:i in 1i64...d.s.locations.count) { if (d.s.locations[i].address == at && (raw counts(d, d.s.locations[i]))) { pass true; } }
+    for (int64:i in 1i64...d.s.locations.count) { if (d.s.locations[i].address == at && ((raw counts(d, d.s.locations[i])) || (raw counts_in_register(d, d.s.locations[i])))) { pass true; } }
     for (int64:i in 0i64...d.run.goals.count) { if (d.run.goals[i].address == at) { pass true; } }
     pass false;
 };
@@ -410,7 +435,10 @@ func:condition_holds = bool(Desk->:d, int64:row) never fails {
     if (words.len == 0i64) { pass true; }
     Mark:m = raw values_mark(d);
     d.failed = false;
+    bool:nested = d.run.in_condition;
+    d.run.in_condition = true;
     ValueId:v = raw value_of_words(d, words);
+    d.run.in_condition = nested;
     bool:yes = false;
     if (!d.failed) { yes = raw is_true(d, v); }
     if (d.failed) {
@@ -461,6 +489,111 @@ func:resolver_is_done = NIL(Desk->:d, int64:row, uint64:address) never fails {
     pass NIL;
 };
 
+// Whether a stop that the chosen thread has met is one: for this thread, with its condition, and not to be ignored. It's counted.
+func:is_hit = bool(Desk->:d, int64:i) never fails {
+    Stop:t = d.s.stops[i];
+    if (t.only_thread != 0i64 && t.only_thread != d.s.threads[d.s.here_thread.i].number) { pass false; }
+    if (!(raw condition_holds(d, i))) { pass false; }
+    t = d.s.stops[i];
+    t.hits = t.hits + 1i64;
+    if (t.ignore > 0i64) { t.ignore = t.ignore - 1i64; d.s.stops[i] = t; pass false; }
+    if (t.kind != StopKind.Print) {
+        if (t.enable_count > 0i64) { t.enable_count = t.enable_count - 1i64; if (t.enable_count == 0i64) { t.enabled = false; } }
+        else if (t.afterwards == Afterwards.Disable) { t.enabled = false; }
+    }
+    d.s.stops[i] = t;
+    pass true;
+};
+
+// --- what's watched ------------------------------------------------------------------------------------------------------------------------------------
+
+pub fixed int64:LEFT = 0i64 - 3i64;                            // the number of the stop where a function goes back whose variable is watched
+// Looks at what's watched after the chosen thread has done something. `slots` are the debug registers that have seen it; without
+// `by_slots` everything is looked at. The answer is whether the program has to stay here, and `event_words` say why.
+pub func:watches_hit = bool(Desk->:d, uint64:slots, bool:by_slots, bool:by_steps) never fails {
+    // What a condition does by itself isn't news
+    if (d.run.in_condition) { pass false; }
+    bool:stays = false;
+    for (int64:row in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[row];
+        if (t.number <= 0i64 || !t.enabled || !(raw is_watch(t.kind))) { continue; }
+        if ((t.kind == StopKind.WatchSteps) != by_steps) { continue; }
+        int64:i = raw watched_by(d, row);
+        if (i < 0i64) { continue; }
+        bool:touched = by_slots && (raw is_seen(d, i, slots));
+        if (by_slots && !touched) { continue; }
+        if (!by_slots && !(raw differs_now(d, i))) { continue; }
+        Buf:o = raw buf_new();
+        if ((raw look_again(d, i, touched, @o)) != Seen.Changed || !(raw is_hit(d, row))) { drop buf_free(@o); continue; }
+        Buf:all = raw buf_new();
+        drop put_byte(@all, 10u8);
+        if (d.run.most_threads > 1i64) { drop put_who_in(d, @all, d.s.here_thread, ""); drop put(@all, " hit "); }
+        drop put(@all, raw watch_word(t.kind));
+        drop put_byte(@all, 32u8);
+        drop put_signed(@all, t.number);
+        drop put(@all, ": ");
+        drop put(@all, raw stop_text(d, t.place));
+        drop put_byte(@all, 10u8);
+        drop put(@all, raw buf_view(@o));
+        drop buf_free(@o);
+        while (d.run.hit_words.count < d.run.hits.count) decreases d.run.hits.count - d.run.hit_words.count { drop list_push(@d.run.hit_words, ""); }
+        drop list_push(@d.run.hit_words, raw buf_take(@all));
+        drop list_push(@d.run.hits, row);
+        drop list_push(@d.run.hit_places, 1i64);
+        stays = true;
+    }
+    pass stays;
+};
+// A function has gone back to its caller, and nobody can watch its variables any more. A deeper call of the same one goes back there too.
+func:function_left = bool(Desk->:d, int64:row) never fails {
+    bool:some = false;
+    int64:n = d.run.watches.count;
+    for (int64:i in 0i64...n) {
+        Watched:w = d.run.watches[i];
+        if (w.ends_with != row) { continue; }
+        if (w.by.i != d.s.here_thread.i || (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first < w.cfa) { pass false; }
+        d.run.event_words = string_concat(string_from_bytes(d.run.event_words.ptr, d.run.event_words.len), raw gone_words(d.s.stops[w.stop].number));
+        drop delete_stop(d, w.stop);
+        some = true;
+        break;
+    }
+    pass some;
+};
+pub func:gone_words = string(int64:number) never fails {
+    Buf:o = raw buf_new();
+    drop put(@o, "\nWatchpoint ");
+    drop put_signed(@o, number);
+    drop put(@o, " deleted because the program has left the block in\nwhich its expression is valid.\n");
+    pass raw buf_take(@o);
+};
+// Has a stop of our own wait where the function of a watched variable goes back.
+pub func:wait_for_end = NIL(Desk->:d, int64:i, FrameId:f) never fails {
+    FrameMore:up = raw no_frame_more();
+    if (!(raw step_out(d, d.frames[f.i].physical, @up))) { pass NIL; }
+    RegSaid:back = raw kept_value(d, @up, RIP);
+    if (!back.good || back.value == 0u64) { pass NIL; }
+    drop list_push(@d.s.stops, Stop{ number: LEFT, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64,
+                                     ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 1i64 });
+    drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: back.value, enabled: true, inserted: false, fits: false, covered: 0u8, slot: 0i8 - 1i8,
+                                             process: d.s.here_process, line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
+    Watched:w = d.run.watches[i];
+    w.ends_with = d.s.stops.count - 1i64;
+    d.run.watches[i] = w;
+    pass NIL;
+};
+// The program has gone, and all frames with it. What doesn't belong to one is watched again when it comes back.
+pub func:watches_end = NIL(Desk->:d) never fails {
+    int64:i = 0i64;
+    while (i < d.run.watches.count) decreases d.run.watches.count - i {
+        if (d.run.watches[i].local) { drop delete_stop(d, d.run.watches[i].stop); continue; }
+        i = i + 1i64;
+    }
+    d.run.watches_are_old = true;
+    drop list_clear(@d.run.slots);
+    for (int64:k in 0i64...d.run.armed.count) { d.run.armed[k] = 0u64; }
+    pass NIL;
+};
+
 // What it means that the chosen thread has come to an address: which stops were hit is in `hits` then, and the answer is
 // whether the program has to stay here for one of them.
 pub func:hit_at = bool(Desk->:d, uint64:address) never fails {
@@ -473,6 +606,7 @@ pub func:hit_at = bool(Desk->:d, uint64:address) never fails {
         for (int64:k in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + k]; if (l.address == address && l.enabled) { place = k + 1i64; break; } }
         if (place == 0i64) { continue; }
         if (t.number == RESOLVED) { drop resolver_is_done(d, i, address); continue; }
+        if (t.number == LEFT) { if (raw function_left(d, i)) { stays = true; } continue; }
         if (t.number < 0i64) { if (raw libraries_changed(d)) { stays = true; } continue; }
         if (d.s.locations[t.first_location.i + place - 1i64].resolver) {
             t.hits = t.hits + 1i64;
@@ -480,20 +614,12 @@ pub func:hit_at = bool(Desk->:d, uint64:address) never fails {
             drop resolver_begins(d, address);
             continue;
         }
-        if (t.only_thread != 0i64 && t.only_thread != d.s.threads[d.s.here_thread.i].number) { continue; }
-        if (!(raw condition_holds(d, i))) { continue; }
-        t = d.s.stops[i];
-        t.hits = t.hits + 1i64;
-        if (t.ignore > 0i64) { t.ignore = t.ignore - 1i64; d.s.stops[i] = t; continue; }
+        if (!(raw is_hit(d, i))) { continue; }
         if (t.kind == StopKind.Print) {
-            d.s.stops[i] = t;
             drop print_there(d, i);
             if (d.failed) { pass true; }                        // the program stays where that went wrong
             continue;
         }
-        if (t.enable_count > 0i64) { t.enable_count = t.enable_count - 1i64; if (t.enable_count == 0i64) { t.enabled = false; } }
-        else if (t.afterwards == Afterwards.Disable) { t.enabled = false; }
-        d.s.stops[i] = t;
         drop list_push(@d.run.hits, i);
         drop list_push(@d.run.hit_places, place);
         stays = true;

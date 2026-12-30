@@ -66,7 +66,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-23` | 4 | `open` | `src/stack/frames.npk`, `src/stack/frame_store.npk`, `src/cmd/framing.npk` | `PORT-07, PORT-08 -> PORT-11` | `WP-17`, `WP-22` | `AT-08` |
 | `WP-24` | 5 | `open` | `src/run/stops.npk`, `src/run/prologue.npk`, `src/run/run_store.npk`, `src/run/going.npk`, `src/cmd/breaks.npk`, `src/cmd/going_commands.npk` | `PORT-04, PORT-06, PORT-09 -> PORT-12` | `WP-21`, `WP-23` | `AT-08` |
 | `WP-25` | 5 | `open` | `src/run/steps.npk`, `src/run/skip.npk`, `src/cmd/stepping.npk` | `PORT-10, PORT-11, PORT-12 -> NONE` | `WP-19`, `WP-24` | `AT-08` |
-| `WP-26` | 5 | `open` | `src/live/watch.npk`, `src/run/watched.npk` | `PORT-09, PORT-12 -> NONE` | `WP-24` | `AT-08` |
+| `WP-26` | 5 | `open` | `src/run/watched.npk`, `tests/questions/` | `PORT-09, PORT-12 -> NONE` | `WP-24` | `AT-08` |
 | `WP-27` | 5 | `open` | `src/live/signals.npk`, `src/live/signal_names.npk`, `src/live/syscalls.npk`, `src/live/syscall_names.npk`, `src/value/signal_value.npk`, `scripts/gen_signals.py`, `scripts/gen_syscalls.py` | `PORT-12 -> NONE` | `WP-25`, `WP-26` | `AT-08` |
 | `WP-28` | 5 | `open` | `src/live/libraries.npk`, `src/image/probes.npk`, `src/cmd/probing.npk` | `PORT-05, PORT-12 -> NONE` | `WP-25` | `AT-08` |
 | `WP-29` | 5 | `open` | `src/live/thread_local.npk`, `src/cmd/threads.npk` | `PORT-11, PORT-12 -> NONE` | `WP-27`, `WP-28` | `AT-08` |
@@ -206,7 +206,7 @@ What nobody has tried or decided yet. Whoever settles one moves it to the specif
 | 1 | Programs of 32 bits (`i386`, `x32`): are they worth a second set of registers and rules? | the owner, after 0.1.0 | refused by name |
 | 2 | Other processors, AArch64 above all. Nitpick itself makes x86-64 only | the owner, after 0.1.0 | refused by name |
 | 3 | A signal that waits while a program computes without a system call: is a counted trap at a backward jump quick and safe enough? | `WP-46` | doc 04 §3 |
-| 4 | Do debug registers, `cpuid` traps and `userfaultfd` work on GitHub's machines? | `WP-26`, `WP-46` | the cases with `watch` say yes to the first |
+| 4 | Do `cpuid` traps and `userfaultfd` work on GitHub's machines? Debug registers do | `WP-46` | |
 | 5 | Should `sudo` and the like work below `npkdebug`? The runtime's `NO_NEW_PRIVS` rules it out | §8 | it doesn't, and the manual says so |
 
 ## 8. For the sisters
@@ -218,6 +218,7 @@ Nothing here is done from this repository. It's a list for their own plans.
   2. The tables `npk.site.lines` and `npk.site.paths` kept through `-O2` (`llvm.compiler.used`).
   3. A way for a program to name a kernel's error, or to read its number. `ESRCH`, `EPERM`, `EIO` and `EBUSY` mean different things to a tracer.
   4. A word in the block of `clone_exec` that leaves `PDEATHSIG` and `NO_NEW_PRIVS` out. A debugger, a shell and a build tool start programs that aren't their servants.
+  5. The module in the name of a generic type's instance: two structs of one name in two modules collide in `List<…>` ([FINDINGS](../../docs/FINDINGS.md), 9).
 - **`npkide`** has `gdb --interpreter=dap` in its plan (`PORT-IDE-09`). From CP-7 on `npkdebug -i=dap` can take that place, and it knows Nitpick's traps.
 - **`npkcee`** compares its debug information with Clang's through gdb (`../npkcee/tests/debug.py`). From CP-5 on it can ask both debuggers.
 - **`npkmake`**: rung 6 of its plan builds the suite's tools; this is one more.

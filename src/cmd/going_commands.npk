@@ -36,6 +36,7 @@ use "./framing.npk".*;
 use "./breaks.npk".*;
 use "./running.npk".*;
 use "./script.npk".*;
+use "../run/watched.npk".*;
 
 // --- what's said at a stop ---------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -69,7 +70,10 @@ pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails 
         drop say_line(d, "]");
     }
     if (d.run.why == Why.Signal) { drop say_signal(d, d.s.here_thread); drop show_stop(d); }
+    else if (d.run.why == Why.Place && d.run.hits.count == 0i64 && d.run.event_words.len > 0i64) { drop say(d, d.run.event_words); drop show_stop(d); }
+    else if (d.run.why == Why.Place && (raw say_watched(d, told))) { drop show_stop(d); }
     else if (d.run.why == Why.Place && d.run.hits.count > 0i64) {
+        told = raw first_break(d);
         int64:row = d.run.hits[told];
         Stop:t = d.s.stops[row];
         bool:temporary = t.afterwards == Afterwards.Delete;
@@ -97,6 +101,30 @@ pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails 
     drop show_displays(d);
     drop delete_hit(d);
     pass NIL;
+};
+// Which of the stops that were hit is a breakpoint: the first one that isn't silent, by its number. -1 if there's none.
+func:first_break = int64(Desk->:d) never fails {
+    int64:best = 0i64 - 1i64;
+    for (int64:i in 0i64...d.run.hits.count) {
+        Stop:t = d.s.stops[d.run.hits[i]];
+        if ((raw is_watch(t.kind)) || (raw begins(raw stop_text(d, t.commands), "silent\n"))) { continue; }
+        if (best < 0i64) { best = i; } else if (t.number < d.s.stops[d.run.hits[best]].number) { best = i; }
+    }
+    pass best;
+};
+// Watched expressions say what has changed, up to the first breakpoint by number, which has the last word. The answer is whether
+// there's none.
+func:say_watched = bool(Desk->:d, int64:told) never fails {
+    int64:last = raw first_break(d);
+    for (int64:i in 0i64...d.run.hit_words.count) {
+        Stop:t = d.s.stops[d.run.hits[i]];
+        if (!(raw is_watch(t.kind)) || (raw begins(raw stop_text(d, t.commands), "silent\n"))) { continue; }
+        if (last >= 0i64) { if (t.number > d.s.stops[d.run.hits[last]].number) { continue; } }
+        drop say(d, string_from_bytes(d.run.hit_words[i].ptr, d.run.hit_words[i].len));
+        drop set_variable_int(d, "_hit_bpnum", t.number);
+        drop set_variable_int(d, "_hit_locno", 1i64);
+    }
+    pass last < 0i64;
 };
 // The temporary ones among those that were hit are done now.
 func:delete_hit = NIL(Desk->:d) never fails {
