@@ -124,3 +124,6 @@ frame
 frame 0
 frame apply all -q next
 frame
+---
+delete
+continue

@@ -184,6 +184,14 @@ pub func:symbol_in = SymbolId(Session->:s, Files->:f, ImageId:i, string:name) ne
     pass best;
 };
 
+// All of them: a library may have several versions of a function.
+pub func:symbols_in = NIL(Session->:s, Files->:f, ImageId:i, string:name, List<SymbolId>->:out) never fails {
+    Image:m = s.images[i.i];
+    uint8[]:b = raw image_bytes(s, f, i);
+    for (int64:k in m.first_symbol...(m.first_symbol + m.symbol_count)) { if (raw is_named(f, b, s.symbols[k].name_at, name)) { drop list_push(out, SymbolId{ i: k }); } }
+    pass NIL;
+};
+
 #[derive(Copy)]
 pub struct:Named = { ImageId:image; SymbolId:symbol; uint64:address; uint64:offset; };       // the address in memory, and how far behind it
 

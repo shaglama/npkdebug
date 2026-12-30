@@ -380,19 +380,21 @@ func:places_of_code = NIL(Desk->:d, string:name, List<Spot>->:out) never fails {
         for (int64:i in 1i64...d.s.images.count) {
             Image:m = d.s.images[i];
             if (m.kind == ImageKind.Debug || m.file < 0i64) { continue; }
-            SymbolId:id = raw symbol_in(@d.s, @d.f, ImageId{ i: i }, name);
-            if (id.i == 0i64 && m.debug.i != 0i64) { id = raw symbol_in(@d.s, @d.f, m.debug, name); }
-            if (id.i == 0i64) { continue; }
-            Symbol:y = d.s.symbols[id.i];
-            uint64:at = y.address +% m.bias;
-            if ((y.rank < 2u8) != (turn == 0i64) || !(raw lies_in_code(d, at))) { continue; }
-            Spot:x = NO_SPOT;
-            x.address = at;
-            if (y.kind == SymbolKind.Resolver) {
-                uint64:to = raw chosen_by(d, name, at);
-                if (to != 0u64) { x.address = to; } else { x.resolver = true; x.by_address = true; }
+            List<SymbolId>:all = raw list_init::<SymbolId>(2i64);
+            drop symbols_in(@d.s, @d.f, ImageId{ i: i }, name, @all);
+            if (all.count == 0i64 && m.debug.i != 0i64) { drop symbols_in(@d.s, @d.f, m.debug, name, @all); }
+            for (int64:k in 0i64...all.count) {
+                Symbol:y = d.s.symbols[all[k].i];
+                uint64:at = y.address +% m.bias;
+                if ((y.rank < 2u8) != (turn == 0i64) || !(raw lies_in_code(d, at))) { continue; }
+                Spot:x = NO_SPOT;
+                x.address = at;
+                if (y.kind == SymbolKind.Resolver) {
+                    uint64:to = raw chosen_by(d, name, at);
+                    if (to != 0u64) { x.address = to; } else { x.resolver = true; x.by_address = true; }
+                }
+                drop list_push(out, x);
             }
-            drop list_push(out, x);
         }
         if ((<-out).count > 0i64) { pass NIL; }
     }

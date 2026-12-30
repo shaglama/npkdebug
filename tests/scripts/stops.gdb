@@ -242,7 +242,7 @@ print $_
 ---
 delete
 kill
-rbreak ^t
+rbreak ^tw
 commands
 print 1
 end

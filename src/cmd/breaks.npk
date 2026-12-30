@@ -36,6 +36,7 @@ use "./framing.npk".*;
 use "./running.npk".*;
 use "./script.npk".*;
 use "../dwarf/types.npk".*;
+use "../image/image.npk".*;
 
 // --- break -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -158,7 +159,7 @@ pub func:say_stop = NIL(Desk->:d, int64:row) never fails {
     drop say_number(d, t.number);
     if (t.location_count == 0i64) { drop say(d, " ("); drop say(d, raw stop_text(d, t.place)); drop say_line(d, ") pending."); pass NIL; }
     Location:l = d.s.locations[t.first_location.i];
-    drop say(d, is (l.resolver && t.location_count == 1i64) : " at gnu-indirect-function resolver at " : " at ");
+    drop say(d, is (raw is_resolver(d, t)) : " at gnu-indirect-function resolver at " : " at ");
     drop say_hex(d, l.address);
     if (t.location_count > 1i64 && l.line == 0i64) { drop say(d, " ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
     if (t.location_count > 1i64) { drop say(d, ": "); drop say(d, raw stop_text(d, t.place)); drop say(d, ". ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
@@ -522,7 +523,17 @@ func:say_what = NIL(Desk->:d, Stop:t) never fails {
     drop say(d, words);
     pass NIL;
 };
-func:is_resolver = bool(Desk->:d, Stop:t) never fails { if (t.location_count != 1i64) { pass false; } pass d.s.locations[t.first_location.i].resolver; };
+// Whether a stop waits for a resolver. Of several places, the one in the file that was there first counts.
+func:is_resolver = bool(Desk->:d, Stop:t) never fails {
+    int64:first = 9223372036854775807i64;
+    bool:is_one = false;
+    for (int64:i in 0i64...t.location_count) {
+        Location:l = d.s.locations[t.first_location.i + i];
+        int64:image = (raw image_at(@d.s, l.address)).i;
+        if (image < first) { first = image; is_one = l.resolver; }
+    }
+    pass is_one;
+};
 func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails {
     Stop:t = d.s.stops[row];
     int64:from_ = d.out.len;

@@ -454,6 +454,7 @@ def stubs():
                 " ;; output strlen ;; print strlen == 0 ;; x/1xb strlen ;; info symbol strlen ;; info address strlen ;; break strlen ;; info breakpoints ;; print $strlen = strlen ;; info line strlen ;; info scope strlen ;; list strlen"
                 " ;; ptype strlen(\"a\") ;; print &strlen == &strlen ;; print malloc ;; print *malloc ;; print malloc + 1 ;; print malloc == 0 ;; print !malloc ;; print -malloc ;; print malloc[1] ;; print stdout ;; print environ ;; print &environ"
                 " ;; print (long)&environ").split(" ;; ")
+    yield from ("info functions ^mtx ;; info functions ^mq_o ;; info functions ^pthread_mutex_l ;; info variables ^_dl_r").split(" ;; ")
 
 
 def chosen():
@@ -469,7 +470,7 @@ def spaces():
                 " ;; info linker-namespaces 1 2 ;; info sharedlibrary counter ;; info sharedlibrary zz ;; break count ;; info breakpoints ;; continue ;; bt ;; print $_linker_namespace ;; print $_linker_namespace_count ;; print counted"
                 " ;; print &counted ;; frame 1 ;; print $_linker_namespace ;; delete 2 ;; continue ;; info linker-namespaces ;; continue ;; info linker-namespaces ;; continue ;; info linker-namespaces ;; info sharedlibrary").split(" ;; ")
     yield "run"
-    yield from ("info sharedlibrary ;; continue ;; info sharedlibrary ;; info linker-namespaces ;; continue ;; info sharedlibrary ;; info linker-namespaces 2 ;; break count ;; continue ;; print $_linker_namespace ;; next ;; next ;; print $_linker_namespace ;; step ;; info symbol $pc ;; finish ;; delete 2 ;; continue ;; info sharedlibrary ;; continue ;; info sharedlibrary ;; continue ;; info sharedlibrary").split(" ;; ")
+    yield from ("info sharedlibrary ;; continue ;; info sharedlibrary ;; info linker-namespaces ;; continue ;; info sharedlibrary ;; info linker-namespaces 2 ;; break count ;; continue ;; print $_linker_namespace ;; next ;; next ;; print $_linker_namespace ;; step ;; info symbol $pc ;; finish ;; delete 2 ;; continue ;; info sharedlibrary ;; continue ;; info sharedlibrary ;; continue ;; info sharedlibrary ;; print _dl_debug_state ;; info symbol _dl_debug_state").split(" ;; ")
 
 
 def probes():

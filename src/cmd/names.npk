@@ -225,8 +225,12 @@ func:other_symbols = NIL(Desk->:d, Wanted->:w, Pattern->:p, bool:collects, List<
                 if (turn == 1i64) { if ((raw symbol_in(@d.s, @d.f, ImageId{ i: i }, name)).i != 0i64) { continue; } }
                 if (code) { Here:h = raw here_at(d, at); if (h.in_unit.i != 0i64) { continue; } }
                 else if (raw is_known_data(d, name)) { continue; }
-                // They come nearly in order
+                // They come nearly in order. A name with several versions may stand for one place several times
                 int64:n = places.count;
+                bool:twice = false;
+                int64:k_ = n;
+                while (k_ > 0i64) decreases k_ { if (places[k_ - 1i64] < at) { break; } if (places[k_ - 1i64] == at) { if (raw same(string_from_bytes(names[k_ - 1i64].ptr, names[k_ - 1i64].len), name)) { twice = true; break; } } k_ = k_ - 1i64; }
+                if (twice) { continue; }
                 drop list_push(@places, at);
                 drop list_push(@names, raw copy_of(name));
                 while (n > 0i64) decreases n {
@@ -321,6 +325,10 @@ pub func:break_at_all = NIL(Desk->:d, string:words) never fails {
         else {
             int64:k = i - order.count;
             place = raw copy_of(string_from_bytes(others[k].ptr, others[k].len));
+            // One breakpoint has all places with this name
+            bool:done = false;
+            for (int64:j in 0i64...k) { if (raw same(string_from_bytes(others[j].ptr, others[j].len), place)) { done = true; break; } }
+            if (done) { continue; }
             text = string_concat(string_concat("<function, no debug info> ", place), ";");
         }
         if ((raw make_break(d, place, StopKind.Break, false, false)) == 0i64) { d.failed = false; continue; }
