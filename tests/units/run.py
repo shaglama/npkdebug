@@ -8,8 +8,10 @@ names what's wrong, and exits 0 if nothing is. What it needs around it is made i
 be left: no process, and no file outside its folder.
 """
 import concurrent.futures
+import lzma
 import os
 import pathlib
+import random
 import signal
 import subprocess
 import sys
@@ -77,7 +79,33 @@ def live(program, folder):
     return wrong
 
 
-RUNS = {"io": io, "live": live}
+def unpack(program, folder):
+    """Sections that objcopy has packed, and a file from xz. Some of them are then damaged."""
+    at = pathlib.Path(folder)
+    chance = random.Random(7)
+    calls = harness.BUILT / "calls"
+    # What repeats itself near and far, what never does, and the bytes of a program
+    data = calls.read_bytes() + b"a" * 70000 + chance.randbytes(30000) + bytes(range(256)) * 300 + calls.read_bytes()[:9000]
+    (at / "data").write_bytes(data)
+    good = []
+    for way in ("none", "zlib", "zlib-gnu", "zstd"):
+        subprocess.run(["objcopy", "--add-section", ".debug_try=data", f"--compress-debug-sections={way}", calls, f"with-{way}"], cwd=folder, check=True, capture_output=True)
+        good.append(f"with-{way}")
+    for name, more in (("plain", {}), ("other", dict(lc=0, lp=2, pb=0, dict_size=4096))):
+        (at / f"{name}.xz").write_bytes(lzma.compress(data, check=lzma.CHECK_CRC32, filters=[dict(id=lzma.FILTER_LZMA2, preset=6, **more)]))
+        good.append(f"{name}.xz")
+    bad = []
+    for i in range(90):
+        source = good[1 + i % 5]
+        text = bytearray((at / source).read_bytes())
+        for _ in range(chance.choice((1, 4, 30))):
+            text[chance.randrange(64 if chance.random() < 0.1 else len(text) // 3, len(text))] = chance.randrange(256)
+        bad.append(f"bad{i}-{source}")
+        (at / bad[-1]).write_bytes(text[:chance.randrange(200, len(text))] if i % 7 == 0 else text)
+    return [run(program, "data", *good, "--", *bad, folder=folder)]
+
+
+RUNS = {"io": io, "live": live, "unpack": unpack}
 
 
 def one(job):

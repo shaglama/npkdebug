@@ -4,7 +4,7 @@
 
 A debugger for Linux programs on x86-64, written in [Nitpick](https://github.com/alternative-intelligence-cp/nitpick). It has the commands of gdb, and goes further.
 
-> **It has just begun.** npkdebug can start a program, stop it at a function, show the stack, registers and memory, and go on. It knows names, and no lines or variables yet. [The plan](roadmap/plan/06-MASTER-PARALLEL-EXECUTION-PLAN.md#2-checkpoints) says how far it is.
+> **It has just begun.** npkdebug can start a program, stop it at a function, show the stack, registers and memory, and go on. It has gdb's settings, scripts, aliases and help, a line editor with completion, and it finds names in stripped programs too. It knows no lines or variables yet. [The plan](roadmap/plan/06-MASTER-PARALLEL-EXECUTION-PLAN.md#2-checkpoints) says how far it is.
 
 ## What it's going to be
 
@@ -22,7 +22,7 @@ It's one of a family: the C compiler [npkcee](https://github.com/shaglama/npkcee
 | | |
 | :--- | :--- |
 | [The plan](roadmap/plan/README.md) | what npkdebug does, and 58 packages of work with 11 checkpoints |
-| [The cases](docs/TESTING.md#the-cases) | 199 cases: small talks with a debugger, with every answer known and tried with gdb. Four of them show where npkdebug will do better, [each with its reason](roadmap/plan/02-COMMANDS-AND-ANSWERS-SPEC.md#9-where-npkdebug-differs-from-gdb-171) |
+| [The cases](docs/TESTING.md#the-cases) | 203 cases: small talks with a debugger, with every answer known and tried with gdb. Four of them show where npkdebug will do better, [each with its reason](roadmap/plan/02-COMMANDS-AND-ANSWERS-SPEC.md#9-where-npkdebug-differs-from-gdb-171) |
 | [A tracer](tests/seed/tracer.npk) | 178 lines of Nitpick that start a program, stop it at a place, and let it go: the smallest debugger, and the proof that it can be done |
 | [Findings](docs/FINDINGS.md) | what npkdebug learned about Nitpick |
 | [Measurements](research/2026-12-30-gdb-and-the-machine.md) | how long gdb takes, and what Linux and Nitpick offer |
@@ -33,8 +33,10 @@ It's one of a family: the C compiler [npkcee](https://github.com/shaglama/npkcee
 
 ```bash
 LLVM_BIN=/usr/lib/llvm-20/bin scripts/build.sh src/npkdebug.npk
-build/npkdebug -batch -ex 'break FUNCTION' -ex run -ex backtrace -ex 'info registers' --args PROGRAM ARGUMENTS
+build/npkdebug --args PROGRAM ARGUMENTS
 ```
+
+Then `break FUNCTION`, `run`, `backtrace`, `info registers`, `x/16xb $pc`, `info symbol 0x401176`, `help`, or Tab.
 
 ## Try the tests
 

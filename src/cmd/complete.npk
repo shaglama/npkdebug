@@ -1,0 +1,303 @@
+// What a line could go on to: `complete`, and the Tab key (plan doc 02 §2, WP-06).
+
+mod:complete;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../io/paths.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./running.npk".*;
+
+// The words that fit, each as the whole line would be.
+pub struct:Fits = {
+    List<string>:lines;
+    string:before;               // what stands in front of the word that's completed
+    int64:most;                  // `max-completions`, or -1
+    bool:cut;                    // there would be more
+};
+
+pub func:fits_new = Fits(int64:most) never fails { pass Fits{ lines: raw list_init::<string>(16i64), before: "", most: most, cut: false }; };
+
+// Puts a word in its place in the order of the alphabet, once.
+func:add = NIL(Fits->:f, string:word) never fails {
+    int64:lo = 0i64;
+    int64:hi = f.lines.count;
+    while (lo < hi) decreases hi - lo {
+        int64:mid = lo + ((hi - lo) / 2i64);
+        string:x = string_from_bytes(f.lines[mid].ptr, f.lines[mid].len);
+        if (raw same(x, word)) { pass NIL; }
+        if (raw less(x, word)) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    if (f.most >= 0i64 && f.lines.count >= f.most) { f.cut = true; pass NIL; }
+    drop list_push(@f.lines, raw copy_of(word));
+    int64:i = f.lines.count - 1i64;
+    while (i > lo) decreases i - lo {
+        string:above = raw copy_of(string_from_bytes(f.lines[i - 1i64].ptr, f.lines[i - 1i64].len));
+        f.lines[i] = move(above);
+        i = i - 1i64;
+    }
+    f.lines[lo] = raw copy_of(word);
+    pass NIL;
+};
+func:add_if = NIL(Fits->:f, string:word, string:begin) never fails { if (raw begins(word, begin)) { drop add(f, word); } pass NIL; };
+
+// --- the kinds of words ---------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:WordKind = { Nothing; Place; Value; File; Folder; Signal; Register; Command; Setting; };
+
+// Which commands take which kind of words
+fixed int64[20]:TAKES_PLACE = [
+    C_BREAK, C_TBREAK, C_HBREAK, C_THBREAK, C_UNTIL, C_ADVANCE, C_LIST, C_CLEAR, C_JUMP, C_EDIT, C_DPRINTF, C_TRACE, C_FTRACE, C_INFO_LINE,
+    C_INFO_SCOPE, C_FRAME_FUNCTION, C_SELECT_FRAME_FUNCTION, C_INFO_FRAME_FUNCTION, C_SKIP_FUNCTION, C_DISASSEMBLE];
+fixed int64[18]:TAKES_VALUE = [
+    C_PRINT, C_CALL, C_OUTPUT, C_X, C_DISPLAY, C_PTYPE, C_WHATIS, C_WATCH, C_RWATCH, C_AWATCH, C_INFO_SYMBOL, C_INFO_ADDRESS, C_RETURN,
+    C_IF, C_WHILE, C_INFO_VTBL, C_EXPLORE, C_CONDITION];
+fixed int64[18]:TAKES_FILE = [
+    C_FILE, C_EXEC_FILE, C_SYMBOL_FILE, C_ADD_SYMBOL_FILE, C_REMOVE_SYMBOL_FILE, C_CORE_FILE, C_SOURCE, C_RUN, C_START, C_STARTI, C_SHELL,
+    C_MAKE, C_LOAD, C_RESTORE, C_GENERATE_CORE_FILE, C_SAVE_BREAKPOINTS, C_TARGET_CORE, C_TARGET_EXEC];
+fixed int64[3]:TAKES_FOLDER = [
+    C_CD, C_DIRECTORY, C_PATH];
+fixed int64[6]:TAKES_SIGNAL = [
+    C_HANDLE, C_SIGNAL, C_QUEUE_SIGNAL, C_CATCH_SIGNAL, C_TCATCH_SIGNAL, C_INFO_SIGNALS];
+fixed int64[2]:TAKES_REGISTER = [
+    C_INFO_REGISTERS, C_INFO_ALL_REGISTERS];
+fixed int64[8]:TAKES_COMMAND = [
+    C_COMPLETE, C_HELP, C_FRAME_APPLY_ALL, C_THREAD_APPLY_ALL, C_FAAS, C_TAAS, C_TFAAS, C_PIPE];
+fixed int64[2]:TAKES_SETTING = [
+    C_SHOW, C_WITH];
+
+func:kind_behind = WordKind(int64:id) pure never fails {
+    for (int64:i in 0i64...20i64) { if (TAKES_PLACE[i] == id) { pass WordKind.Place; } }
+    for (int64:i in 0i64...18i64) { if (TAKES_VALUE[i] == id) { pass WordKind.Value; } }
+    for (int64:i in 0i64...18i64) { if (TAKES_FILE[i] == id) { pass WordKind.File; } }
+    for (int64:i in 0i64...3i64) { if (TAKES_FOLDER[i] == id) { pass WordKind.Folder; } }
+    for (int64:i in 0i64...6i64) { if (TAKES_SIGNAL[i] == id) { pass WordKind.Signal; } }
+    for (int64:i in 0i64...2i64) { if (TAKES_REGISTER[i] == id) { pass WordKind.Register; } }
+    for (int64:i in 0i64...8i64) { if (TAKES_COMMAND[i] == id) { pass WordKind.Command; } }
+    for (int64:i in 0i64...2i64) { if (TAKES_SETTING[i] == id) { pass WordKind.Setting; } }
+    pass WordKind.Nothing;
+};
+
+func:add_symbols = NIL(Desk->:d, Fits->:f, string:word, bool:code) never fails {
+    for (int64:i in 1i64...d.s.images.count) {
+        if (d.s.images[i].file < 0i64) { continue; }
+        uint8[]:b = raw image_bytes(@d.s, @d.f, ImageId{ i: i });
+        for (int64:k in d.s.images[i].first_symbol...(d.s.images[i].first_symbol + d.s.images[i].symbol_count)) {
+            Symbol:y = d.s.symbols[k];
+            if (code && y.kind != SymbolKind.Function && y.kind != SymbolKind.Resolver) { continue; }
+            // Those of the PLT aren't names of the program
+            if (y.name_at < 0i64) { continue; }
+            if (word.len > 0i64 && (y.name_at >= b.len || b[y.name_at] != (raw byte_at(word, 0i64)))) { continue; }
+            string:n = raw symbol_name(@d.s, @d.f, ImageId{ i: i }, SymbolId{ i: k });
+            if ((raw begins(n, word)) && (raw find_byte(n, 64u8, 0i64)) < 0i64) { drop add(f, n); if (f.cut) { pass NIL; } }
+        }
+    }
+    pass NIL;
+};
+
+func:add_files = NIL(Desk->:d, Fits->:f, string:word, bool:only_folders) never fails {
+    string:folder = "";
+    string:last = raw copy_of(word);
+    for (int64:i in 0i64...word.len) { if (raw byte_at(word, i) == 47u8) { folder = raw copy_of(raw part(word, 0i64, i + 1i64)); last = raw copy_of(raw from(word, i + 1i64)); } }
+    string:opened = raw either(folder.len == 0i64, ".", folder);
+    if (raw begins(opened, "~/")) { opened = string_concat(raw from_environment(d, "HOME"), raw from(opened, 1i64)); }
+    int64:file = raw k_open(opened, OPEN_READ);
+    if (file < 0i64) { pass NIL; }
+    defer { drop k_close(file); }
+    Block:room = raw block_new(32768i64);
+    defer { drop block_free(@room); }
+    // ends with the folder's last name
+    while (true) unbounded {
+        int64:n = raw k_names(file, room);
+        if (n <= 0i64) { break; }
+        int64:at = 0i64;
+        while (at < n) unbounded {                              // each row says how long it is, at least 24 bytes
+            int64:len = (raw get16(room, at + 16i64)) => int64;
+            if (len < 24i64) { break; }
+            uint8:kind = raw get8(room, at + 18i64);
+            int64:ends = at + 19i64;
+            while (ends < at + len && (raw get8(room, ends)) != 0u8) decreases (at + len) - ends { ends = ends + 1i64; }
+            string:name = raw copy_of(raw text_at(room, at + 19i64, ends - (at + 19i64)));
+            at = at + len;
+            if ((raw same(name, ".")) || (raw same(name, "..")) || !(raw begins(name, last)) || (last.len == 0i64 && (raw begins(name, ".")))) { continue; }
+            string:whole = string_concat(folder, name);
+            bool:is_one = kind == 4u8;
+            if (kind == 10u8 || kind == 0u8) { is_one = raw is_folder(raw k_facts(string_concat(opened, string_concat("/", name)), d.b)); }
+            if (is_one) { drop add(f, string_concat(whole, "/")); }
+            else if (!only_folders) { drop add(f, whole); }
+        }
+    }
+    pass NIL;
+};
+
+// The next word of settings' names behind `so_far`, which is empty or ends in a blank.
+func:add_settings = NIL(Fits->:f, string:so_far, string:word) never fails {
+    for (int64:i in 0i64...SETTING_COUNT) {
+        string:n = raw setting_name(i);
+        if (!(raw begins(n, so_far))) { continue; }
+        string:rest = raw from(n, so_far.len);
+        int64:blank = raw find_byte(rest, 32u8, 0i64);
+        drop add_if(f, raw part(rest, 0i64, is (blank < 0i64) : rest.len : blank), word);
+    }
+    pass NIL;
+};
+
+// What stands behind `set`, `show` and `with`: a name of several words, and then a value.
+func:complete_setting = NIL(Fits->:f, string:words, bool:with_value) never fails {
+    int64:cut = words.len;
+    while (cut > 0i64) decreases cut { if ((raw byte_at(words, cut - 1i64)) == 32u8) { break; } cut = cut - 1i64; }
+    string:word = raw from(words, cut);
+    string:front = raw part(words, 0i64, cut);
+    f.before = string_concat(f.before, front);
+    if (front.len == 0i64) { drop add_settings(f, "", word); pass NIL; }
+    Buf:name = raw buf_new();
+    defer { drop buf_free(@name); }
+    SettingAt:s = raw find_setting(front, @name);
+    if (s.id < 0i64) {
+        if (name.len > 0i64 && s.taken >= front.len) { drop add_settings(f, raw buf_view(@name), word); }
+        pass NIL;
+    }
+    if (!with_value || s.taken < front.len) { pass NIL; }
+    string:r = string_from_bytes(SETTINGS[s.id].ptr, SETTINGS[s.id].len);
+    string:kind = raw between_bars(r, 1i64);
+    if ((raw same(kind, "Count")) && word.len == 0i64) { drop add(f, "NUMBER"); }
+    string:takes = raw between_bars(r, 3i64);
+    int64:at = 0i64;
+    while (at < takes.len) decreases takes.len - at { drop add_if(f, raw next_word(takes, @at), word); }
+    pass NIL;
+};
+
+pub fixed string[31]:SIGNALS_KNOWN = [
+    "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM",
+    "SIGTERM", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH",
+    "SIGIO", "SIGPWR", "SIGSYS", "SIGSTKFLT"];
+
+fixed string[9]:SHOWS = ["version", "values", "convenience", "user", "commands", "copying", "warranty", "configuration", "paths"];
+
+func:complete_words = NIL(Desk->:d, Fits->:f, int64:id, string:words) never fails {
+    WordKind:kind = raw kind_behind(id);
+    if (kind == WordKind.Nothing) { pass NIL; }
+    if (kind == WordKind.Command) { drop complete_command(d, f, words); pass NIL; }
+    if (kind == WordKind.Setting) {
+        int64:dashes = raw find(words, "-- ", 0i64);
+        if (id == C_WITH && dashes >= 0i64) {
+            f.before = string_concat(f.before, raw part(words, 0i64, dashes + 3i64));
+            drop complete_command(d, f, raw from(words, dashes + 3i64));
+        } else { drop complete_setting(f, words, id == C_WITH); }
+        if (id == C_SHOW && (raw find_byte(words, 32u8, 0i64)) < 0i64) { for (int64:i in 0i64...9i64) { drop add_if(f, string_from_bytes(SHOWS[i].ptr, SHOWS[i].len), words); } }
+        pass NIL;
+    }
+    // The last word: a name is cut at whatever can't be in one, a path at a blank
+    int64:cut = words.len;
+    bool:path = kind == WordKind.File || kind == WordKind.Folder;
+    while (cut > 0i64) decreases cut {
+        uint8:c = raw byte_at(words, cut - 1i64);
+        if (is (path) : c == 32u8 : !(raw is_word(c)) && c != 36u8) { break; }
+        cut = cut - 1i64;
+    }
+    string:word = raw copy_of(raw from(words, cut));
+    f.before = string_concat(f.before, raw part(words, 0i64, cut));
+    if (path) { drop add_files(d, f, word, kind == WordKind.Folder); }
+    else if (kind == WordKind.Place) { drop add_symbols(d, f, word, true); }
+    else if (kind == WordKind.Signal) { for (int64:i in 0i64...31i64) { drop add_if(f, string_from_bytes(SIGNALS_KNOWN[i].ptr, SIGNALS_KNOWN[i].len), word); } }
+    else if (kind == WordKind.Register || (raw byte_at(word, 0i64)) == 36u8) {
+        bool:dollar = (raw byte_at(word, 0i64)) == 36u8;
+        for (int64:i in 0i64...REG_COUNT) {
+            string:n = string_from_bytes(REG_NAMES[i].ptr, REG_NAMES[i].len);
+            if (n.len > 0i64) { drop add_if(f, raw either(dollar, string_concat("$", n), n), word); }
+        }
+    }
+    else { drop add_symbols(d, f, word, false); }
+    pass NIL;
+};
+
+// A command, or what stands behind one.
+func:complete_command = NIL(Desk->:d, Fits->:f, string:line) never fails {
+    string:prefix = "";
+    int64:at = 0i64;
+    int64:id = NOT_THERE;
+    Buf:list = raw buf_new();
+    defer { drop buf_free(@list); }
+    while (at <= line.len) decreases (line.len - at) + 1i64 {
+        int64:ends = at;
+        while (ends < line.len) decreases line.len - ends { if (!(raw of_a_name(raw byte_at(line, ends)))) { break; } ends = ends + 1i64; }
+        string:word = raw copy_of(raw part(line, at, ends));
+        if (ends == line.len) {
+            // The word that's still being written
+            for (int64:c in 0i64...COMMAND_COUNT) {
+                if (raw left_out(c)) { continue; }
+                for (int64:n in 0i64...16i64) {
+                    string:name = raw name_of(c, n);
+                    if (name.len == 0i64) { break; }
+                    if (!(raw begins(name, prefix)) || !(raw is_offered(c, n))) { continue; }
+                    string:last = raw from(name, prefix.len);
+                    if ((raw find_byte(last, 32u8, 0i64)) < 0i64) { drop add_if(f, last, word); }
+                }
+            }
+            for (int64:i in 0i64...d.own.count) {
+                string:name = string_from_bytes(d.own[i].name.ptr, d.own[i].name.len);
+                if (d.own[i].unlisted || !(raw begins(name, prefix))) { continue; }
+                string:last = raw from(name, prefix.len);
+                if ((raw find_byte(last, 32u8, 0i64)) < 0i64) { drop add_if(f, last, word); }
+            }
+            string:before = raw copy_of(f.before);
+            f.before = string_concat(before, raw part(line, 0i64, at));
+            // `show en` is a setting too, and `frame` and the like take other words
+            if (id == C_SHOW || id == C_SET) { drop add_settings(f, "", word); }
+            if (f.lines.count == 0i64 && id >= 0i64) { f.before = move(before); f.before = string_concat(f.before, raw part(line, 0i64, at)); drop complete_words(d, f, id, raw from(line, at)); }
+            pass NIL;
+        }
+        int64:next = is (word.len == 0i64) : NOT_THERE : raw find_command(d, prefix, word, @list);
+        if (next < 0i64) {
+            if (id < 0i64) { pass NIL; }
+            break;
+        }
+        id = next;
+        at = ends;
+        while (at < line.len) decreases line.len - at { if ((raw byte_at(line, at)) != 32u8) { break; } at = at + 1i64; }
+        if (id >= COMMAND_COUNT) { id = d.own[id - COMMAND_COUNT].target; break; }
+        if (!(raw has_parts(id))) { break; }
+        prefix = string_concat(raw command_name(id), " ");
+    }
+    f.before = string_concat(f.before, raw part(line, 0i64, at));
+    int64:behind = at;
+    string:first = raw copy_of(raw next_word(line, @behind));
+    if (id < 0i64) { pass NIL; }
+    if (id == C_SET && first.len >= 3i64 && behind > at + first.len && (raw begins("variable", first))) {
+        f.before = string_concat(f.before, raw part(line, at, behind));
+        drop complete_words(d, f, C_PRINT, raw from(line, behind));
+    }
+    else if (id == C_SET) { drop complete_setting(f, raw from(line, at), true); }
+    else { drop complete_words(d, f, id, raw from(line, at)); }
+    pass NIL;
+};
+
+// All lines that `line` could go on to. Each word of `lines` is behind `before`.
+pub func:complete_line = Fits(Desk->:d, string:line) never fails {
+    Fits:f = raw fits_new(raw number_of(d, S_MAX_COMPLETIONS));
+    int64:first = 0i64;
+    while (first < line.len) decreases line.len - first { if ((raw byte_at(line, first)) != 32u8) { break; } first = first + 1i64; }
+    drop complete_command(d, @f, raw from(line, first));
+    pass f;
+};
+
+pub func:cmd_complete = NIL(Desk->:d, string:words) never fails {
+    Fits:f = raw complete_line(d, words);
+    for (int64:i in 0i64...f.lines.count) { drop say(d, f.before); drop say_line(d, string_from_bytes(f.lines[i].ptr, f.lines[i].len)); }
+    if (f.cut) {
+        drop say(d, f.before);
+        drop say(d, " *** List may be truncated, max-completions reached. ***\n");
+    }
+    pass NIL;
+};

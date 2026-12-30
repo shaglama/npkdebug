@@ -1,0 +1,47 @@
+// Lines that somebody types, or that come from a file or a pipe on standard input (plan doc 02 §2, WP-06).
+
+mod:input;
+
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+
+pub struct:Input = {
+    Block:room;
+    int64:at;                    // what's read and not taken yet
+    int64:ends;
+    bool:over;                   // nothing comes any more
+    bool:terminal;               // somebody types, so questions can be asked
+};
+
+pub fixed int64:INPUT_ROOM = 16384i64;
+
+pub func:input_new = Input() never fails {
+    Block:b = raw block_new(INPUT_ROOM);
+    // TCGETS says whether it's a terminal
+    bool:t = (raw k_ioctl(0i64, 21505i64, b.at)) >= 0i64;
+    pass Input{ room: b, at: 0i64, ends: 0i64, over: false, terminal: t };
+};
+pub func:input_free = NIL(Input->:i) never fails { Block:b = i.room; drop block_free(@b); i.room = NO_BLOCK; pass NIL; };
+
+// The next line without its end. False if there's none.
+pub func:read_line = bool(Input->:i, Buf->:line) never fails {
+    drop buf_clear(line);
+    bool:some = false;
+    while (true) unbounded {                              // ends with the line, or with the input
+        while (i.at < i.ends) decreases i.ends - i.at {
+            uint8:c = raw get8(i.room, i.at);
+            i.at = i.at + 1i64;
+            some = true;
+            if (c == 10u8) { pass true; }
+            drop put_byte(line, c);
+        }
+        if (i.over) { pass some; }
+        i.at = 0i64;
+        i.ends = 0i64;
+        int64:n = raw k_read(0i64, i.room.at, INPUT_ROOM);
+        if (n == -4i64) { continue; }                     // a signal came in between
+        if (n <= 0i64) { i.over = true; } else { i.ends = n; }
+    }
+    pass some;
+};

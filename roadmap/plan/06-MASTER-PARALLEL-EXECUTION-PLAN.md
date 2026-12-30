@@ -1,6 +1,6 @@
 # 06 — `npkdebug` Work Plan (58 Work Packages, 10 Stages, 24 Gates, 11 Checkpoints)
 
-> **Whoever builds starts here.** Find the first package in §3 whose state is `open` and whose *After* column is all `done`, read its card in [doc 07](./07-WORK-PACKAGE-CARDS.md), and follow §5. One package is one branch, one pull request and one merge.
+> **Whoever builds starts here.** Find the first package in §3 whose state is `open` and whose *After* column is all `done`, read its card in [doc 07](./07-WORK-PACKAGE-CARDS.md), and follow §5. One package is one branch, one pull request and one merge. Two that need each other may share them.
 
 ## 1. Stages
 
@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 199 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 203 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -46,8 +46,8 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-03` | 1 | `done` | `src/target/target.npk`, `src/live/start.npk`, `src/live/trace.npk`, `src/live/wait.npk`, `src/live/registers.npk`, `src/live/memory.npk`, `src/live/traps.npk`, `src/live/processor.npk` | `PORT-01, PORT-02, PORT-03 -> PORT-04` | `WP-02` | `AT-07` |
 | `WP-04` | 1 | `done` | `src/npkdebug.npk`, `src/driver/cli.npk`, `tests/cases/pending.txt` | `PORT-02, PORT-04 -> NONE` | `WP-03` | `AT-08` |
 | `WP-05` | 1 | `done` | `tests/proofs.py`, `tests/planted.py`, `scripts/z3.sh`, `docs/FINDINGS.md` | `PORT-01 -> NONE` | `WP-04` | `AT-09`, `AT-10` |
-| `WP-06` | 2 | `open` | `src/cmd/table.npk`, `src/cmd/settings.npk`, `src/cmd/gdb_names.npk`, `src/cmd/help.npk`, `src/cmd/complete.npk`, `src/cmd/line_editor.npk`, `src/front/text.npk`, `scripts/gen_commands.py` | `PORT-02, PORT-03 -> PORT-13` | `WP-05` | `AT-04`, `AT-08` |
-| `WP-07` | 2 | `open` | `src/image/image.npk`, `src/image/elf.npk`, `src/image/symbols.npk`, `src/image/separate.npk`, `src/image/unpack.npk`, `src/image/xz.npk` | `PORT-03, PORT-13 -> PORT-05` | `WP-06` | `AT-08` |
+| `WP-06` | 2 | `done` | `src/cmd/table.npk`, `src/cmd/interp.npk`, `src/cmd/settings.npk`, `src/cmd/gdb_names.npk`, `src/cmd/help.npk`, `src/cmd/help_texts.npk`, `src/cmd/plain.npk`, `src/cmd/running.npk`, `src/cmd/input.npk`, `src/cmd/typed.npk`, `src/cmd/complete.npk`, `src/cmd/line_editor.npk`, `src/cmd/terminal.npk`, `scripts/gen_commands.py`, `tests/terminal.py`, `tests/views.py` | `PORT-02, PORT-03 -> PORT-13` | `WP-05` | `AT-04`, `AT-08` |
+| `WP-07` | 2 | `done` | `src/image/image.npk`, `src/image/elf.npk`, `src/image/symbols.npk`, `src/image/jumps.npk`, `src/image/separate.npk`, `src/image/xz.npk`, `src/io/inflate.npk`, `src/io/zstd.npk`, `src/io/words.npk`, `src/cmd/files.npk`, `tests/symbols.py` | `PORT-03, PORT-13 -> PORT-05` | `WP-06` | `AT-07`, `AT-08` |
 | `WP-08` | 2 | `open` | `src/dwarf/units.npk`, `src/dwarf/forms.npk`, `src/dwarf/entries.npk`, `src/dwarf/ranges.npk` | `PORT-01, PORT-05 -> NONE` | `WP-07` | `AT-07` |
 | `WP-09` | 2 | `open` | `src/dwarf/index.npk`, `src/dwarf/index_threads.npk`, `src/dwarf/index_files.npk` | `PORT-05 -> PORT-06` | `WP-08` | `AT-07`, `AT-08` |
 | `WP-10` | 2 | `open` | `src/dwarf/lines.npk`, `src/source/files.npk`, `src/source/list.npk`, `src/base/pattern.npk` | `PORT-06, PORT-13 -> NONE` | `WP-09` | `AT-08` |
@@ -114,7 +114,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `AT-05` | `tracer` | `WP-00` | a small tracer in Nitpick counts how often a program comes by a place, and lets one go | by hand |
 | `AT-06` | `contracts` | `WP-01` | the numbers of the contracts are those of the C headers, of gdb, of `llvm-dwarfdump`, `readelf` and `objdump`, and of the processor; the session begins empty | these |
 | `AT-07` | `units` | `WP-02` | the parts of the program that can be called alone do what their tables say, at `-O0` and `-O2` | by hand |
-| `AT-08` | `cases`, `cases-O0` | `WP-04` | the cases hold for `npkdebug`, but those of `pending.txt`, which must fail | doc 05 §2 |
+| `AT-08` | `cases`, `cases-O0`, `terminal`, `symbols` | `WP-04` | the cases hold for `npkdebug`, but those of `pending.txt`, which must fail. The same keys leave the same screen, and addresses in 22 programs have the same names | doc 05 §2, gdb |
 | `AT-09` | `proofs` | `WP-05` | Z3 decides the contracts of doc 05 §8, and refuses each changed one | Z3 |
 | `AT-10` | `planted` | `WP-05` | a gate finds each planted fault. In CI only some of them, one or two for each part | the list |
 | `AT-11` | `dwarf` | `WP-14` | doc 05 §3 | `llvm-dwarfdump`, `readelf` |

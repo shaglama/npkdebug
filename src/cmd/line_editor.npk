@@ -1,0 +1,597 @@
+// Editing a line at the terminal: Emacs' keys and vi's, the lines from before, search, and completion (plan doc 02 §2,
+// WP-06).
+//
+// The line is bytes, and `at` is always in front of a whole character. After each key the line is drawn again from its
+// prompt on, but for a character at its end, which is just written.
+
+mod:line_editor;
+
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./input.npk".*;
+use "./settings.npk".*;
+use "./complete.npk".*;
+use "./terminal.npk".*;
+
+struct:Was = { string:text; int64:at; };                       // the line as it was, for undo
+
+pub struct:Editor = {
+    Terminal:t;
+    Buf:out;                     // what's to be written to the terminal
+    string:line;
+    int64:at;
+    string:prompt;
+    int64:row;                   // in which row of what's drawn the cursor is
+    int64:columns;
+    int64:place;                 // which of the old lines is shown; the new one is behind the last
+    string:waiting;              // the new line, while an old one is shown
+    string:killed;               // what Ctrl-Y puts back
+    bool:kill_goes_on;           // the last key took something away too, so that it's put together
+    List<Was>:undo;
+    bool:vi;
+    bool:commands;               // of vi, not text
+    int64:next_place;            // Ctrl-O: the old line to begin with the next time, or -1
+    string:last_find;
+};
+
+pub func:editor_new = Editor() never fails {
+    pass Editor{ t: raw terminal_new(), out: raw buf_new(), line: "", at: 0i64, prompt: "", row: 0i64, columns: 80i64, place: 0i64, waiting: "", killed: "",
+                 kill_goes_on: false, undo: raw list_init::<Was>(32i64), vi: false, commands: false, next_place: 0i64 - 1i64, last_find: "" };
+};
+pub func:editor_free = NIL(Editor->:e) never fails { drop terminal_free(@e.t); drop buf_free(@e.out); pass NIL; };
+
+// --- characters --------------------------------------------------------------------------------------------------------------------
+
+func:goes_on = bool(uint8:c) pure never fails { pass (c & 192u8) == 128u8; };          // a byte inside a character of UTF-8
+func:step_right = int64(string:s, int64:at) never fails {
+    int64:i = at;
+    if (i < s.len) { i = i + 1i64; }
+    while (i < s.len) decreases s.len - i { if (!(raw goes_on(raw byte_at(s, i)))) { break; } i = i + 1i64; }
+    pass i;
+};
+func:step_left = int64(string:s, int64:at) never fails {
+    int64:i = at;
+    if (i > 0i64) { i = i - 1i64; }
+    while (i > 0i64) decreases i { if (!(raw goes_on(raw byte_at(s, i)))) { break; } i = i - 1i64; }
+    pass i;
+};
+// How many columns the character at `at` takes: 2 for one that's not printed, which is shown as ^X, and for the wide ones
+// of East Asia and the pictures.
+func:width_at = int64(string:s, int64:at) never fails {
+    uint8:c = raw byte_at(s, at);
+    if (c < 32u8 || c == 127u8) { pass 2i64; }
+    if (c < 128u8) { pass 1i64; }
+    if (raw goes_on(c)) { pass 0i64; }
+    if (c < 224u8) { pass 1i64; }
+    uint32:second = ((raw byte_at(s, at + 1i64)) & 63u8) => uint32;
+    uint32:third = ((raw byte_at(s, at + 2i64)) & 63u8) => uint32;
+    if (c < 240u8) {
+        uint32:n = (((c & 15u8) => uint32) << 12u32) | (second << 6u32) | third;
+        bool:wide = (n >= 4352u32 && n <= 4447u32) || (n >= 11904u32 && n <= 42191u32) || (n >= 44032u32 && n <= 55203u32) || (n >= 63744u32 && n <= 64255u32)
+                 || (n >= 65072u32 && n <= 65135u32) || (n >= 65280u32 && n <= 65376u32) || (n >= 65504u32 && n <= 65510u32);
+        pass is (wide) : 2i64 : 1i64;
+    }
+    pass 2i64;
+};
+func:width = int64(string:s, int64:from_, int64:to) never fails {
+    int64:w = 0i64;
+    int64:i = from_;
+    while (i < to) decreases to - i { w = w + (raw width_at(s, i)); i = i + 1i64; }
+    pass w;
+};
+func:part_of_word = bool(uint8:c) pure never fails { pass raw is_word(c); };
+func:word_right = int64(string:s, int64:at) never fails {
+    int64:i = at;
+    while (i < s.len) decreases s.len - i { if (raw part_of_word(raw byte_at(s, i))) { break; } i = i + 1i64; }
+    while (i < s.len) decreases s.len - i { if (!(raw part_of_word(raw byte_at(s, i)))) { break; } i = i + 1i64; }
+    pass i;
+};
+func:word_left = int64(string:s, int64:at) never fails {
+    int64:i = at;
+    while (i > 0i64) decreases i { if (raw part_of_word(raw byte_at(s, i - 1i64))) { break; } i = i - 1i64; }
+    while (i > 0i64) decreases i { if (!(raw part_of_word(raw byte_at(s, i - 1i64)))) { break; } i = i - 1i64; }
+    pass i;
+};
+// Ctrl-W goes by blanks.
+func:blank_left = int64(string:s, int64:at) never fails {
+    int64:i = at;
+    while (i > 0i64) decreases i { if (!(raw is_blank(raw byte_at(s, i - 1i64)))) { break; } i = i - 1i64; }
+    while (i > 0i64) decreases i { if (raw is_blank(raw byte_at(s, i - 1i64))) { break; } i = i - 1i64; }
+    pass i;
+};
+
+// --- drawing ----------------------------------------------------------------------------------------------------------------------
+
+func:show = NIL(Editor->:e) never fails { if (!(raw flush_to(@e.out, 1i64))) { } pass NIL; };
+
+func:put_shown = NIL(Buf->:o, string:s) never fails {
+    for (int64:i in 0i64...s.len) {
+        uint8:c = raw byte_at(s, i);
+        if (c < 32u8) { drop put_byte(o, 94u8); drop put_byte(o, c + 64u8); }
+        else if (c == 127u8) { drop put(o, "^?"); }
+        else { drop put_byte(o, c); }
+    }
+    pass NIL;
+};
+
+func:move_by = NIL(Buf->:o, int64:n, uint8:how) never fails {
+    if (n <= 0i64) { pass NIL; }
+    drop put(o, "\x1b[");
+    drop put_signed(o, n);
+    drop put_byte(o, how);
+    pass NIL;
+};
+
+func:draw = NIL(Editor->:e) never fails {
+    e.columns = (raw terminal_size(@e.t)).columns;
+    string:line = raw copy_of(e.line);
+    drop move_by(@e.out, e.row, 65u8);
+    drop put(@e.out, "\r\x1b[J");
+    drop put(@e.out, e.prompt);
+    drop put_shown(@e.out, line);
+    int64:front = raw width(e.prompt, 0i64, e.prompt.len);
+    int64:all = front + (raw width(line, 0i64, line.len));
+    int64:here = front + (raw width(line, 0i64, e.at));
+    // At the right edge the terminal waits with the next row until something comes
+    if (all > 0i64 && (all % e.columns) == 0i64) { drop put(@e.out, "\r\n"); }
+    int64:last_row = all / e.columns;
+    e.row = here / e.columns;
+    drop move_by(@e.out, last_row - e.row, 65u8);
+    drop put_byte(@e.out, 13u8);
+    drop move_by(@e.out, here % e.columns, 67u8);
+    drop show(e);
+    pass NIL;
+};
+
+// Goes behind the line, for something else is written next.
+func:leave_line = NIL(Editor->:e) never fails {
+    e.at = e.line.len;
+    drop draw(e);
+    drop put(@e.out, "\r\n");
+    drop show(e);
+    e.row = 0i64;
+    pass NIL;
+};
+func:ring = NIL(Editor->:e) never fails { drop put_byte(@e.out, 7u8); drop show(e); pass NIL; };
+
+// --- changing the line --------------------------------------------------------------------------------------------------------------
+
+func:keep_for_undo = NIL(Editor->:e) never fails {
+    if (e.undo.count > 0i64) { if (raw same(e.undo[e.undo.count - 1i64].text, e.line)) { pass NIL; } }
+    if (e.undo.count >= 500i64) { e.undo = raw list_init::<Was>(32i64); }
+    drop list_push(@e.undo, Was{ text: raw copy_of(e.line), at: e.at });
+    pass NIL;
+};
+func:undo = NIL(Editor->:e) never fails {
+    if (e.undo.count == 0i64) { drop ring(e); pass NIL; }
+    Was:w = raw list_pop(@e.undo);
+    e.at = w.at;
+    e.line = raw copy_of(w.text);
+    drop draw(e);
+    pass NIL;
+};
+
+func:insert = NIL(Editor->:e, string:s) never fails {
+    if (s.len == 0i64) { pass NIL; }
+    bool:at_end = e.at == e.line.len;
+    // A word is undone as a whole
+    if (s.len > 1i64 || e.undo.count == 0i64 || (raw is_blank(raw byte_at(s, 0i64)))) { drop keep_for_undo(e); }
+    string:front = string_concat(raw part(e.line, 0i64, e.at), s);
+    e.line = string_concat(front, raw from(e.line, e.at));
+    e.at = e.at + s.len;
+    uint8:c = raw byte_at(s, 0i64);
+    int64:now = (raw width(e.prompt, 0i64, e.prompt.len)) + (raw width(e.line, 0i64, e.line.len));
+    if (at_end && s.len == 1i64 && c >= 32u8 && c < 127u8 && (now % e.columns) != 0i64) { drop put(@e.out, s); drop show(e); pass NIL; }
+    drop draw(e);
+    pass NIL;
+};
+
+// Takes out what's between two places. With `keep`, Ctrl-Y can put it back.
+func:cut = NIL(Editor->:e, int64:from_, int64:to, bool:keep) never fails {
+    if (from_ >= to) { drop ring(e); pass NIL; }
+    drop keep_for_undo(e);
+    string:gone = raw copy_of(raw part(e.line, from_, to));
+    if (keep) {
+        if (!e.kill_goes_on) { e.killed = move(gone); }
+        else if (to <= e.at && from_ < e.at) { e.killed = string_concat(gone, e.killed); }
+        else { e.killed = string_concat(e.killed, gone); }
+        e.kill_goes_on = true;
+    }
+    string:front = raw copy_of(raw part(e.line, 0i64, from_));
+    e.line = string_concat(front, raw from(e.line, to));
+    if (e.at > to) { e.at = e.at - (to - from_); } else if (e.at > from_) { e.at = from_; }
+    drop draw(e);
+    pass NIL;
+};
+
+func:swap_letters = NIL(Editor->:e) never fails {
+    if (e.at == 0i64 || e.line.len < 2i64) { drop ring(e); pass NIL; }
+    int64:b = is (e.at == e.line.len) : raw step_left(e.line, e.at) : e.at;
+    int64:a = raw step_left(e.line, b);
+    int64:c = raw step_right(e.line, b);
+    if (a == b) { drop ring(e); pass NIL; }
+    drop keep_for_undo(e);
+    string:s = string_concat(raw part(e.line, 0i64, a), raw part(e.line, b, c));
+    s = string_concat(s, raw part(e.line, a, b));
+    e.line = string_concat(s, raw from(e.line, c));
+    e.at = c;
+    drop draw(e);
+    pass NIL;
+};
+
+// Makes a word's letters large (1), small (2), or only the first one large (3).
+func:change_case = NIL(Editor->:e, int64:how) never fails {
+    int64:to = raw word_right(e.line, e.at);
+    if (to == e.at) { drop ring(e); pass NIL; }
+    drop keep_for_undo(e);
+    Buf:b = raw buf_new();
+    drop put(@b, raw part(e.line, 0i64, e.at));
+    bool:first = true;
+    for (int64:i in (e.at)...to) {
+        uint8:c = raw byte_at(e.line, i);
+        bool:large = how == 1i64 || (how == 3i64 && first);
+        if (raw is_letter(c)) {
+            first = false;
+            if (large && c >= 97u8) { c = c - 32u8; } else if (!large && c <= 90u8) { c = c + 32u8; }
+        }
+        drop put_byte(@b, c);
+    }
+    drop put(@b, raw from(e.line, to));
+    e.line = raw buf_take(@b);
+    e.at = to;
+    drop draw(e);
+    pass NIL;
+};
+
+// --- the lines from before --------------------------------------------------------------------------------------------------------------
+
+func:take_line = NIL(Editor->:e, string:s) never fails { e.line = raw copy_of(s); e.at = e.line.len; e.undo = raw list_init::<Was>(32i64); drop draw(e); pass NIL; };
+
+func:go_to_old = NIL(Desk->:d, Editor->:e, int64:place) never fails {
+    if (place < 0i64 || place > d.history.count) { drop ring(e); pass NIL; }
+    if (e.place == d.history.count) { e.waiting = raw copy_of(e.line); }
+    e.place = place;
+    string:s = raw copy_of(e.waiting);
+    if (place < d.history.count) { s = raw copy_of(string_from_bytes(d.history[place].ptr, d.history[place].len)); }
+    drop take_line(e, s);
+    pass NIL;
+};
+
+// The last place at or in front of `at` where `word` begins, or -1.
+func:find_back = int64(string:s, string:word, int64:at) never fails {
+    int64:i = is (at > s.len - word.len) : s.len - word.len : at;
+    while (i >= 0i64) decreases i + 1i64 {
+        if (raw begins(raw from(s, i), word)) { pass i; }
+        i = i - 1i64;
+    }
+    pass 0i64 - 1i64;
+};
+
+// Ctrl-R and Ctrl-S. The answer is the key that ended the search and is still to be done, or KEY_NONE.
+func:search = int64(Desk->:d, Editor->:e, bool:back) never fails {
+    string:own_prompt = raw copy_of(e.prompt);
+    string:own_line = raw copy_of(e.line);
+    int64:own_at = e.at;
+    int64:own_place = e.place;
+    string:word = "";
+    bool:found = true;
+    bool:backwards = back;
+    int64:place = e.place;
+    int64:at = e.at;                           // where in that line it was found
+    int64:answer = KEY_NONE;
+    // ends with a key that has nothing to do with searching
+    while (true) unbounded {
+        e.prompt = string_concat(is (found) : "(" : "(failed ", is (backwards) : "reverse-i-search)`" : "i-search)`");
+        e.prompt = string_concat(string_concat(e.prompt, word), "': ");
+        drop draw(e);
+        int64:k = raw next_key(@e.t, @d.input);
+        bool:again = false;
+        if (k == 18i64 || k == 19i64) {
+            backwards = k == 18i64;
+            if (word.len == 0i64) { word = raw copy_of(e.last_find); }
+            again = true;
+        }
+        else if (k == 127i64 || k == 8i64) { word = raw copy_of(raw part(word, 0i64, raw step_left(word, word.len))); place = own_place; at = own_at; }
+        else if (k >= 32i64 && k < 256i64) { Buf:b = raw buf_new(); drop put(@b, word); drop put_byte(@b, k =>! uint8); word = raw buf_take(@b); }
+        else if (k == 7i64) {                                           // Ctrl-G: as if nothing had been
+            e.line = raw copy_of(own_line);
+            e.at = own_at;
+            e.place = own_place;
+            break;
+        }
+        else { answer = is (k == KEY_ESCAPE) : KEY_NONE : k; break; }
+        found = word.len == 0i64;
+        if (again) { at = is (backwards) : at - 1i64 : at + 1i64; }
+        int64:p = place;
+        // The line that's shown first, from the place found last on, and then the others from their end
+        while (p >= 0i64 && p <= d.history.count && word.len > 0i64) decreases is (backwards) : p + 1i64 : (d.history.count - p) + 1i64 {
+            string:s = raw copy_of(is (p < d.history.count) : string_from_bytes(d.history[p].ptr, d.history[p].len) : string_from_bytes(own_line.ptr, own_line.len));
+            int64:where_ = is (backwards) : (raw find_back(s, word, is (p == place) : at : s.len)) : (raw find(s, word, is (p == place) : at : 0i64));
+            if (where_ >= 0i64) {
+                found = true;
+                place = p;
+                at = where_;
+                if (e.place == d.history.count) { e.waiting = raw copy_of(e.line); }
+                e.place = p;
+                e.line = move(s);
+                e.at = where_;
+                break;
+            }
+            p = is (backwards) : p - 1i64 : p + 1i64;
+        }
+        if (!found) { drop ring(e); }
+    }
+    if (word.len > 0i64) { e.last_find = move(word); }
+    e.prompt = move(own_prompt);
+    e.undo = raw list_init::<Was>(32i64);
+    drop draw(e);
+    pass answer;
+};
+
+// --- completion --------------------------------------------------------------------------------------------------------------------------
+
+func:put_columns = NIL(Editor->:e, Fits->:f) never fails {
+    int64:widest = 0i64;
+    for (int64:i in 0i64...f.lines.count) {
+        int64:w = raw width(string_from_bytes(f.lines[i].ptr, f.lines[i].len), 0i64, f.lines[i].len);
+        if (w > widest) { widest = w; }
+    }
+    int64:each = widest + 2i64;
+    int64:across = is (e.columns / each < 1i64) : 1i64 : e.columns / each;
+    int64:down = ((f.lines.count + across) - 1i64) / across;
+    for (int64:r in 0i64...down) {
+        for (int64:c in 0i64...across) {
+            int64:i = (c * down) + r;
+            if (i >= f.lines.count) { break; }
+            string:s = raw copy_of(string_from_bytes(f.lines[i].ptr, f.lines[i].len));
+            drop put(@e.out, s);
+            if (i + down < f.lines.count) { drop put_times(@e.out, 32u8, each - (raw width(s, 0i64, s.len))); }
+        }
+        drop put(@e.out, "\r\n");
+    }
+    pass NIL;
+};
+
+// The answer is whether the line has changed. If the key before was a Tab too and changed nothing, the choices are listed.
+func:complete = bool(Desk->:d, Editor->:e, bool:second) never fails {
+    string:front = raw copy_of(raw part(e.line, 0i64, e.at));
+    Fits:f = raw complete_line(d, front);
+    if (f.lines.count == 0i64) { drop ring(e); pass false; }
+    // What all of them have in common
+    string:common = raw copy_of(string_from_bytes(f.lines[0i64].ptr, f.lines[0i64].len));
+    for (int64:i in 1i64...f.lines.count) {
+        int64:n = 0i64;
+        string:s = raw copy_of(string_from_bytes(f.lines[i].ptr, f.lines[i].len));
+        while (n < common.len && n < s.len) decreases common.len - n { if ((raw byte_at(common, n)) != (raw byte_at(s, n))) { break; } n = n + 1i64; }
+        common = raw copy_of(raw part(common, 0i64, n));
+    }
+    int64:first = 0i64;
+    while (first < front.len) decreases front.len - first { if ((raw byte_at(front, first)) != 32u8) { break; } first = first + 1i64; }
+    int64:has = front.len - (first + f.before.len);
+    if (has < 0i64) { pass false; }
+    string:more = raw copy_of(raw from(common, is (has > common.len) : common.len : has));
+    if (f.lines.count == 1i64 && !(raw ends_in(common, "/"))) { more = string_concat(more, " "); }
+    if (more.len > 0i64) { drop insert(e, more); if (f.lines.count > 1i64) { drop ring(e); } pass true; }
+    if (!second) { drop ring(e); pass false; }
+    int64:at = e.at;
+    drop leave_line(e);
+    bool:all = true;
+    if (f.lines.count > 100i64) {
+        drop put(@e.out, "Display all ");
+        drop put_signed(@e.out, f.lines.count);
+        drop put(@e.out, " possibilities? (y or n)");
+        drop show(e);
+        int64:k = raw next_key(@e.t, @d.input);
+        all = k == 121i64 || k == 89i64 || k == 32i64;
+        drop put(@e.out, "\r\n");
+    }
+    if (all) { drop put_columns(e, @f); }
+    if (all && f.cut) { drop put(@e.out, "*** List may be truncated, max-completions reached. ***\r\n"); }
+    e.at = at;
+    drop draw(e);
+    pass false;
+};
+
+// --- vi's keys ------------------------------------------------------------------------------------------------------------------------------
+
+// Where a movement of vi leads to, or -1 if the key is none.
+func:vi_goes = int64(Editor->:e, int64:k) never fails {
+    if (k == 104i64 || k == KEY_LEFT || k == 127i64) { pass raw step_left(e.line, e.at); }
+    if (k == 108i64 || k == 32i64 || k == KEY_RIGHT) { pass raw step_right(e.line, e.at); }
+    if (k == 48i64 || k == KEY_HOME) { pass 0i64; }
+    if (k == 94i64) { int64:i = 0i64; while (i < e.line.len) decreases e.line.len - i { if (!(raw is_blank(raw byte_at(e.line, i)))) { break; } i = i + 1i64; } pass i; }
+    if (k == 36i64 || k == KEY_END) { pass e.line.len; }
+    if (k == 98i64 || k == 66i64) { pass raw word_left(e.line, e.at); }
+    if (k == 101i64 || k == 69i64) { pass raw word_right(e.line, raw step_right(e.line, e.at)); }
+    if (k == 119i64 || k == 87i64) {
+        int64:i = e.at;
+        bool:in_word = raw part_of_word(raw byte_at(e.line, i));
+        while (i < e.line.len) decreases e.line.len - i { if ((raw part_of_word(raw byte_at(e.line, i))) != in_word || (raw is_blank(raw byte_at(e.line, i)))) { break; } i = i + 1i64; }
+        while (i < e.line.len) decreases e.line.len - i { if (!(raw is_blank(raw byte_at(e.line, i)))) { break; } i = i + 1i64; }
+        pass i;
+    }
+    pass 0i64 - 1i64;
+};
+func:type_on = NIL(Editor->:e) never fails { e.commands = false; pass NIL; };
+
+// A key in vi's command mode. True if the line is done.
+func:vi_command = bool(Desk->:d, Editor->:e, int64:key) never fails {
+    int64:k = key;
+    int64:times = 0i64;
+    while (k >= 48i64 && k <= 57i64 && (times > 0i64 || k != 48i64)) unbounded {            // as many digits as somebody types
+        if (times < 1000i64) { times = (times * 10i64) + (k - 48i64); }
+        k = raw next_key(@e.t, @d.input);
+    }
+    if (times == 0i64) { times = 1i64; }
+    if (k == 10i64 || k == 13i64) { pass true; }
+    int64:goes = raw vi_goes(e, k);
+    if (goes >= 0i64) {
+        for (int64:i in 0i64...times) { e.at = raw vi_goes(e, k); }
+        drop draw(e);
+        pass false;
+    }
+    if (k == 100i64 || k == 99i64 || k == 121i64) {                                          // d, c and y with a movement
+        int64:m = raw next_key(@e.t, @d.input);
+        int64:was = e.at;
+        int64:to = e.at;
+        if (m == k) { was = 0i64; to = e.line.len; }
+        else {
+            for (int64:i in 0i64...times) { int64:g = raw vi_goes(e, m); if (g >= 0i64) { e.at = g; } }
+            to = e.at;
+            // cw leaves the blanks behind the word
+            if (k == 99i64 && m == 119i64) { while (to > was) decreases to - was { if (!(raw is_blank(raw byte_at(e.line, to - 1i64)))) { break; } to = to - 1i64; } }
+            e.at = was;
+            if (to < was) { int64:x = to; to = was; was = x; }
+        }
+        if (k == 121i64) { e.killed = raw copy_of(raw part(e.line, was, to)); }
+        else if (to > was) { drop cut(e, was, to, true); e.kill_goes_on = false; }
+        if (k == 99i64) { drop type_on(e); }
+        pass false;
+    }
+    if (k == 105i64) { drop type_on(e); }                                                    // i
+    else if (k == 73i64) { e.at = 0i64; drop type_on(e); drop draw(e); }                     // I
+    else if (k == 97i64) { e.at = raw step_right(e.line, e.at); drop type_on(e); drop draw(e); }
+    else if (k == 65i64) { e.at = e.line.len; drop type_on(e); drop draw(e); }
+    else if (k == 120i64 || k == KEY_DELETE) { for (int64:i in 0i64...times) { if (e.at < e.line.len) { drop cut(e, e.at, raw step_right(e.line, e.at), true); } } e.kill_goes_on = false; }
+    else if (k == 88i64) { drop cut(e, raw step_left(e.line, e.at), e.at, true); e.kill_goes_on = false; }
+    else if (k == 68i64) { drop cut(e, e.at, e.line.len, true); e.kill_goes_on = false; }
+    else if (k == 67i64) { if (e.at < e.line.len) { drop cut(e, e.at, e.line.len, true); } e.kill_goes_on = false; drop type_on(e); }
+    else if (k == 115i64) { if (e.at < e.line.len) { drop cut(e, e.at, raw step_right(e.line, e.at), true); } e.kill_goes_on = false; drop type_on(e); }
+    else if (k == 83i64) { if (e.line.len > 0i64) { drop cut(e, 0i64, e.line.len, true); } e.kill_goes_on = false; drop type_on(e); }
+    else if (k == 112i64) { e.at = raw step_right(e.line, e.at); string:s = raw copy_of(e.killed); drop insert(e, s); }
+    else if (k == 80i64) { string:s = raw copy_of(e.killed); drop insert(e, s); }
+    else if (k == 117i64) { drop undo(e); }
+    else if (k == 107i64 || k == 45i64 || k == KEY_UP) { drop go_to_old(d, e, e.place - 1i64); }
+    else if (k == 106i64 || k == 43i64 || k == KEY_DOWN) { drop go_to_old(d, e, e.place + 1i64); }
+    else if (k == 47i64 || k == 63i64) { discard(raw search(d, e, k == 47i64)); }
+    else if (k == 114i64) {                                                                  // r and another letter
+        int64:c = raw next_key(@e.t, @d.input);
+        if (c >= 32i64 && c < 127i64 && e.at < e.line.len) {
+            drop keep_for_undo(e);
+            Buf:b = raw buf_new();
+            drop put(@b, raw part(e.line, 0i64, e.at));
+            drop put_byte(@b, c =>! uint8);
+            drop put(@b, raw from(e.line, raw step_right(e.line, e.at)));
+            e.line = raw buf_take(@b);
+            drop draw(e);
+        }
+    }
+    else if (k == 126i64 && e.at < e.line.len) {                                             // ~ makes a large letter small
+        uint8:c = raw byte_at(e.line, e.at);
+        if (raw is_letter(c)) {
+            drop keep_for_undo(e);
+            Buf:b = raw buf_new();
+            drop put(@b, raw part(e.line, 0i64, e.at));
+            drop put_byte(@b, c ^ 32u8);
+            drop put(@b, raw from(e.line, e.at + 1i64));
+            e.line = raw buf_take(@b);
+        }
+        e.at = raw step_right(e.line, e.at);
+        drop draw(e);
+    }
+    else if (k != KEY_ESCAPE) { drop ring(e); }
+    pass false;
+};
+
+// --- a line ------------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:Typed = { Whole; Left; Over; };          // a line; Ctrl-C, so that there's none; the end of the input
+
+func:begin_line = NIL(Desk->:d, Editor->:e) never fails {
+    e.columns = (raw terminal_size(@e.t)).columns;
+    e.row = 0i64;
+    e.line = "";
+    e.at = 0i64;
+    e.waiting = "";
+    e.undo = raw list_init::<Was>(32i64);
+    e.kill_goes_on = false;
+    e.commands = false;
+    e.place = d.history.count;
+    if (e.next_place >= 0i64 && e.next_place < d.history.count) {
+        e.place = e.next_place;
+        e.line = raw copy_of(string_from_bytes(d.history[e.place].ptr, d.history[e.place].len));
+        e.at = e.line.len;
+    }
+    e.next_place = 0i64 - 1i64;
+    drop draw(e);
+    pass NIL;
+};
+
+// Ctrl-Z: the shell takes over, until it lets us go on.
+func:stop_ourselves = NIL(Editor->:e) never fails {
+    drop leave_line(e);
+    drop let_terminal(@e.t);
+    discard(raw k_kill(raw k_getpid(), 19i64));
+    drop hold_terminal(@e.t);
+    drop draw(e);
+    pass NIL;
+};
+
+pub func:edit_line = Typed(Desk->:d, Editor->:e, string:prompt) never fails {
+    e.prompt = raw copy_of(prompt);
+    drop hold_terminal(@e.t);
+    defer { drop let_terminal(@e.t); }
+    drop begin_line(d, e);
+    int64:last = KEY_NONE;
+    int64:k = raw next_key(@e.t, @d.input);
+    // ends with Return, Ctrl-C, or the end of the input
+    while (true) unbounded {
+        bool:killing = false;
+        int64:next = KEY_NONE;
+        if (k == KEY_OVER || (k == 4i64 && e.line.len == 0i64)) { pass Typed.Over; }
+        if (k == 13i64 || k == 10i64) { drop leave_line(e); pass Typed.Whole; }
+        if (k == 3i64) { drop leave_line(e); pass Typed.Left; }
+        if (e.vi && e.commands) { if (raw vi_command(d, e, k)) { drop leave_line(e); pass Typed.Whole; } }
+        else if (k == KEY_ESCAPE) { if (e.vi) { e.commands = true; e.at = raw step_left(e.line, e.at); drop draw(e); } }
+        else if (k >= 32i64 && k < 256i64 && k != 127i64) {
+            Buf:b = raw buf_new();
+            drop put_byte(@b, k =>! uint8);
+            // The other bytes of the character come with it
+            int64:more = is (k >= 240i64) : 3i64 : is (k >= 224i64) : 2i64 : is (k >= 192i64) : 1i64 : 0i64;
+            for (int64:i in 0i64...more) { int64:c = raw next_key(@e.t, @d.input); if (c < 128i64 || c > 191i64) { next = c; break; } drop put_byte(@b, c =>! uint8); }
+            string:s = raw buf_take(@b);
+            drop insert(e, s);
+        }
+        else if (k == 1i64 || k == KEY_HOME) { e.at = 0i64; drop draw(e); }
+        else if (k == 5i64 || k == KEY_END) { e.at = e.line.len; drop draw(e); }
+        else if (k == 2i64 || k == KEY_LEFT) { e.at = raw step_left(e.line, e.at); drop draw(e); }
+        else if (k == 6i64 || k == KEY_RIGHT) { e.at = raw step_right(e.line, e.at); drop draw(e); }
+        else if (k == KEY_WORD_LEFT || k == KEY_ALT + 98i64) { e.at = raw word_left(e.line, e.at); drop draw(e); }
+        else if (k == KEY_WORD_RIGHT || k == KEY_ALT + 102i64) { e.at = raw word_right(e.line, e.at); drop draw(e); }
+        else if (k == 127i64 || k == 8i64) { drop cut(e, raw step_left(e.line, e.at), e.at, false); }
+        else if (k == 4i64 || k == KEY_DELETE) { drop cut(e, e.at, raw step_right(e.line, e.at), false); }
+        else if (k == 11i64) { killing = true; drop cut(e, e.at, e.line.len, true); }
+        else if (k == 21i64) { killing = true; drop cut(e, 0i64, e.at, true); }
+        else if (k == 23i64) { killing = true; drop cut(e, raw blank_left(e.line, e.at), e.at, true); }
+        else if (k == KEY_ALT + 100i64) { killing = true; drop cut(e, e.at, raw word_right(e.line, e.at), true); }
+        else if (k == KEY_ALT + 127i64 || k == KEY_ALT + 8i64) { killing = true; drop cut(e, raw word_left(e.line, e.at), e.at, true); }
+        else if (k == 25i64) { string:s = raw copy_of(e.killed); drop insert(e, s); }
+        else if (k == 20i64) { drop swap_letters(e); }
+        else if (k == 31i64) { drop undo(e); }
+        else if (k == KEY_ALT + 117i64) { drop change_case(e, 1i64); }
+        else if (k == KEY_ALT + 108i64) { drop change_case(e, 2i64); }
+        else if (k == KEY_ALT + 99i64) { drop change_case(e, 3i64); }
+        else if (k == 16i64 || k == KEY_UP) { drop go_to_old(d, e, e.place - 1i64); }
+        else if (k == 14i64 || k == KEY_DOWN) { drop go_to_old(d, e, e.place + 1i64); }
+        else if (k == KEY_ALT + 60i64 || k == KEY_PAGE_UP) { drop go_to_old(d, e, 0i64); }
+        else if (k == KEY_ALT + 62i64 || k == KEY_PAGE_DOWN) { drop go_to_old(d, e, d.history.count); }
+        else if (k == 15i64) { if (e.place < d.history.count) { e.next_place = e.place + 1i64; } drop leave_line(e); pass Typed.Whole; }
+        else if (k == 18i64 || k == 19i64) { next = raw search(d, e, k == 18i64); }
+        else if (k == 9i64) { if (raw complete(d, e, last == 9i64)) { k = KEY_NONE; } }
+        else if (k == 12i64) { drop put(@e.out, "\x1b[H\x1b[2J"); e.row = 0i64; drop draw(e); }
+        else if (k == 26i64) { drop stop_ourselves(e); }
+        else if (k == 22i64) {                                                               // Ctrl-V: the next key as it is
+            int64:c = raw next_key(@e.t, @d.input);
+            if (c >= 0i64 && c < 256i64) { Buf:b = raw buf_new(); drop put_byte(@b, c =>! uint8); string:s = raw buf_take(@b); drop insert(e, s); }
+        }
+        else if (k != KEY_OTHER) { drop ring(e); }
+        e.kill_goes_on = killing;
+        last = k;
+        k = is (next == KEY_NONE) : raw next_key(@e.t, @d.input) : next;
+    }
+    pass Typed.Over;
+};

@@ -1,0 +1,194 @@
+// What somebody types: questions, the lines from before with their file, and `!` (plan doc 02 §2, WP-06).
+
+mod:typed;
+
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/errors.npk".*;
+use "../io/region.npk".*;
+use "../io/text.npk".*;
+use "../io/paths.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./input.npk".*;
+use "./settings.npk".*;
+
+// --- questions --------------------------------------------------------------------------------------------------------------------
+
+// Asks whether it's to be done. Where nobody can answer, it is.
+pub func:yes_to = bool(Desk->:d, string:question) never fails {
+    if (!(raw is_on(d, S_CONFIRM))) { pass true; }
+    drop say(d, question);
+    drop say(d, "(y or n) ");
+    if (!d.input.terminal || d.s.options.batch) { drop say(d, "[answered Y; input not from terminal]\n"); pass true; }
+    drop write_out(d);
+    Buf:line = raw buf_new();
+    defer { drop buf_free(@line); }
+    bool:answer = false;
+    // ends with an answer, or with the input
+    while (true) unbounded {
+        if (!(raw read_line(@d.input, @line))) { answer = true; break; }
+        uint8:c = raw byte_at(raw trim(raw buf_view(@line)), 0i64);
+        if (c == 121u8 || c == 89u8) { answer = true; break; }
+        if (c == 110u8 || c == 78u8) { break; }
+        drop say(d, "Please answer y or n.\n");
+        drop say(d, question);
+        drop say(d, "(y or n) ");
+        drop write_out(d);
+    }
+    if (!answer) { drop wrong(d, Code.CliWords, "Not confirmed."); }
+    pass answer;
+};
+// For what isn't asked in a batch.
+pub func:yes_if_typed = bool(Desk->:d, string:question) never fails { if (d.s.options.batch) { pass true; } pass raw yes_to(d, question); };
+
+// --- lines from before --------------------------------------------------------------------------------------------------------------
+
+func:old_line = string(Desk->:d, int64:i) never fails { pass raw copy_of(string_from_bytes(d.history[i].ptr, d.history[i].len)); };
+
+pub func:remember = NIL(Desk->:d, string:line) never fails {
+    if ((raw trim(line)).len == 0i64) { pass NIL; }
+    int64:most = raw number_of(d, S_HISTORY_SIZE);
+    int64:back = raw number_of(d, S_HISTORY_REMOVE_DUPLICATES);
+    List<string>:rest = raw list_init::<string>(d.history.count + 16i64);
+    for (int64:i in 0i64...d.history.count) {
+        string:s = raw old_line(d, i);
+        int64:age = d.history.count - i;
+        if ((back < 0i64 || age <= back) && (raw same(s, line))) { continue; }
+        if (most >= 0i64 && age >= most) { continue; }
+        drop list_push(@rest, move(s));
+    }
+    drop list_push(@rest, raw copy_of(line));
+    d.history = move(rest);
+    pass NIL;
+};
+
+func:history_file = string(Desk->:d) never fails {
+    string:f = raw text_value(d, S_HISTORY_FILENAME);
+    if (f.len == 0i64) { f = ".npkdebug_history"; }
+    pass raw absolute(f);
+};
+
+pub func:load_history = NIL(Desk->:d) never fails {
+    FileBytes:m = raw file_bytes(raw history_file(d));
+    if (m.fault != 0i64) { pass NIL; }
+    string:all = raw text_at(m.held, 0i64, m.len);
+    int64:at = 0i64;
+    while (at < all.len) decreases all.len - at {
+        int64:ends = raw find_byte(all, 10u8, at);
+        if (ends < 0i64) { ends = all.len; }
+        if (ends > at) { drop list_push(@d.history, raw copy_of(raw part(all, at, ends))); }
+        at = ends + 1i64;
+    }
+    drop file_free(@m);
+    pass NIL;
+};
+
+pub func:save_history = NIL(Desk->:d) never fails {
+    if (!(raw is_on(d, S_HISTORY_SAVE)) || !d.input.terminal) { pass NIL; }
+    string:path = raw history_file(d);
+    int64:file = raw k_open(path, OPEN_NEW);
+    if (file < 0i64) { drop warn(d, string_concat(string_concat(path, ": "), raw errno_words(0i64 - file))); pass NIL; }
+    Buf:o = raw buf_new();
+    for (int64:i in 0i64...d.history.count) { drop put(@o, raw old_line(d, i)); drop put_byte(@o, 10u8); }
+    discard(raw flush_to(@o, file));
+    drop buf_free(@o);
+    drop k_close(file);
+    pass NIL;
+};
+
+// `show commands [N|+]`: ten lines, the last ones, those around N, or the next.
+pub func:show_commands = NIL(Desk->:d, string:words) never fails {
+    int64:first = d.history.count - 10i64;
+    if (raw same(words, "+")) { first = d.shown_history; }
+    else if (words.len > 0i64) {
+        Number:n = raw digits(words, 0i64, 10u64);
+        first = is (n.good && n.value < 1000000000u64) : (n.value =>! int64) - 6i64 : 0i64;
+    }
+    if (first < 0i64) { first = 0i64; }
+    for (int64:i in first...(first + 10i64)) {
+        if (i >= d.history.count) { break; }
+        Buf:b = raw buf_new();
+        drop put_signed(@b, i + 1i64);
+        drop put_times(@d.out, 32u8, 5i64 - b.len);
+        drop put(@d.out, raw buf_view(@b));
+        drop buf_free(@b);
+        drop say(d, "  ");
+        drop say_line(d, raw old_line(d, i));
+    }
+    d.shown_history = first + 10i64;
+    pass NIL;
+};
+
+// --- !! and !word --------------------------------------------------------------------------------------------------------------------
+
+// The words of a line from number `n` on, or only the last one.
+func:words_from = string(string:line, int64:n, bool:last) never fails {
+    int64:at = 0i64;
+    string:w = "";
+    for (int64:i in 0i64...n) { w = raw copy_of(raw next_word(line, @at)); }
+    if (!last) { pass raw copy_of(raw trim(raw from(line, at))); }
+    while (at < line.len) decreases line.len - at { w = raw copy_of(raw next_word(line, @at)); }
+    pass w;
+};
+
+pub struct:Expanded = { bool:good; bool:changed; string:text; };
+
+// Puts lines from before in the place of !!, !N, !-N, !WORD, !?WORD?, !$ and !*.
+pub func:expanded = Expanded(Desk->:d, string:line) never fails {
+    Expanded:r = Expanded{ good: true, changed: false, text: raw copy_of(line) };
+    if (!(raw is_on(d, S_HISTORY_EXPANSION)) || (raw find_byte(line, 33u8, 0i64)) < 0i64) { pass r; }
+    Buf:o = raw buf_new();
+    defer { drop buf_free(@o); }
+    int64:at = 0i64;
+    while (at < line.len) unbounded {                          // each round takes a byte or more
+        uint8:c = raw byte_at(line, at);
+        uint8:e = raw byte_at(line, at + 1i64);
+        if (c == 92u8 && e == 33u8) { drop put_byte(@o, 33u8); at = at + 2i64; r.changed = true; continue; }
+        if (c != 33u8 || e == 0u8 || (raw is_blank(e)) || e == 61u8 || e == 40u8) { drop put_byte(@o, c); at = at + 1i64; continue; }
+        int64:first = at;
+        int64:found = 0i64 - 1i64;
+        string:text = "";
+        at = at + 1i64;
+        if (e == 33u8) { found = d.history.count - 1i64; at = at + 1i64; }
+        else if (e == 36u8 || e == 42u8) {
+            at = at + 1i64;
+            if (d.history.count > 0i64) { found = d.history.count - 1i64; text = raw words_from(raw old_line(d, found), 1i64, e == 36u8); }
+        }
+        else if ((raw is_digit(e)) || (e == 45u8 && (raw is_digit(raw byte_at(line, at + 1i64))))) {
+            Number:n = raw digits(line, is (e == 45u8) : at + 1i64 : at, 10u64);
+            at = at + n.len + (is (e == 45u8) : 1i64 : 0i64);
+            if (n.value < 1000000000u64) { found = is (e == 45u8) : d.history.count - (n.value =>! int64) : (n.value =>! int64) - 1i64; }
+        }
+        else {
+            bool:inside = e == 63u8;
+            if (inside) { at = at + 1i64; }
+            int64:ends = at;
+            while (ends < line.len) decreases line.len - ends {
+                uint8:x = raw byte_at(line, ends);
+                if (is (inside) : x == 63u8 : (raw is_blank(x))) { break; }
+                ends = ends + 1i64;
+            }
+            string:word = raw copy_of(raw part(line, at, ends));
+            at = is (inside && ends < line.len) : ends + 1i64 : ends;
+            int64:i = d.history.count;
+            while (i > 0i64) decreases i {
+                i = i - 1i64;
+                string:s = raw old_line(d, i);
+                if (is (inside) : (raw find(s, word, 0i64)) >= 0i64 : (raw begins(s, word))) { found = i; break; }
+            }
+        }
+        if (found < 0i64 || found >= d.history.count) {
+            r.good = false;
+            r.text = string_concat(raw copy_of(raw part(line, first, at)), ": event not found");
+            pass r;
+        }
+        if (e != 36u8 && e != 42u8) { text = raw old_line(d, found); }
+        drop put(@o, text);
+        r.changed = true;
+    }
+    r.text = raw buf_copy(@o);
+    pass r;
+};

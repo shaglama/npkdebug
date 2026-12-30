@@ -1,0 +1,182 @@
+// The terminal while somebody types: how it's set, and which keys come from it (plan doc 02 §2, WP-06).
+//
+// While a line is edited, the terminal hands over each key at once and shows nothing by itself. Else it's as it was, for
+// the program that's debugged writes and reads there too. A signal that ends us waits until the terminal is put back.
+
+mod:terminal;
+
+use "../contracts/linux_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "./input.npk".*;
+
+fixed int64:TCGETS = 21505i64;
+fixed int64:TCSETSW = 21507i64;                  // after all output is out
+fixed int64:TIOCGWINSZ = 21523i64;
+fixed int64:SIGNAL_SET = 16385i64;               // SIGHUP and SIGTERM
+
+pub struct:Terminal = {
+    Block:before;                // the settings as they were
+    Block:now;
+    Block:small;
+    bool:held;                   // it's ours now
+    int64:ends;                  // can be read when a signal wants us to end, or -1
+};
+
+pub func:terminal_new = Terminal() never fails {
+    pass Terminal{ before: raw block_new(64i64), now: raw block_new(64i64), small: raw block_new(256i64), held: false, ends: 0i64 - 1i64 };
+};
+pub func:terminal_free = NIL(Terminal->:t) never fails {
+    Block:a = t.before;
+    Block:b = t.now;
+    Block:c = t.small;
+    drop block_free(@a);
+    drop block_free(@b);
+    drop block_free(@c);
+    pass NIL;
+};
+
+pub func:hold_terminal = NIL(Terminal->:t) never fails {
+    if (t.held || (raw k_ioctl(0i64, TCGETS, t.before.at)) < 0i64) { pass NIL; }
+    drop block_copy(t.now, 0i64, t.before, 0i64, 64i64);
+    // Input as it comes, but a carriage return stays one; output as we write it; no lines, no echo, no signals
+    drop put32(t.now, 0i64, (raw get32(t.now, 0i64)) & ~1514u32);          // BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON
+    drop put32(t.now, 4i64, (raw get32(t.now, 4i64)) & ~1u32);             // OPOST
+    drop put32(t.now, 12i64, (raw get32(t.now, 12i64)) & ~32843u32);       // ISIG ICANON ECHO ECHONL IEXTEN
+    drop put8(t.now, 22i64, 0u8);                                          // VTIME
+    drop put8(t.now, 23i64, 1u8);                                          // VMIN
+    // SIGCHLD stays blocked as it is all the time
+    discard(raw k_block_signals(1u64 << 16u64 | SIGNAL_SET =>! uint64, t.small));
+    t.ends = raw k_signal_file(SIGNAL_SET =>! uint64, t.small);
+    if ((raw k_ioctl(0i64, TCSETSW, t.now.at)) >= 0i64) { t.held = true; }
+    pass NIL;
+};
+
+pub func:let_terminal = NIL(Terminal->:t) never fails {
+    if (!t.held) { pass NIL; }
+    discard(raw k_ioctl(0i64, TCSETSW, t.before.at));
+    t.held = false;
+    if (t.ends >= 0i64) { drop k_close(t.ends); t.ends = 0i64 - 1i64; }
+    // A signal that came in between ends us here
+    discard(raw k_block_signals(1u64 << 16u64, t.small));
+    pass NIL;
+};
+
+// Whatever became of us, the terminal takes lines and shows them again. For the end after a trap.
+pub func:terminal_sane = NIL() never fails {
+    Block:b = raw block_new(64i64);
+    if ((raw k_ioctl(0i64, TCGETS, b.at)) >= 0i64 && ((raw get32(b, 12i64)) & 2u32) == 0u32) {
+        drop put32(b, 0i64, (raw get32(b, 0i64)) | 1280u32);               // ICRNL IXON
+        drop put32(b, 4i64, (raw get32(b, 4i64)) | 5u32);                  // OPOST ONLCR
+        drop put32(b, 12i64, (raw get32(b, 12i64)) | 35387u32);            // ISIG ICANON ECHO ECHOE ECHOK ECHOCTL ECHOKE IEXTEN
+        discard(raw k_ioctl(0i64, TCSETSW, b.at));
+    }
+    drop block_free(@b);
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub struct:Size = { int64:columns; int64:lines; };
+pub func:terminal_size = Size(Terminal->:t) never fails {
+    Size:s = Size{ columns: 80i64, lines: 24i64 };
+    if ((raw k_ioctl(1i64, TIOCGWINSZ, t.small.at)) < 0i64) { pass s; }
+    int64:lines = (raw get16(t.small, 0i64)) => int64;
+    int64:columns = (raw get16(t.small, 2i64)) => int64;
+    if (columns > 1i64) { s.columns = columns; }
+    if (lines > 1i64) { s.lines = lines; }
+    pass s;
+};
+
+// --- keys ------------------------------------------------------------------------------------------------------------------------
+
+pub fixed int64:KEY_NONE = 0i64 - 1i64;          // nothing came in time
+pub fixed int64:KEY_OVER = 0i64 - 2i64;          // and nothing will
+pub fixed int64:KEY_UP = 1001i64;
+pub fixed int64:KEY_DOWN = 1002i64;
+pub fixed int64:KEY_RIGHT = 1003i64;
+pub fixed int64:KEY_LEFT = 1004i64;
+pub fixed int64:KEY_HOME = 1005i64;
+pub fixed int64:KEY_END = 1006i64;
+pub fixed int64:KEY_DELETE = 1007i64;
+pub fixed int64:KEY_PAGE_UP = 1008i64;
+pub fixed int64:KEY_PAGE_DOWN = 1009i64;
+pub fixed int64:KEY_WORD_RIGHT = 1010i64;
+pub fixed int64:KEY_WORD_LEFT = 1011i64;
+pub fixed int64:KEY_OTHER = 1099i64;             // one that means nothing here
+pub fixed int64:KEY_ALT = 2000i64;               // added to the key that Alt was held with
+pub fixed int64:KEY_ESCAPE = 27i64;
+
+// The next byte, or KEY_NONE after `ms`, or KEY_OVER. -1 waits for ever.
+func:next_byte = int64(Terminal->:t, Input->:i, int64:ms) never fails {
+    if (i.at < i.ends) { uint8:c = raw get8(i.room, i.at); i.at = i.at + 1i64; pass c => int64; }
+    if (i.over) { pass KEY_OVER; }
+    // ends with a byte, the end of the input, or the time
+    while (true) unbounded {
+        drop poll_row(t.small, 0i64, 0i64, 1u16);
+        drop poll_row(t.small, 1i64, t.ends, 1u16);
+        int64:n = raw k_poll(t.small, is (t.ends >= 0i64) : 2i64 : 1i64, ms);
+        if (n == -4i64) { continue; }
+        if (n <= 0i64) { pass KEY_NONE; }
+        if (t.ends >= 0i64 && (raw poll_news(t.small, 1i64)) != 0u16) {
+            // Somebody ends us: the terminal goes back, and then the signal has its way
+            drop let_terminal(t);
+            i.over = true;
+            pass KEY_OVER;
+        }
+        n = raw k_read(0i64, i.room.at, INPUT_ROOM);
+        if (n == -4i64 || n == -11i64) { continue; }
+        if (n <= 0i64) { i.over = true; pass KEY_OVER; }
+        i.at = 1i64;
+        i.ends = n;
+        pass (raw get8(i.room, 0i64)) => int64;
+    }
+    pass KEY_OVER;
+};
+
+// Reads the rest of ESC [ … or ESC O …
+func:key_of_sequence = int64(Terminal->:t, Input->:i, bool:bracket) never fails {
+    int64:number = 0i64;
+    int64:second = 0i64;
+    bool:behind = false;
+    // ends with the sequence's last byte, or when nothing follows
+    while (true) unbounded {
+        int64:c = raw next_byte(t, i, 100i64);
+        if (c < 0i64) { pass KEY_OTHER; }
+        if (bracket && c >= 48i64 && c <= 57i64) {
+            if (behind) { if (second < 1000i64) { second = (second * 10i64) + (c - 48i64); } }
+            else if (number < 1000i64) { number = (number * 10i64) + (c - 48i64); }
+            continue;
+        }
+        if (bracket && c == 59i64) { behind = true; continue; }
+        if (bracket && c < 64i64) { continue; }
+        bool:with_other = second == 3i64 || second == 5i64;        // Alt or Ctrl
+        if (c == 65i64) { pass KEY_UP; }
+        if (c == 66i64) { pass KEY_DOWN; }
+        if (c == 67i64) { pass is (with_other) : KEY_WORD_RIGHT : KEY_RIGHT; }
+        if (c == 68i64) { pass is (with_other) : KEY_WORD_LEFT : KEY_LEFT; }
+        if (c == 72i64) { pass KEY_HOME; }
+        if (c == 70i64) { pass KEY_END; }
+        if (c == 126i64) {
+            if (number == 1i64 || number == 7i64) { pass KEY_HOME; }
+            if (number == 4i64 || number == 8i64) { pass KEY_END; }
+            if (number == 3i64) { pass KEY_DELETE; }
+            if (number == 5i64) { pass KEY_PAGE_UP; }
+            if (number == 6i64) { pass KEY_PAGE_DOWN; }
+        }
+        pass KEY_OTHER;
+    }
+    pass KEY_OTHER;
+};
+
+// The next key. A byte is itself, also each one of a character of several.
+pub func:next_key = int64(Terminal->:t, Input->:i) never fails {
+    int64:c = raw next_byte(t, i, 0i64 - 1i64);
+    if (c != KEY_ESCAPE) { pass c; }
+    int64:d = raw next_byte(t, i, 50i64);
+    if (d == KEY_NONE) { pass KEY_ESCAPE; }
+    if (d == KEY_OVER) { pass KEY_OVER; }
+    if (d == 91i64) { pass raw key_of_sequence(t, i, true); }
+    if (d == 79i64) { pass raw key_of_sequence(t, i, false); }
+    if (d == KEY_ESCAPE) { pass KEY_ESCAPE; }
+    pass KEY_ALT + d;
+};

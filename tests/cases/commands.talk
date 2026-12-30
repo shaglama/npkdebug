@@ -109,3 +109,106 @@ print total
 Working directory /.
 > cd /nosuch
 ! /nosuch: No such file or directory.
+
+== scripts_can_be_in_scripts
+program: calls
+> source {script}
+| echo in front\n
+| # a comment
+|   # and one behind blanks
+| echo a line \
+| goes on\n
+| source nothing_there
+| echo behind\n
+in front
+a line goes on
+behind
+! warning: nothing_there: No such file or directory
+> source {script}
+| echo first\n
+| nosuch
+| echo never\n
+first
+! 1.gdb:2: Error in sourced command file:
+> echo \101\x\t|\n
+Ax	|
+> echo two  blanks \   
+two  blanks
+> echo \n
+
+== the_environment_of_the_program
+program: calls-symbols
+> show environment NOSUCH
+Environment variable "NOSUCH" not defined.
+> set environment A = b c
+> show environment A
+A = b c
+> set environment B
+Setting environment variable "B" to null value.
+> set environment C=
+Setting environment variable "C" to null value.
+> show environment B
+B =
+> unset environment A
+> show environment A
+Environment variable "A" not defined.
+> set environment
+! Argument required (environment variable and value).
+
+== numbers_of_settings_have_limits
+> set print elements 0
+> show print elements
+Limit on string chars or array elements to print is unlimited.
+> set print elements -1
+! integer -1 out of range
+> set print max-depth -1
+> show print max-depth
+Maximum print depth is unlimited.
+> set print max-depth -2
+! integer -2 out of range
+> set can-use-hw-watchpoints -7
+> show can-use-hw-watchpoints
+Debugger's willingness to use watchpoint hardware is -7.
+> set can-use-hw-watchpoints
+! Argument required (integer to set it to).
+> set print frame-arguments
+! Requires an argument. Valid arguments are all, scalars, none, presence.
+> set print frame-arguments no
+> show print frame-arguments
+Printing of non-scalar frame arguments is "none".
+> set print frame-arguments x
+! Undefined item: "x".
+> set breakpoint pending x
+! "on", "off" or "auto" expected.
+> set breakpoint pending a
+> show breakpoint pending
+Debugger's behavior regarding pending breakpoints is auto.
+> set logging overwrite on
+> show logging overwrite
+on: Logging overwrites the log file.
+> set style title foreground #12
+! Argument required (invalid RGB hex triplet format).
+> with print elements 5 -- show print elements
+Limit on string chars or array elements to print is 5.
+> show print elements
+Limit on string chars or array elements to print is unlimited.
+> with print elements 5 -- nosuch
+! Undefined command: "nosuch".  Try "help".
+> show print elements
+Limit on string chars or array elements to print is unlimited.
+
+== a_place_and_its_name
+program: calls-symbols
+> info symbol leaf
+leaf in section .text
+> info symbol 0
+No symbol matches 0.
+> info symbol
+! Argument required (address).
+> info symbol nosuch
+! No symbol table is loaded.  Use the "file" command.
+> x/3xb leaf
+{addr} <leaf>:	0xf3	0x0f	0x1e
+> x/2xb 0
+0x0:
+! Cannot access memory at address 0x0

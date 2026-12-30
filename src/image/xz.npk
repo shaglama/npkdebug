@@ -1,0 +1,274 @@
+// Unpacks what xz packed (plan doc 01 §1, WP-07): .gnu_debugdata, the names that some systems leave in a stripped program.
+//
+// Written from the description of the .xz format and of LZMA2. The sums at the end of each part aren't looked at: what's
+// damaged shows itself as an ELF file that is none.
+
+mod:xz;
+
+use "../io/block.npk".*;
+
+struct:Lzma = {
+    Block:in_;
+    int64:at;
+    int64:ends;
+    uint32:width;                // of the range that's left
+    uint32:code;                 // where in it the packed number lies
+    Block:chances;               // 16 bits each: how likely a 0 is, of 2048
+    bool:bad;
+    int64:lc;                    // how the chances of literals are chosen
+    int64:lp;
+    int64:pb;
+    int64:state;                 // what the last steps were, 0 to 11
+    int64:rep0; int64:rep1; int64:rep2; int64:rep3;            // the last distances, less one
+};
+
+// Where the groups of chances begin
+fixed int64:IS_MATCH = 0i64;             // [state][position], 12 * 16
+fixed int64:IS_REP = 192i64;             // [state]
+fixed int64:IS_REP0 = 204i64;
+fixed int64:IS_REP1 = 216i64;
+fixed int64:IS_REP2 = 228i64;
+fixed int64:IS_LONG = 240i64;            // [state][position]
+fixed int64:SLOT = 432i64;               // [length][64]
+fixed int64:SPECIAL = 688i64;            // of middle distances
+fixed int64:ALIGN = 804i64;              // [16]
+fixed int64:LENGTH = 820i64;             // two kinds of 514: choice, choice, 16 * 8, 16 * 8, 256
+fixed int64:LITERAL = 1848i64;           // [context][768]
+fixed int64:CHANCES = 14136i64;          // with lc + lp of 4
+
+func:next = uint32(Lzma->:z) never fails {
+    if (z.at >= z.ends) { z.bad = true; pass 0u32; }
+    uint8:c = raw get8(z.in_, z.at);
+    z.at = z.at + 1i64;
+    pass c => uint32;
+};
+
+func:refill = NIL(Lzma->:z) never fails {
+    if (z.width < 16777216u32) { z.width = z.width << 8u32; z.code = (z.code << 8u32) | (raw next(z)); }
+    pass NIL;
+};
+
+func:bit = int64(Lzma->:z, int64:which) never fails {
+    drop refill(z);
+    uint32:p = (raw get16(z.chances, which * 2i64)) => uint32;
+    uint32:bound = (z.width >> 11u32) *% p;
+    if (z.code < bound) {
+        z.width = bound;
+        drop put16(z.chances, which * 2i64, (p + ((2048u32 - p) >> 5u32)) =>! uint16);
+        pass 0i64;
+    }
+    z.width = z.width - bound;
+    z.code = z.code - bound;
+    drop put16(z.chances, which * 2i64, (p - (p >> 5u32)) =>! uint16);
+    pass 1i64;
+};
+
+// `n` bits with a chance for each beginning, the highest first.
+func:tree = int64(Lzma->:z, int64:base, int64:n) never fails {
+    int64:m = 1i64;
+    for (int64:i in 0i64...n) { m = (m * 2i64) + (raw bit(z, base + m)); }
+    pass m - (1i64 << (n =>! int64));
+};
+// The same with the lowest first.
+func:tree_back = int64(Lzma->:z, int64:base, int64:n) never fails {
+    int64:m = 1i64;
+    int64:v = 0i64;
+    int64:one = 1i64;
+    for (int64:i in 0i64...n) { int64:b = raw bit(z, base + m); m = (m * 2i64) + b; v = v + (b * one); one = one * 2i64; }
+    pass v;
+};
+func:even_bits = int64(Lzma->:z, int64:n) never fails {
+    int64:v = 0i64;
+    for (int64:i in 0i64...n) {
+        drop refill(z);
+        z.width = z.width >> 1u32;
+        v = v * 2i64;
+        if (z.code >= z.width) { z.code = z.code - z.width; v = v + 1i64; }
+    }
+    pass v;
+};
+
+func:length = int64(Lzma->:z, int64:kind, int64:position) never fails {
+    int64:base = LENGTH + (kind * 514i64);
+    if ((raw bit(z, base)) == 0i64) { pass 2i64 + (raw tree(z, base + 2i64 + (position * 8i64), 3i64)); }
+    if ((raw bit(z, base + 1i64)) == 0i64) { pass 10i64 + (raw tree(z, base + 130i64 + (position * 8i64), 3i64)); }
+    pass 18i64 + (raw tree(z, base + 258i64, 8i64));
+};
+
+func:distance = int64(Lzma->:z, int64:len) never fails {
+    int64:group = is (len - 2i64 > 3i64) : 3i64 : len - 2i64;
+    int64:slot = raw tree(z, SLOT + (group * 64i64), 6i64);
+    if (slot < 4i64) { pass slot; }
+    int64:low = (slot / 2i64) - 1i64;
+    int64:base = (2i64 + (slot % 2i64)) << low;
+    if (slot < 14i64) { pass base + (raw tree_back(z, (SPECIAL + base) - slot, low)); }
+    int64:high = raw even_bits(z, low - 4i64);
+    pass base + (high * 16i64) + (raw tree_back(z, ALIGN, 4i64));
+};
+
+func:forget = NIL(Lzma->:z) never fails {
+    for (int64:i in 0i64...CHANCES) { drop put16(z.chances, i * 2i64, 1024u16); }
+    z.state = 0i64;
+    z.rep0 = 0i64;
+    z.rep1 = 0i64;
+    z.rep2 = 0i64;
+    z.rep3 = 0i64;
+    pass NIL;
+};
+
+// One piece: from `at` in `out` to `ends`. `first` is where the oldest byte is that it may copy.
+func:piece = bool(Lzma->:z, Block:out, int64:first, int64:from_, int64:ends) never fails {
+    int64:at = from_;
+    z.width = ~0u32;
+    if ((raw next(z)) != 0u32) { pass false; }
+    z.code = 0u32;
+    for (int64:i in 0i64...4i64) { z.code = (z.code << 8u32) | (raw next(z)); }
+    int64:position_mask = (1i64 << z.pb) - 1i64;
+    int64:literal_mask = (1i64 << z.lp) - 1i64;
+    while (at < ends) decreases ends - at {
+        if (z.bad) { pass false; }
+        int64:position = (at - first) & position_mask;
+        if ((raw bit(z, IS_MATCH + (z.state * 16i64) + position)) == 0i64) {
+            int64:before = is (at > first) : (raw get8(out, at - 1i64)) => int64 : 0i64;
+            int64:context = (((at - first) & literal_mask) << z.lc) + (before >> (8i64 - z.lc));
+            int64:base = LITERAL + (context * 768i64);
+            int64:m = 1i64;
+            if (z.state >= 7i64) {
+                // Behind a copy, the byte that would have come next says something too
+                if (z.rep0 >= at - first) { pass false; }
+                int64:match = (raw get8(out, at - z.rep0 - 1i64)) => int64;
+                int64:same_ = 256i64;
+                for (int64:i in 0i64...8i64) {
+                    match = match * 2i64;
+                    int64:b = raw bit(z, base + same_ + (match & same_) + m);
+                    m = (m * 2i64) + b;
+                    same_ = is (b == 1i64) : same_ & match : same_ & ~match;
+                }
+            } else { for (int64:i in 0i64...8i64) { m = (m * 2i64) + (raw bit(z, base + m)); } }
+            drop put8(out, at, (m & 255i64) =>! uint8);
+            at = at + 1i64;
+            z.state = is (z.state < 4i64) : 0i64 : is (z.state < 10i64) : z.state - 3i64 : z.state - 6i64;
+            continue;
+        }
+        int64:len = 0i64;
+        if ((raw bit(z, IS_REP + z.state)) == 0i64) {
+            z.rep3 = z.rep2;
+            z.rep2 = z.rep1;
+            z.rep1 = z.rep0;
+            len = raw length(z, 0i64, position);
+            z.rep0 = raw distance(z, len);
+            z.state = is (z.state < 7i64) : 7i64 : 10i64;
+        } else {
+            if ((raw bit(z, IS_REP0 + z.state)) == 0i64) {
+                if ((raw bit(z, IS_LONG + (z.state * 16i64) + position)) == 0i64) { len = 1i64; }
+            } else {
+                int64:d = z.rep1;
+                if ((raw bit(z, IS_REP1 + z.state)) == 1i64) {
+                    d = z.rep2;
+                    if ((raw bit(z, IS_REP2 + z.state)) == 1i64) { d = z.rep3; z.rep3 = z.rep2; }
+                    z.rep2 = z.rep1;
+                }
+                z.rep1 = z.rep0;
+                z.rep0 = d;
+            }
+            if (len == 1i64) { z.state = is (z.state < 7i64) : 9i64 : 11i64; }
+            else { len = raw length(z, 1i64, position); z.state = is (z.state < 7i64) : 8i64 : 11i64; }
+        }
+        if (z.rep0 < 0i64 || z.rep0 >= at - first || len > ends - at) { pass false; }
+        int64:from_there = at - z.rep0 - 1i64;
+        for (int64:i in 0i64...len) { drop put8(out, at + i, raw get8(out, from_there + i)); }
+        at = at + len;
+    }
+    pass !z.bad;
+};
+
+// A number of 7 bits a byte.
+func:long_number = int64(Lzma->:z) never fails {
+    uint64:v = 0u64;
+    for (int64:i in 0i64...9i64) {
+        uint32:c = raw next(z);
+        v = v | (((c & 127u32) => uint64) << ((i * 7i64) =>! uint64));
+        if (c < 128u32) { break; }
+    }
+    pass (v & 1152921504606846975u64) =>! int64;
+};
+
+// Unpacks `len` bytes of `in_` from `from_` on into a new block. It has no length if they're damaged.
+pub func:unxz = Block(Block:in_, int64:from_, int64:len) never fails {
+    if (len < 32i64 || (raw get32(in_, from_)) != 1484404733u32 || (raw get16(in_, from_ + 4i64)) != 90u16) { pass NO_BLOCK; }      // FD 37 7A 58 5A 00
+    int64:check = ((raw get8(in_, from_ + 7i64)) & 15u8) => int64;
+    int64:check_len = is (check == 0i64) : 0i64 : is (check <= 3i64) : 4i64 : is (check <= 6i64) : 8i64 : is (check <= 9i64) : 16i64 : is (check <= 12i64) : 32i64 : 64i64;
+    Lzma:z = Lzma{ in_: in_, at: 0i64, ends: from_ + len, width: 0u32, code: 0u32, chances: raw block_new(CHANCES * 2i64), bad: false, lc: 0i64, lp: 0i64,
+                   pb: 0i64, state: 0i64, rep0: 0i64, rep1: 0i64, rep2: 0i64, rep3: 0i64 };
+    defer { Block:c = z.chances; drop block_free(@c); }
+    // The list at the end says how long everything is when it's unpacked
+    int64:tail = from_ + len;
+    while (tail > from_ + 24i64 && (raw get32(in_, tail - 4i64)) == 0u32) decreases tail { tail = tail - 4i64; }
+    int64:list_len = (((raw get32(in_, tail - 8i64)) => int64) + 1i64) * 4i64;
+    if ((raw get16(in_, tail - 2i64)) != 23129u16 || list_len > tail - from_ - 24i64) { pass NO_BLOCK; }                              // "YZ"
+    z.at = tail - 12i64 - list_len;
+    if ((raw next(@z)) != 0u32) { pass NO_BLOCK; }
+    int64:blocks = raw long_number(@z);
+    int64:size = 0i64;
+    if (blocks > len) { pass NO_BLOCK; }
+    for (int64:i in 0i64...blocks) {
+        int64:packed = raw long_number(@z);
+        int64:unpacked = raw long_number(@z);
+        if (packed < 0i64 || unpacked > 4294967296i64 - size) { pass NO_BLOCK; }
+        size = size + unpacked;
+    }
+    if (size == 0i64 || z.bad) { pass NO_BLOCK; }
+    Block:out = raw block_new(size);
+    int64:at = 0i64;
+    z.at = from_ + 12i64;
+    for (int64:i in 0i64...blocks) {
+        int64:head = z.at;
+        int64:head_len = (((raw next(@z)) => int64) + 1i64) * 4i64;
+        uint32:flags = raw next(@z);
+        if ((flags & 64u32) != 0u32) { discard(raw long_number(@z)); }
+        if ((flags & 128u32) != 0u32) { discard(raw long_number(@z)); }
+        // One step only, and that's LZMA2
+        if ((flags & 3u32) != 0u32 || (raw long_number(@z)) != 33i64) { z.bad = true; }
+        z.at = head + head_len;
+        int64:first = at;
+        // ends with the piece of the kind 0, or when something is wrong
+        while (!z.bad) unbounded {
+            uint32:kind = raw next(@z);
+            if (kind == 0u32) { break; }
+            int64:plain = ((raw next(@z)) * 256u32) => int64;
+            plain = plain + ((raw next(@z)) => int64) + 1i64;
+            if (kind < 128u32) {
+                if (kind > 2u32 || plain > z.ends - z.at || plain > size - at) { z.bad = true; break; }
+                if (kind == 1u32) { first = at; }
+                drop block_copy(out, at, in_, z.at, plain);
+                z.at = z.at + plain;
+                at = at + plain;
+                continue;
+            }
+            plain = plain + (((kind & 31u32) => int64) * 65536i64);
+            int64:packed = ((raw next(@z)) * 256u32) => int64;
+            packed = packed + ((raw next(@z)) => int64) + 1i64;
+            uint32:reset = (kind >> 5u32) & 3u32;
+            if (reset == 3u32) { first = at; }
+            if (reset >= 2u32) {
+                int64:how = (raw next(@z)) => int64;
+                z.pb = how / 45i64;
+                z.lp = (how % 45i64) / 9i64;
+                z.lc = how % 9i64;
+                if (z.pb > 4i64 || z.lc + z.lp > 4i64) { z.bad = true; break; }
+            }
+            if (reset >= 1u32) { drop forget(@z); }
+            int64:behind = z.at + packed;
+            if (behind > from_ + len || plain > size - at) { z.bad = true; break; }
+            z.ends = behind;
+            if (!(raw piece(@z, out, first, at, at + plain))) { z.bad = true; break; }
+            z.ends = from_ + len;
+            z.at = behind;
+            at = at + plain;
+        }
+        if (z.bad) { break; }
+        z.at = z.at + ((4i64 - ((z.at - head) % 4i64)) % 4i64) + check_len;
+    }
+    if (z.bad || at != size) { drop block_free(@out); pass NO_BLOCK; }
+    pass Block{ at: out.at, len: size };        // a block itself is as long as its pages
+};

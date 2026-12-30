@@ -30,6 +30,8 @@ gates=(
     "proofs|tests/proofs.py|AT-09: Z3 decides the contracts, and refuses each changed one"
     "cases|tests/cases/run.py --pending tests/cases/pending.txt|AT-08: npkdebug passes the cases that it has to by now"
     "cases-O0|tests/cases/run.py --tool build/npkdebug-O0 --pending tests/cases/pending.txt|AT-08: and so it does when it is built at -O0"
+    "terminal|tests/terminal.py|AT-08: the same keys leave the same screen as in gdb"
+    "symbols|tests/symbols.py|AT-08: addresses in many programs have the names that gdb gives them"
     "plan|python3 tests/check_plan.py --self-test|AT-04: plan, ledger, cases, scripts and documents agree"
     "tracer|tests/at05_tracer.sh|AT-05: a program in Nitpick traces others"
     "units|tests/units/run.py|AT-07: the parts of the program do what their tables say"
