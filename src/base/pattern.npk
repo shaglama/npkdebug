@@ -1,0 +1,341 @@
+// Patterns as gdb takes them: POSIX' basic expressions with \| \+ \? \w \W \b \B \< \> \` and \' (plan doc 01 §4, WP-10).
+//
+// A pattern becomes a program of small steps. All ways through it are followed side by side, one byte of the text after the
+// other, so the time grows with the text's length times the pattern's, and never faster.
+
+mod:pattern;
+
+use "../io/text.npk".*;
+
+#[derive(Copy)]
+enum:Step = {
+    Byte;                        // `a` is the one
+    Any;
+    Set;                         // number `a` of the sets
+    Split;                       // goes on at `a` and at `b`
+    Jump;                        // at `a`
+    LineStart; LineEnd; TextStart; TextEnd; WordEdge; InsideWord; WordStart; WordEnd;
+    Fits;
+};
+#[derive(Copy)]
+struct:Op = { Step:kind; int64:a; int64:b; };
+#[derive(Copy)]
+struct:Bits = { uint64:a; uint64:b; uint64:c; uint64:d; };      // which of the 256 bytes
+
+pub struct:Pattern = {
+    List<Op>:ops;
+    List<Bits>:sets;
+    string:fault;                // what's wrong with it, or empty
+    bool:folded;                 // large and small letters are the same
+    Bits:first;                  // the bytes that a fit can begin with
+    bool:needs_byte;             // it fits nothing without one
+    // for matching
+    List<int64>:now;
+    List<int64>:next;
+    List<int64>:seen;            // in which round a step was put on the list last
+    List<int64>:todo;
+};
+
+fixed int64:MOST_OPS = 50000i64;
+
+func:has = bool(Bits:s, uint8:c) pure never fails {
+    uint64:bit = 1u64 << ((c & 63u8) => uint64);
+    if (c < 64u8) { pass (s.a & bit) != 0u64; }
+    if (c < 128u8) { pass (s.b & bit) != 0u64; }
+    if (c < 192u8) { pass (s.c & bit) != 0u64; }
+    pass (s.d & bit) != 0u64;
+};
+func:with_byte = Bits(Bits:s, uint8:c) pure never fails {
+    uint64:bit = 1u64 << ((c & 63u8) => uint64);
+    Bits:r = s;
+    if (c < 64u8) { r.a = r.a | bit; } else if (c < 128u8) { r.b = r.b | bit; } else if (c < 192u8) { r.c = r.c | bit; } else { r.d = r.d | bit; }
+    pass r;
+};
+fixed Bits:NO_BYTE = Bits{ a: 0u64, b: 0u64, c: 0u64, d: 0u64 };
+func:joined_bits = Bits(Bits:x, Bits:y) pure never fails { pass Bits{ a: x.a | y.a, b: x.b | y.b, c: x.c | y.c, d: x.d | y.d }; };
+func:other_bits = Bits(Bits:x) pure never fails { pass Bits{ a: ~x.a, b: ~x.b, c: ~x.c, d: ~x.d }; };
+
+func:small = uint8(uint8:c) pure never fails { pass is (c >= 65u8 && c <= 90u8) : c + 32u8 : c; };
+func:large = uint8(uint8:c) pure never fails { pass is (c >= 97u8 && c <= 122u8) : c - 32u8 : c; };
+
+// --- reading a pattern -----------------------------------------------------------------------------------------------------------------
+
+func:emit = int64(Pattern->:p, Step:kind, int64:a, int64:b) never fails { drop list_push(@p.ops, Op{ kind: kind, a: a, b: b }); pass p.ops.count - 1i64; };
+
+// Whether a class such as [:digit:] has a byte.
+func:in_class = bool(string:name, uint8:c) never fails {
+    bool:letter = raw is_letter(c);
+    bool:digit = raw is_digit(c);
+    if (raw same(name, "alpha")) { pass letter; }
+    if (raw same(name, "digit")) { pass digit; }
+    if (raw same(name, "alnum")) { pass letter || digit; }
+    if (raw same(name, "upper")) { pass letter && c <= 90u8; }
+    if (raw same(name, "lower")) { pass letter && c >= 97u8; }
+    if (raw same(name, "space")) { pass raw is_blank(c); }
+    if (raw same(name, "blank")) { pass c == 32u8 || c == 9u8; }
+    if (raw same(name, "punct")) { pass c > 32u8 && c < 127u8 && !letter && !digit; }
+    if (raw same(name, "print")) { pass c >= 32u8 && c < 127u8; }
+    if (raw same(name, "graph")) { pass c > 32u8 && c < 127u8; }
+    if (raw same(name, "cntrl")) { pass c < 32u8 || c == 127u8; }
+    if (raw same(name, "xdigit")) { pass digit || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8); }
+    pass false;
+};
+
+// Reads what's behind a [. The answer is where it ends, or -1.
+func:read_set = int64(Pattern->:p, string:t, int64:at) never fails {
+    Bits:s = NO_BYTE;
+    int64:i = at;
+    bool:not_these = (raw byte_at(t, i)) == 94u8;
+    if (not_these) { i = i + 1i64; }
+    int64:first = i;
+    // ends with a ] that isn't the first one
+    while (true) unbounded {
+        if (i >= t.len) { pass 0i64 - 1i64; }
+        uint8:c = raw byte_at(t, i);
+        if (c == 93u8 && i > first) { i = i + 1i64; break; }
+        if (c == 91u8 && (raw byte_at(t, i + 1i64)) == 58u8) {
+            int64:ends = raw find(t, ":]", i + 2i64);
+            if (ends >= 0i64) {
+                string:name = raw copy_of(raw part(t, i + 2i64, ends));
+                for (int64:k in 0i64...256i64) { if (raw in_class(name, k =>! uint8)) { s = raw with_byte(s, k =>! uint8); } }
+                i = ends + 2i64;
+                continue;
+            }
+        }
+        i = i + 1i64;
+        uint8:last = c;
+        if ((raw byte_at(t, i)) == 45u8 && i + 1i64 < t.len && (raw byte_at(t, i + 1i64)) != 93u8) { last = raw byte_at(t, i + 1i64); i = i + 2i64; }
+        for (int64:k in (c => int64)...((last => int64) + 1i64)) { s = raw with_byte(s, k =>! uint8); }
+    }
+    if (p.folded) { for (int64:k in 0i64...256i64) { if (raw has(s, k =>! uint8)) { s = raw with_byte(raw with_byte(s, raw small(k =>! uint8)), raw large(k =>! uint8)); } } }
+    if (not_these) { s = raw other_bits(s); s.a = s.a & ~1024u64; }                  // the end of a line is in none of these
+    drop list_push(@p.sets, s);
+    discard(raw emit(p, Step.Set, p.sets.count - 1i64, 0i64));
+    pass i;
+};
+
+// Moves the steps from `from_` on by `n`, so that others fit in front of them.
+func:make_room = NIL(Pattern->:p, int64:from_, int64:n) never fails {
+    int64:old_count = p.ops.count;
+    for (int64:i in 0i64...n) { discard(raw emit(p, Step.Jump, 0i64, 0i64)); }
+    int64:i = old_count;
+    while (i > from_) decreases i {
+        i = i - 1i64;
+        Op:o = p.ops[i];
+        if (o.kind == Step.Split || o.kind == Step.Jump) { if (o.a >= from_) { o.a = o.a + n; } if (o.kind == Step.Split && o.b >= from_) { o.b = o.b + n; } }
+        p.ops[i + n] = o;
+    }
+    pass NIL;
+};
+// The steps from `from_` up to `to` once more, at the end.
+func:again = NIL(Pattern->:p, int64:from_, int64:to) never fails {
+    int64:n = p.ops.count - from_;
+    for (int64:i in from_...to) {
+        Op:o = p.ops[i];
+        if (o.kind == Step.Split || o.kind == Step.Jump) { o.a = o.a + n; if (o.kind == Step.Split) { o.b = o.b + n; } }
+        drop list_push(@p.ops, o);
+    }
+    pass NIL;
+};
+func:as_often_as = NIL(Pattern->:p, int64:from_) never fails {                         // *
+    drop make_room(p, from_, 1i64);
+    discard(raw emit(p, Step.Jump, from_, 0i64));
+    p.ops[from_] = Op{ kind: Step.Split, a: from_ + 1i64, b: p.ops.count };
+    pass NIL;
+};
+func:or_not = NIL(Pattern->:p, int64:from_) never fails {                              // \?
+    drop make_room(p, from_, 1i64);
+    p.ops[from_] = Op{ kind: Step.Split, a: from_ + 1i64, b: p.ops.count };
+    pass NIL;
+};
+
+// Reads the ways that are divided by \|, up to the end or a \) that closes. The answer is where it ends, or -1.
+func:read_ways = int64(Pattern->:p, string:t, int64:at, int64:depth) never fails {
+    if (depth > 200i64) { p.fault = "Regular expression too big"; pass 0i64 - 1i64; }
+    int64:i = at;
+    int64:way = p.ops.count;                                  // where this way begins
+    List<int64>:outs = raw list_init::<int64>(4i64);          // jumps to behind the last way
+    int64:part_ = 0i64 - 1i64;                                // where the last part begins, for a * behind it
+    while (i < t.len) unbounded {                             // each round takes a byte or more
+        if (p.ops.count > MOST_OPS) { p.fault = "Regular expression too big"; pass 0i64 - 1i64; }
+        uint8:c = raw byte_at(t, i);
+        uint8:e = raw byte_at(t, i + 1i64);
+        if (c == 92u8) {
+            if (i + 1i64 >= t.len) { p.fault = "Trailing backslash"; pass 0i64 - 1i64; }
+            i = i + 2i64;
+            if (e == 124u8) {
+                drop make_room(p, way, 1i64);
+                discard(raw emit(p, Step.Jump, 0i64, 0i64));
+                p.ops[way] = Op{ kind: Step.Split, a: way + 1i64, b: p.ops.count };
+                for (int64:k in 0i64...outs.count) { outs[k] = outs[k]; }
+                drop list_push(@outs, p.ops.count - 1i64);
+                way = p.ops.count;
+                part_ = 0i64 - 1i64;
+                continue;
+            }
+            if (e == 41u8) {
+                if (depth == 0i64) { p.fault = "Unmatched ) or \\)"; pass 0i64 - 1i64; }
+                for (int64:k in 0i64...outs.count) { p.ops[outs[k]] = Op{ kind: Step.Jump, a: p.ops.count, b: 0i64 }; }
+                pass i;
+            }
+            if (e == 40u8) {
+                int64:from_ = p.ops.count;
+                i = raw read_ways(p, t, i, depth + 1i64);
+                if (i < 0i64) { pass i; }
+                part_ = from_;
+                continue;
+            }
+            if (e == 123u8) {
+                Number:low = raw digits(t, i, 10u64);
+                int64:k = i + low.len;
+                Number:high = low;
+                bool:open_end = false;
+                if ((raw byte_at(t, k)) == 44u8) { high = raw digits(t, k + 1i64, 10u64); open_end = !high.good; k = k + 1i64 + high.len; }
+                if ((raw byte_at(t, k)) != 92u8 || (raw byte_at(t, k + 1i64)) != 125u8) { p.fault = is (k >= t.len) : "Unmatched \\{" : "Invalid content of \\{\\}"; pass 0i64 - 1i64; }
+                i = k + 2i64;
+                if (part_ < 0i64) { p.fault = "Invalid preceding regular expression"; pass 0i64 - 1i64; }
+                int64:least = is (low.good) : (low.value & 65535u64) =>! int64 : 0i64;
+                int64:most = is (open_end) : least : (high.value & 65535u64) =>! int64;
+                if (most < least || most > 32767i64 || ((most + 2i64) * (p.ops.count - part_)) > MOST_OPS) { p.fault = is (most < least) : "Invalid content of \\{\\}" : "Regular expression too big"; pass 0i64 - 1i64; }
+                int64:to = p.ops.count;
+                int64:from_ = part_;
+                // As often as it has to be, then the rest, each of which may be missing
+                for (int64:n in 1i64...least) { drop again(p, from_, to); }
+                if (open_end) { int64:x = p.ops.count; drop again(p, from_, to); drop as_often_as(p, x); }
+                for (int64:n in (is (least == 0i64) : 1i64 : least)...most) { int64:x = p.ops.count; drop again(p, from_, to); drop or_not(p, x); }
+                if (least == 0i64) { if (most == 0i64 && !open_end) { drop make_room(p, from_, 1i64); p.ops[from_] = Op{ kind: Step.Jump, a: p.ops.count, b: 0i64 }; } else { drop or_not(p, from_); } }
+                continue;
+            }
+            if ((e == 43u8 || e == 63u8) && part_ >= 0i64) {
+                if (e == 63u8) { drop or_not(p, part_); }
+                else { discard(raw emit(p, Step.Split, part_, p.ops.count + 1i64)); }
+                continue;
+            }
+            part_ = p.ops.count;
+            if (e == 119u8 || e == 87u8) {
+                Bits:s = NO_BYTE;
+                for (int64:k in 0i64...256i64) { uint8:x = k =>! uint8; if ((raw is_letter(x)) || (raw is_digit(x)) || x == 95u8) { s = raw with_byte(s, x); } }
+                drop list_push(@p.sets, is (e == 87u8) : raw other_bits(s) : s);
+                discard(raw emit(p, Step.Set, p.sets.count - 1i64, 0i64));
+            }
+            else if (e == 98u8) { discard(raw emit(p, Step.WordEdge, 0i64, 0i64)); }
+            else if (e == 66u8) { discard(raw emit(p, Step.InsideWord, 0i64, 0i64)); }
+            else if (e == 60u8) { discard(raw emit(p, Step.WordStart, 0i64, 0i64)); }
+            else if (e == 62u8) { discard(raw emit(p, Step.WordEnd, 0i64, 0i64)); }
+            else if (e == 96u8) { discard(raw emit(p, Step.TextStart, 0i64, 0i64)); }
+            else if (e == 39u8) { discard(raw emit(p, Step.TextEnd, 0i64, 0i64)); }
+            else if (e >= 49u8 && e <= 57u8) { p.fault = "npkdebug doesn't have back references in patterns"; pass 0i64 - 1i64; }
+            else { discard(raw emit(p, Step.Byte, e => int64, 0i64)); }
+            continue;
+        }
+        i = i + 1i64;
+        bool:at_start = p.ops.count == way || (p.ops.count == way + 1i64 && p.ops[way].kind == Step.LineStart && part_ < 0i64);
+        if (c == 42u8 && part_ >= 0i64) { drop as_often_as(p, part_); continue; }
+        if (c == 94u8 && at_start && p.ops.count == way) { discard(raw emit(p, Step.LineStart, 0i64, 0i64)); part_ = 0i64 - 1i64; continue; }
+        if (c == 36u8 && (i >= t.len || ((raw byte_at(t, i)) == 92u8 && ((raw byte_at(t, i + 1i64)) == 124u8 || (raw byte_at(t, i + 1i64)) == 41u8)))) {
+            discard(raw emit(p, Step.LineEnd, 0i64, 0i64));
+            part_ = 0i64 - 1i64;
+            continue;
+        }
+        part_ = p.ops.count;
+        if (c == 91u8) { i = raw read_set(p, t, i); if (i < 0i64) { p.fault = "Unmatched [ or [^"; pass i; } }
+        else if (c == 46u8) { discard(raw emit(p, Step.Any, 0i64, 0i64)); }
+        else { discard(raw emit(p, Step.Byte, (is (p.folded) : raw small(c) : c) => int64, 0i64)); }
+    }
+    if (depth > 0i64) { p.fault = "Unmatched ( or \\("; pass 0i64 - 1i64; }
+    for (int64:k in 0i64...outs.count) { p.ops[outs[k]] = Op{ kind: Step.Jump, a: p.ops.count, b: 0i64 }; }
+    pass i;
+};
+
+// Reads a pattern. If `fault` says something, it can't be used. With `folded`, large letters are like small ones.
+pub func:pattern_of = Pattern(string:t, bool:folded) never fails {
+    Pattern:p = Pattern{ ops: raw list_init::<Op>(32i64), sets: raw list_init::<Bits>(4i64), fault: "", folded: folded, first: NO_BYTE, needs_byte: true,
+                         now: raw list_init::<int64>(32i64), next: raw list_init::<int64>(32i64), seen: raw list_init::<int64>(32i64), todo: raw list_init::<int64>(32i64) };
+    int64:r = raw read_ways(@p, t, 0i64, 0i64);
+    if (r < 0i64) { pass p; }
+    discard(raw emit(@p, Step.Fits, 0i64, 0i64));
+    for (int64:i in 0i64...p.ops.count) { drop list_push(@p.seen, 0i64 - 1i64); }
+    // What it can begin with: whatever the ways from the start come to first
+    drop list_push(@p.todo, 0i64);
+    while (p.todo.count > 0i64) unbounded {                   // each step is taken once
+        int64:x = raw list_pop(@p.todo);
+        if (p.seen[x] == 0i64) { continue; }
+        p.seen[x] = 0i64;
+        Op:o = p.ops[x];
+        if (o.kind == Step.Byte) { p.first = raw with_byte(p.first, o.a =>! uint8); if (folded) { p.first = raw with_byte(p.first, raw large(o.a =>! uint8)); } }
+        else if (o.kind == Step.Set) { p.first = raw joined_bits(p.first, p.sets[o.a]); }
+        else if (o.kind == Step.Any) { p.first = raw other_bits(NO_BYTE); }
+        else if (o.kind == Step.Fits) { p.needs_byte = false; }
+        else if (o.kind == Step.Jump) { drop list_push(@p.todo, o.a); }
+        else if (o.kind == Step.Split) { drop list_push(@p.todo, o.a); drop list_push(@p.todo, o.b); }
+        else { drop list_push(@p.todo, x + 1i64); }
+    }
+    pass p;
+};
+
+// --- matching -----------------------------------------------------------------------------------------------------------------------------
+
+func:word_byte = bool(string:t, int64:i) never fails {
+    if (i < 0i64 || i >= t.len) { pass false; }
+    uint8:c = raw byte_at(t, i);
+    pass (raw is_letter(c)) || (raw is_digit(c)) || c == 95u8;
+};
+
+// Puts a step on the list, and those that it leads to without a byte. True if it's the end.
+func:reach = bool(Pattern->:p, bool:to_next, int64:from_, string:t, int64:at, int64:round) never fails {
+    drop list_push(@p.todo, from_);
+    bool:fits = false;
+    while (p.todo.count > 0i64) unbounded {                   // no step is looked at twice in a round
+        int64:x = raw list_pop(@p.todo);
+        if (p.seen[x] == round) { continue; }
+        p.seen[x] = round;
+        Op:o = p.ops[x];
+        if (o.kind == Step.Byte || o.kind == Step.Any || o.kind == Step.Set) { if (to_next) { drop list_push(@p.next, x); } else { drop list_push(@p.now, x); } continue; }
+        if (o.kind == Step.Fits) { fits = true; continue; }
+        if (o.kind == Step.Jump) { drop list_push(@p.todo, o.a); continue; }
+        if (o.kind == Step.Split) { drop list_push(@p.todo, o.a); drop list_push(@p.todo, o.b); continue; }
+        bool:left_word = raw word_byte(t, at - 1i64);
+        bool:right_word = raw word_byte(t, at);
+        bool:holds = false;
+        if (o.kind == Step.LineStart) { holds = at == 0i64 || (raw byte_at(t, at - 1i64)) == 10u8; }
+        else if (o.kind == Step.LineEnd) { holds = at == t.len || (raw byte_at(t, at)) == 10u8; }
+        else if (o.kind == Step.TextStart) { holds = at == 0i64; }
+        else if (o.kind == Step.TextEnd) { holds = at == t.len; }
+        else if (o.kind == Step.WordEdge) { holds = left_word != right_word; }
+        else if (o.kind == Step.InsideWord) { holds = left_word == right_word; }
+        else if (o.kind == Step.WordStart) { holds = !left_word && right_word; }
+        else { holds = left_word && !right_word; }
+        if (holds) { drop list_push(@p.todo, x + 1i64); }
+    }
+    pass fits;
+};
+
+// Whether the pattern fits anywhere in a text.
+pub func:fits = bool(Pattern->:p, string:t) never fails {
+    drop list_clear(@p.now);
+    for (int64:i in 0i64...p.seen.count) { p.seen[i] = 0i64 - 1i64; }
+    int64:at = 0i64;
+    while (at <= t.len) decreases (t.len - at) + 1i64 {
+        // With no way open, only a byte that a fit can begin with is worth a look
+        if (p.now.count == 0i64 && p.needs_byte) {
+            while (at < t.len) decreases t.len - at { if (raw has(p.first, raw byte_at(t, at))) { break; } at = at + 1i64; }
+            if (at >= t.len) { pass false; }
+        }
+        // A new way can begin at each place. Its round is this one, and so is that of the ways that came here
+        if (raw reach(p, false, 0i64, t, at, at)) { pass true; }
+        if (at >= t.len) { break; }
+        uint8:c = raw byte_at(t, at);
+        if (p.folded) { c = raw small(c); }
+        drop list_clear(@p.next);
+        for (int64:i in 0i64...p.now.count) {
+            int64:x = p.now[i];
+            Op:o = p.ops[x];
+            bool:good = is (o.kind == Step.Byte) : (o.a =>! uint8) == c : is (o.kind == Step.Set) : (raw has(p.sets[o.a], c)) : c != 10u8;
+            if (good) { if (raw reach(p, true, x + 1i64, t, at + 1i64, at + 1i64)) { pass true; } }
+        }
+        drop list_clear(@p.now);
+        for (int64:i in 0i64...p.next.count) { drop list_push(@p.now, p.next[i]); }
+        at = at + 1i64;
+    }
+    pass false;
+};

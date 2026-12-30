@@ -1,0 +1,132 @@
+// Finding and reading source files (plan doc 02 §8, WP-10).
+//
+// A file is looked for under its own name first, then along `directory`, where $cdir stands for the folder that the compiler
+// ran in and $cwd for ours. Rules of `set substitute-path` change the beginnings of both.
+
+mod:files;
+
+use "../contracts/handles.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/region.npk".*;
+use "../io/errors.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../io/paths.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/lines.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+
+pub func:shown_name = string(Desk->:d, int64:file) never fails { pass raw copy_of(raw name_text(@d.s, d.src.files[file].shown)); };
+pub func:full_name = string(Desk->:d, int64:file) never fails { pass raw copy_of(raw name_text(@d.s, d.src.files[file].full)); };
+
+// A path by the rules of `set substitute-path`: the first one whose beginning fits, up to the end of a folder's name.
+pub func:substituted = string(Desk->:d, string:path) never fails {
+    for (int64:i in 0i64...(d.substitutes.count / 2i64)) {
+        string:from_ = raw copy_of(string_from_bytes(d.substitutes[i * 2i64].ptr, d.substitutes[i * 2i64].len));
+        if (from_.len == 0i64 || !(raw begins(path, from_))) { continue; }
+        uint8:next = raw byte_at(path, from_.len);
+        if (path.len != from_.len && next != 47u8 && !(raw ends_in(from_, "/"))) { continue; }
+        pass string_concat(string_from_bytes(d.substitutes[(i * 2i64) + 1i64].ptr, d.substitutes[(i * 2i64) + 1i64].len), raw from(path, from_.len));
+    }
+    pass raw copy_of(path);
+};
+
+// The folders of `directory`, always with $cdir and $cwd at the end.
+pub func:source_path = string(Desk->:d) never fails {
+    string:s = raw copy_of(raw text_value(d, S_DIRECTORIES));
+    if (s.len == 0i64) { pass "$cdir:$cwd"; }
+    pass s;
+};
+
+func:is_file = bool(Desk->:d, string:path) never fails { pass raw is_regular(raw k_facts(path, d.b)); };
+
+// Where a source file is, or an empty text.
+func:whereabouts = string(Desk->:d, int64:file) never fails {
+    string:shown = raw substituted(d, raw shown_name(d, file));
+    string:folder = raw substituted(d, raw copy_of(raw name_text(@d.s, d.src.files[file].folder)));
+    if ((raw is_absolute(shown)) && (raw is_file(d, shown))) { pass shown; }
+    string:last = raw copy_of(raw last_part(shown));
+    string:path = raw source_path(d);
+    for (int64:round in 0i64...2i64) {
+        int64:at = 0i64;
+        while (at < path.len) decreases path.len - at {
+            int64:ends = raw find_byte(path, 58u8, at);
+            if (ends < 0i64) { ends = path.len; }
+            string:p = raw copy_of(raw part(path, at, ends));
+            at = ends + 1i64;
+            if (raw same(p, "$cdir")) { p = raw copy_of(folder); }
+            else if (raw same(p, "$cwd")) { p = raw here(); }
+            // With its folders, and then by its last name alone
+            string:try_ = raw joined(p, is (round == 0i64) : (raw from(shown, is (raw is_absolute(shown)) : 1i64 : 0i64)) : (raw from(last, 0i64)));
+            if (raw is_file(d, try_)) { pass raw tidy(try_); }
+        }
+    }
+    pass "";
+};
+
+// The row in `opened` of a source file. It's read now if nobody has asked before.
+pub func:open_source = int64(Desk->:d, int64:file) never fails {
+    for (int64:i in 0i64...d.opened.count) { if (d.opened[i].file == file) { pass i; } }
+    OpenSource:o = OpenSource{ file: file, bytes: FileBytes{ fault: 0i64 - 2i64, held: NO_BLOCK, len: 0i64, mapped: false, changed: 0i64 }, starts: raw list_init::<int64>(256i64),
+                               path: "", told: false };
+    string:path = raw whereabouts(d, file);
+    if (path.len > 0i64) {
+        o.bytes = raw file_bytes(path);
+        o.path = raw copy_of(path);
+        if (o.bytes.fault == 0i64) {
+            drop list_push(@o.starts, 0i64);
+            for (int64:i in 0i64...o.bytes.len) { if ((raw get8(o.bytes.held, i)) == 10u8) { drop list_push(@o.starts, i + 1i64); } }
+            // The last line may have no end
+            if (o.starts[o.starts.count - 1i64] != o.bytes.len) { drop list_push(@o.starts, o.bytes.len + 1i64); }
+        }
+    }
+    drop list_push(@d.opened, move(o));
+    pass d.opened.count - 1i64;
+};
+// After `directory` or a new rule everything is looked for again.
+pub func:forget_sources = NIL(Desk->:d) never fails {
+    for (int64:i in 0i64...d.opened.count) { FileBytes:b = d.opened[i].bytes; if (b.fault == 0i64) { drop file_free(@b); } }
+    drop list_clear(@d.opened);
+    pass NIL;
+};
+
+pub func:is_open = bool(Desk->:d, int64:o) never fails { pass d.opened[o].bytes.fault == 0i64; };
+pub func:line_count = int64(Desk->:d, int64:o) never fails { pass is (d.opened[o].starts.count == 0i64) : 0i64 : d.opened[o].starts.count - 1i64; };
+// A line without its end, as a copy.
+pub func:source_line = string(Desk->:d, int64:o, int64:line) never fails {
+    if (line < 1i64 || line > (raw line_count(d, o))) { pass ""; }
+    int64:from_ = d.opened[o].starts[line - 1i64];
+    int64:len = (d.opened[o].starts[line] - from_) - 1i64;
+    if (len > 0i64) { if ((raw get8(d.opened[o].bytes.held, (from_ + len) - 1i64)) == 13u8) { len = len - 1i64; } }
+    pass raw copy_of(raw text_at(d.opened[o].bytes.held, from_, len));
+};
+
+// Says one line with its number. If the file isn't there, that's said once, and then only its name.
+pub func:say_source_line = NIL(Desk->:d, int64:file, int64:line) never fails {
+    int64:o = raw open_source(d, file);
+    if (raw is_open(d, o)) {
+        drop say_number(d, line);
+        drop say(d, "\t");
+        drop say_line(d, raw source_line(d, o, line));
+        pass NIL;
+    }
+    if (!d.opened[o].told) {
+        d.opened[o].told = true;
+        Buf:w = raw buf_new();
+        drop put_signed(@w, line);
+        drop put_byte(@w, 9u8);
+        drop put(@w, raw shown_name(d, file));
+        drop put(@w, ": No such file or directory");
+        drop warn(d, raw buf_view(@w));
+        drop buf_free(@w);
+        pass NIL;
+    }
+    drop say_number(d, line);
+    drop say(d, "\tin ");
+    drop say_line(d, raw shown_name(d, file));
+    pass NIL;
+};

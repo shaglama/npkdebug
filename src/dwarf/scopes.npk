@@ -1,0 +1,91 @@
+// Functions, and what can be named at a place (plan doc 01 §4). So far the functions of a unit by their addresses; blocks and
+// variables come with WP-12.
+
+mod:scopes;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "./forms.npk".*;
+use "./units.npk".*;
+use "./entries.npk".*;
+use "./ranges.npk".*;
+use "./index.npk".*;
+
+#[derive(Copy)]
+pub struct:FunctionRow = { uint64:low; uint64:high; uint64:start; DieRef:entry; };      // a piece of it, and where it's called
+#[derive(Copy)]
+struct:UnitFunctions = { bool:ready; int64:first; int64:count; };
+
+pub struct:Functions = { List<FunctionRow>:rows; List<UnitFunctions>:units; };
+pub func:functions_new = Functions() never fails { pass Functions{ rows: raw list_init::<FunctionRow>(256i64), units: raw list_init::<UnitFunctions>(64i64) }; };
+
+// Where a function begins when it's called, or 0 if it has no code of its own.
+pub func:function_start = uint64(DebugInfo->:g, Walk->:w, Entry:e) never fails {
+    Saying:v = raw said_by(@g.abbrevs, w, e, AT_ENTRY_PC);
+    Saying:low = raw said_by(@g.abbrevs, w, e, AT_LOW_PC);
+    if (v.what == Said.Address) { pass v.number; }
+    if (v.what == Said.Number && low.what == Said.Address) { pass low.number +% v.number; }
+    if (low.what == Said.Address && low.number != 0u64) { pass low.number; }
+    List<Range>:pieces = raw list_init::<Range>(4i64);
+    drop ranges_of(@g.abbrevs, w, e, @pieces);
+    if (pieces.count == 0i64) { pass 0u64; }
+    pass pieces[0i64].low;
+};
+
+func:functions_of = UnitFunctions(Session->:s, DebugInfo->:g, Functions->:f, UnitId:u) never fails {
+    while (f.units.count <= u.i) decreases (u.i - f.units.count) + 1i64 { drop list_push(@f.units, UnitFunctions{ ready: false, first: 0i64, count: 0i64 }); }
+    if (f.units[u.i].ready) { pass f.units[u.i]; }
+    UnitFunctions:x = UnitFunctions{ ready: true, first: f.rows.count, count: 0i64 };
+    Dwarf:d = g.files[raw file_of(s, g, u)];
+    // The same pass that makes the index, over this unit alone
+    Scan:c = raw scan_new();
+    drop scan_units(@s.units, 0i64, @d, u.i, u.i + 1i64, @c);
+    NameIndex:rows = NO_INDEX;
+    rows.rows = c.rows;
+    rows.count = c.count;
+    Walk:w = raw walk_of(s, g, u);
+    List<Range>:pieces = raw list_init::<Range>(4i64);
+    for (int64:i in 0i64...rows.count) {
+        NameRow:row = raw name_row(rows, i);
+        if (row.kind != NameKind.Function) { continue; }
+        Entry:e = raw entry_at(@g.abbrevs, @w, row.entry.at);
+        drop list_clear(@pieces);
+        drop ranges_of(@g.abbrevs, @w, e, @pieces);
+        if (pieces.count == 0i64) { continue; }
+        uint64:start = raw function_start(g, @w, e);
+        for (int64:k in 0i64...pieces.count) {
+            FunctionRow:new_one = FunctionRow{ low: pieces[k].low, high: pieces[k].high, start: start, entry: row.entry };
+            drop list_push(@f.rows, new_one);
+            // In its place by address: they come nearly in order
+            int64:at = f.rows.count - 1i64;
+            while (at > x.first) decreases at { if (f.rows[at - 1i64].low <= new_one.low) { break; } f.rows[at] = f.rows[at - 1i64]; at = at - 1i64; }
+            f.rows[at] = new_one;
+        }
+    }
+    Block:used = c.rows;
+    drop block_free(@used);
+    x.count = f.rows.count - x.first;
+    f.units[u.i] = x;
+    pass x;
+};
+
+pub fixed FunctionRow:NO_FUNCTION = FunctionRow{ low: 0u64, high: 0u64, start: 0u64, entry: DieRef{ of: UnitId{ i: 0i64 }, at: 0i64 } };
+
+// The function that has an address of its file, or NO_FUNCTION.
+pub func:function_at = FunctionRow(Session->:s, DebugInfo->:g, Functions->:f, UnitId:u, uint64:address) never fails {
+    if (u.i == 0i64) { pass NO_FUNCTION; }
+    UnitFunctions:x = raw functions_of(s, g, f, u);
+    int64:lo = x.first;
+    int64:hi = x.first + x.count;
+    while (lo < hi) decreases hi - lo {
+        int64:mid = lo + ((hi - lo) / 2i64);
+        if (f.rows[mid].low <= address) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    // The innermost one, for functions can lie in functions
+    int64:i = lo - 1i64;
+    while (i >= x.first) decreases (i - x.first) + 1i64 { if (address < f.rows[i].high) { pass f.rows[i]; } i = i - 1i64; }
+    pass NO_FUNCTION;
+};

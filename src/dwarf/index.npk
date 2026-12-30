@@ -285,11 +285,11 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
                 AbbrevPart:p = c.kinds.parts[k];
                 uint64:x = (p.attribute => int64) =>! uint64;
                 uint64:form = (p.form => int64) =>! uint64;
-                if (x == AT_NAME) { name = raw say(d, @u, b, section, @r, form, p.constant); }
-                else if (x == AT_DECLARATION) { declared = (raw say(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
-                else if (x == AT_EXTERNAL) { is_global = (raw say(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
-                else if (x == AT_SPECIFICATION || x == AT_ABSTRACT_ORIGIN) { Saying:v = raw say(d, @u, b, section, @r, form, p.constant); if (v.what == Said.Entry && v.number < (section.len =>! uint64)) { target = v.number =>! int64; } }
-                else if (x == AT_SIBLING) { Saying:v = raw say(d, @u, b, section, @r, form, p.constant); if (v.what == Said.Entry && v.number <= (u.ends =>! uint64)) { next = v.number =>! int64; } }
+                if (x == AT_NAME) { name = raw read_said(d, @u, b, section, @r, form, p.constant); }
+                else if (x == AT_DECLARATION) { declared = (raw read_said(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
+                else if (x == AT_EXTERNAL) { is_global = (raw read_said(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
+                else if (x == AT_SPECIFICATION || x == AT_ABSTRACT_ORIGIN) { Saying:v = raw read_said(d, @u, b, section, @r, form, p.constant); if (v.what == Said.Entry && v.number < (section.len =>! uint64)) { target = v.number =>! int64; } }
+                else if (x == AT_SIBLING) { Saying:v = raw read_said(d, @u, b, section, @r, form, p.constant); if (v.what == Said.Entry && v.number <= (u.ends =>! uint64)) { next = v.number =>! int64; } }
                 else {
                     if (x == AT_LOW_PC || x == AT_RANGES) { has_code = true; }
                     else if (x == AT_LOCATION || x == AT_CONST_VALUE) { has_place = true; }
@@ -392,7 +392,7 @@ func:name_later = NIL(Dwarf->:d, Unit->:u, Block:section, uint8[]:b, AbbrevTable
         int64:first = a.first => int64;
         for (int64:k in first...(first + (a.count => int64))) {
             AbbrevPart:p = c.kinds.parts[k];
-            Saying:v = raw say(d, u, b, section, @r, (p.form => int64) =>! uint64, p.constant);
+            Saying:v = raw read_said(d, u, b, section, @r, (p.form => int64) =>! uint64, p.constant);
             if ((p.attribute => int64) =>! uint64 == AT_NAME && v.what == Said.Text && v.len > 0i64) {
                 // The innermost namespace or class around it
                 int64:in_row = 0i64 - 1i64;

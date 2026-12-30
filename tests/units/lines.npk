@@ -1,0 +1,80 @@
+// Writes down the rows of a program's line tables, for tests/units/run.py to compare with llvm-dwarfdump (docs/TESTING.md,
+// gate AT-07, WP-10).
+//
+//   lines PROGRAM
+//
+// A line is: address, line, column, s for a statement, p behind a prologue, e at the end, and the file with its folder.
+
+mod:lines;
+
+use "../../src/contracts/handles.npk".*;
+use "../../src/contracts/rows.npk".*;
+use "../../src/contracts/session.npk".*;
+use "../../src/io/block.npk".*;
+use "../../src/io/text.npk".*;
+use "../../src/io/names.npk".*;
+use "../../src/image/image.npk".*;
+use "../../src/image/elf.npk".*;
+use "../../src/dwarf/forms.npk".*;
+use "../../src/dwarf/units.npk".*;
+use "../../src/dwarf/lines.npk".*;
+
+func:main = int32(cstring[]:argv) {
+    Session:s = raw session_init();
+    NameTable:names = raw name_table();
+    Files:f = raw files_new();
+    DebugInfo:g = raw debug_new();
+    Sources:src = raw sources_new();
+    Buf:o = raw buf_new();
+    Loaded:l = raw load_image(@s, @names, @f, string_from_bytes(argv[1i64].ptr, argv[1i64].len), ImageKind.Program, 0u64);
+    int64:file = raw open_debug(@s, @f, @g, l.image, l.image);
+    Dwarf:d = g.files[file];
+    int64:wrong = 0i64;
+    for (int64:u in d.first_unit...(d.first_unit + d.unit_count)) {
+        if (s.units[u].kind == 2u8 || s.units[u].in_types) { continue; }      // type units share the table of another one
+        UnitLines:x = raw lines_of(@s, @names, @g, @src, UnitId{ i: u });
+        for (int64:i in x.first...(x.first + x.count)) {
+            LineRow:row = src.rows[i];
+            drop put_base(@o, row.address, 16u64, 1i64);
+            drop put_byte(@o, 32u8);
+            drop put_signed(@o, row.line => int64);
+            drop put_byte(@o, 32u8);
+            drop put_signed(@o, row.column => int64);
+            drop put_byte(@o, 32u8);
+            if (row.statement) { drop put_byte(@o, 115u8); }
+            if (row.behind_prologue) { drop put_byte(@o, 112u8); }
+            if (row.ends) { drop put_byte(@o, 101u8); }
+            drop put_byte(@o, 32u8);
+            drop put(@o, raw name_text(@s, src.files[row.file => int64].full));
+            drop put_byte(@o, 10u8);
+            // An address and what's found for it
+            LineAt:at = raw line_at(@src, x, row.address);
+            if (!row.ends && row.line != 0i32 && (!at.good || at.low != row.address || at.high < at.low)) { wrong = wrong + 1i64; }
+        }
+    }
+    bool:written = raw flush_to(@o, 1i64);
+    drop buf_free(@o);
+    exit is (written && wrong == 0i64) : 0i32 : 5i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (RequiresViolated)  { exit 81i32; },
+        (EnsuresViolated)   { exit 82i32; },
+        (IntOverflow)       { exit 83i32; },
+        (OutOfBounds)       { exit 84i32; },
+        (LimitViolated)     { exit 85i32; },
+        (DecreasesViolated) { exit 86i32; },
+        (ShiftRange)        { exit 87i32; },
+        (DivByZero)         { exit 88i32; },
+        (DivOverflow)       { exit 89i32; },
+        (HeapOom)           { exit 90i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (Unreachable)       { exit 92i32; },
+        (WildLeak)          { exit 93i32; },
+        (StackExhausted)    { exit 94i32; },
+        (MachineFault)      { exit 95i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 99i32;
+};

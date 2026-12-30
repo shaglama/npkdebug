@@ -11,9 +11,13 @@ use "../contracts/rows.npk".*;
 use "../contracts/diag_catalog.npk".*;
 use "../contracts/session.npk".*;
 use "../io/block.npk".*;
+use "../io/region.npk".*;
 use "../io/text.npk".*;
 use "../io/names.npk".*;
 use "../image/image.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/lines.npk".*;
+use "../dwarf/scopes.npk".*;
 use "../target/target.npk".*;
 use "./gdb_names.npk".*;
 use "./input.npk".*;
@@ -37,9 +41,28 @@ pub struct:Own = {
     bool:unlisted;                 // not offered, and not listed
 };
 
+// A source file that was read, or that can't be.
+pub struct:OpenSource = {
+    int64:file;                  // a row of Sources.files
+    FileBytes:bytes;
+    List<int64>:starts;          // where each line begins, and one more behind the last
+    string:path;                 // where it was found
+    bool:told;                   // that it isn't there
+};
+// Where `list` goes on. `file` is 0 as long as nothing was shown.
+#[derive(Copy)]
+pub struct:Shown = { int64:file; int64:first; int64:last; bool:at_end; int64:line; int64:told; };       // the line that +3 counts from, and the one that `info line` tells next
+
 pub struct:Desk = {
     Session:s;
     Files:f;
+    DebugInfo:dw;
+    Sources:src;
+    Functions:functions;
+    List<OpenSource>:opened;     // source files that were read
+    List<string>:substitutes;    // of `set substitute-path`: pairs of beginnings
+    string:searched;             // the last pattern of `search`
+    Shown:shown;                 // what `list` showed last
     Target:g;
     NameTable:names;
     Block:b;                     // room for whatever is read next
@@ -312,7 +335,8 @@ pub func:refuse_command = NIL(Desk->:d, int64:id) never fails {
 // --- lines to be done ------------------------------------------------------------------------------------------------------------
 
 pub func:desk_new = Desk() never fails {
-    pass Desk{ s: raw session_init(), f: raw files_new(), g: raw target_new(), names: raw name_table(), b: raw block_new(65536i64), out: raw buf_new(),
+    pass Desk{ s: raw session_init(), f: raw files_new(), dw: raw debug_new(), src: raw sources_new(), functions: raw functions_new(), opened: raw list_init::<OpenSource>(8i64), substitutes: raw list_init::<string>(4i64),
+               searched: "", shown: Shown{ file: 0i64, first: 0i64, last: 0i64, at_end: false, line: 0i64, told: 0i64 }, g: raw target_new(), names: raw name_table(), b: raw block_new(65536i64), out: raw buf_new(),
                said: raw buf_new(), failed: false, code: Code.CliCommand, values: raw list_init::<string>(SETTING_COUNT),
                numbers: raw list_init::<int64>(SETTING_COUNT), lines: raw list_init::<Line>(16i64), quit: false, program: NO_IMAGE, program_path: "",
                environment: raw list_init::<string>(64i64), input: raw input_new(), own: raw list_init::<Own>(8i64), before: "", again: "", history: raw list_init::<string>(64i64), shown_history: 0i64, page: 0i64,

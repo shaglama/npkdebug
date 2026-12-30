@@ -142,6 +142,36 @@ complete info registers ri ;; complete x/4xb tot ;; complete print total+le ;; c
 alias s8 = x/8xb ;; s8 main
 @ calls-stripped
 info symbol main ;; info files
+@ calls
+list
+list ;; list ;; list ;; list
+list leaf ;; list ;; list - ;; list -
+list 40, ;; list ;; list
+list 1 ;; list -
+list 5 ;; list 5 ;; list 1 ;; list
+list ,20 ;; list ;; list -
+list +
+list -
+list 5,3 ;; list 3,3 ;; list calls.c:leaf ;; list leaf,+2 ;; list 10,+2
+list , ;; list 8 9 ;; list nosuch.c:3 ;; list calls.c:nosuch ;; list nosuch
+list *leaf ;; list *0x401181 ;; list *0x10
+list 100 ;; list ;; list 44 ;; list
+list calls.c:5,6 ;; list down ;; list leaf,down ;; list 20,22 ;; list programs/calls.c:3 ;; list 'calls.c':3 ;; list "calls.c:3"
+set listsize 3 ;; list 20 ;; list ;; list - ;; set listsize unlimited ;; list 40 ;; set listsize 0 ;; list 3
+info line ;; info line 100 ;; info line *0x401180 ;; info line *0x401181 ;; info line *0x10 ;; info line 1 ;; info line 7 ;; info line 8 ;; info line nosuch
+info line 22 ;; info line ;; info line main ;; info line ;; info line calls.c:21 ;; info line leaf ;; info line +1
+info source ;; list 1,1 ;; info source
+search nosuch( ;; search ^int ;; search ;; reverse-search ^int ;; search [ ;; list 44 ;; search int ;; reverse-search int ;; list
+list 1,1 ;; search ^}. ;; search ^}[^x] ;; search ^}\\W ;; search ^}$ ;; search ^}[[:space:]]
+list 1,2 ;; search struct large ;; forward-search leaf ;; reverse-search include
+directory /tmp:/usr ;; show directories ;; directory ;; show directories ;; directory nosuch ;; show directories ;; set directories /a:/b ;; show directories ;; directory /tmp ;; show directories
+unset substitute-path /x ;; set substitute-path a b ;; set substitute-path a c ;; show substitute-path ;; show substitute-path a ;; unset substitute-path a ;; show substitute-path ;; set substitute-path x ;; unset substitute-path x y ;; set substitute-path
+@ parts
+@ parts
+list helper ;; list parts_one.c:helper,+1 ;; info line 5 ;; list parts.h:13 ;; info source ;; list parts_two.c:3,4 ;; list 5,6 ;; list helper,3 ;; list 1,helper ;; info line 9 ;; info line parts_two.c:9
+list in_a_header ;; list counter ;; info line parts.c:8 ;; info line one ;; info line main ;; list -5 ;; list +5 ;; list -3 ;; list +2
+@ calls-symbols
+list ;; list leaf ;; info line leaf ;; info line 5 ;; info source ;; list nosuch
 """.strip().split("\n")
 FILES = {"nested": "echo out\\n\nsource inner\necho never\\n\n", "inner": "echo in\\n\n\nnosuch\n", "joined": "echo one \\\ntwo\\n\n  # a comment\n   echo three\\n\n", "text": "no program\n",
          "alpha": "", "alps": "", "beta": "", "sub/inside": ""}

@@ -1,0 +1,66 @@
+// Tries patterns on lines, for tests/units/run.py to compare with grep (docs/TESTING.md, gate AT-07, WP-10).
+//
+//   patterns PATTERNS LINES
+//
+// Both are files with one on each line. For each pattern a line is written: the numbers of the lines that it fits, or what's
+// wrong with it behind an exclamation mark.
+
+mod:patterns;
+
+use "../../src/base/pattern.npk".*;
+use "../../src/io/region.npk".*;
+use "../../src/io/block.npk".*;
+use "../../src/io/text.npk".*;
+
+func:main = int32(cstring[]:argv) {
+    FileBytes:f = raw file_bytes(string_from_bytes(argv[1i64].ptr, argv[1i64].len));
+    FileBytes:l = raw file_bytes(string_from_bytes(argv[2i64].ptr, argv[2i64].len));
+    string:patterns = raw text_at(f.held, 0i64, f.len);
+    string:lines = raw text_at(l.held, 0i64, l.len);
+    Buf:o = raw buf_new();
+    int64:at = 0i64;
+    while (at < patterns.len) decreases patterns.len - at {
+        int64:ends = raw find_byte(patterns, 10u8, at);
+        string:t = raw copy_of(raw part(patterns, at, ends));
+        at = ends + 1i64;
+        Pattern:p = raw pattern_of(t, false);
+        if (p.fault.len > 0i64) { drop put_byte(@o, 33u8); drop put(@o, p.fault); drop put_byte(@o, 10u8); continue; }
+        int64:k = 0i64;
+        int64:n = 0i64;
+        while (k < lines.len) decreases lines.len - k {
+            int64:x = raw find_byte(lines, 10u8, k);
+            n = n + 1i64;
+            string:one = raw copy_of(raw part(lines, k, x));
+            k = x + 1i64;
+            if (raw fits(@p, one)) { drop put_signed(@o, n); drop put_byte(@o, 32u8); }
+        }
+        drop put_byte(@o, 10u8);
+    }
+    bool:written = raw flush_to(@o, 1i64);
+    drop buf_free(@o);
+    drop file_free(@f);
+    drop file_free(@l);
+    exit is (written) : 0i32 : 1i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (RequiresViolated)  { exit 81i32; },
+        (EnsuresViolated)   { exit 82i32; },
+        (IntOverflow)       { exit 83i32; },
+        (OutOfBounds)       { exit 84i32; },
+        (LimitViolated)     { exit 85i32; },
+        (DecreasesViolated) { exit 86i32; },
+        (ShiftRange)        { exit 87i32; },
+        (DivByZero)         { exit 88i32; },
+        (DivOverflow)       { exit 89i32; },
+        (HeapOom)           { exit 90i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (Unreachable)       { exit 92i32; },
+        (WildLeak)          { exit 93i32; },
+        (StackExhausted)    { exit 94i32; },
+        (MachineFault)      { exit 95i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 99i32;
+};

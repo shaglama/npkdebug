@@ -145,10 +145,11 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Do.**
 1. `index.npk` (`PORT-06`) with one thread: rows, sorting, looking up by name and address.
 2. `index_threads.npk`: units dealt out by size, an arena for each thread, joining.
-3. `index_files.npk`: `.debug_names`, `.gdb_index`, `save gdb-index`.
-4. Settle doc 06 §7, point 5.
+3. Settle what becomes of the program if a thread reads a mapped file that has got shorter.
 
 **Done when** the index is the same with one thread and with sixteen, and the generator's large program is ready in the time of doc 05 §7.
+
+**As built.** One pass over all units makes the rows: 90,000 functions in 37 ms, and with four threads in half of that. `.debug_names` and `.gdb_index` aren't read, for that would save little: they lead to a unit, whose entries have to be gone over all the same, and this pass goes over 480 MB a second with one thread. `save gdb-index` has moved to `WP-52`. A small program's index is made when somebody asks for a name; from 4 MB of debug information on `main` has it made at once, by up to eight threads, because only an `async` function can begin any. They begin each other one inside of the other, for a loop would wait for each (docs/FINDINGS.md, 8). They run while no program does, and what we started ends with us, so a fault in one of them leaves nothing behind.
 
 ### WP-10 — Lines and source
 
@@ -157,6 +158,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 **Do.** `lines.npk`, `files.npk` with folders and substitutes, `list.npk`, `pattern.npk`. `list`, `info line`, `info source`, `info sources`, `search`, `directory`.
 
 **Done when** the cases of `source.talk` pass, but for `info scope`.
+
+**As built.** `lines.npk` has the rows of a unit by address and all source files once, by their full names; `tests/units/run.py lines` compares 1,800 rows with `llvm-dwarfdump`. `spots.npk` reads places as people write them, for `list`, `info line` and later `break`. `pattern.npk` follows all ways through a pattern side by side, so none takes longer than its length times the text's; 1,500 patterns made by chance find what `grep` finds, and one of them sent `grep` into minutes. Two answers of gdb aren't copied: `info line` of a header's line repeats a place, and `list` of a variable also shows where it's only declared. The cases `list_follows_the_program` and `lines_have_addresses` wait for `WP-24` and `WP-12`.
 
 ### WP-11 — Types
 

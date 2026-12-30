@@ -20,6 +20,7 @@ use "./line_editor.npk".*;
 use "./plain.npk".*;
 use "./files.npk".*;
 use "./running.npk".*;
+use "../source/list.npk".*;
 
 // Commands that have parts, but mean something with other words behind them too.
 func:takes_words = bool(int64:id) pure never fails {
@@ -89,6 +90,9 @@ func:set = NIL(Desk->:d, string:words) never fails {
     int64:at = 0i64;
     string:first = raw copy_of(raw next_word(words, @at));
     if (first.len >= 3i64 && (raw begins("environment", first))) { drop set_environment(d, raw from(words, at)); pass NIL; }
+    // Two settings are lists of their own
+    if (first.len >= 5i64 && (raw begins("substitute-path", first))) { drop set_substitute(d, raw from(words, at)); pass NIL; }
+    if (first.len >= 3i64 && (raw begins("directories", first))) { drop set_folders(d, raw from(words, at)); pass NIL; }
     if (raw change_setting(d, words)) { pass NIL; }
     if (!(raw has_symbols(d))) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass NIL; }
     drop refuse_command(d, C_SET);
@@ -97,7 +101,7 @@ func:set = NIL(Desk->:d, string:words) never fails {
 
 func:info_symbol = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (address)."); pass NIL; }
-    Found:f = raw simple_address(d, words);
+    AddressSaid:f = raw simple_address(d, words);
     if (f.good) { drop say_symbol_at(d, f.at, words); }
     pass NIL;
 };
@@ -221,8 +225,10 @@ pub func:execute = NIL(Desk->:d, string:text, string:file, int64:number) never f
     // Here a blank at the end says that a new word begins
     if (m.id == C_COMPLETE) { drop cmd_complete(d, raw from(line, m.at)); pass NIL; }
     if (m.id == C_INFO_SYMBOL) { drop info_symbol(d, words); pass NIL; }
+    if (m.id == C_SHOW) { if (raw show_paths(d, words)) { pass NIL; } }
     if (raw plain_command(d, m.id, words, file, number)) { pass NIL; }
     if (raw files_command(d, m.id, words)) { pass NIL; }
+    if (raw source_command_of(d, m.id, words)) { pass NIL; }
     if (raw running_command(d, m.id, words)) { pass NIL; }
     if (words.len == 0i64 && (raw has_parts(m.id)) && !(raw takes_words(m.id))) { drop say_parts(d, m.id); pass NIL; }
     drop refuse_command(d, m.id);

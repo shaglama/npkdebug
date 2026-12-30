@@ -36,7 +36,7 @@ Versions 2 to 5, in 32 and 64 bits, from GCC, Clang, npkcee, npkasm, NASM and ru
 **The index** says for each name which entries have it, and for each address which unit covers it. It's made when a program is loaded and isn't kept in files. That has to be quick enough: doc 05 §7 has the limit.
 
 - Units are dealt out to threads by size. Each thread reads the entries that have names at the level of files, namespaces and types, and writes rows of 24 bytes: a hash of the name, the place of the entry, its kind, its language. The threads are joined, and rows are sorted by hash.
-- `.debug_names` and `.gdb_index` are used if they're there and their unit count fits. A linker can make either.
+- `.debug_names` and `.gdb_index` aren't read. They lead to a unit whose entries are gone over all the same, and going over all of them is quick enough.
 - Names aren't copied. A name that's asked for is hashed, and each row with this hash is compared with the text in the file.
 - Until the index is ready a prompt can be shown: names wait, addresses don't.
 
