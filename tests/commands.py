@@ -337,6 +337,18 @@ def calls(ours):
         return calls_.run(ours, pathlib.Path(folder))
 
 
+def apart(theirs, ours):
+    """Two answers from the first line on that differs, for a long one is the same for most of its length."""
+    a, b = theirs.split("\n"), ours.split("\n")
+    n = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    # Also a line may be long
+    x, y = "\n".join(a[n:]), "\n".join(b[n:])
+    k = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+    k = max(0, k - 150)
+    where = "" if n == 0 else f"(line {n + 1}) "
+    return where + repr(x[k:k + 400]), where + repr(y[k:k + 400])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tool", default=str(harness.ROOT / "build/npkdebug"))
@@ -354,7 +366,8 @@ def main():
         for part, (asked, wrong) in zip(chosen, pool.map(lambda p: parts[p]([a.tool, *run.GDB[-2:]]), chosen)):
             bad += len(wrong)
             for command, theirs, ours in wrong if a.all else wrong[:12]:
-                print(f"{part}: {command}\n  gdb:      {theirs[:400]!r}\n  npkdebug: {ours[:400]!r}")
+                x, y = apart(theirs, ours)
+                print(f"{part}: {command}\n  gdb:      {x}\n  npkdebug: {y}")
             print(f"{part}: {asked - len(wrong)} of {asked} have gdb's answer")
     return 1 if bad else 0
 
