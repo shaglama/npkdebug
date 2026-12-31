@@ -14,7 +14,7 @@ A file NAME.talk has any number of them:
     | print 5
     $2 = 5
 
-In an answer {addr} is a number such as 0x4011a6, {n} one such as 1234, {*} the rest of a word or line,
+In an answer {addr} is a number such as 0x4011a6, {far} a whole address in a library or on the stack, {n} one such as 1234, {*} the rest of a word or line,
 {dir} the folder of the sources, and a line {...} any number of lines. Empty lines around an answer don't count.
 In a line with a process's number, and in the head of a table of such lines, several blanks are as good as any other
 number of them: how wide a column is depends on the numbers in it. Everywhere else each blank counts.
@@ -310,7 +310,7 @@ def split(text, count):
     return out
 
 
-HOLES = {"{addr}": r"0x[0-9a-f]+", "{n}": r"\d+", "{*}": r".*", "{dir}": re.escape(str(SOURCES)), "{built}": re.escape(str(BUILT))}
+HOLES = {"{addr}": r"0x[0-9a-f]+", "{far}": r"0x7[0-9a-f]{11}", "{n}": r"\d+", "{*}": r".*", "{dir}": re.escape(str(SOURCES)), "{built}": re.escape(str(BUILT))}
 
 PARTS = re.compile(r"(\{(?:addr|n|\*|dir|built)\}|(?<=\S)  +(?=\S))")
 

@@ -79,7 +79,7 @@ def main():
 
     # The rules for answers
     for want, got, right in [
-        (["a {addr} b"], ["a 0x4011a6 b"], True), (["a {addr} b"], ["a 4011a6 b"], False), (["{n}"], ["12"], True), (["{n}"], ["x"], False),
+        (["a {addr} b"], ["a 0x4011a6 b"], True), (["a {addr} b"], ["a 4011a6 b"], False), (["{far}"], ["0x7ffff7c9e4a2"], True), (["{far}"], ["0x77c9e4a2"], False), (["{n}"], ["12"], True), (["{n}"], ["x"], False),
         (["{...}", "end"], ["1", "2", "end"], True), (["{...}", "end"], ["end"], True), (["{...}", "end"], ["1", "2"], False),
         (["a{*}"], ["a b c"], True), (["a{*}"], ["a", "b"], False), (["a.c"], ["abc"], False),
         (["a {n}    b"], ["a 12 b"], True), (["a b"], ["a  b"], False), (["a   {addr}"], ["a  0x1"], False), (["  Id   Target Id     Frame"], ["  Id   Target Id  Frame"], True),
