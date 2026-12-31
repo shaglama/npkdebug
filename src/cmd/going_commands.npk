@@ -42,6 +42,7 @@ use "./cores.npk".*;
 use "./interp.npk".*;
 use "../lang/exceptions.npk".*;
 use "../lang/language.npk".*;
+use "../lang/npk.npk".*;
 
 // --- what's said at a stop ---------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -145,7 +146,13 @@ pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails 
         if (raw is_thrown(t.kind)) {
             drop say(d, is (temporary) : "Temporary catchpoint " : "Catchpoint ");
             drop say_number(d, t.number);
-            drop say(d, is (t.kind == StopKind.CatchThrow) : " (exception thrown), " : is (t.kind == StopKind.CatchCatch) : " (exception caught), " : " (exception rethrown), ");
+            if (raw is_npk_catch(t.kind)) {
+                drop say(d, is (t.kind == StopKind.CatchTrap) : " (trap " : " (failsafe for ");
+                drop say(d, raw error_words(d, raw trapped(d)));
+                drop say(d, "), ");
+                if (t.kind == StopKind.CatchTrap) { drop choose_failed(d); }
+            }
+            else { drop say(d, is (t.kind == StopKind.CatchThrow) : " (exception thrown), " : is (t.kind == StopKind.CatchCatch) : " (exception caught), " : " (exception rethrown), "); }
             drop show_stop(d);
             drop set_variable_int(d, "_hit_bpnum", t.number);
             drop set_variable_int(d, "_hit_locno", 0i64);

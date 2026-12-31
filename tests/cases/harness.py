@@ -109,6 +109,8 @@ PROGRAMS = {
     "doubles": ("doubles.c", CC + " -O0 -no-pie {src} doubles_a.c doubles_b.c -o {out}"),
     "handled": ("handled.c", CC + " -g -O0 -no-pie {src} -o {out}"),
     "traps": ("traps.npk", "scripts/build.sh -O0 {src} {out}"),
+    "errors": ("errors.npk", "scripts/build.sh -O0 {src} {out}"),
+    "errors-fast": ("errors.npk", "scripts/build.sh -O2 {src} {out}"),
 }
 
 # The libraries that a program loads by itself while it runs. Without them it would do something else, and so would the debuggers

@@ -449,9 +449,19 @@ Walks through optimized Rust found things that C has as well: a file goes by the
 
 **Read.** Doc 04 §6. `nitpick.talk`. In `.nitpick/meta/specs/`: `TYPE_REFERENCE.md` on layouts, `runtime/npkrt.ll` on `%npk.exec`.
 
-**Do.** `scripts/gen_npk_errors.py` makes `npk_errors.npk`; `npk.npk` for names, traps, `failsafe`, chains and lines nearby; `npk_expr.npk` for the language's own values and expressions, tried with IR that has debug information added by hand.
+**Do.** `scripts/gen_npk_errors.py` makes `npk_errors.npk`; `npk.npk` for names, traps, `failsafe`, chains and lines nearby. The language's own values and expressions wait for the compiler's debug information.
 
 **Done when** `npkdebug` names function and cause of a planted trap in each of the five sisters.
+
+**As built.** `npk.npk` finds the places in the code that name themselves, and makes rows of lines of them, which hang on the program's image and not on a unit. `here_at` answers with them if nothing better is there, so breakpoints, steps, `list` and frames know them without more ado. A line whose place has no unit is one that's only near, and that's what the frames say.
+
+`catch trap` and `catch failsafe` are breakpoints at `npk_trap` and `npk_failsafe`, like those that C++ has for its exceptions. An error's number at a trap is in the first argument. For `info error-chain` it's the one that all places with the origin's number agree on, since one line may be able to fail in several ways.
+
+These are commands of our own: `commands.tsv` has them with the reason `own`, and `find_command` takes one only if gdb has none that begins so.
+
+Tried on copies of the five sisters with a trap planted in each: an index, a division, a sum, a difference and an `Unreachable`. Each time function, line and cause were named. 600 programs with damaged tables, symbols and code found no fault.
+
+`npk_expr.npk` isn't there: the compiler writes no debug information yet, so there are no variables that an expression could name (doc 04 §6).
 
 ### WP-35 — The suite
 

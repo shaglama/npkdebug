@@ -42,6 +42,7 @@ use "../lang/cpp_names.npk".*;
 use "../lang/language.npk".*;
 use "../lang/rust.npk".*;
 use "../lang/demangle.npk".*;
+use "../lang/npk.npk".*;
 
 // --- lists --------------------------------------------------------------------------------------------------------------------------------
 
@@ -510,6 +511,11 @@ func:info_address = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required."); pass NIL; }
     Scene:s = raw scene_here(d);
     Meaning:m = raw look_up(d, @s, words);
+    if (m.kind == MeaningKind.Nothing) {
+        List<Named>:l = raw list_init::<Named>(2i64);
+        drop npk_meant(d, words, false, @l);
+        if (l.count > 0i64) { m.kind = MeaningKind.Symbol; m.symbol = l[0i64]; }
+    }
     if (m.kind == MeaningKind.Nothing) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", words, "\" in current context."); pass NIL; }
     drop say(d, "Symbol \"");
     if (m.kind == MeaningKind.Function && m.entry.of.i != 0i64) { drop say(d, raw function_known_as(d, m.entry, false)); } else { drop say(d, words); }

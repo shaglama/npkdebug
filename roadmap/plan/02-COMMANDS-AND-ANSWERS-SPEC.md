@@ -126,6 +126,15 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:a_step_goes_on_where_a_handler_says` | A | A step that meets a signal waits until the handler comes back to the same place. If the handler goes on elsewhere, as one for `SIGILL` does, gdb loses the step and the program runs to its end. `npkdebug` waits until the handler is done, wherever it goes on. |
 | `case:a_value_at_the_entry_is_kept_in_front_of_a_jump` | C | If a function ends with a jump into a library, gdb gives up on the values that its parameters had at the entry. `npkdebug` has them from the caller. |
 | `case:nitpick_names_are_whole` | C | gdb shows `npk.traps.third` as `npk.traps[third]`. It takes the names of all symbols for Ada's, so `main.cold` is `main[cold]` and `foo__bar` is `foo.bar` in C too. `npkdebug` shows each name as it's in the file. |
+| `case:a_trap_of_nitpick_is_named_where_it_failed` | C | A program in Nitpick traps: gdb knows a function called `npk_trap`, and a number. With `catch trap`, `npkdebug` stops where it failed, names the error and shows the line (doc 04 §6). |
+| `case:only_the_traps_that_somebody_asks_for_are_caught` | C | `catch trap OutOfBounds` lets others pass. |
+| `case:nitpick_errors_have_names` | C | A program's own errors have names too, from its source, and `catch failsafe` stops where it begins to deal with one. |
+| `case:lines_of_nitpick_are_known_near_places_that_can_fail` | C | Nitpick's compiler writes no debug information, so gdb sees no lines. `npkdebug` knows them near places that can fail, says `near`, and `break errors.npk:12` works. |
+| `case:nitpick_steps_by_lines` | C | So do `step`, `next`, `finish` and `list`. |
+| `case:a_function_of_nitpick_says_which_error_it_hands_on` | C | After `finish`, a function that failed says with which error, and `info error-chain` shows the places that it came through. |
+| `case:names_of_nitpick_have_points` | C | For gdb `errors.middle` is a member of `errors`. |
+| `case:a_line_may_fail_in_several_ways` | C | A division and a product in one line: only at the trap itself is it certain which of them failed. Later `info error-chain` leaves the name out. |
+| `case:without_tables_nitpick_has_names_only` | C | Built with `-O2` a program has no lines, but its traps have names and `info error-chain` names the functions. |
 | `case:a_goal_is_reached_in_the_child` | A | `advance` or `until`, and the program forks on the way: with `follow-fork-mode child`, gdb forgets where it was to stop, and the child runs on. `npkdebug` stops there. |
 | `case:nobody_can_go_on_after_vfork` | A | gdb's advice names `set set detach-on-fork`, which isn't a command. |
 | `case:a_copy_is_nobodys_child` | A | gdb's checkpoint is a child of the program. So a program that waits for its children waits for ever, or gets a number that it never saw. `npkdebug`'s is a child of whoever started the program. |

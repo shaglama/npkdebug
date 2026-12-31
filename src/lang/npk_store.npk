@@ -1,0 +1,35 @@
+// What's known of programs in Nitpick beyond their symbols (plan doc 04 §6, WP-34): npk.npk fills it.
+
+mod:npk_store;
+
+use "../contracts/handles.npk".*;
+
+// A place where an error may begin or come through. The code there names it by a number: `mov $NUMBER,%edi; call npk_chain_push`.
+#[derive(Copy)]
+pub struct:FailSite = {
+    uint64:at;                   // in the file
+    uint64:ends;                 // behind the code that deals with the error
+    int32:number;
+    int32:failure;                 // the one that begins there, or 0 if the code doesn't say
+};
+#[derive(Copy)]
+pub struct:NpkImage = {
+    ImageId:image;
+    int64:file;                  // which it was then: a program may be built anew
+    int64:first_site; int64:site_count;                        // by their addresses
+    int64:first_row;  int64:row_count;                         // of Sources.rows
+    int64:chain;                 // where a thread keeps the numbers of the places, and how many there were
+    int64:depth;
+    NameId:folder;               // the one that names of source files count from
+};
+pub struct:NpkStore = {
+    List<NpkImage>:images;
+    List<FailSite>:sites;
+    List<int32>:own_numbers;     // of the errors that the program itself declares, and their names
+    List<string>:own_names;
+    int64:sources;               // so many source files were read for them
+};
+pub func:npk_store_new = NpkStore() never fails {
+    pass NpkStore{ images: raw list_init::<NpkImage>(1i64), sites: raw list_init::<FailSite>(16i64),
+                   own_numbers: raw list_init::<int32>(8i64), own_names: raw list_init::<string>(8i64), sources: 0i64 };
+};

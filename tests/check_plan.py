@@ -210,7 +210,7 @@ if sorted(shares) != [(str(i + 1), str(len(shares))) for i in range(len(shares))
 # --- the help ---
 
 helped = {re.split(r"\\x01", m)[0] for m in re.findall(r'^    "((?:[^"\\]|\\.)*)",?$', read("src/cmd/help_texts.npk"), re.M)}
-named = {m[0]: m[1] for m in re.findall(r'^    "([^,|"]+)[^|"]*\|{1,2}(WP-\d+|out[^"]*)"', read("src/cmd/gdb_names.npk").split("]:SETTINGS")[0], re.M)}
+named = {m[0]: m[1] for m in re.findall(r'^    "([^,|"]+)[^|"]*\|{1,2}(WP-\d+(?: own)?|out[^"]*)"', read("src/cmd/gdb_names.npk").split("]:SETTINGS")[0], re.M)}
 for name in sorted({n for n, why in named.items() if why.startswith("WP")} ^ helped):
     fault("src/cmd/help_texts.npk", f"{name} has no help" if name in named else f"there's help for {name}, which is no command of npkdebug's")
 
@@ -225,6 +225,9 @@ for number, line in enumerate(read(LEDGER).splitlines(), 1):
     name, where, *why = line.split("\t")
     if name in ledger:
         fault(f"{LEDGER}:{number}", f"{name} is there twice")
+    if why == ["own"] and where in packages:
+        ledger[name] = [where, *why]
+        continue
     if (where == "out") != bool(why) or (why and why[0] not in REASONS) or (where != "out" and where not in packages):
         fault(f"{LEDGER}:{number}", f"{name} has neither a package that there is, nor a reason: {where} {' '.join(why)}")
     ledger[name] = [where, *why]
@@ -244,8 +247,11 @@ if len(commands) < 1000:
 for command in sorted(commands):
     if entry(command) is None:
         fault(LEDGER, f"gdb's {command} isn't there")
-for name in sorted(ledger.keys() - {entry(c) for c in commands}):
+own = {name for name, row in ledger.items() if row[-1] == "own"}
+for name in sorted(ledger.keys() - {entry(c) for c in commands} - own):
     fault(LEDGER, f"{name} is there, and gdb has no such command")
+for name in sorted(own & commands):
+    fault(LEDGER, f"{name} is said to be npkdebug's own, and gdb has it")
 counts = collections.Counter(ledger[entry(c)][-1] if ledger[entry(c)][0] == "out" else "in" for c in commands if entry(c))
 TOLD = [f"{len(commands):,}", f"{counts['in']:,} are brought and {len(commands) - counts['in']} are left out", f"{counts['inside']} about gdb's insides",
         f"{counts['other']} for other processors", f"{counts['python']} for Python", f"{counts['old']} old ones"]
@@ -391,7 +397,7 @@ if faults:
     sys.exit(1)
 if "--self-test" in sys.argv:
     # These take a while and ask gdb a lot, so they're done once, and not in each copy
-    for words in (["scripts/gen_commands.py", "--check"], ["scripts/gen_printable.py", "--check"], ["scripts/gen_signals.py", "--check"], ["tests/views.py", "--self-test"]):
+    for words in (["scripts/gen_commands.py", "--check"], ["scripts/gen_printable.py", "--check"], ["scripts/gen_signals.py", "--check"], ["scripts/gen_npk_errors.py", "--check"], ["tests/views.py", "--self-test"]):
         r = subprocess.run([sys.executable, *words], cwd=ROOT, capture_output=True, text=True)
         if r.returncode:
             print(r.stdout + r.stderr)

@@ -76,7 +76,7 @@ CLASSES = {"al", "ali", "alia", "fil", "ru", "te"}
 def names(ours):
     beginnings = set()
     for row in table("COMMANDS"):
-        if row.startswith("pipe,"):
+        if row.startswith("pipe,") or row.endswith(" own"):
             continue
         for name in row.split("|", 1)[0].replace("~", "").split(","):
             head, _, last = name.rpartition(" ")

@@ -1,16 +1,18 @@
-# Programs in Nitpick (plan doc 04 §6).
+# Programs in Nitpick (plan doc 04 §6). Their compiler writes no debug information. What it writes for errors tells where the code comes from, but only near
+# places that can fail.
 
 == nitpick_names_are_whole
 program: traps
 differs: C it takes the last part of a Nitpick name for an index
 > break npk.traps.third
-Breakpoint 1 at {addr}
+Breakpoint 1 at {addr}: near file traps.npk, line 4.
 > run
-Breakpoint 1, {addr} in npk.traps.third ()
+Breakpoint 1, {addr} in npk.traps.third () near traps.npk:4
+! warning: 4	traps.npk: No such file or directory
 > bt
-#0  {addr} in npk.traps.third ()
-#1  {addr} in npk.traps.second ()
-#2  {addr} in main ()
+#0  {addr} in npk.traps.third () near traps.npk:4
+#1  {addr} in npk.traps.second () near traps.npk:6
+#2  {addr} in main () near traps.npk:12
 
 == a_trap_of_nitpick_has_a_stack
 program: traps
@@ -22,3 +24,305 @@ Breakpoint 1, {addr} in npk_trap ()
 $1 = -4099
 > continue
 [Inferior 1 (process {n}) exited with code 0124]
+
+== a_trap_of_nitpick_is_named_where_it_failed
+program: traps
+differs: C it knows nothing of traps, and no lines
+> directory {dir}
+> catch trap
+Catchpoint 1 (trap)
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       catchpoint     keep y                      trap
+> run
+Catchpoint 1 (trap OutOfBounds), {addr} in npk.traps.third () near traps.npk:4
+4	func:third = int64(int64[]:a, int64:i) never fails { pass a[i]; };
+> bt
+#0  {addr} in npk_trap ()
+#1  {addr} in npk.traps.third () near traps.npk:4
+#2  {addr} in npk.traps.second () near traps.npk:6
+#3  {addr} in main () near traps.npk:12
+> list
+1	// A Nitpick program that traps: an index behind the end of a slice, three calls deep.
+2	mod:traps;
+3
+4	func:third = int64(int64[]:a, int64:i) never fails { pass a[i]; };
+5
+6	func:second = int64(int64[]:a, int64:n) never fails { pass (raw third(a, n)) + 1i64; };
+7
+8	func:main = int32(cstring[]:argv) {
+9	    int64[3]:a = [10i64, 20i64, 30i64];
+10	    int64:x = raw second(a[0i64...3i64], argv.len);
+> info error-chain
+The last error, OutOfBounds, came this way:
+#0  npk.traps.third () at traps.npk:4
+> print $_hit_bpnum
+$1 = 1
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       catchpoint     keep y                      trap
+	catchpoint already hit 1 time
+> continue
+[Inferior 1 (process {n}) exited with code 0124]
+
+== only_the_traps_that_somebody_asks_for_are_caught
+program: errors
+differs: C it knows nothing of traps
+> directory {dir}
+> catch trap OutOfBounds
+Catchpoint 1 (trap)
+> tcatch trap TooLarge
+Temporary catchpoint  2 (trap)
+> catch trap 81
+Catchpoint 3 (trap)
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       catchpoint     keep y                      trap OutOfBounds
+2       catchpoint     del  y                      trap TooLarge
+3       catchpoint     keep y                      trap 81
+> run
+Temporary catchpoint 2 (trap TooLarge), {addr} in main () near errors.npk:35
+35	    int64:last = outer(argv.len + 10i64) ?! TooLarge;
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       catchpoint     keep y                      trap OutOfBounds
+3       catchpoint     keep y                      trap 81
+> continue
+[Inferior 1 (process {n}) exited with code 0121]
+
+== nitpick_errors_have_names
+program: errors
+differs: C it knows nothing of traps
+> catch trap OutOfBound
+! Nitpick has no error "OutOfBound", and the program's source isn't there to look for one.
+> directory {dir}
+> catch trap NotReady
+Catchpoint 1 (trap)
+> catch trap Ready
+! Neither Nitpick nor the program has an error "Ready".
+> catch failsafe TooLarge
+Catchpoint 2 (failsafe)
+> run
+Catchpoint 2 (failsafe for TooLarge), {addr} in npk_failsafe () near errors.npk:41
+41	        (TooLarge)       { exit 81i32; },
+> bt 3
+#0  {addr} in npk_failsafe () near errors.npk:41
+#1  {addr} in npk_fs_switch_call ()
+#2  {addr} in npk_failsafe_on_stack ()
+> info error-chain
+The last error, TooLarge, came this way:
+#0  npk.errors.checked () at errors.npk:8
+#1  npk.errors.middle () at errors.npk:12
+#2  npk.errors.outer () at errors.npk:16
+#3  main () at errors.npk:35
+
+== another_language_has_no_traps
+program: calls
+> catch trap
+! This program isn't written in Nitpick, or its symbols are gone.
+> catch failsafe
+! This program isn't written in Nitpick, or its symbols are gone.
+> info error-chain
+! The program is not being run.
+
+== lines_of_nitpick_are_known_near_places_that_can_fail
+program: errors
+differs: C it sees no lines without debug information
+> directory {dir}
+> info line middle
+Near line 12 of "errors.npk" is {addr} <npk.errors.middle>.
+> break errors.npk:12
+Breakpoint 1 at {addr}: near file errors.npk, line 12.
+> break errors.length
+Breakpoint 2 at {addr}: near file errors.npk, line 19.
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in npk.errors.middle near errors.npk:12
+2       breakpoint     keep y   {addr} in npk.errors.length near errors.npk:19
+> run
+Breakpoint 1, {addr} in npk.errors.middle () near errors.npk:12
+12	    int64:x = relay checked(n + 1i64);
+> next
+13	    pass x + 1i64;
+> next
+Breakpoint 1, {addr} in npk.errors.middle () near errors.npk:12
+12	    int64:x = relay checked(n + 1i64);
+> delete 1
+> continue
+Breakpoint 2, {addr} in npk.errors.length () near errors.npk:19
+19	func:length = int64(string:s) never fails { pass s.len; };
+> bt
+#0  {addr} in npk.errors.length () near errors.npk:19
+#1  {addr} in main () near errors.npk:34
+> info frame
+Stack level 0, frame at {addr}:
+ rip = {addr} in npk.errors.length (near errors.npk:19); saved rip = {addr}
+ called by frame at {addr}
+ Arglist at {addr}, args:
+ Locals at {addr}, Previous frame's sp is {addr}
+ Saved registers:
+  rip at {addr}
+> info source
+Current source file is errors.npk
+Compilation directory is {built}
+Located in {dir}/errors.npk
+Contains 54 lines.
+Source language is nitpick.
+There is no debug information, but lines are known near places that can fail.
+
+== nitpick_steps_by_lines
+program: errors
+differs: C it sees no lines without debug information
+> directory {dir}
+> break outer
+Breakpoint 1 at {addr}: near file errors.npk, line 16.
+> run
+Breakpoint 1, {addr} in npk.errors.outer () near errors.npk:16
+16	    int64:x = relay middle(n);
+> step
+{addr} in npk.errors.middle () near errors.npk:12
+12	    int64:x = relay checked(n + 1i64);
+> step
+{addr} in npk.errors.checked () near errors.npk:8
+8	    if (n > 10i64) { fail TooLarge; }
+> next
+9	    pass n * 2i64;
+> finish
+{addr} in npk.errors.middle () near errors.npk:12
+12	    int64:x = relay checked(n + 1i64);
+> up
+#1  {addr} in npk.errors.outer () near errors.npk:16
+16	    int64:x = relay middle(n);
+> finish
+{addr} in main () near errors.npk:33
+33	    if (t.a + t.c != 21i64) { exit 2i32; }
+
+== a_function_of_nitpick_says_which_error_it_hands_on
+program: errors
+differs: C it knows nothing of errors
+> directory {dir}
+> info error-chain
+! The program is not being run.
+> break checked if $rdi > 10
+Breakpoint 1 at {addr}: near file errors.npk, line 8.
+> run
+Breakpoint 1, {addr} in npk.errors.checked () near errors.npk:8
+8	    if (n > 10i64) { fail TooLarge; }
+> finish
+{addr} in npk.errors.middle () near errors.npk:12
+12	    int64:x = relay checked(n + 1i64);
+The function returned the error TooLarge.
+> info error-chain
+The last error, TooLarge, came this way:
+#0  npk.errors.checked () at errors.npk:8
+> up
+#1  {addr} in npk.errors.outer () near errors.npk:16
+16	    int64:x = relay middle(n);
+> finish
+{addr} in main () near errors.npk:33
+33	    if (t.a + t.c != 21i64) { exit 2i32; }
+The function returned the error TooLarge.
+> info error-chain
+The last error, TooLarge, came this way:
+#0  npk.errors.checked () at errors.npk:8
+#1  npk.errors.middle () at errors.npk:12
+#2  npk.errors.outer () at errors.npk:16
+> delete
+> break three
+Breakpoint 2 at {addr}: near file errors.npk, line 23.
+> continue
+Breakpoint 2, {addr} in npk.errors.three () near errors.npk:23
+23	func:three = Three(int64:n) never fails { pass Three{ a: n, b: 606825893i64, c: outer(n) ?| 1i64 }; };
+> finish
+{addr} in main () near errors.npk:33
+33	    if (t.a + t.c != 21i64) { exit 2i32; }
+
+== names_of_nitpick_have_points
+program: errors
+differs: C it takes the point for a member
+> print npk.errors.middle
+$1 = {<text variable, no debug info>} {addr} <npk.errors.middle>
+> print errors.middle
+$2 = {<text variable, no debug info>} {addr} <npk.errors.middle>
+> print middle
+$3 = {<text variable, no debug info>} {addr} <npk.errors.middle>
+> x/2i errors.middle
+   {addr} <npk.errors.middle>:	cmp    %fs:0x70,%rsp
+   {addr} <npk.errors.middle+9>:	ja     {addr} <npk.errors.middle+29>
+> info address middle
+Symbol "middle" is at {addr} in a file compiled without debugging.
+> print npk.prelude.O_CREAT
+! 'npk.prelude.O_CREAT' has unknown type; cast it to its declared type
+> print (int) npk.prelude.O_CREAT
+$4 = 64
+> print nowhere.middle
+! No symbol table is loaded.  Use the "file" command.
+> print errors.nothing
+! No symbol table is loaded.  Use the "file" command.
+> list errors.checked
+! warning: 3	errors.npk: No such file or directory
+> directory {dir}
+> list errors.checked
+3
+4	error:TooLarge;
+5	error:NotReady;
+6
+7	func:checked = int64(int64:n) {
+8	    if (n > 10i64) { fail TooLarge; }
+9	    pass n * 2i64;
+10	};
+11	func:middle = int64(int64:n) {
+12	    int64:x = relay checked(n + 1i64);
+> list 1,2
+1	// A Nitpick program with an error of its own that's relayed twice and then dealt with, and one that ends in a trap. With an argument it divides by zero.
+2	mod:errors;
+> list errors.npk:26
+21	// Too large for registers, so it comes back through memory. What's in the registers then says nothing, even if it looks like the number of TooLarge.
+22	struct:Three = { int64:a; int64:b; int64:c; };
+23	func:three = Three(int64:n) never fails { pass Three{ a: n, b: 606825893i64, c: outer(n) ?| 1i64 }; };
+24
+25	// One line that can go wrong in three ways.
+26	func:ratio = int64(int64:a, int64:b) never fails { pass (a / b) * 3i64; };
+27
+28	func:main = int32(cstring[]:argv) {
+29	    if (argv.len > 1i64) { exit (raw ratio(argv.len, 0i64)) =>! int32; }
+30	    int64:good = outer(3i64) ?| 0i64;
+> tbreak nothing
+! Function "nothing" not defined.
+
+== without_tables_nitpick_has_names_only
+program: errors-fast
+differs: C it knows nothing of traps
+> directory {dir}
+> catch trap
+Catchpoint 1 (trap)
+> run
+Catchpoint 1 (trap 606825893), {addr} in main ()
+> info error-chain
+The last error came this way:
+#0  npk.errors.checked ()
+#1  npk.errors.middle ()
+#2  npk.errors.three ()
+#3  main ()
+> info line errors.checked
+No line number information available for address {addr} <npk.errors.checked>
+
+== a_line_may_fail_in_several_ways
+program: errors 1
+differs: C it knows nothing of traps
+> directory {dir}
+> catch trap
+Catchpoint 1 (trap)
+> run
+Catchpoint 1 (trap DivByZero), {addr} in npk.errors.ratio () near errors.npk:26
+26	func:ratio = int64(int64:a, int64:b) never fails { pass (a / b) * 3i64; };
+> info error-chain
+The last error, DivByZero, came this way:
+#0  npk.errors.ratio () at errors.npk:26
+> break npk_exit
+Breakpoint 2 at {addr}
+> continue
+Breakpoint 2, {addr} in npk_exit ()
+> info error-chain
+The last error came this way:
+#0  npk.errors.ratio () at errors.npk:26

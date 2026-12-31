@@ -1,0 +1,556 @@
+// Programs in Nitpick: lines nearby, traps and errors by their names, and the places that an error came through (plan doc 04 §6, WP-34).
+//
+// Nitpick's compiler writes no debug information. But a program that it built with -O0 has a number for each place where an error may begin or
+// come through, and tables of the file and the line of each number. The code says the number just in front of a call of `npk_chain_push`, for an
+// error that's handed on, or `npk_chain_reset`, for one that begins there. What lies between two such places comes from lines between theirs. So
+// each piece of code gets the line of the place at its end, and wherever that's shown it says `near`.
+
+mod:npk;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../io/paths.npk".*;
+use "../io/region.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../insn/decode.npk".*;
+use "../dwarf/lines.npk".*;
+use "../source/files.npk".*;
+use "../source/spots.npk".*;
+use "../stack/frames.npk".*;
+use "../target/target.npk".*;
+use "../cmd/table.npk".*;
+use "./npk_store.npk".*;
+use "./npk_errors.npk".*;
+use "../cmd/running.npk".*;
+use "../run/going.npk".*;
+
+// --- the places that the code names ------------------------------------------------------------------------------------------------------
+
+fixed int64:SITE_LEN = 10i64;                                  // of the two instructions
+fixed string:PRELUDE = ".nitpick/src/prelude/prelude.npk";
+fixed int64:MOST_FRONTS = 12i64;                               // how far up from the program its source may lie
+
+func:address_named = uint64(Desk->:d, ImageId:i, string:name) never fails {
+    SymbolId:y = raw symbol_in(@d.s, @d.f, i, name);
+    pass is (y.i == 0i64) : 0u64 : d.s.symbols[y.i].address;
+};
+// Where the call or the jump at `at` goes whose distance has four bytes. `address` is that of the block's first byte.
+func:goes_to = uint64(Block:b, int64:at, uint64:address) never fails { pass address +% ((at + 5i64) =>! uint64) +% (((raw int32_at(b, at + 1i64))) =>! uint64); };
+
+// Follows the code behind a place until it goes elsewhere: the error is handed on there, or the program ends.
+func:end_of_site = int64(Block:b, int64:from_, uint64:address, uint64:trap, uint64:raise, int32->:failure) never fails {
+    int64:at = from_;
+    for (int64:n in 0i64...60i64) {
+        if (at + 5i64 > b.len) { break; }
+        uint8:c = raw get8(b, at);
+        if ((c == 0BFhexu8 || c == 0BAhexu8) && (<-failure) == 0i32) { (<-failure) = (raw get32(b, at + 1i64)) =>! int32; }         // to edi for a trap, and to edx for `fail`
+        if (c == 0C3hexu8) { pass at + 1i64; }
+        if (c == 0EBhexu8) { pass at + 2i64; }
+        if (c == 0E9hexu8) { pass at + 5i64; }
+        if (c == 0E8hexu8) { uint64:to = raw goes_to(b, at, address); if (to == trap || to == raise) { pass at + 5i64; } }
+        Insn:x = raw decode(b, at, b.len - at);
+        if (!x.good || x.len <= 0i64) { break; }
+        at = at + x.len;
+    }
+    pass from_;
+};
+
+func:find_sites = NIL(Desk->:d, ImageId:i) never fails {
+    uint64:push = raw address_named(d, i, "npk_chain_push");
+    uint64:reset = raw address_named(d, i, "npk_chain_reset");
+    uint64:trap = raw address_named(d, i, "npk_trap");
+    uint64:raise = raw address_named(d, i, "npk_raise");
+    if (push == 0u64 && reset == 0u64) { pass NIL; }
+    for (int64:n in 1i64...d.f.sections.count) {
+        Section:c = d.f.sections[n];
+        if (c.image.i != i.i || (c.flags & SHF_EXECINSTR) == 0u64) { continue; }
+        Block:b = raw section_block(@d.s, @d.f, n);
+        int64:last = b.len - SITE_LEN;
+        int64:at = 0i64;
+        while (at <= last) decreases last - at {
+            if ((raw get8(b, at)) != 0BFhexu8 || (raw get8(b, at + 5i64)) != 0E8hexu8) { at = at + 1i64; continue; }
+            uint64:to = raw goes_to(b, at + 5i64, c.address);
+            if (to != push && to != reset) { at = at + 1i64; continue; }
+            int32:failure = 0i32;
+            int64:ends = raw end_of_site(b, at + SITE_LEN, c.address, trap, raise, @failure);
+            drop list_push(@d.npk.sites, FailSite{ at: c.address +% (at =>! uint64), ends: c.address +% (ends =>! uint64), number: (raw get32(b, at + 1i64)) =>! int32,
+                                               failure: is (to == reset) : failure : 0i32 });
+            at = at + SITE_LEN;
+        }
+    }
+    pass NIL;
+};
+
+// --- lines -----------------------------------------------------------------------------------------------------------------------------------------
+
+// The folder where a source file of a program is, or an empty text. It's looked for from where the program lies upwards.
+func:source_folder = string(Desk->:d, string:program, string:file) never fails {
+    if (raw is_absolute(file)) { pass "/"; }
+    string:folder = raw copy_of(raw folder_of(raw real_path(program)));
+    for (int64:n in 0i64...MOST_FRONTS) {
+        if (raw is_regular(raw k_facts(raw joined(folder, file), d.b))) { pass folder; }
+        string:below = raw joined(folder, "src");
+        if (raw is_regular(raw k_facts(raw joined(below, file), d.b))) { pass below; }
+        if (folder.len <= 1i64) { break; }
+        folder = raw copy_of(raw folder_of(folder));
+    }
+    pass "";
+};
+
+struct:Tables = { bool:good; Block:bytes; int64:lines; int64:paths; int64:count; int64:whole; uint64:from_; };        // `whole` is where the section's own bytes begin
+func:tables_of = Tables(Desk->:d, ImageId:i) never fails {
+    Tables:t = Tables{ good: false, bytes: NO_BLOCK, lines: 0i64, paths: 0i64, count: 0i64, whole: 0i64, from_: 0u64 };
+    SymbolId:a = raw symbol_in(@d.s, @d.f, i, "npk.site.lines");
+    SymbolId:b = raw symbol_in(@d.s, @d.f, i, "npk.site.paths");
+    if (a.i == 0i64 || b.i == 0i64) { pass t; }
+    Symbol:x = d.s.symbols[a.i];
+    Symbol:y = d.s.symbols[b.i];
+    int64:n = raw section_at(@d.s, @d.f, x.address +% d.s.images[i.i].bias);
+    if (n == 0i64 || n != (raw section_at(@d.s, @d.f, y.address +% d.s.images[i.i].bias))) { pass t; }
+    t.bytes = raw section_block(@d.s, @d.f, n);
+    t.from_ = d.f.sections[n].address;
+    t.lines = (x.address -% t.from_) =>! int64;
+    t.paths = (y.address -% t.from_) =>! int64;
+    t.count = (x.size / 4u64) =>! int64;
+    int64:many = (y.size / 16u64) =>! int64;
+    if (many < t.count) { t.count = many; }
+    t.good = t.count > 0i64 && t.count <= t.bytes.len / 16i64 && t.lines <= t.bytes.len - (t.count * 4i64) && t.paths <= t.bytes.len - (t.count * 16i64);
+    pass t;
+};
+// The file of a place, as the compiler was told. Empty if there's none.
+func:path_of = string(Tables->:t, int64:number) never fails {
+    if (number <= 0i64 || number >= t.count) { pass ""; }
+    uint64:to = (raw get64(t.bytes, t.paths + (number * 16i64))) -% t.from_;
+    uint64:len = raw get64(t.bytes, t.paths + (number * 16i64) + 8i64);
+    uint64:room = t.bytes.len =>! uint64;
+    if (to >= room || len > 4096u64) { pass ""; }
+    if (len > room - to) { pass ""; }
+    pass raw copy_of(raw text_at(t.bytes, to =>! int64, len =>! int64));
+};
+func:line_of = int64(Tables->:t, int64:number) never fails { pass is (number <= 0i64 || number >= t.count) : 0i64 : raw int32_at(t.bytes, t.lines + (number * 4i64)); };
+
+func:add_row = NIL(Desk->:d, uint64:at, int64:file, int64:line, bool:ends) never fails {
+    drop list_push(@d.src.rows, LineRow{ address: at, file: file =>! int32, line: line =>! int32, column: 0i32, statement: true, behind_prologue: false, ends: ends, joined: false });
+    pass NIL;
+};
+// The names of functions that Nitpick has made: `npk.traps.third`, `main` and `npk_failsafe`.
+func:is_own_function = bool(Desk->:d, ImageId:i, int64:k) never fails {
+    Symbol:y = d.s.symbols[k];
+    if (y.kind != SymbolKind.Function || y.size == 0u64) { pass false; }
+    SymbolId:own = SymbolId{ i: k };
+    pass (raw symbol_begins(@d.s, @d.f, i, own, "npk.")) || (raw same(raw symbol_name(@d.s, @d.f, i, own), "main")) || (raw same(raw symbol_name(@d.s, @d.f, i, own), "npk_failsafe"));
+};
+
+// Where the source has each function: a table by the hashes of `module.NAME`.
+struct:Declared = { List<uint64>:hashes; List<int64>:files; List<int64>:lines; int64:used; };
+func:slot_of = int64(Declared->:t, uint64:h) never fails {
+    int64:mask = t.hashes.count - 1i64;
+    int64:i = (h =>! int64) & mask;
+    while (t.hashes[i] != 0u64 && t.hashes[i] != h) unbounded { i = (i + 1i64) & mask; }          // a quarter of the table is free
+    pass i;
+};
+func:room_for = Declared(int64:n) never fails {
+    Declared:t = Declared{ hashes: raw list_init::<uint64>(n), files: raw list_init::<int64>(n), lines: raw list_init::<int64>(n), used: 0i64 };
+    for (int64:i in 0i64...n) { drop list_push(@t.hashes, 0u64); drop list_push(@t.files, 0i64); drop list_push(@t.lines, 0i64); }
+    pass t;
+};
+func:declare = NIL(Declared->:t, uint64:h, int64:file, int64:line) never fails {
+    if ((t.used + 1i64) * 4i64 > t.hashes.count * 3i64) {
+        Declared:more = raw room_for(t.hashes.count * 2i64);
+        for (int64:i in 0i64...t.hashes.count) { if (t.hashes[i] != 0u64) { drop declare(@more, t.hashes[i], t.files[i], t.lines[i]); } }
+        (<-t) = move(more);
+    }
+    int64:i = raw slot_of(t, h);
+    if (t.hashes[i] == 0u64) { t.used = t.used + 1i64; }
+    t.hashes[i] = h;
+    t.files[i] = file;
+    t.lines[i] = line;
+    pass NIL;
+};
+// Reads what a source file declares, line by line: its functions and its errors. The files that it uses join the list. Only words at the
+// beginning of a line count, so none in a comment is taken for one.
+func:read_source = NIL(Desk->:d, Declared->:to, List<int64>->:files, int64:file, string:folder) never fails {
+    int64:o = raw open_source(d, file);
+    if (!(raw is_open(d, o))) { pass NIL; }
+    d.npk.sources = d.npk.sources + 1i64;
+    Block:b = d.opened[o].bytes.held;
+    string:module_ = "";
+    string:own_folder = raw copy_of(raw folder_of(raw name_text(@d.s, d.src.files[file].shown)));
+    for (int64:line in 1i64...((raw line_count(d, o)) + 1i64)) {
+        int64:from_ = d.opened[o].starts[line - 1i64];
+        string:whole = raw text_at(b, from_, (d.opened[o].starts[line] - from_) - 1i64);
+        string:t = raw trim(whole);
+        if (raw begins(t, "use \"")) {
+            int64:quote = raw find_byte(t, 34u8, 5i64);
+            if (quote < 0i64) { continue; }
+            string:path = raw copy_of(raw part(t, 5i64, quote));
+            if (!(raw is_absolute(path)) && own_folder.len > 0i64 && !(raw same(own_folder, "."))) { path = raw joined(own_folder, path); }
+            int64:more = raw source_file(@d.s, @d.names, @d.src, raw tidy(path), folder, NO_UNIT);
+            if (!(raw is_among(files, more))) { drop list_push(files, more); }
+            continue;
+        }
+        // The words in front of the first colon, and the name behind it
+        int64:at = 0i64;
+        while (at < t.len) decreases t.len - at { uint8:c = raw byte_at(t, at); if (!((raw is_letter(c)) || (raw is_blank(c)))) { break; } at = at + 1i64; }
+        if ((raw byte_at(t, at)) != 58u8) { continue; }
+        int64:k = at + 1i64;
+        while (raw is_word(raw byte_at(t, k))) decreases t.len - k { k = k + 1i64; }
+        if (k == at + 1i64) { continue; }
+        string:front = raw part(t, 0i64, at);
+        string:name = raw copy_of(raw part(t, at + 1i64, k));
+        if (module_.len == 0i64) { if (raw same(front, "mod")) { module_ = move(name); } continue; }
+        string:own = string_concat(module_, string_concat(".", name));
+        if (raw ends_in(front, "func")) { drop declare(to, raw hash_of(own), file, line); }
+        else if ((raw same(front, "error")) || (raw same(front, "pub error"))) {
+            drop list_push(@d.npk.own_numbers, raw error_number(own));
+            drop list_push(@d.npk.own_names, move(name));
+        }
+    }
+    pass NIL;
+};
+// `traps.third` of `npk.traps.third`, `npk.traps.third<int64>` and `npk.traps.third.req`.
+func:source_name = string(string:whole) never fails {
+    int64:first = raw find_byte(whole, 46u8, 4i64);
+    if (!(raw begins(whole, "npk.")) || first < 0i64) { pass ""; }
+    int64:k = first + 1i64;
+    while (raw is_word(raw byte_at(whole, k))) decreases whole.len - k { k = k + 1i64; }
+    pass raw copy_of(raw part(whole, 4i64, k));
+};
+
+// Makes rows like those of a line table. In each function the code up to the first place gets that place's line, and so on. One without
+// such places has the line of its declaration, if the source is there.
+func:make_rows = NIL(Desk->:d, NpkImage->:x, Tables->:t) never fails {
+    // The names count from the folder of the program's own files. Those of the library, `../.nitpick/lib/nio.npk`, are there from other folders too
+    string:program = raw copy_of(raw name_text(@d.s, d.s.images[x.image.i].path));
+    string:folder = "";
+    string:tried = "";
+    for (int64:n in 0i64...t.count) {
+        string:path = raw path_of(t, n);
+        if (path.len == 0i64 || (raw same(path, tried)) || (raw begins(path, ".."))) { continue; }
+        folder = raw source_folder(d, program, path);
+        if (folder.len > 0i64) { break; }
+        tried = move(path);
+    }
+    if (folder.len == 0i64) { folder = raw copy_of(raw folder_of(program)); }
+    NameId:folder_id = raw name_id(@d.s, @d.names, folder);
+    x.folder = folder_id;
+    // The files first, each of them once
+    List<int64>:file_of = raw list_init::<int64>(t.count);
+    List<int64>:files = raw list_init::<int64>(32i64);
+    string:before = "";
+    int64:last_seen = 0i64;
+    for (int64:n in 0i64...t.count) {
+        string:path = raw path_of(t, n);
+        if (path.len == 0i64) { drop list_push(@file_of, 0i64); continue; }
+        if (!(raw same(path, before))) {
+            string:whose = raw copy_of(folder);
+            if (raw same(path, "prelude.npk")) {
+                // The language's own, in the tree of its compiler
+                string:tree = raw source_folder(d, raw joined(folder, "any"), PRELUDE);
+                if (tree.len > 0i64) { whose = raw copy_of(raw folder_of(raw joined(tree, PRELUDE))); }
+            }
+            last_seen = raw source_file(@d.s, @d.names, @d.src, path, whose, NO_UNIT);
+            if (!(raw is_among(@files, last_seen))) {
+                SourceFile:f = d.src.files[last_seen];
+                f.has_code = true;
+                d.src.files[last_seen] = f;
+                drop list_push(@files, last_seen);
+            }
+            before = move(path);
+        }
+        drop list_push(@file_of, last_seen);
+    }
+    Declared:declared = raw room_for(1024i64);
+    // Files with errors only, or whose functions can't fail, aren't in the tables. Others use them
+    int64:next = 0i64;
+    while (next < files.count && next < 100000i64) unbounded { next = next + 1i64; drop read_source(d, @declared, @files, files[next - 1i64], folder); }          // each file is there once
+    Image:m = d.s.images[x.image.i];
+    int64:k = x.first_site;
+    int64:behind = x.first_site + x.site_count;
+    uint64:done = 0u64;
+    for (int64:n in m.first_symbol...(m.first_symbol + m.symbol_count)) {
+        Symbol:y = d.s.symbols[n];
+        if (y.address < done) { continue; }
+        while (k < behind) decreases behind - k { if (d.npk.sites[k].at >= y.address) { break; } k = k + 1i64; }
+        if (!(raw is_own_function(d, x.image, n))) { continue; }
+        uint64:ends = y.address +% y.size;
+        uint64:at = y.address;
+        int64:last_file = 0i64;
+        int64:last_line = 0i64;
+        while (k < behind) decreases behind - k {
+            FailSite:s = d.npk.sites[k];
+            if (s.at >= ends) { break; }
+            k = k + 1i64;
+            int64:line = raw line_of(t, s.number => int64);
+            int64:file = is (s.number <= 0i32 || (s.number => int64) >= t.count) : 0i64 : file_of[s.number => int64];
+            if (line > 0i64 && file > 0i64) {
+                if (file != last_file || line != last_line) { drop add_row(d, at, file, line, false); }
+                last_file = file;
+                last_line = line;
+            }
+            at = is (s.ends > s.at && s.ends < ends) : s.ends : s.at +% (SITE_LEN =>! uint64);
+        }
+        if (last_line == 0i64) {
+            string:own = raw source_name(raw symbol_name(@d.s, @d.f, x.image, SymbolId{ i: n }));
+            int64:i = raw slot_of(@declared, raw hash_of(own));
+            if (own.len > 0i64 && declared.hashes[i] != 0u64) { last_line = declared.lines[i]; drop add_row(d, y.address, declared.files[i], last_line, false); }
+        }
+        if (last_line > 0i64) { drop add_row(d, ends, 0i64, 0i64, true); }
+        done = ends;
+    }
+    pass NIL;
+};
+
+// --- what's known of an image ---------------------------------------------------------------------------------------------------------------------------
+
+// Where a thread keeps the way of an error: `npk_chain_reset` writes a 1 to the count and then the place, both at a distance from RAX.
+func:find_chain = NIL(Desk->:d, NpkImage->:x) never fails {
+    SymbolId:y = raw symbol_in(@d.s, @d.f, x.image, "npk_chain_reset");
+    if (y.i == 0i64) { pass NIL; }
+    Block:b = Block{ at: d.b.at + 64784i64, len: 64i64 };
+    drop block_clear(b, 0i64, 64i64);
+    int64:n = is (d.s.symbols[y.i].size < 48u64) : d.s.symbols[y.i].size =>! int64 : 48i64;
+    if (n == 0i64 || (raw read_still(@d.s, @d.f, d.s.symbols[y.i].address +% d.s.images[x.image.i].bias, b, 0i64, n)) != n) { pass NIL; }
+    for (int64:i in 0i64...n) {
+        if ((raw get16(b, i)) == 040C7hexu16 && (raw get32(b, i + 3i64)) == 1u32) { x.depth = (raw get8(b, i + 2i64)) => int64; }          // movl $1, depth(%rax)
+        if ((raw get16(b, i)) == 07889hexu16) { x.chain = (raw get8(b, i + 2i64)) => int64; }                                                // mov %edi, chain(%rax)
+    }
+    pass NIL;
+};
+
+// The row of an image in NpkStore.images, or -1 if Nitpick's compiler didn't make it. What's known of it is found out the first time.
+pub func:npk_row = int64(Desk->:d, ImageId:i) never fails {
+    int64:none = 0i64 - 1i64;
+    if (i.i == 0i64) { pass none; }
+    Image:m = d.s.images[i.i];
+    if (!m.nitpick || m.file < 0i64) { pass none; }
+    for (int64:k in 0i64...d.npk.images.count) { if (d.npk.images[k].image.i == i.i && d.npk.images[k].file == m.file) { pass k; } }
+    NpkImage:x = NpkImage{ image: i, file: m.file, first_site: d.npk.sites.count, site_count: 0i64, first_row: 0i64, row_count: 0i64, chain: 0i64, depth: 0i64, folder: NO_NAME };
+    drop find_chain(d, @x);
+    drop find_sites(d, i);
+    x.site_count = d.npk.sites.count - x.first_site;
+    Tables:t = raw tables_of(d, i);
+    x.first_row = d.src.rows.count;
+    if (t.good && x.site_count > 0i64) { drop make_rows(d, @x, @t); }
+    x.row_count = d.src.rows.count - x.first_row;
+    drop list_push(@d.npk.images, x);
+    pass d.npk.images.count - 1i64;
+};
+// The first image that Nitpick's compiler made, as a row there, or -1.
+pub func:npk_program = int64(Desk->:d) never fails {
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].nitpick) { int64:k = raw npk_row(d, ImageId{ i: i }); if (k >= 0i64) { pass k; } } }
+    pass 0i64 - 1i64;
+};
+func:rows_of = UnitLines(Desk->:d, int64:k) never fails {
+    pass UnitLines{ ready: true, files_ready: true, first: d.npk.images[k].first_row, count: d.npk.images[k].row_count, first_file: 0i64, file_count: 0i64 };
+};
+// The rows of an image that has some, as if they were those of a unit.
+pub func:lines_nearby = UnitLines(Desk->:d, ImageId:i) never fails {
+    int64:k = raw npk_row(d, i);
+    if (k < 0i64) { pass UnitLines{ ready: false, files_ready: false, first: 0i64, count: 0i64, first_file: 0i64, file_count: 0i64 }; }
+    pass raw rows_of(d, k);
+};
+pub func:has_lines_nearby = bool(Desk->:d) never fails {
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].nitpick) { if ((raw lines_nearby(d, ImageId{ i: i })).count > 0i64) { pass true; } } }
+    pass false;
+};
+// Whether all that's known of an address in memory is which line is near.
+pub func:is_nearby = bool(Desk->:d, uint64:address) never fails { Here:h = raw here_at(d, address); pass h.line.good && h.in_unit.i == 0i64; };
+
+// --- functions by their names ------------------------------------------------------------------------------------------------------------------------------------
+
+// Whether somebody who says `name` means a function: `npk.traps.third`, `traps.third`, `third`, and `list_push` for each of its `list_push<…>`.
+func:is_npk_name = bool(string:whole, string:name, bool:exactly) never fails {
+    int64:ends = whole.len;
+    if ((raw find_byte(name, 60u8, 0i64)) < 0i64) { int64:open = raw find_byte(whole, 60u8, 0i64); if (open > 0i64) { ends = open; } }
+    string:own = raw part(whole, 0i64, ends);
+    if (!(raw begins(own, "npk."))) { pass false; }
+    if (raw same(own, name)) { pass true; }
+    if (own.len <= name.len || !(raw ends_in(own, name))) { pass false; }
+    int64:at = (own.len - name.len) - 1i64;
+    pass (raw byte_at(own, at)) == 46u8 && (!exactly || at == 3i64);
+};
+// All functions and variables of Nitpick that a name means, but none that a linker's own name means as it stands.
+pub func:npk_meant = NIL(Desk->:d, string:name, bool:exactly, List<Named>->:out) never fails {
+    if (name.len == 0i64) { pass NIL; }
+    int64:dot = 0i64;
+    for (int64:i in 0i64...name.len) { if ((raw byte_at(name, i)) == 46u8) { dot = i + 1i64; } }
+    string:last = raw copy_of(raw from(name, dot));
+    for (int64:i in 1i64...d.s.images.count) {
+        Image:m = d.s.images[i];
+        if (!m.nitpick || m.file < 0i64) { continue; }
+        for (int64:k in m.first_symbol...(m.first_symbol + m.symbol_count)) {
+            SymbolId:y = SymbolId{ i: k };
+            if (!(raw symbol_begins(@d.s, @d.f, ImageId{ i: i }, y, "npk.")) || !(raw symbol_has(@d.s, @d.f, ImageId{ i: i }, y, last))) { continue; }
+            if (raw is_npk_name(raw symbol_name(@d.s, @d.f, ImageId{ i: i }, y), name, exactly)) { drop list_push(out, Named{ image: ImageId{ i: i }, symbol: y, address: d.s.symbols[k].address +% m.bias, offset: 0u64 }); }
+        }
+    }
+    pass NIL;
+};
+
+// --- errors by their names ---------------------------------------------------------------------------------------------------------------------------------------------
+
+// The number that the compiler gives to an error of the program's own: FNV-1a over `module.NAME`, with a beginning of its own.
+func:error_number = int32(string:whole) never fails {
+    uint64:h = (3421887204u64 << 32u64) | 2216829733u64;
+    for (int64:i in 0i64...whole.len) { h = (h ^ ((raw byte_at(whole, i)) => uint64)) *% 1099511628211u64; }
+    pass ((h & 1073741822u64) + 1u64) =>! int32;
+};
+// The name of an error, or an empty text.
+pub func:error_name = string(Desk->:d, int32:number) never fails {
+    for (int64:i in 0i64...NPK_ERROR_COUNT) { if (NPK_ERROR_NUMBERS[i] == number) { pass raw copy_of(string_from_bytes(NPK_ERROR_NAMES[i].ptr, NPK_ERROR_NAMES[i].len)); } }
+    discard(raw npk_program(d));                               // it reads them
+    for (int64:i in 0i64...d.npk.own_numbers.count) { if (d.npk.own_numbers[i] == number) { pass raw copy_of(string_from_bytes(d.npk.own_names[i].ptr, d.npk.own_names[i].len)); } }
+    pass "";
+};
+// Its name, or its number if nobody knows that.
+pub func:error_words = string(Desk->:d, int32:number) never fails {
+    string:name = raw error_name(d, number);
+    if (name.len > 0i64) { pass name; }
+    Buf:o = raw buf_new();
+    drop put_signed(@o, number => int64);
+    pass raw buf_take(@o);
+};
+pub func:is_error_name = bool(Desk->:d, string:name) never fails {
+    for (int64:i in 0i64...NPK_ERROR_COUNT) { if (raw same(string_from_bytes(NPK_ERROR_NAMES[i].ptr, NPK_ERROR_NAMES[i].len), name)) { pass true; } }
+    discard(raw npk_program(d));
+    for (int64:i in 0i64...d.npk.own_names.count) { if (raw same(string_from_bytes(d.npk.own_names[i].ptr, d.npk.own_names[i].len), name)) { pass true; } }
+    pass false;
+};
+
+// --- the way of an error -------------------------------------------------------------------------------------------------------------------------------------------
+
+pub struct:ErrorWay = { int64:count; int32[8]:sites; };            // how many places it came through, and the numbers of the first eight
+// The way of the last error that the chosen thread had.
+pub func:way_of_error = ErrorWay(Desk->:d) never fails {
+    ErrorWay:w = ErrorWay{ count: 0i64, sites: [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32] };
+    int64:k = raw npk_program(d);
+    if (k < 0i64 || !(raw runs(d))) { pass w; }
+    NpkImage:x = d.npk.images[k];
+    if (x.chain == 0i64 || x.depth == 0i64) { pass w; }
+    Block:b = Block{ at: d.b.at + 64784i64, len: 32i64 };
+    uint64:base = (raw t_register(@d.s, @d.g, d.s.here_thread, FS_BASE)).first;
+    if (base == 0u64 || (raw memory(d, base +% 8u64, b, 0i64, 8i64)) != 8i64) { pass w; }
+    uint64:own = raw get64(b, 0i64);
+    if ((raw memory(d, own +% (x.depth =>! uint64), b, 0i64, 4i64)) != 4i64) { pass w; }
+    int64:n = raw int32_at(b, 0i64);
+    if (n <= 0i64 || (raw memory(d, own +% (x.chain =>! uint64), b, 0i64, 32i64)) != 32i64) { pass w; }
+    for (int64:i in 0i64...8i64) { w.sites[i] = (raw int32_at(b, i * 4i64)) =>! int32; }
+    w.count = n;
+    pass w;
+};
+// The error that began at a place, or 0. A line may have several ways to fail, all with one number. Then only the program knows, and only as
+// long as it stands where the runtime begins to deal with it.
+func:failure_at = int32(Desk->:d, int64:k, int32:number) never fails {
+    Named:n = raw symbol_at(@d.s, @d.f, raw register_of(d, d.s.here_thread, RIP), true);
+    if (n.offset == 0u64 && n.symbol.i != 0i64) {
+        string:name = raw symbol_name(@d.s, @d.f, n.image, n.symbol);
+        if ((raw same(name, "npk_trap")) || (raw same(name, "npk_failsafe"))) { pass raw trapped(d); }
+    }
+    NpkImage:x = d.npk.images[k];
+    int32:known = 0i32;
+    for (int64:i in x.first_site...(x.first_site + x.site_count)) {
+        FailSite:s = d.npk.sites[i];
+        if (s.number != number || s.failure == 0i32) { continue; }
+        if (known != 0i32 && s.failure != known) { pass 0i32; }
+        known = s.failure;
+    }
+    pass known;
+};
+// The first site with a number, as a row of NpkStore.sites, or -1. `alone` says whether only one function has it.
+func:site_numbered = int64(Desk->:d, int64:k, int32:number, bool->:alone) never fails {
+    NpkImage:x = d.npk.images[k];
+    int64:first = 0i64 - 1i64;
+    uint64:function = 0u64;
+    (<-alone) = true;
+    for (int64:i in x.first_site...(x.first_site + x.site_count)) {
+        if (d.npk.sites[i].number != number) { continue; }
+        Named:n = raw symbol_at(@d.s, @d.f, d.npk.sites[i].at +% d.s.images[x.image.i].bias, true);
+        if (first < 0i64) { first = i; function = n.address; } else if (n.address != function) { (<-alone) = false; }
+    }
+    pass first;
+};
+// Whether a function that has just come back has handed on an error: the last place of the error's way is in it.
+pub func:has_failed_in = bool(Desk->:d, uint64:function) never fails {
+    int64:k = raw npk_program(d);
+    if (k < 0i64) { pass false; }
+    ErrorWay:w = raw way_of_error(d);
+    if (w.count <= 0i64) { pass false; }
+    if (w.count > 8i64) { pass true; }
+    NpkImage:x = d.npk.images[k];
+    for (int64:i in x.first_site...(x.first_site + x.site_count)) {
+        if (d.npk.sites[i].number != w.sites[w.count - 1i64]) { continue; }
+        if ((raw symbol_at(@d.s, @d.f, d.npk.sites[i].at +% d.s.images[x.image.i].bias, true)).address == function) { pass true; }
+    }
+    pass false;
+};
+
+pub func:info_error_chain = NIL(Desk->:d) never fails {
+    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "The program is not being run."); pass NIL; }
+    int64:k = raw npk_program(d);
+    if (k < 0i64) { drop wrong(d, Code.NamePlace, "This program isn't written in Nitpick, or its symbols are gone."); pass NIL; }
+    ErrorWay:w = raw way_of_error(d);
+    if (w.count == 0i64) { drop say_line(d, "No error has happened in this thread."); pass NIL; }
+    bool:alone = true;
+    Tables:t = raw tables_of(d, d.npk.images[k].image);
+    int32:failure = raw failure_at(d, k, w.sites[0i64]);
+    string:name = is (failure != 0i32) : raw error_name(d, failure) : "";
+    drop say(d, "The last error");
+    if (name.len > 0i64) { drop say(d, ", "); drop say(d, name); drop say(d, ","); }
+    drop say_line(d, " came this way:");
+    for (int64:i in 0i64...8i64) {
+        if (i >= w.count) { break; }
+        drop put_byte(@d.out, 35u8);
+        int64:from_ = d.out.len;
+        drop say_number(d, i);
+        drop pad(@d.out, from_, 3i64);
+        int64:row = raw site_numbered(d, k, w.sites[i], @alone);
+        if (row >= 0i64) {
+            uint64:at = d.npk.sites[row].at +% d.s.images[d.npk.images[k].image.i].bias;
+            Named:n = raw symbol_at(@d.s, @d.f, at, true);
+            string:own = raw symbol_name(@d.s, @d.f, n.image, n.symbol);
+            // One that's made anew for each type has the same places in each
+            if (!alone) { int64:open = raw find_byte(own, 60u8, 0i64); if (open > 0i64) { own = string_concat(raw part(own, 0i64, open), "<...>"); } }
+            drop say(d, own);
+            drop say(d, " ()");
+        }
+        else { drop say(d, "place "); drop say_number(d, w.sites[i] => int64); }
+        string:path = is (t.good) : raw path_of(@t, w.sites[i] => int64) : "";
+        if (path.len > 0i64) { drop say(d, " at "); drop say(d, path); drop say(d, ":"); drop say_number(d, raw line_of(@t, w.sites[i] => int64)); }
+        drop say_line(d, "");
+    }
+    if (w.count > 8i64) { drop say(d, "(and through "); drop say_number(d, w.count - 8i64); drop say_line(d, is (w.count == 9i64) : " more place that the program doesn't keep)" : " more places that the program doesn't keep)"); }
+    pass NIL;
+};
+
+// --- traps ------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// The error that a stop at `npk_trap` or `npk_failsafe` is about: the program has it in its first argument.
+pub func:trapped = int32(Desk->:d) never fails { pass ((raw register_of(d, d.s.here_thread, RDI)) & 4294967295u64) =>! int32; };
+// Whether it's the one that a catchpoint is for: by its name, or by its number.
+pub func:is_wanted_trap = bool(Desk->:d, string:which) never fails {
+    if (which.len == 0i64) { pass true; }
+    pass raw same(raw error_words(d, raw trapped(d)), which);
+};
+// Chooses the innermost frame of the program's own code: what failed is there, and not in the library's `npk_trap`.
+pub func:choose_failed = NIL(Desk->:d) never fails {
+    int64:n = 0i64;
+    while (raw has_frame(d, n)) unbounded {                    // the stack has an end
+        Frame:x = d.s.frames[n + 1i64];
+        if (x.kind == FrameKind.Normal || x.kind == FrameKind.Folded) {
+            string:name = raw frame_function(d, FrameId{ i: n + 1i64 });
+            if ((raw begins(name, "npk.")) || (raw same(name, "main"))) { d.s.here_frame = FrameId{ i: n + 1i64 }; pass NIL; }
+        }
+        n = n + 1i64;
+    }
+    pass NIL;
+};

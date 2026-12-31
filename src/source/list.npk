@@ -29,6 +29,7 @@ use "../value/value.npk".*;
 use "../dwarf/types.npk".*;
 use "../value/print_value.npk".*;
 use "../expr/scene.npk".*;
+use "../lang/npk.npk".*;
 
 // --- list ----------------------------------------------------------------------------------------------------------------------------------
 
@@ -257,6 +258,20 @@ func:line_told = NIL(Desk->:d, Spot:given) never fails {
         drop say(d, "\n");
         pass NIL;
     }
+    if (raw is_nearby(d, x.address)) {
+        drop say(d, "Near line ");
+        drop say_number(d, x.line);
+        drop say(d, " of \"");
+        drop say(d, raw shown_name(d, x.file));
+        drop say(d, "\" is ");
+        drop say_place(d, x.address);
+        drop say_line(d, ".");
+        d.shown.told = x.line + 1i64;
+        d.vals.next_address = x.address;
+        d.vals.has_next = true;
+        drop set_variable(d, "_", raw value_of_address(d, raw pointer_to(d, raw known_type(d, T_VOID)), x.address));
+        pass NIL;
+    }
     if (x.file == 0i64 || x.address == 0u64) {
         if (x.file != 0i64) { drop say(d, "Line number "); drop say_number(d, x.line); drop say(d, " is out of range for \""); drop say(d, raw shown_name(d, x.file)); drop say(d, "\".\n"); }
         else { drop say(d, "No line number information available"); if (x.address != 0u64) { drop say(d, " for address "); drop say_place(d, x.address); } else { drop say(d, "."); } drop say(d, "\n"); }
@@ -350,6 +365,7 @@ func:info_source = NIL(Desk->:d) never fails {
         drop say_number(d, n);
         drop say(d, is (n == 1i64) : " line.\n" : " lines.\n");
     }
+    if (f.unit_.i == 0i64) { drop say(d, "Source language is nitpick.\nThere is no debug information, but lines are known near places that can fail.\n"); pass NIL; }
     Unit:u = d.s.units[f.unit_.i];
     drop say(d, "Source language is ");
     drop say(d, raw language_name(u.language));

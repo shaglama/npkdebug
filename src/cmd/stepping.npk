@@ -41,6 +41,7 @@ use "../run/watched.npk".*;
 use "../lang/rust_call.npk".*;
 use "../lang/rust.npk".*;
 use "../lang/rust_work.npk".*;
+use "../lang/npk.npk".*;
 
 func:how_often = int64(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { pass 1i64; }
@@ -197,6 +198,7 @@ func:finish = NIL(Desk->:d) never fails {
     // What jumped on isn't on the stack any more, so its caller is the one to come back to
     while (d.s.frames[up.i].kind == FrameKind.Jumped) unbounded { if (!(raw has_frame(d, d.s.frames[up.i].level + 1i64))) { break; } up = FrameId{ i: up.i + 1i64 }; }        // the stack has an end
     DieRef:function = d.s.frames[f.i].entry;
+    uint64:began = d.s.frames[f.i].function;
     TypeId:t = NO_TYPE;
     if (function.of.i != 0i64) { t = d.s.types[(raw plain_type(d, raw type_of(d, function))).i].target; }
     if (d.s.frames[up.i].kind == FrameKind.Called) {
@@ -212,6 +214,15 @@ func:finish = NIL(Desk->:d) never fails {
     else if (!there) { there = raw is_back(d, back); }
     drop report_stop(d, before, false);
     if (!there || !(raw runs(d))) { pass NIL; }
+    // Nitpick's functions say in EDX which error they hand on, or 0
+    if (function.of.i == 0i64) {
+        int32:failure = ((raw register_of(d, d.s.here_thread, RDX)) & 4294967295u64) =>! int32;
+        if (failure != 0i32) {
+            // Large results come back through memory, and leave anything there
+            string:name = raw error_name(d, failure);
+            if (name.len > 0i64 && (raw has_failed_in(d, began))) { drop say(d, "The function returned the error "); drop say(d, name); drop say_line(d, "."); }
+        }
+    }
     if (t.i != 0i64 && d.s.types[(raw plain_type(d, t)).i].kind != TypeKind.Void) {
         ValueId:v = raw returned_by(d, function, t, (raw t_register(@d.s, @d.g, d.s.here_thread, RAX)).first);
         if (!d.failed) { drop show_returned(d, v); }
