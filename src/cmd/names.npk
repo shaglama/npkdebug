@@ -42,6 +42,7 @@ use "../lang/cpp_names.npk".*;
 use "../lang/language.npk".*;
 use "../lang/rust.npk".*;
 use "../lang/demangle.npk".*;
+use "../lang/npk.npk".*;
 
 // --- lists --------------------------------------------------------------------------------------------------------------------------------
 
@@ -506,10 +507,23 @@ func:info_scope = NIL(Desk->:d, string:words) never fails {
     pass NIL;
 };
 
+// The types that a debugger knows without a program.
+func:is_type_of_c = bool(string:name) never fails {
+    string[20]:all = ["int", "long", "short", "char", "float", "double", "void", "long long", "signed char", "unsigned char", "unsigned short", "unsigned int", "unsigned long", "unsigned long long", "long double",
+                      "complex", "double complex", "_Decimal32", "_Decimal64", "_Decimal128"];
+    for (int64:i in 0i64...20i64) { if (raw same(name, string_from_bytes(all[i].ptr, all[i].len))) { pass true; } }
+    pass false;
+};
 func:info_address = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required."); pass NIL; }
     Scene:s = raw scene_here(d);
     Meaning:m = raw look_up(d, @s, words);
+    if (m.kind == MeaningKind.Nothing) {
+        List<Named>:l = raw list_init::<Named>(2i64);
+        drop npk_meant(d, words, false, @l);
+        if (l.count > 0i64) { m.kind = MeaningKind.Symbol; m.symbol = l[0i64]; }
+    }
+    if (m.kind == MeaningKind.Nothing && (raw is_type_of_c(words))) { drop say(d, "Symbol \""); drop say(d, words); drop say_line(d, "\" is a typedef."); pass NIL; }
     if (m.kind == MeaningKind.Nothing) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", words, "\" in current context."); pass NIL; }
     drop say(d, "Symbol \"");
     if (m.kind == MeaningKind.Function && m.entry.of.i != 0i64) { drop say(d, raw function_known_as(d, m.entry, false)); } else { drop say(d, words); }

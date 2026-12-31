@@ -45,6 +45,7 @@ use "../dwarf/entries.npk".*;
 use "../dwarf/scopes.npk".*;
 use "../source/spots.npk".*;
 use "../dwarf/units.npk".*;
+use "../dwarf/places.npk".*;
 
 func:trouble = ValueId(Desk->:d, string:what) never fails { drop wrong(d, Code.ExprTypes, what); pass NO_VALUE; };
 
@@ -212,6 +213,26 @@ pub func:type_of_node = TypeId(Desk->:d, Tree->:t, int64:n) never fails {
 
 func:is_unknown_data = bool(Desk->:d, Tree->:t, int64:n) never fails { pass t.nodes[n].kind == NodeKind.Name && t.nodes[n].meaning.kind == MeaningKind.Symbol; };
 
+// Whether an operation is on data of which nothing but the name is known. Only its place can be had then, or a cast of it. What isn't only
+// about types finds that out by itself.
+func:is_refused = bool(Desk->:d, Tree->:t, Node:x) never fails {
+    pick (x.kind) {
+        (NodeKind.Unary, NodeKind.Binary, NodeKind.Assign, NodeKind.AssignWith, NodeKind.Before, NodeKind.After, NodeKind.Choice, NodeKind.Index, NodeKind.Field, NodeKind.Arrow, NodeKind.Call, NodeKind.TakenAs, NodeKind.Contents, NodeKind.Many) { },
+        (*) { pass false; }
+    }
+    int64[3]:parts = [x.a, x.b, x.c];
+    for (int64:i in 0i64...3i64) {
+        int64:n = parts[i];
+        while (n > 0i64) unbounded {                           // the arguments of a call hang on each other, and the last one on none
+            if ((raw is_unknown_data(d, t, n)) && !(raw is_code_symbol(d, t.nodes[n].meaning.symbol))) {
+                drop wrong_name(d, Code.ExprTypes, "'", raw copy_of(raw name_text(@d.s, t.nodes[n].name)), "' has unknown type; cast it to its declared type");
+                pass true;
+            }
+            n = is (i == 1i64 && x.kind == NodeKind.Call) : t.nodes[n].next : 0i64;
+        }
+    }
+    pass false;
+};
 // Whether a node is a variable that lies in no memory.
 func:is_nowhere = bool(Desk->:d, Tree->:t, int64:n, ValueId:v) never fails {
     pass t.nodes[n].kind == NodeKind.Name && t.nodes[n].meaning.kind == MeaningKind.Data && d.s.values[v.i].whereabouts != Whereabouts.Memory && !(raw is_reference_kind(raw value_kind(d, v)));
@@ -629,12 +650,29 @@ func:call_value = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:as_type, bool:quie
     pass raw called(d, f, back_, @given);
 };
 
+// What's wrong if nobody can say what a parameter was at the entry: there's no caller, or the compiler wrote down nothing of the call.
+func:say_no_entry = NIL(Desk->:d, FrameId:f) never fails {
+    if (f.i == 0i64) { pass NIL; }
+    int64:own = d.frames[f.i].physical;
+    int64:up = own + 1i64;
+    while (raw has_frame(d, up - 1i64)) unbounded { if (d.frames[up].physical == up) { break; } up = up + 1i64; }          // the stack has an end
+    bool:called = raw has_frame(d, up - 1i64);
+    if (called) { if ((raw call_at(d, FrameId{ i: up })).entry.tag != 0u64) { pass NIL; } }
+    uint64:at = is (called) : d.s.frames[up].pc : d.s.frames[own].function;
+    drop wrong(d, Code.ExprNoPlace, is (called) : "DW_OP_entry_value resolving cannot find DW_TAG_call_site " : "DW_OP_entry_value resolving requires caller of ");
+    drop put_hex(@d.said, at);
+    drop put(@d.said, is (called) : " in " : " (");
+    drop put(@d.said, raw frame_function(d, FrameId{ i: is (called) : up : own }));
+    if (!called) { drop put(@d.said, ")"); }
+    pass NIL;
+};
 pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
     if (d.failed || n == 0i64) { pass NO_VALUE; }
     if (t.rust) { d.cpp_now = false; bool:done = false; ValueId:own = raw rust_worked(d, t, n, quiet, @done); if (done || d.failed) { pass own; } }
     Node:x = t.nodes[n];
     bool:cpp = t.scoped;
     d.cpp_now = cpp;
+    if (quiet) { if (raw is_refused(d, t, x)) { pass NO_VALUE; } }
     pick (x.kind) {
         (NodeKind.Constant) { pass x.value; },
         (NodeKind.Name) { pass raw name_value(d, x, quiet); },
@@ -644,6 +682,8 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             // What the reference led to then may be something else by now
             if (!d.failed && data.known) { pass raw value_of_bits(d, d.s.types[(raw plain_type(d, raw value_type(d, v))).i].target, data.bits => uint128); }
             if (d.failed || v.i != 0i64) { pass v; }
+            if (!quiet) { drop say_no_entry(d, x.frame); }
+            if (d.failed) { pass NO_VALUE; }
             pass raw gone_value(d, raw type_of_entry(d, x.meaning.entry));
         },
         (NodeKind.Register) {
@@ -753,6 +793,8 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
         (NodeKind.Field) {
             ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
+            // For an array the first element is asked, by its address
+            if (!quiet && (raw value_kind(d, a)) == TypeKind.Array && d.s.values[a.i].whereabouts != Whereabouts.Memory) { a = raw decayed(d, a); if (d.failed) { pass NO_VALUE; } }
             pass raw member_value(d, a, raw copy_of(raw name_text(@d.s, x.name)), quiet, false);
         },
         (NodeKind.Arrow) {

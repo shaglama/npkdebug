@@ -65,6 +65,21 @@ pub func:chosen_place = uint64(Desk->:d) never fails {
 // --- x/i ------------------------------------------------------------------------------------------------------------------------------------
 
 // Where the instruction begins that's `count` in front of an address, by what the function has from its beginning on.
+// Where the last function begins that's in front of an address, also if it ends before that: what's behind it fills up to the next one.
+func:symbol_before = uint64(Desk->:d, uint64:at) never fails {
+    int64:c = raw section_at(@d.s, @d.f, at -% 1u64);
+    ImageId:i = raw image_at(@d.s, at -% 1u64);
+    if (c == 0i64 || i.i == 0i64) { pass 0u64; }
+    uint64:bias = d.s.images[i.i].bias;
+    uint64:first = d.f.sections[c].address +% bias;
+    uint64:best = 0u64;
+    for (int64:k in d.s.images[i.i].first_symbol...(d.s.images[i.i].first_symbol + d.s.images[i.i].symbol_count)) {
+        Symbol:y = d.s.symbols[k];
+        uint64:a = y.address +% bias;
+        if (y.kind != SymbolKind.Object && y.kind != SymbolKind.ThreadLocal && a >= first && a < at && a > best) { best = a; }
+    }
+    pass best;
+};
 pub func:insns_before = uint64(Desk->:d, uint64:at, int64:count) never fails {
     uint64:to = at;
     int64:left_ = count;
@@ -73,7 +88,7 @@ pub func:insns_before = uint64(Desk->:d, uint64:at, int64:count) never fails {
         uint64:start = 0u64;
         FunctionRow:f = raw function_here(d, h);
         if (f.entry.of.i != 0i64) { start = f.low +% ((to -% 1u64) -% h.address); }
-        else { Named:n = raw symbol_at(@d.s, @d.f, to -% 1u64, true); if (n.symbol.i != 0i64) { start = n.address; } }
+        else { start = raw symbol_before(d, to); }
         if (start == 0u64 || start >= to) { pass to; }
         List<uint64>:places = raw list_init::<uint64>(64i64);
         uint64:here_ = start;
@@ -195,7 +210,20 @@ func:has_code = bool(List<Stretch>->:all, int64:file, int64:line) never fails {
     pass false;
 };
 
-// /s: the code in its order, each stretch below its lines. Lines without code that stand in front of one are shown with it.
+// The line of the first row that begins in a stretch of code, or 0 if none does or if it's from another file.
+func:line_of_next_row = int64(Desk->:d, uint64:low, uint64:high, int64:file) never fails {
+    Here:h = raw here_at(d, low);
+    if (h.in_unit.i == 0i64) { pass 0i64; }
+    UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, h.in_unit);
+    for (int64:k in l.first...(l.first + l.count)) {
+        LineRow:o = d.src.rows[k];
+        if (o.address < h.address || o.joined) { continue; }
+        pass is (o.ends || (o.file => int64) != file || o.address -% h.address >= high -% low) : 0i64 : o.line => int64;
+    }
+    pass 0i64;
+};
+// /s: the code in its order, each stretch below its lines. Lines without code that stand in front of one are shown with it. If the first
+// stretch begins amid a line and the next row is further up in the file, it's shown from there on.
 func:with_source = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:how) never fails {
     List<Stretch>:all = raw stretches_of(d, low, high);
     if (d.failed) { pass NIL; }
@@ -208,7 +236,7 @@ func:with_source = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:h
         if (s.file == 0i64 || s.line == 0i64) { drop say(d, "unknown:\n"); }
         else {
             int64:first = s.line;
-            if (i == 0i64) { while (first > 1i64) decreases first { if (!(raw has_code(@all, s.file, first - 1i64))) { break; } first = first - 1i64; } }
+            if (i == 0i64) { int64:next = raw line_of_next_row(d, low, high, s.file); if (next > 0i64 && next < first) { first = next; } }
             else if (s.file == file && s.line > line) { while (first - 1i64 > line) decreases first { if (raw has_code(@all, s.file, first - 1i64)) { break; } first = first - 1i64; } }
             for (int64:n in first...(s.line + 1i64)) { drop say_source_line(d, s.file, n); }
         }

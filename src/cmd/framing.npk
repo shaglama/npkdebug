@@ -53,9 +53,9 @@ func:call_line = FrameLine(Desk->:d, DieRef:e) never fails {
     Walk:w = p.walk;
     Saying:line = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CALL_LINE);
     Saying:file = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CALL_FILE);
-    if (line.what == Said.Nothing) { pass FrameLine{ file: 0i64, line: 0i64, exact: false, calls: false }; }
+    if (line.what == Said.Nothing) { pass FrameLine{ file: 0i64, line: 0i64, exact: false, calls: false, nearby: false }; }
     UnitLines:l = raw files_of(@d.s, @d.names, @d.dw, @d.src, e.of);
-    pass FrameLine{ file: raw file_number(@d.src, l, file.number =>! int64), line: line.number =>! int64, exact: true, calls: true };
+    pass FrameLine{ file: raw file_number(@d.src, l, file.number =>! int64), line: line.number =>! int64, exact: true, calls: true, nearby: false };
 };
 // The outermost of the functions that begin right here and aren't gone into yet.
 func:outermost_beginning = DieRef(Desk->:d) never fails {
@@ -67,9 +67,9 @@ func:outermost_beginning = DieRef(Desk->:d) never fails {
 
 // The source line that a frame stands at. For one that has another function folded into it, that's where it's called from.
 #[derive(Copy)]
-pub struct:FrameLine = { int64:file; int64:line; bool:exact; bool:calls; };        // `exact`: the pc is where the line begins; `calls`: it's where a folded function is called from
+pub struct:FrameLine = { int64:file; int64:line; bool:exact; bool:calls; bool:nearby; };        // `exact`: the pc is where the line begins; `calls`: it's where a folded function is called from; `nearby`: that's all that a program in Nitpick says
 pub func:frame_line = FrameLine(Desk->:d, FrameId:f) never fails {
-    FrameLine:none = FrameLine{ file: 0i64, line: 0i64, exact: false, calls: false };
+    FrameLine:none = FrameLine{ file: 0i64, line: 0i64, exact: false, calls: false, nearby: false };
     if (d.s.frames[f.i].kind == FrameKind.Called) { pass none; }
     if (f.i == 1i64 && d.run.hidden_folded > 0i64) {
         // It stands at the call of a function that was folded in, which hasn't begun yet
@@ -83,8 +83,8 @@ pub func:frame_line = FrameLine(Desk->:d, FrameId:f) never fails {
             pass raw call_line(d, inner.folded_at);
         }
     }
-    if (h.line.line == 0i64) { pass FrameLine{ file: h.line.file, line: 0i64, exact: false, calls: false }; }
-    pass FrameLine{ file: h.line.file, line: h.line.line, exact: h.address == h.line.low && h.line.statement && d.frames[f.i].interrupted, calls: false };
+    if (h.line.line == 0i64) { pass FrameLine{ file: h.line.file, line: 0i64, exact: false, calls: false, nearby: false }; }
+    pass FrameLine{ file: h.line.file, line: h.line.line, exact: h.address == h.line.low && h.line.statement && d.frames[f.i].interrupted, calls: false, nearby: h.in_unit.i == 0i64 };
 };
 
 // --- a frame in one line ----------------------------------------------------------------------------------------------------------------------------------------
@@ -257,7 +257,7 @@ pub func:put_frame = NIL(Desk->:d, FrameId:f, bool:level, int64:given, string:ar
             drop put_signed(@d.out, x.level);
             drop pad(@d.out, from_, 3i64);
         }
-        bool:shows = !at.exact || !has_line || (raw same(info, "location-and-address"));
+        bool:shows = !at.exact || !has_line || at.nearby || (raw same(info, "location-and-address"));
         if (address && shows) { drop put_address(@d.out, x.pc); drop put(@d.out, " in "); }
         string:name = raw frame_function(d, f);
         drop put(@d.out, raw either(name.len > 0i64, name, "??"));
@@ -265,7 +265,7 @@ pub func:put_frame = NIL(Desk->:d, FrameId:f, bool:level, int64:given, string:ar
         drop put_arguments(d, @d.out, f, arguments, entries);
         drop put_byte(@d.out, 41u8);
         if (!(raw same(info, "short-location"))) {
-            if (has_line) { drop put(@d.out, " at "); drop put(@d.out, raw frame_file(d, at.file)); drop put_byte(@d.out, 58u8); drop put_signed(@d.out, at.line); }
+            if (has_line) { drop put(@d.out, is (at.nearby) : " near " : " at "); drop put(@d.out, raw frame_file(d, at.file)); drop put_byte(@d.out, 58u8); drop put_signed(@d.out, at.line); }
             else {
                 ImageId:i = raw image_at(@d.s, raw look_at(d, f));
                 if (i.i != 0i64) { if (d.s.images[i.i].kind == ImageKind.Library) { drop put(@d.out, " from "); drop put(@d.out, raw name_text(@d.s, d.s.images[i.i].path)); } }
@@ -636,7 +636,7 @@ func:info_frame = NIL(Desk->:d, int64:level) never fails {
     }
     if (name.len > 0i64) { drop say(d, " in "); drop say(d, name); }
     FrameLine:at = raw frame_line(d, f);
-    if (at.line > 0i64) { drop say(d, " ("); drop say(d, raw frame_file(d, at.file)); drop say(d, ":"); drop say_number(d, at.line); drop say(d, ")"); }
+    if (at.line > 0i64) { drop say(d, is (at.nearby) : " (near " : " ("); drop say(d, raw frame_file(d, at.file)); drop say(d, ":"); drop say_number(d, at.line); drop say(d, ")"); }
     drop say(d, "; saved rip = ");
     // The caller's, whether or not that's a frame that's shown
     FrameMore:up = raw no_frame_more();

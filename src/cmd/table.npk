@@ -25,6 +25,7 @@ use "../stack/frame_store.npk".*;
 use "../value/value_store.npk".*;
 use "../run/run_store.npk".*;
 use "../stack/rules_store.npk".*;
+use "../lang/npk_store.npk".*;
 use "../lang/name_store.npk".*;
 use "../lang/mangled_name.npk".*;
 use "../target/target.npk".*;
@@ -96,6 +97,7 @@ pub struct:Desk = {
     RunStore:run;
     List<PieceAt>:pieces;        // of values that lie here and there
     RulesStore:rules;            // how the stack is gone up, for each image
+    NpkStore:npk;                // what programs in Nitpick say about themselves
     bool:beyond_main;            // the stack goes on past `main` for a moment
     bool:stack_done;             // no frame is further out than those that are there
     string:stack_ends;           // why it ends where it shouldn't
@@ -313,6 +315,9 @@ pub func:left_out = bool(int64:id) never fails {
     pass raw begins(raw from(row, (raw find_byte(row, BAR, 1i64)) + 1i64), "out");
 };
 
+// Whether gdb has no such command. Its beginnings only count if none of gdb's begins so.
+pub func:is_own = bool(int64:id) never fails { pass raw ends_in(string_from_bytes(COMMANDS[id].ptr, COMMANDS[id].len), " own"); };
+
 // The names of gdb's classes of commands. They're no commands, but stand in the list when a word isn't clear.
 pub fixed string[13]:CLASSES = ["aliases", "breakpoints", "data", "files", "internals", "obscure", "running", "stack", "status", "support",
                                 "text-user-interface", "tracepoints", "user-defined"];
@@ -321,6 +326,7 @@ pub fixed string[13]:CLASSES = ["aliases", "breakpoints", "data", "files", "inte
 // and a beginning counts if only one name has it. With NOT_CLEAR, `list` gets the names that begin so.
 pub func:find_command = int64(Desk->:d, string:prefix, string:word, Buf->:list) never fails {
     int64:found = NOT_THERE;
+    int64:own_one = NOT_THERE;
     int64:count = 0i64;
     drop buf_clear(list);
     List<string>:all = raw list_init::<string>(8i64);
@@ -341,6 +347,7 @@ pub func:find_command = int64(Desk->:d, string:prefix, string:word, Buf->:list) 
             string:last = raw from(name, prefix.len);
             if ((raw find_byte(last, 32u8, 0i64)) >= 0i64 || !(raw begins(last, word))) { continue; }
             if (last.len == word.len) { pass id; }
+            if (raw is_own(id)) { if (own_one == NOT_THERE) { own_one = id; } else { own_one = NOT_CLEAR; } continue; }
             count = count + 1i64;
             found = id;
             string:own = raw copy_of(last);
@@ -358,7 +365,7 @@ pub func:find_command = int64(Desk->:d, string:prefix, string:word, Buf->:list) 
         drop list_push(@all, move(o));
     }
     if (count == 1i64) { pass found; }
-    if (count == 0i64) { pass NOT_THERE; }
+    if (count == 0i64) { pass is (own_one >= 0i64) : own_one : NOT_THERE; }
     if (prefix.len == 0i64) {
         for (int64:i in 0i64...13i64) { if (raw begins(string_from_bytes(CLASSES[i].ptr, CLASSES[i].len), word)) { string:own = raw copy_of(string_from_bytes(CLASSES[i].ptr, CLASSES[i].len)); drop list_push(@all, move(own)); } }
     }
@@ -411,7 +418,7 @@ pub func:refuse_command = NIL(Desk->:d, int64:id) never fails {
 // --- lines to be done ------------------------------------------------------------------------------------------------------------
 
 pub func:desk_new = Desk() never fails {
-    pass Desk{ s: raw session_init(), f: raw files_new(), dw: raw debug_new(), src: raw sources_new(), functions: raw functions_new(), scopes: raw scopes_new(), main_files: 0i64 - 1i64, main_name: "main", missing: 0i64, missing_unit: UnitId{ i: 0i64 }, main_unit: UnitId{ i: 0i64 }, place_front: "", whole_names: false, language_warned: false, cpp_now: false, demangler: raw demangler_new(), types: raw types_new(), vals: raw value_store_new(), run: raw run_store_new(), pieces: raw list_init::<PieceAt>(8i64), rules: raw rules_new(),
+    pass Desk{ s: raw session_init(), f: raw files_new(), dw: raw debug_new(), src: raw sources_new(), functions: raw functions_new(), scopes: raw scopes_new(), main_files: 0i64 - 1i64, main_name: "main", missing: 0i64, missing_unit: UnitId{ i: 0i64 }, main_unit: UnitId{ i: 0i64 }, place_front: "", whole_names: false, language_warned: false, cpp_now: false, demangler: raw demangler_new(), types: raw types_new(), vals: raw value_store_new(), run: raw run_store_new(), pieces: raw list_init::<PieceAt>(8i64), rules: raw rules_new(), npk: raw npk_store_new(),
                beyond_main: false, stack_done: false, stack_ends: "",
                frames: raw list_init::<FrameMore>(16i64), opened: raw list_init::<OpenSource>(8i64), substitutes: raw list_init::<string>(4i64),
                searched: "", shown: NOTHING_SHOWN, g: raw target_new(), names: raw name_table(), b: raw block_new(65536i64), out: raw buf_new(),

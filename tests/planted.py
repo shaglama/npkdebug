@@ -49,6 +49,8 @@ GATES = {
     "stress": OURS + "tests/stress.py",
     "steps": OURS + "tests/cases/run.py a_step_ends a_function_may",
     "rust": OURS + "tests/cases/run.py rust.talk",
+    "nitpick": OURS + "tests/cases/run.py nitpick.talk",
+    "suite": OURS + "tests/suite.py",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
 }
 FEW = True
@@ -370,6 +372,27 @@ PLANTED = [
     ("src/cmd/values.npk", "    if (goes_on) { d.vals.last_format = a.format; }\n", "", "talks letters"),
     ("src/cmd/stepping.npk", "    d.beyond_main = true;\n", "", "talks letters"),
     ("src/source/files.npk", "(u.i != 0i64 && d.missing_unit.i != u.i)", "false", "talks step rusty"),
+    # WP-34
+    ("src/lang/npk.npk", "at = is (s.ends > s.at && s.ends < ends) : s.ends : s.at", "at = is (false) : s.ends : s.at", "nitpick"),
+    ("src/lang/npk.npk", "if (known != 0i32 && s.failure != known) { pass 0i32; }", "", "nitpick"),
+    ("src/lang/npk.npk", "*% 1099511628211u64; }\n    pass ((h", "*% 1099511628213u64; }\n    pass ((h", "nitpick", FEW),
+    ("src/lang/npk.npk", "if (raw same(own, name)) { pass true; }", "", "nitpick"),
+    ("src/lang/npk.npk", "x.depth = (raw get8(b, i + 2i64)) => int64;", "x.depth = 92i64;", "nitpick"),
+    ("src/lang/npk.npk", "if ((raw symbol_at(@d.s, @d.f, d.npk.sites[i].at +% d.s.images[x.image.i].bias, true)).address == function) { pass true; }", "pass true;", "nitpick"),
+    ("src/lang/npk.npk", "if (own.len > 0i64 && declared.hashes[i] != 0u64)", "if (false)", "nitpick"),
+    ("src/run/stops.npk", "is (raw is_npk_catch(t.kind)) : raw is_wanted_trap(d, raw stop_text(d, t.place))", "is (raw is_npk_catch(t.kind)) : true", "nitpick"),
+    ("src/cmd/going_commands.npk", "if (t.kind == StopKind.CatchTrap) { drop choose_failed(d); }", "", "nitpick"),
+    ("src/cmd/framing.npk", '" near " : " at "', '" at " : " at "', "nitpick"),
+    ("src/source/spots.npk", "if (nearby) { if (raw has_place_in(d, out, x.address)) { continue; } }", "if (nearby) { continue; }", "nitpick"),
+    # WP-35
+    ("src/run/prologue.npk", "if (r.behind_prologue) { pass r.address +% bias; }", "", "suite placeless"),
+    ("src/dwarf/types.npk", "if (last.len > 0i64) { drop put_byte(@o, 32u8); drop put(@o, last); }", "", "suite kinds"),
+    ("src/value/value.npk", "if (!(raw fetched_whole(d, v))) { pass NO_VALUE; }", "if (!(raw fetched(d, v))) { pass NO_VALUE; }", "suite partly gone"),
+    ("src/expr/eval.npk", "if (!quiet) { drop say_no_entry(d, x.frame); }", "", "suite tails"),
+    ("src/cmd/disassemble.npk", "if (next > 0i64 && next < first) { first = next; }", "", "talks instructions", FEW),
+    ("src/cmd/stepping.npk", "bits = (bits & mask) |", "bits = bits |", "talks sizes"),
+    ("src/source/spots.npk", "is (line == 0i64) : 15i64 : line", "is (line == 0i64) : 10i64 : line", "talks offsets"),
+    ("src/expr/eval.npk", "if (quiet) { if (raw is_refused(d, t, x)) { pass NO_VALUE; } }", "", "suite elsewhere"),
 ]
 
 

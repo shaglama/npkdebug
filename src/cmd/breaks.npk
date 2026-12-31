@@ -46,6 +46,7 @@ use "./threads.npk".*;
 use "../run/going.npk".*;
 use "../lang/cpp_names.npk".*;
 use "../lang/exceptions.npk".*;
+use "../lang/npk.npk".*;
 
 // --- break -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -195,7 +196,7 @@ pub func:say_stop = NIL(Desk->:d, int64:row) never fails {
     drop say_hex(d, l.address);
     if (t.location_count > 1i64 && l.line == 0i64) { drop say(d, " ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
     if (t.location_count > 1i64) { drop say(d, ": "); drop say(d, d.place_front); drop say(d, raw stop_text(d, t.place)); drop say(d, ". ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
-    if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) { drop say(d, ": file "); drop say(d, raw name_text(@d.s, l.file)); drop say(d, ", line "); drop say_number(d, l.line); drop say(d, "."); }
+    if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) { drop say(d, is (raw is_nearby(d, l.address)) : ": near file " : ": file "); drop say(d, raw name_text(@d.s, l.file)); drop say(d, ", line "); drop say_number(d, l.line); drop say(d, "."); }
     drop say_line(d, "");
     pass NIL;
 };
@@ -827,10 +828,12 @@ func:put_location = NIL(Desk->:d, Location:l, string:place) never fails {
     if (raw has_several(d)) { drop say(d, " inf "); drop say_number(d, l.inferior); }
     pass NIL;
 };
+func:function_of_code = string(Desk->:d, uint64:address) never fails { Named:n = raw symbol_at(@d.s, @d.f, address, true); pass raw symbol_name(@d.s, @d.f, n.image, n.symbol); };
 func:put_spot = NIL(Desk->:d, Location:l, string:place) never fails {
     if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) {
-        string:name = is (l.function.of.i != 0i64) : raw function_known_as(d, l.function, false) : "";
-        if (name.len > 0i64) { drop say(d, "in "); drop say(d, name); drop say(d, " at "); }
+        bool:nearby = raw is_nearby(d, l.address);
+        string:name = is (l.function.of.i != 0i64) : raw function_known_as(d, l.function, false) : is (nearby) : raw function_of_code(d, l.address) : "";
+        if (name.len > 0i64) { drop say(d, "in "); drop say(d, name); drop say(d, is (nearby) : " near " : " at "); }
         drop say(d, raw name_text(@d.s, l.file));
         drop say(d, ":");
         drop say_number(d, l.line);
@@ -927,10 +930,13 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails 
     if (raw is_thrown(t.kind)) {
         from_ = d.out.len;
         drop pad(@d.out, from_, is (wide) : 19i64 : 11i64);
-        drop say(d, "exception ");
-        drop say(d, raw catch_word(t.kind));
         string:only = raw stop_text(d, t.place);
-        if (only.len > 0i64) { drop say(d, "\n\tmatching: "); drop say(d, only); }
+        if (raw is_npk_catch(t.kind)) { drop say(d, raw catch_word(t.kind)); if (only.len > 0i64) { drop say(d, " "); drop say(d, only); } }
+        else {
+            drop say(d, "exception ");
+            drop say(d, raw catch_word(t.kind));
+            if (only.len > 0i64) { drop say(d, "\n\tmatching: "); drop say(d, only); }
+        }
     }
     else if (raw is_break(t.kind)) {
         if (t.location_count == 0i64) { from_ = d.out.len; drop say(d, "<PENDING>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say(d, raw stop_text(d, t.place)); }
@@ -1059,6 +1065,8 @@ func:catch_word = string(StopKind:k) pure never fails {
     if (k == StopKind.CatchThrow) { pass "throw"; }
     if (k == StopKind.CatchCatch) { pass "catch"; }
     if (k == StopKind.CatchRethrow) { pass "rethrow"; }
+    if (k == StopKind.CatchTrap) { pass "trap"; }
+    if (k == StopKind.CatchFailsafe) { pass "failsafe"; }
     pass is (k == StopKind.CatchLoad) : "load" : "unload";
 };
 func:save = NIL(Desk->:d, string:words) never fails {
@@ -1148,7 +1156,20 @@ pub func:catch_exception = NIL(Desk->:d, string:words, StopKind:kind, bool:tempo
         if (d.failed) { pass NIL; }
     }
     pattern = raw copy_of(raw trim(raw part(words, 0i64, is (cut < 0i64) : words.len : cut)));
-    if (pattern.len > 0i64) { Pattern:p = raw pattern_of(pattern, false); if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "invalid type-matching regexp: ", p.fault, ""); pass NIL; } }
+    if (raw is_npk_catch(kind)) {
+        // Nothing would ever stop there without a program of the right kind, or with a name that isn't an error's
+        int64:others = 0i64;
+        for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Program) { others = others + 1i64; } }
+        if (others > 0i64 && (raw npk_program(d)) < 0i64) { drop wrong(d, Code.NamePlace, "This program isn't written in Nitpick, or its symbols are gone."); pass NIL; }
+        Number:n = raw digits(pattern, is ((raw byte_at(pattern, 0i64)) == 45u8) : 1i64 : 0i64, 10u64);
+        if (pattern.len > 0i64 && !n.good && others > 0i64 && !(raw is_error_name(d, pattern))) {
+            // The names of a program's own errors are only in its source
+            if (d.npk.sources == 0i64) { drop wrong_name(d, Code.NameUnknown, "Nitpick has no error \"", pattern, "\", and the program's source isn't there to look for one."); }
+            else { drop wrong_name(d, Code.NameUnknown, "Neither Nitpick nor the program has an error \"", pattern, "\"."); }
+            pass NIL;
+        }
+    }
+    else if (pattern.len > 0i64) { Pattern:p = raw pattern_of(pattern, false); if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "invalid type-matching regexp: ", p.fault, ""); pass NIL; } }
     // The library may be there already
     bool:was = d.failed;
     Where:w = raw read_where(d, raw copy_of(raw thrown_place(kind)), 0i64, false);

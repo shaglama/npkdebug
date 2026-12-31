@@ -29,11 +29,22 @@ use "../value/value.npk".*;
 use "../dwarf/types.npk".*;
 use "../value/print_value.npk".*;
 use "../expr/scene.npk".*;
+use "../lang/npk.npk".*;
 
 // --- list ----------------------------------------------------------------------------------------------------------------------------------
 
 func:page = int64(Desk->:d) never fails { int64:n = raw number_of(d, S_LISTSIZE); pass is (n < 0i64) : 1000000i64 : n; };
 
+func:no_such_line = NIL(Desk->:d, int64:file, int64:line, int64:count) never fails {
+    drop wrong(d, Code.NamePlace, "Line number ");
+    drop put_signed(@d.said, line);
+    drop put(@d.said, " out of range; ");
+    drop put(@d.said, raw shown_name(d, file));
+    drop put(@d.said, " has ");
+    drop put_signed(@d.said, count);
+    drop put(@d.said, " lines.");
+    pass NIL;
+};
 // Shows the lines from `first` up to and with `last`, as far as there are any.
 pub func:show_lines = NIL(Desk->:d, int64:file, int64:first, int64:last) never fails {
     int64:o = raw open_source(d, file);
@@ -45,16 +56,7 @@ pub func:show_lines = NIL(Desk->:d, int64:file, int64:first, int64:last) never f
         pass NIL;
     }
     int64:count = raw line_count(d, o);
-    if (from_ > count) {
-        drop wrong(d, Code.NamePlace, "Line number ");
-        drop put_signed(@d.said, from_);
-        drop put(@d.said, " out of range; ");
-        drop put(@d.said, raw shown_name(d, file));
-        drop put(@d.said, " has ");
-        drop put_signed(@d.said, count);
-        drop put(@d.said, " lines.");
-        pass NIL;
-    }
+    if (from_ > count) { drop no_such_line(d, file, from_, count); pass NIL; }
     int64:to = is (last > count) : count : last;
     for (int64:i in from_...(to + 1i64)) { drop say_source_line(d, file, i); }
     if (to >= from_) { d.shown = Shown{ file: file, first: from_, last: to, at_end: to == count, line: to + 1i64, told: to, counts_in: 0i64 }; }
@@ -145,6 +147,7 @@ func:list_ = NIL(Desk->:d, string:words) never fails {
         if (comma < 0i64) { drop around(d, first.file, first.line); pass NIL; }
         at = comma;
     }
+    if (!from_nothing && first.line < 1i64) { drop no_such_line(d, first.file, first.line, raw line_count(d, raw open_source(d, first.file))); pass NIL; }
     // FIRST,LAST with either of them missing
     at = at + 1i64;
     while (at < words.len) decreases words.len - at { if (!(raw is_blank(raw byte_at(words, at)))) { break; } at = at + 1i64; }
@@ -154,8 +157,10 @@ func:list_ = NIL(Desk->:d, string:words) never fails {
         pass NIL;
     }
     // +3 counts from the first line
+    Shown:before = d.shown;
     if (!from_nothing) { d.shown.file = first.file; d.shown.line = first.line; }
     Where:w = raw read_where(d, words, at, true);
+    if (w.good && w.spots.count > 0i64) { if (w.spots[0i64].line < first.line) { d.shown = before; } }
     if (!w.good || w.spots.count == 0i64) { pass NIL; }
     if ((raw find_byte(words, 44u8, w.next)) >= 0i64) { drop wrong(d, Code.CliWords, "Junk at end of line specification."); pass NIL; }
     if (!(raw ends_well(d, words, w.next, 0i64 - 1i64))) { pass NIL; }
@@ -257,8 +262,22 @@ func:line_told = NIL(Desk->:d, Spot:given) never fails {
         drop say(d, "\n");
         pass NIL;
     }
+    if (raw is_nearby(d, x.address)) {
+        drop say(d, "Near line ");
+        drop say_number(d, x.line);
+        drop say(d, " of \"");
+        drop say(d, raw shown_name(d, x.file));
+        drop say(d, "\" is ");
+        drop say_place(d, x.address);
+        drop say_line(d, ".");
+        d.shown.told = x.line + 1i64;
+        d.vals.next_address = x.address;
+        d.vals.has_next = true;
+        drop set_variable(d, "_", raw value_of_address(d, raw pointer_to(d, raw known_type(d, T_VOID)), x.address));
+        pass NIL;
+    }
     if (x.file == 0i64 || x.address == 0u64) {
-        if (x.file != 0i64) { drop say(d, "Line number "); drop say_number(d, x.line); drop say(d, " is out of range for \""); drop say(d, raw shown_name(d, x.file)); drop say(d, "\".\n"); }
+        if (x.file != 0i64) { drop say(d, "Line number "); drop put_unsigned(@d.out, x.line =>! uint64); drop say(d, " is out of range for \""); drop say(d, raw shown_name(d, x.file)); drop say(d, "\".\n"); }
         else { drop say(d, "No line number information available"); if (x.address != 0u64) { drop say(d, " for address "); drop say_place(d, x.address); } else { drop say(d, "."); } drop say(d, "\n"); }
         pass NIL;
     }
@@ -350,6 +369,7 @@ func:info_source = NIL(Desk->:d) never fails {
         drop say_number(d, n);
         drop say(d, is (n == 1i64) : " line.\n" : " lines.\n");
     }
+    if (f.unit_.i == 0i64) { drop say(d, "Source language is nitpick.\nThere is no debug information, but lines are known near places that can fail.\n"); pass NIL; }
     Unit:u = d.s.units[f.unit_.i];
     drop say(d, "Source language is ");
     drop say(d, raw language_name(u.language));

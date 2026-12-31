@@ -187,9 +187,12 @@ pub func:find_catch_places = NIL(Desk->:d) never fails {
 
 // --- the exception ------------------------------------------------------------------------------------------------------------------------------------
 
-pub func:is_thrown = bool(StopKind:k) pure never fails { pass k == StopKind.CatchThrow || k == StopKind.CatchCatch || k == StopKind.CatchRethrow; };
+// Those that are breakpoints at a place that the language's library has for this, also the ones of Nitpick.
+pub func:is_thrown = bool(StopKind:k) pure never fails { pass k == StopKind.CatchThrow || k == StopKind.CatchCatch || k == StopKind.CatchRethrow || (raw is_npk_catch(k)); };
+pub func:is_npk_catch = bool(StopKind:k) pure never fails { pass k == StopKind.CatchTrap || k == StopKind.CatchFailsafe; };
 // Where the program stands when one is thrown: a place like those that `break` takes.
 pub func:thrown_place = string(StopKind:k) pure never fails {
+    if (raw is_npk_catch(k)) { pass is (k == StopKind.CatchTrap) : "*npk_trap" : "*npk_failsafe"; }
     pass is (k == StopKind.CatchThrow) : "-probe-stap libstdcxx:throw" : is (k == StopKind.CatchCatch) : "-probe-stap libstdcxx:catch" : "-probe-stap libstdcxx:rethrow";
 };
 // The two that the library says at these places: where the exception is, and where its type is described.

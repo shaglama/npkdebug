@@ -84,6 +84,11 @@ def ledger():
     return entry
 
 
+def own_commands():
+    """Those that gdb doesn't have."""
+    return [line.split("\t")[0] for line in (ROOT / "roadmap/plan/commands.tsv").read_text().splitlines() if line.endswith("\town")]
+
+
 def commands_of_gdb():
     said = ask(["help all"])[0]
     return {names[0]: names[1:] for names in (m[1].split(", ") for m in re.finditer(r"^([^ \n].*?) -- ", said, re.M))}
@@ -201,14 +206,14 @@ known = {}
 
 def make():
     known.update(commands_of_gdb())
-    known.update({n: [] for n in OLD})
+    known.update({n: [] for n in [*OLD, *own_commands()]})
     entry = ledger()
     # Commands: those with a name of their own. The settings have a table for themselves.
     commands = sorted(n for n in known if not re.match(r"(set|show) ", n))
     names = sorted(n[4:] for n in known if n.startswith("set ") and entry(n)[0] != "out" and "show " + n[4:] in known)
     rows = settings(names)
     out_settings = sorted({n[4:] for n in known if re.match("set ", n) and entry(n)[0] == "out"})
-    lines = ["// Every command and setting of gdb 17.1 by name (plan doc 02 §2 and §11, WP-06).", "//",
+    lines = ["// Every command and setting of gdb 17.1 by name, and the commands that are npkdebug's own (plan doc 02 §2 and §11, WP-06).", "//",
              "// Made by scripts/gen_commands.py from what gdb says of itself, and from roadmap/plan/commands.tsv. Don't edit it: change",
              "// the ledger or the script and run it again. The gate `plan` looks that it's up to date.", "", "mod:gdb_names;", "",
              f"pub fixed int64:COMMAND_COUNT = {len(commands)}i64;", f"pub fixed int64:SETTING_COUNT = {len(rows)}i64;", ""]
@@ -216,7 +221,7 @@ def make():
     lines += [f"pub fixed int64:{constant('S', r[0])} = {i}i64;" for i, r in enumerate(rows)] + [""]
     shy = hidden()
     lines += ["// A command, its other names behind commas, and behind a bar the package that brings it, or why it's left out. A name with",
-              "// ~ in front is known, but isn't offered when a word is completed"]
+              "// ~ in front is known, but isn't offered when a word is completed. `own` stands behind the package of one that gdb doesn't have"]
     lines += [f"pub fixed string[{len(commands)}]:COMMANDS = ["] + [f"    {text(','.join([n, *(('~' if a in shy else '') + a for a in known[n])]) + '|' + ' '.join(entry(n)))}{',' if i < len(commands) - 1 else ''}" for i, n in enumerate(commands)] + ["];", ""]
     lines += ["// A setting, its kind, its value at the start, the values that it takes, its package, and: for numbers which of 0, -1 and",
               "// other negative ones it takes, with = in front if that means `unlimited`; for text what's said if there's none"]

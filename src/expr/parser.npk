@@ -40,6 +40,7 @@ use "./scene.npk".*;
 use "./tree.npk".*;
 use "../lang/language.npk".*;
 use "../lang/rust_expr.npk".*;
+use "../lang/npk.npk".*;
 
 #[derive(Copy)]
 pub enum:Token = { Done; Number; Char; Text; Name; Dollar; Sign; Real; Byte; Bytes; Broken; };          // the last four: only in Rust
@@ -923,8 +924,36 @@ func:name = int64(Desk->:d, Reading->:r) never fails {
         r.to = at;
         drop step(r);
     }
+    if (m.kind == MeaningKind.Nothing) {
+        m = raw dotted_name(d, r, w);
+        if (m.kind != MeaningKind.Nothing) { pass raw meaning_node(d, r, raw symbol_name(@d.s, @d.f, m.symbol.image, m.symbol.symbol), m, r.scene.frame); }
+    }
     if (m.kind == MeaningKind.Nothing || m.kind == MeaningKind.Space) { pass raw not_known(d, w); }
     pass raw meaning_node(d, r, w, m, r.scene.frame);
+};
+// A name of Nitpick, whose parts have points between them: `npk.traps.third`, or `traps.third`. The longest one that there is counts.
+func:dotted_name = Meaning(Desk->:d, Reading->:r, string:first) never fails {
+    Meaning:m = NO_MEANING;
+    if ((raw npk_program(d)) < 0i64) { pass m; }
+    List<int64>:ends = raw list_init::<int64>(4i64);
+    int64:at = r.from_;
+    drop list_push(@ends, at);
+    while ((raw letter(r, at)) == 46u8 && (raw starts_name(raw letter(r, at + 1i64)))) decreases r.ends - at {
+        at = at + 2i64;
+        while (raw is_word(raw letter(r, at))) decreases r.ends - at { at = at + 1i64; }
+        drop list_push(@ends, at);
+    }
+    for (int64:i in 0i64...ends.count) {
+        int64:k = ends[(ends.count - 1i64) - i];
+        List<Named>:l = raw list_init::<Named>(2i64);
+        drop npk_meant(d, string_concat(first, raw part(r.t, r.from_, k)), false, @l);
+        if (l.count == 0i64) { continue; }
+        m.kind = MeaningKind.Symbol;
+        m.symbol = l[0i64];
+        if (k > r.from_) { r.to = k; drop step(r); }
+        break;
+    }
+    pass m;
 };
 
 pub func:dollar = int64(Desk->:d, Reading->:r) never fails {

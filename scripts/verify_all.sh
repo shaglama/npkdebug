@@ -35,6 +35,7 @@ gates=(
     "insns|tests/insns.py|AT-13: instructions have gdb's text and length, and llvm-objdump finds the same"
     "commands|tests/commands.py|AT-08: commands, settings and errors have gdb's words"
     "talks|tests/diff_gdb.py|AT-15: random commands to random programs have gdb's answers"
+    "suite|tests/suite.py|AT-15: programs of npkcee, npkasm and npkld can be debugged as well as GCC's"
     "stress|tests/stress.py|AT-16: threads, signals, processes, coming and going, all at once"
     "symbols|tests/symbols.py|AT-08: addresses in many programs have the names that gdb gives them"
     "plan|python3 tests/check_plan.py --self-test|AT-04: plan, ledger, cases, scripts and documents agree"

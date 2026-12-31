@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 283 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 294 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -74,8 +74,8 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-31` | 5 | `open` | `src/target/core.npk`, `src/target/core_out.npk`, `src/cmd/cores.npk`, `src/value/printable.npk`, `scripts/gen_printable.py`, `tests/diff_gdb.py` | `PORT-04, PORT-11 -> NONE` | `WP-30` | `AT-08`, `AT-15` |
 | `WP-32` | 6 | `open` | `src/lang/cpp.npk`, `src/lang/cpp_names.npk`, `src/lang/cpp_types.npk`, `src/lang/cpp_scope.npk`, `src/lang/cpp_casts.npk`, `src/lang/name_store.npk`, `src/lang/canonical.npk`, `src/lang/signatures.npk`, `src/lang/overloads.npk`, `src/lang/exceptions.npk`, `src/lang/language.npk`, `src/cmd/complete_names.npk`, `src/lang/demangle.npk`, `src/lang/mangled_name.npk`, `src/lang/rust_name.npk` | `PORT-08, PORT-09, PORT-12 -> NONE` | `WP-31` | `AT-08` |
 | `WP-33` | 6 | `open` | `src/lang/rust.npk`, `src/lang/rust_expr.npk`, `src/lang/rust_work.npk`, `src/lang/rust_call.npk`, `scripts/rustc.sh` | `PORT-08, PORT-09 -> NONE` | `WP-32` | `AT-08` |
-| `WP-34` | 6 | `open` | `src/lang/npk.npk`, `src/lang/npk_errors.npk`, `src/lang/npk_expr.npk`, `scripts/gen_npk_errors.py` | `PORT-05, PORT-08, PORT-12 -> NONE` | `WP-31` | `AT-08` |
-| `WP-35` | 6 | `open` | `tests/suite.py` | `PORT-06 -> NONE` | `WP-31` | `AT-11`, `AT-15` |
+| `WP-34` | 6 | `open` | `src/lang/npk.npk`, `src/lang/npk_store.npk`, `src/lang/npk_errors.npk`, `scripts/gen_npk_errors.py` | `PORT-05, PORT-08, PORT-12 -> NONE` | `WP-31` | `AT-08` |
+| `WP-35` | 6 | `open` | `tests/suite.py`, `scripts/suite.sh` | `PORT-06 -> NONE` | `WP-31` | `AT-15` |
 | `WP-36` | 6 | `open` | `src/view/parse.npk`, `src/view/show.npk`, `src/view/built_in.view` | `PORT-08, PORT-09 -> NONE` | `WP-33`, `WP-34` | `AT-08` |
 | `WP-37` | 7 | `open` | `src/cmd/script.npk`, `src/cmd/logging.npk`, `tests/scripts/` | `PORT-09, PORT-13 -> NONE` | `WP-31` | `AT-08` |
 | `WP-38` | 7 | `open` | `src/front/mi.npk`, `src/front/mi_variables.npk`, `tests/mi/` | `PORT-13 -> NONE` | `WP-37` | `AT-17` |
@@ -121,7 +121,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `AT-12` | `malformed` | `WP-14` | doc 05 §5 | the rules there |
 | `AT-13` | `insns` | `WP-21` | doc 05 §3 | `llvm-objdump`, gdb |
 | `AT-14` | `unwind` | `WP-22` | doc 05 §3 | a shadow stack |
-| `AT-15` | `talks` | `WP-31` | doc 05 §4 | gdb |
+| `AT-15` | `talks`, `suite` | `WP-31` | doc 05 §4. From `WP-35` also what npkcee, npkasm and npkld make | gdb |
 | `AT-16` | `stress` | `WP-30` | doc 05 §6 | what the programs count themselves |
 | `AT-17` | `mi` | `WP-38` | the talks over MI hold | gdb |
 | `AT-18` | `dap` | `WP-39` | the talks over DAP hold, and every message fits the protocol's schema | gdb, the schema |

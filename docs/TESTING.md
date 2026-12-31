@@ -39,6 +39,7 @@ Linux on x86-64 with the tools of [`tests/tools.toml`](../tests/tools.toml). Ubu
 | gdb 17.1 | `cases-gdb`, `cases-dirty`, `self-test`, `plan`, `contracts`, `commands`, `terminal`, `symbols`, `insns` | `PATH` |
 | GCC 15.2 with C++ (`g++`), binutils and `xz` | the programs that are debugged | `PATH` |
 | Rust 1.93.1 | the program in Rust that's debugged | `.tools/`, where `scripts/rustc.sh` puts Ubuntu's packages the first time |
+| [npkcee](https://github.com/shaglama/npkcee), [npkasm](https://github.com/shaglama/npkasm), [npkld](https://github.com/shaglama/npkld) | the gate `suite` | `.tools/suite/`, where `scripts/suite.sh` builds them the first time |
 | Python 3.12 or later | all | `PATH` |
 | Z3 4.16.0 | `proofs` | `Z3_BIN`, else `.tools/`, where `scripts/z3.sh` puts it the first time |
 | NIKOS 2.5.2 | `nikos` | `NIKOS_BIN`, else `~/.local/nikos/bin` |
@@ -63,6 +64,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 | `terminal` | AT-08 | Whoever types the same keys to npkdebug and to gdb, sees the same screen: editing, old lines, search, completion, long lines. |
 | `insns` | AT-13 | Each instruction has the length and the text that gdb gives it, in both ways of writing: over 13,000 forms, random bytes, and the code of the C library, gdb and Clang, where `llvm-objdump` finds the same ones. |
 | `talks` | AT-15 | A program made at random, and up to 40 commands made to fit it, get the same answers from both debuggers: 10,000 such talks, 1,000 on GitHub, or 300 with `--quick`. `tests/diff_gdb.py --show N` has talk `N`, and shows the shortest part of it that differs. |
+| `suite` | AT-15 | The C programs of the tests, compiled by npkcee and linked by npkld, and one that npkasm assembled, are debugged as well as GCC's: the same long talks have gdb's answers. |
 | `stress` | AT-16 | Many things at once: 200 threads pass a breakpoint, a thousand signals a second come while the program is stepped, a hundred children come and go, npkdebug attaches 500 times to a program that adds up, and is killed at random moments. The programs count themselves whether all went right. |
 | `symbols` | AT-08 | npkdebug names 10,000 addresses in 23 programs as gdb does, also where the names are in another file or packed. |
 | `plan` | AT-04 | The plan, the list of commands, the cases, the scripts and all documents agree with each other. |
@@ -74,7 +76,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 
 ## The cases
 
-A case is a small talk with a debugger, with every answer known: 283 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
+A case is a small talk with a debugger, with every answer known: 294 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
 
 Where gdb does something else than the case says, the case has a line `differs`, with a letter and a reason. It then **has to** fail with gdb. So a reason can't stay when it no longer holds, and npkdebug can't be given an expectation that nobody else shares without a word about it.
 

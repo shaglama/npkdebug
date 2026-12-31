@@ -46,6 +46,7 @@ use "../live/syscall_names.npk".*;
 use "./spaces.npk".*;
 use "./forks.npk".*;
 use "../lang/exceptions.npk".*;
+use "../lang/npk.npk".*;
 
 // --- where a place is -------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -719,7 +720,7 @@ func:resolver_is_done = NIL(Desk->:d, int64:row, uint64:address) never fails {
 func:is_hit = bool(Desk->:d, int64:i, int64:place) never fails {
     Stop:t = d.s.stops[i];
     if (t.only_thread != 0i64 && t.only_thread != d.s.here_thread.i) { pass false; }
-    if (raw is_thrown(t.kind)) { if (!(raw is_wanted_exception(d, raw stop_text(d, t.place)))) { pass false; } }
+    if (raw is_thrown(t.kind)) { bool:wanted_ = is (raw is_npk_catch(t.kind)) : raw is_wanted_trap(d, raw stop_text(d, t.place)) : raw is_wanted_exception(d, raw stop_text(d, t.place)); if (!wanted_) { pass false; } }
     if (!(raw condition_holds(d, i, place))) { pass false; }
     t = d.s.stops[i];
     t.hits = t.hits + 1i64;

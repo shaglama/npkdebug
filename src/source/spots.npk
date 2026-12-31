@@ -35,6 +35,7 @@ use "../lang/signatures.npk".*;
 use "../lang/cpp_scope.npk".*;
 use "../lang/language.npk".*;
 use "../lang/canonical.npk".*;
+use "../lang/npk.npk".*;
 
 #[derive(Copy)]
 pub struct:Spot = {
@@ -66,7 +67,11 @@ pub func:here_at = Here(Desk->:d, uint64:address) never fails {
     if (i.i == 0i64) { pass h; }
     h.debug = raw file_about(@d.dw, i);
     h.address = address -% d.s.images[i.i].bias;
-    if (h.debug == 0i64) { pass h; }
+    if (h.debug == 0i64) {
+        // Nitpick's compiler writes no debug information, but there's something like lines
+        if (d.s.images[i.i].nitpick) { h.line = raw line_at(@d.src, raw lines_nearby(d, i), h.address); }
+        pass h;
+    }
     h.in_unit = raw unit_at(@d.s, @d.dw, h.debug, h.address);
     if (h.in_unit.i == 0i64) { pass h; }
     UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, h.in_unit);
@@ -93,6 +98,7 @@ func:goes_by = bool(string:path, string:name) never fails {
 // All source files with a name, also those that only a unit's table names. For that, all tables' heads are read.
 pub func:files_named = List<int64>(Desk->:d, string:name) never fails {
     for (int64:u in 1i64...d.s.units.count) { discard(raw files_of(@d.s, @d.names, @d.dw, @d.src, UnitId{ i: u })); }
+    discard(raw has_lines_nearby(d));
     List<int64>:out = raw list_init::<int64>(4i64);
     for (int64:i in 1i64...d.src.files.count) {
         if ((raw goes_by(raw name_text(@d.s, d.src.files[i].full), name)) || (raw goes_by(raw name_text(@d.s, d.src.files[i].shown), name))) { drop list_push(@out, i); }
@@ -134,16 +140,28 @@ func:goes_elsewhere = bool(Desk->:d, UnitLines:l, int64:i) never fails {
     pass false;
 };
 
+// Whether there's a place in the function of an address already.
+func:has_place_in = bool(Desk->:d, List<Spot>->:l, uint64:address) never fails {
+    uint64:start = (raw symbol_at(@d.s, @d.f, address, true)).address;
+    for (int64:i in 0i64...(<-l).count) { if ((raw symbol_at(@d.s, @d.f, (<-l)[i].address, true)).address == start) { pass true; } }
+    pass false;
+};
 // All places where code of a line begins. If it has none, the next line that has some counts, and `out` has that one.
 pub func:places_of_line = NIL(Desk->:d, List<int64>->:files, int64:line, List<Spot>->:out) never fails {
+    if (line < 1i64) { pass NIL; }
     List<int64>:units = raw units_with(d, files);
+    int64:own = units.count;
+    // What Nitpick's compiler made has no units, but something like lines
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].nitpick && d.s.images[i].file >= 0i64) { drop list_push(@units, i); } }
     int64:want = line;
     for (int64:round in 0i64...2i64) {
         int64:next = 0i64;
         for (int64:k in 0i64...units.count) {
-            UnitId:u = UnitId{ i: units[k] };
-            UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, u);
-            int64:debug = raw file_of(@d.s, @d.dw, u);
+            bool:nearby = k >= own;
+            UnitId:u = is (nearby) : NO_UNIT : UnitId{ i: units[k] };
+            UnitLines:l = is (nearby) : raw lines_nearby(d, ImageId{ i: units[k] }) : raw lines_of(@d.s, @d.names, @d.dw, @d.src, u);
+            int64:debug = is (nearby) : 0i64 : raw file_of(@d.s, @d.dw, u);
+            uint64:bias = is (nearby) : d.s.images[units[k]].bias : raw bias_of(d, debug);
             for (int64:i in l.first...(l.first + l.count)) {
                 LineRow:r = d.src.rows[i];
                 int64:here_line = r.line => int64;
@@ -156,10 +174,11 @@ pub func:places_of_line = NIL(Desk->:d, List<int64>->:files, int64:line, List<Sp
                 Spot:x = NO_SPOT;
                 x.file = r.file => int64;
                 x.line = here_line;
-                x.address = r.address +% (raw bias_of(d, debug));
+                x.address = r.address +% bias;
                 x.debug = debug;
                 x.in_unit = u;
                 x.by_line = true;
+                if (nearby) { if (raw has_place_in(d, out, x.address)) { continue; } }
                 drop add_spot(out, x);
             }
         }
@@ -376,7 +395,7 @@ pub func:described = int64(Where->:w) never fails {
 
 func:no_table = NIL(Desk->:d) never fails { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass NIL; };
 func:has_symbols = bool(Desk->:d) never fails { for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].symbol_count > 0i64) { pass true; } } pass false; };
-pub func:has_lines = bool(Desk->:d) never fails { for (int64:f in 1i64...d.dw.files.count) { if (d.dw.files[f].unit_count > 0i64) { pass true; } } pass false; };
+pub func:has_lines = bool(Desk->:d) never fails { for (int64:f in 1i64...d.dw.files.count) { if (d.dw.files[f].unit_count > 0i64) { pass true; } } pass raw has_lines_nearby(d); };
 
 // The same for commands that go by what was shown last, and not by where `list` goes on.
 pub func:read_where_shown = Where(Desk->:d, string:words, bool:data) never fails {
@@ -393,6 +412,7 @@ pub func:begin_shown = NIL(Desk->:d) never fails {
     if (d.shown.file != 0i64) { pass NIL; }
     List<Spot>:l = raw list_init::<Spot>(2i64);
     drop places_of_name(d, raw main_name(d), false, @l);
+    if (l.count == 0i64 && (raw has_lines_nearby(d))) { drop places_of_code(d, "main", @l); }
     if (l.count > 0i64) { d.shown.file = l[0i64].file; d.shown.line = l[0i64].line; if (d.shown.told == 0i64) { d.shown.told = l[0i64].line; } pass NIL; }
     // Any file will do then
     for (int64:u in 1i64...d.s.units.count) {
@@ -457,20 +477,16 @@ func:only_in = NIL(List<Spot>->:spots, List<int64>->:files) never fails {
     pass NIL;
 };
 
-// FUNCTION:LINE, a line of that function. One above it means the function.
+// FUNCTION:LINE. Whatever the line is, the function is meant.
 func:line_of_function = bool(Desk->:d, string:name, string:line, Where->:w) never fails {
     Number:k = raw digits(line, 0i64, 10u64);
     if (!k.good || k.len != line.len) { pass false; }
     List<Spot>:l = raw list_init::<Spot>(2i64);
     drop places_of_name(d, name, false, @l);
+    if (l.count == 0i64) { drop places_of_code(d, name, @l); }
     if (l.count == 0i64) { pass false; }
     w.good = true;
-    Spot:f = l[0i64];
-    if ((k.value =>! int64) <= f.line) { drop list_push(@w.spots, f); pass true; }
-    List<int64>:files = raw list_init::<int64>(1i64);
-    drop add_rows_of_file(d, @files, f.file);
-    w.line = k.value =>! int64;
-    drop line_spots(d, @files, w.line, false, @w.spots);
+    drop list_push(@w.spots, l[0i64]);
     pass true;
 };
 
@@ -483,6 +499,7 @@ func:places_of_code = NIL(Desk->:d, string:name, List<Spot>->:out) never fails {
     if ((raw same(name, "main")) && first > 0i64 && !(raw same(raw main_name(d), "main"))) { pass NIL; }
     List<Named>:meant = raw list_init::<Named>(2i64);
     drop symbols_meant(d, name, d.whole_names, @meant);
+    drop npk_meant(d, name, d.whole_names, @meant);
     string:crate_ = raw own_crate(d);
     for (int64:i in 0i64...meant.count) {
         // The program has one of its own, so nobody means that of a library
@@ -620,11 +637,13 @@ pub func:read_where = Where(Desk->:d, string:t, int64:at, bool:data) never fails
     bool:plus = (raw byte_at(words, 0i64)) == 43u8;
     bool:minus = (raw byte_at(words, 0i64)) == 45u8;
     Number:n = raw digits(words, is (plus || minus) : 1i64 : 0i64, 10u64);
-    if (n.good && n.len + (is (plus || minus) : 1i64 : 0i64) == words.len && n.value < 2147483648u64) {
+    bool:alone = (plus || minus) && words.len == 1i64;
+    if (alone || (n.good && n.len + (is (plus || minus) : 1i64 : 0i64) == words.len && n.value < 2147483648u64)) {
         if (!(raw has_lines(d))) { drop no_table(d); pass w; }
         drop begin_shown(d);
-        int64:line = n.value =>! int64;
-        if (plus) { line = d.shown.line + line; } else if (minus) { line = d.shown.line - line; if (line < 1i64) { line = 1i64; } }
+        int64:line = is (alone) : 0i64 : n.value =>! int64;
+        // Without a number, or with a 0, it's five lines further, and fifteen back
+        if (plus) { line = d.shown.line + (is (line == 0i64) : 5i64 : line); } else if (minus) { line = d.shown.line - (is (line == 0i64) : 15i64 : line); }
         List<int64>:files = raw list_init::<int64>(1i64);
         drop add_rows_of_file(d, @files, d.shown.file);
         w.good = true;
@@ -661,7 +680,7 @@ pub func:read_where = Where(Desk->:d, string:t, int64:at, bool:data) never fails
     string:name = raw unquoted(words);
     w.name = raw copy_of(name);
     drop places_of_name(d, name, data, @w.spots);
-    if (!data) { drop places_of_code(d, name, @w.spots); }
+    if (!data || (w.spots.count == 0i64 && (raw has_lines_nearby(d)))) { drop places_of_code(d, name, @w.spots); }
     if (w.spots.count > 0i64) { w.good = true; pass w; }
     // A symbol without debug information, or a stub for a function whose library isn't there
     Named:y = raw symbol_known_as(@d.s, @d.f, name);

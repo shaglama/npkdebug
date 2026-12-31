@@ -1,0 +1,54 @@
+// A Nitpick program with an error of its own that's relayed twice and then dealt with, and one that ends in a trap. With an argument it divides by zero.
+mod:errors;
+
+error:TooLarge;
+error:NotReady;
+
+func:checked = int64(int64:n) {
+    if (n > 10i64) { fail TooLarge; }
+    pass n * 2i64;
+};
+func:middle = int64(int64:n) {
+    int64:x = relay checked(n + 1i64);
+    pass x + 1i64;
+};
+func:outer = int64(int64:n) {
+    int64:x = relay middle(n);
+    pass x;
+};
+func:length = int64(string:s) never fails { pass s.len; };
+
+// Too large for registers, so it comes back through memory. What's in the registers then says nothing, even if it looks like the number of TooLarge.
+struct:Three = { int64:a; int64:b; int64:c; };
+func:three = Three(int64:n) never fails { pass Three{ a: n, b: 606825893i64, c: outer(n) ?| 1i64 }; };
+
+// One line that can go wrong in three ways.
+func:ratio = int64(int64:a, int64:b) never fails { pass (a / b) * 3i64; };
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { exit (raw ratio(argv.len, 0i64)) =>! int32; }
+    int64:good = outer(3i64) ?| 0i64;
+    int64:bad = outer(20i64) ?| 7i64;
+    Three:t = raw three(20i64);
+    if (t.a + t.c != 21i64) { exit 2i32; }
+    if (good + bad + (raw length("abc")) != 19i64) { exit 1i32; }
+    int64:last = outer(argv.len + 10i64) ?! TooLarge;
+    exit last =>! int32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (TooLarge)       { exit 81i32; },
+        (IntOverflow)    { exit 83i32; },
+        (DivByZero)      { exit 84i32; },
+        (DivOverflow)    { exit 82i32; },
+        (Unreachable)    { exit 85i32; },
+        (HeapOom)        { exit 86i32; },
+        (HeapBadRequest) { exit 87i32; },
+        (WildLeak)       { exit 88i32; },
+        (StackExhausted) { exit 89i32; },
+        (MachineFault)   { exit 90i32; },
+        (*)              { exit 79i32; }
+    }
+    exit 79i32;
+};

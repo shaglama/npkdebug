@@ -72,8 +72,8 @@ pub func:after_prologue = uint64(Desk->:d, uint64:start) never fails {
     uint64:bias = start -% h.address;
     if (raw by_assembler(d, h)) { pass start; }
     FunctionRow:f = raw function_here(d, h);
-    if ((raw made_by_clang(d, h)) && h.line.good) {
-        // It says itself where that is, or it's the second row of lines
+    if (h.line.good && h.in_unit.i != 0i64) {
+        // LLVM says itself where that is, or it's the second row of lines if Clang has used it
         UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, h.in_unit);
         uint64:second = 0u64;
         int64:lines = 0i64;
@@ -83,7 +83,7 @@ pub func:after_prologue = uint64(Desk->:d, uint64:start) never fails {
             if (r.behind_prologue) { pass r.address +% bias; }
             if (r.address > h.address && r.line != 0i32 && lines == 0i64) { second = r.address; lines = 1i64; }
         }
-        if (second != 0u64) { pass second +% bias; }
+        if (second != 0u64 && (raw made_by_clang(d, h))) { pass second +% bias; }
     }
     pass raw behind_pushes(d, start);
 };
