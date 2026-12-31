@@ -619,7 +619,7 @@ TALKS = {
     **alone("numbers", "scopes", "numbers"), "displays scopes": ("scopes", questions("displays")), **alone("stopped", "scopes", "stopped"),
     "signals": ("signals", questions("signals")), "system calls": ("watched", questions("system-calls")),
     # C++
-    **{f"objects {w}": ("objects", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names", "demangled")}, "languages": ("objects", questions("languages")),
+    **{f"objects {w}": ("objects", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names", "demangled", "completion")}, "completion": ("values", questions("completion")), "languages": ("objects", questions("languages")),
     **{p: (p, questions(p.split("-")[0])) for p in ("shapes", "shapes-types", "members", "tables", "tables-clang", "thrown", "given", "overloads", "references-fast")},
     "library types": ("library", questions("library-types")), **{f"{p} walk": (p, questions("library-walk")) for p in ("library", "library-fast")},
     **{f"objects-clang {w}": ("objects-clang", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names")},

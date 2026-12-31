@@ -19,6 +19,9 @@ use "./settings.npk".*;
 use "./running.npk".*;
 use "../live/syscall_names.npk".*;
 use "../run/stops.npk".*;
+use "./complete_names.npk".*;
+use "../lang/language.npk".*;
+use "./values.npk".*;
 
 // The words that fit, each as the whole line would be.
 pub struct:Fits = {
@@ -31,7 +34,7 @@ pub struct:Fits = {
 pub func:fits_new = Fits(int64:most) never fails { pass Fits{ lines: raw list_init::<string>(16i64), before: "", most: most, cut: false }; };
 
 // Puts a word in its place in the order of the alphabet, once.
-func:add = NIL(Fits->:f, string:word) never fails {
+pub func:add = NIL(Fits->:f, string:word) never fails {
     int64:lo = 0i64;
     int64:hi = f.lines.count;
     while (lo < hi) decreases hi - lo {
@@ -51,7 +54,7 @@ func:add = NIL(Fits->:f, string:word) never fails {
     f.lines[lo] = raw copy_of(word);
     pass NIL;
 };
-func:add_if = NIL(Fits->:f, string:word, string:begin) never fails { if (raw begins(word, begin)) { drop add(f, word); } pass NIL; };
+pub func:add_if = NIL(Fits->:f, string:word, string:begin) never fails { if (raw begins(word, begin)) { drop add(f, word); } pass NIL; };
 
 // --- the kinds of words ---------------------------------------------------------------------------------------------------------
 
@@ -78,6 +81,8 @@ fixed int64[8]:TAKES_COMMAND = [
     C_COMPLETE, C_HELP, C_FRAME_APPLY_ALL, C_THREAD_APPLY_ALL, C_FAAS, C_TAAS, C_TFAAS, C_PIPE];
 fixed int64[2]:TAKES_SETTING = [
     C_SHOW, C_WITH];
+
+fixed string[9]:PLACE_OPTIONS = ["-force-condition", "-function", "-label", "-line", "-probe", "-probe-dtrace", "-probe-stap", "-qualified", "-source"];
 
 func:kind_behind = WordKind(int64:id) pure never fails {
     for (int64:i in 0i64...20i64) { if (TAKES_PLACE[i] == id) { pass WordKind.Place; } }
@@ -112,6 +117,8 @@ func:add_symbols = NIL(Desk->:d, Fits->:f, string:word, bool:code) never fails {
             }
             if (word.len > 0i64 && (y.name_at >= b.len || b[y.name_at] != (raw byte_at(word, 0i64)))) { continue; }
             string:n = raw symbol_name(@d.s, @d.f, ImageId{ i: i }, SymbolId{ i: k });
+            // Names of C++ come in their readable form from elsewhere, unless somebody writes the linker's
+            if ((raw begins(n, "_Z")) && !(raw begins(word, "_Z"))) { continue; }
             if ((raw begins(n, word)) && (raw find_byte(n, 64u8, 0i64)) < 0i64) { drop add(f, n); if (f.cut) { pass NIL; } }
         }
     }
@@ -210,6 +217,17 @@ func:complete_words = NIL(Desk->:d, Fits->:f, int64:id, string:words) never fail
         if (id == C_SHOW && (raw find_byte(words, 32u8, 0i64)) < 0i64) { for (int64:i in 0i64...9i64) { drop add_if(f, string_from_bytes(SHOWS[i].ptr, SHOWS[i].len), words); } }
         pass NIL;
     }
+    if (kind == WordKind.Place) { drop complete_place(d, f, words); pass NIL; }
+    // `print -el`
+    if ((id == C_PRINT || id == C_CALL) && (raw byte_at(words, 0i64)) == 45u8) {
+        int64:last = 0i64;
+        for (int64:i in 0i64...words.len) { if ((raw byte_at(words, i)) == 32u8) { last = i + 1i64; } }
+        if ((raw byte_at(words, last)) == 45u8 && (raw find(words, "-- ", 0i64)) < 0i64) {
+            f.before = string_concat(f.before, raw part(words, 0i64, last));
+            for (int64:i in 0i64...17i64) { drop add_if(f, string_concat("-", string_from_bytes(OPTION_NAMES[i].ptr, OPTION_NAMES[i].len)), raw copy_of(raw from(words, last))); }
+            pass NIL;
+        }
+    }
     // The last word: a name is cut at whatever can't be in one, a path at a blank
     int64:cut = words.len;
     bool:path = kind == WordKind.File || kind == WordKind.Folder || kind == WordKind.Call;
@@ -221,7 +239,6 @@ func:complete_words = NIL(Desk->:d, Fits->:f, int64:id, string:words) never fail
     string:word = raw copy_of(raw from(words, cut));
     f.before = string_concat(f.before, raw part(words, 0i64, cut));
     if (path && kind != WordKind.Call) { drop add_files(d, f, word, kind == WordKind.Folder); }
-    else if (kind == WordKind.Place) { drop add_symbols(d, f, word, true); }
     else if (kind == WordKind.Signal) { for (int64:i in 0i64...31i64) { drop add_if(f, string_from_bytes(SIGNALS_KNOWN[i].ptr, SIGNALS_KNOWN[i].len), word); } }
     else if (kind == WordKind.Call) {
         // A group stands behind `group:` or `g:`, and names only without them
@@ -238,8 +255,83 @@ func:complete_words = NIL(Desk->:d, Fits->:f, int64:id, string:words) never fail
             string:n = string_from_bytes(REG_NAMES[i].ptr, REG_NAMES[i].len);
             if (n.len > 0i64) { drop add_if(f, raw either(dollar, string_concat("$", n), n), word); }
         }
+        if (dollar) { drop add_variables(d, f, word); }
     }
-    else { drop add_symbols(d, f, word, false); }
+    else {
+        if (raw add_fields(d, f, words, cut)) { pass NIL; }
+        // A name of C++ goes back over its scopes
+        if (!(raw is_c_at(d, UnitId{ i: 0i64 }))) {
+            int64:from_ = cut;
+            while (from_ > 0i64) decreases from_ {
+                uint8:c = raw byte_at(words, from_ - 1i64);
+                if (!(raw is_word(c)) && c != 58u8 && c != 126u8) { break; }
+                from_ = from_ - 1i64;
+            }
+            if ((raw find(raw from(words, from_), "::", 0i64)) >= 0i64) {
+                f.before = raw copy_of(raw part(f.before, 0i64, f.before.len - (cut - from_)));
+                word = raw copy_of(raw from(words, from_));
+                cut = from_;
+            }
+        }
+        int64:had = f.lines.count;
+        drop add_value_names(d, f, words, cut, word);
+        // Behind `struct` only structures count, and a scope has none of the linker's names
+        string:front = raw copy_of(raw trim(raw part(words, 0i64, cut)));
+        if ((raw ends_in(front, "struct")) || (raw ends_in(front, "union")) || (raw ends_in(front, "enum")) || (raw ends_in(front, "class")) || (raw find(word, "::", 0i64)) >= 0i64) { pass NIL; }
+        drop add_symbols(d, f, word, false);
+    }
+    pass NIL;
+};
+// A place in the code: a function, with its parameters in C++, or a file and what's in it. Behind `if` it's an expression.
+func:complete_place = NIL(Desk->:d, Fits->:f, string:words) never fails {
+    int64:at = raw find(words, " if ", 0i64);
+    if (at > 0i64) {
+        f.before = string_concat(f.before, raw part(words, 0i64, at + 4i64));
+        drop complete_words(d, f, C_PRINT, raw copy_of(raw from(words, at + 4i64)));
+        pass NIL;
+    }
+    // The last word, where blanks in brackets don't count
+    int64:from_ = 0i64;
+    int64:depth = 0i64;
+    for (int64:i in 0i64...words.len) {
+        uint8:c = raw byte_at(words, i);
+        if (c == 40u8 || c == 60u8) { depth = depth + 1i64; }
+        if ((c == 41u8 || c == 62u8) && depth > 0i64) { depth = depth - 1i64; }
+        if ((c == 32u8 || c == 44u8) && depth == 0i64) { from_ = i + 1i64; }
+    }
+    string:word = raw copy_of(raw from(words, from_));
+    // Options, and what stands behind one
+    string:before = raw copy_of(raw trim(raw part(words, 0i64, from_)));
+    if ((raw byte_at(word, 0i64)) == 45u8) {
+        f.before = string_concat(f.before, raw part(words, 0i64, from_));
+        for (int64:i in 0i64...9i64) { drop add_if(f, string_from_bytes(PLACE_OPTIONS[i].ptr, PLACE_OPTIONS[i].len), word); }
+        pass NIL;
+    }
+    if ((raw ends_in(before, "-line")) || (raw ends_in(before, "-label"))) { pass NIL; }
+    if (raw ends_in(before, "-source")) { f.before = string_concat(f.before, raw part(words, 0i64, from_)); drop add_source_files(d, f, word); pass NIL; }
+    // A star begins an expression
+    if ((raw byte_at(word, 0i64)) == 42u8) {
+        f.before = string_concat(f.before, raw part(words, 0i64, from_ + 1i64));
+        drop complete_words(d, f, C_PRINT, raw copy_of(raw from(word, 1i64)));
+        pass NIL;
+    }
+    // One colon stands behind a file
+    int64:colon = 0i64 - 1i64;
+    for (int64:i in 0i64...word.len) {
+        if ((raw byte_at(word, i)) != 58u8) { continue; }
+        if ((raw byte_at(word, i + 1i64)) == 58u8 || (raw byte_at(word, i - 1i64)) == 58u8) { break; }
+        colon = i;
+        break;
+    }
+    if (colon > 0i64) {
+        f.before = string_concat(f.before, raw part(words, 0i64, from_ + colon + 1i64));
+        drop add_functions_of_file(d, f, raw copy_of(raw part(word, 0i64, colon)), raw copy_of(raw from(word, colon + 1i64)));
+        pass NIL;
+    }
+    f.before = string_concat(f.before, raw part(words, 0i64, from_));
+    drop add_functions(d, f, word);
+    drop add_source_files(d, f, word);
+    if ((raw find(word, "::", 0i64)) < 0i64 && (raw find_byte(word, 40u8, 0i64)) < 0i64) { drop add_symbols(d, f, word, true); }
     pass NIL;
 };
 
