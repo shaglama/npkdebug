@@ -49,7 +49,7 @@ You need Linux on x86-64 with the tools of Ubuntu 26.04: LLVM 20.1.8, gdb 17.1, 
 scripts/verify_all.sh --skip nikos
 ```
 
-The first run also builds the pinned Nitpick compiler, which takes a minute and a half. [What the tests need](docs/TESTING.md#what-the-tests-need) has the details.
+The first run also builds the pinned Nitpick compiler, which takes two minutes. [What the tests need](docs/TESTING.md#what-the-tests-need) has the details.
 
 ## License
 

@@ -18,7 +18,7 @@ scripts/verify_all.sh --quick     # before each push
 scripts/verify_all.sh             # everything
 ```
 
-The first run gets the Nitpick compiler into `.nitpick/` and builds it, which takes a minute and a half. Then the *gates* run side by side, and a table says which of them passed. What a gate printed is in `build/verify/GATE.log`.
+The first run gets the Nitpick compiler into `.nitpick/` and builds it, which takes two minutes. Then the *gates* run side by side, and a table says which of them passed. What a gate printed is in `build/verify/GATE.log`.
 
 | Command | What it does |
 | :--- | :--- |

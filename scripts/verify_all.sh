@@ -83,9 +83,10 @@ export TURNS=$PWD/build/turns
 # The compiler first, once: several gates want it, and they'd all build it.
 scripts/toolchain.sh >"$LOGS/toolchain.log" 2>&1 || { tail -n 5 "$LOGS/toolchain.log"; echo "there's no compiler" >&2; exit 1; }
 
-# npkdebug itself, at both levels side by side
-scripts/build.sh -O0 src/npkdebug.npk build/npkdebug-O0 >"$LOGS/build-O0.log" 2>&1 &
-scripts/build.sh -O2 src/npkdebug.npk build/npkdebug >"$LOGS/build.log" 2>&1 || { tail -n 20 "$LOGS/build.log"; echo "npkdebug can't be built" >&2; exit 1; }
+# npkdebug itself, at both levels side by side. The compiler's part is the same for both
+scripts/build.sh --ir src/npkdebug.npk build/both.ll >"$LOGS/build.log" 2>&1 || { tail -n 20 "$LOGS/build.log"; echo "npkdebug can't be compiled" >&2; exit 1; }
+scripts/build.sh -O0 build/both.ll build/npkdebug-O0 >"$LOGS/build-O0.log" 2>&1 &
+scripts/build.sh -O2 build/both.ll build/npkdebug >"$LOGS/build.log" 2>&1 || { tail -n 20 "$LOGS/build.log"; echo "npkdebug can't be built" >&2; exit 1; }
 wait $! || { tail -n 20 "$LOGS/build-O0.log"; echo "npkdebug can't be built at -O0" >&2; exit 1; }
 
 run_gate() { # run_gate NAME COMMAND...
