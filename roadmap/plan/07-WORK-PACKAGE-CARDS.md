@@ -435,6 +435,16 @@ GCC says nothing about the place of a destructor in the table, so `ptype` writes
 
 **Done when** at least ten new cases hold.
 
+**As built.** `scripts/rustc.sh` fetches Ubuntu's `rustc` 1.93.1 with its library into `.tools/`, by the checksums of `tests/tools.toml`, and installs nothing. `tests/programs/rusty.rs` has something of everything, and is also built with `-O` and with the newer names of symbols.
+
+`rust.npk` tells tuples, texts and slices from other structures, finds the variant of an enum that's there, and writes types and values. Trouble with a text or an enum stands in its place, and what's around it is shown. `rust_expr.npk` reads expressions into the same tree as those of C: `step`, `expect` and `assignment` of the parser lead there if the language is Rust. `rust_work.npk` works out what C doesn't have, and gives numbers the types that Rust has for them. A name is looked for where the program stands, then everywhere: `Option<u32>` is good if there's one of that name, and what belongs to the crate of `main` comes first. A function or a variable needs one of its modules in an expression, or `print shelf` would find a function where the variable is gone. `rust_call.npk` has the ways into and out of functions (doc 03 §12).
+
+`step` halts in a function of `rustc` at the first line behind its beginning that isn't above that in the file. That's what gdb does if the name of the compiler begins with `clang`.
+
+Walks through optimized Rust found things that C has as well: a file goes by the name that each unit gives it; what the linker left out isn't there; a parameter of a folded function may be known by a variable beside it; `return` leaves `main` too; `x` and `print/r` go on with the letter of `print`; and of an array that's larger than `max-value-size` the beginning is shown.
+
+`Vec`, `String` and `HashMap` are shown as they're made, until WP-36 has views for them.
+
 ### WP-34 — Nitpick
 
 **Read.** Doc 04 §6. `nitpick.talk`. In `.nitpick/meta/specs/`: `TYPE_REFERENCE.md` on layouts, `runtime/npkrt.ll` on `%npk.exec`.

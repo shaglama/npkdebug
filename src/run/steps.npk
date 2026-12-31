@@ -165,12 +165,30 @@ func:word_at = uint64(Desk->:d, uint64:at) never fails {
 // Whether the source of the code at an address is known.
 pub func:has_line = bool(Desk->:d, uint64:pc) never fails { Here:h = raw here_at(d, pc); pass h.line.good && h.line.line > 0i64; };
 
+// Where the jump of a stub goes by the table of addresses, or 0 as long as that leads back into the stubs.
+func:behind_slot = uint64(Desk->:d, uint64:pc) never fails {
+    Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+    drop block_clear(b, 0i64, 16i64);
+    if ((raw memory(d, pc, b, 0i64, 16i64)) < 16i64) { pass 0u64; }
+    int64:i = is ((raw get32(b, 0i64)) == 0FA1E0FF3hexu32) : 4i64 : 0i64;            // endbr64
+    if ((raw get8(b, i)) == 242u8) { i = i + 1i64; }
+    if ((raw get16(b, i)) != 025FFhexu16) { pass 0u64; }                       // jmp *place(%rip)
+    uint64:slot = pc +% ((i + 6i64) =>! uint64) +% ((((raw get32(b, i + 2i64)) =>! int32) => int64) =>! uint64);
+    if ((raw memory(d, slot, b, 0i64, 8i64)) != 8i64) { pass 0u64; }
+    uint64:to = raw get64(b, 0i64);
+    int64:c = raw section_at(@d.s, @d.f, to);
+    if (c == 0i64) { pass 0u64; }
+    pass is (raw begins(raw section_name(@d.s, @d.f, c), ".plt")) : 0u64 : to;
+};
+
 // A stub of the dynamic linker leads to the real function. 0 if it isn't one, or if nobody knows where it leads yet.
 func:behind_stub = uint64(Desk->:d, uint64:pc) never fails {
     int64:c = raw section_at(@d.s, @d.f, pc);
     if (c == 0i64) { pass 0u64; }
     string:name = raw section_name(@d.s, @d.f, c);
     if (!(raw begins(name, ".plt")) && !(raw begins(name, ".iplt"))) { pass 0u64; }
+    uint64:by_slot = raw behind_slot(d, pc);
+    if (by_slot != 0u64) { pass by_slot; }
     Named:n = raw symbol_at(@d.s, @d.f, pc, true);
     if (n.symbol.i == 0i64) { pass 0u64; }
     string:stub = raw symbol_name(@d.s, @d.f, n.image, n.symbol);
@@ -181,6 +199,11 @@ func:behind_stub = uint64(Desk->:d, uint64:pc) never fails {
 
 // Goes on where a stub leads to, or to the caller if a resolver chooses the function: nobody knows then which one it is. The answer
 // says whether it got to one of them, and `there` whether that's the function.
+// Whether code only chooses a function, as the C library's `memcpy` does. It has run long ago.
+func:is_resolver = bool(Desk->:d, uint64:at) never fails {
+    Named:n = raw symbol_at(@d.s, @d.f, at, true);
+    pass n.symbol.i != 0i64 && n.offset == 0u64 && d.s.symbols[n.symbol.i].kind == SymbolKind.Resolver;
+};
 func:follow_stub = bool(Desk->:d, uint64:to, bool->:there) never fails {
     Named:n = raw symbol_at(@d.s, @d.f, to, true);
     if (n.symbol.i != 0i64) { (<-there) = d.s.symbols[n.symbol.i].kind != SymbolKind.Resolver; } else { (<-there) = true; }
@@ -336,14 +359,21 @@ pub func:step_line = bool(Desk->:d, StepKind:kind, Begun_->:b, bool:until_) neve
             uint64:target = now;
             uint64:real_ = raw behind_stub(d, now);
             if (real_ != 0u64) { target = real_; }
-            if (kind == StepKind.Into && lines && (raw has_line(d, target)) && !(raw is_skipped(d, target))) {
+            bool:returned = false;
+            if (kind == StepKind.Into && lines && !(raw is_resolver(d, target)) && (raw has_line(d, target)) && !(raw is_skipped(d, target))) {
                 uint64:begins_ = raw step_place(d, target);
-                if (begins_ != now) { if (!(raw run_to(d, begins_, 0u64, true))) { pass false; } }
-                d.run.why = Why.Step;
-                pass true;
+                if (begins_ != now) {
+                    // Should it never come there, it isn't lost: it comes back
+                    drop list_push(@d.run.goals, raw goal_anywhere(home, NO_DIE));
+                    if (!(raw run_to(d, begins_, 0u64, true))) {
+                        if (d.run.why != Why.Trap || (raw rip(d)) != home) { pass false; }
+                        returned = (raw rsp(d)) >= above;
+                    }
+                }
+                if ((raw rip(d)) == begins_) { d.run.why = Why.Step; pass true; }
             }
             // Over it: it's done when it has returned to this very frame
-            if (!(raw run_back(d, home, above))) { pass false; }
+            if (!returned) { if (!(raw run_back(d, home, above))) { pass false; } }
             if (d.run.caught) { pass true; }
             // A folded function may begin where it came back to, and the step has to see that
             d.run.hidden_folded = 0i64;

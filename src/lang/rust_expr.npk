@@ -1,0 +1,929 @@
+// Reads Rust's expressions into the same tree as those of C (plan doc 02 §3, WP-33). `step`, `assignment` and the like of parser.npk
+// come here when an expression is one of Rust.
+
+mod:rust_expr;
+
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../cmd/table.npk".*;
+use "../value/value.npk".*;
+use "../value/floats.npk".*;
+use "../value/arith.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "./canonical.npk".*;
+use "./cpp_names.npk".*;
+use "./rust.npk".*;
+use "../image/image.npk".*;
+use "../cmd/running.npk".*;
+use "../value/print_value.npk".*;
+use "../io/names.npk".*;
+use "./rust_work.npk".*;
+
+// --- tokens -------------------------------------------------------------------------------------------------------------------------------------
+
+func:broken = NIL(Reading->:r, string:why) never fails { r.token = Token.Broken; r.trouble = raw copy_of(why); r.to = r.ends; pass NIL; };
+
+// A character in quotes, or a text. `at` is behind the quote that opens it.
+func:quoted_until = NIL(Reading->:r, int64:at, uint8:quote, Token:kind) never fails {
+    int64:i = at;
+    while (i < r.ends) decreases r.ends - i { uint8:x = raw letter(r, i); if (x == quote) { break; } i = i + (is (x == 92u8) : 2i64 : 1i64); }
+    if (i >= r.ends) { drop broken(r, is (quote == 39u8) : "Unterminated character literal" : "Unexpected EOF in string"); pass NIL; }
+    r.token = kind;
+    r.to = i + 1i64;
+    pass NIL;
+};
+// r"text" and r#"text"#. `at` is behind the r. False if it's something else.
+func:raw_text = bool(Reading->:r, int64:at, Token:kind) never fails {
+    int64:marks = 0i64;
+    while (at + marks < r.ends) decreases r.ends - at - marks { if ((raw letter(r, at + marks)) != 35u8) { break; } marks = marks + 1i64; }
+    if ((raw letter(r, at + marks)) != 34u8) { pass false; }
+    int64:i = at + marks + 1i64;
+    while (i < r.ends) decreases r.ends - i {
+        if ((raw letter(r, i)) == 34u8) {
+            bool:closed = true;
+            for (int64:k in 0i64...marks) { if ((raw letter(r, i + 1i64 + k)) != 35u8) { closed = false; } }
+            if (closed) { r.token = kind; r.to = i + 1i64 + marks; pass true; }
+        }
+        i = i + 1i64;
+    }
+    drop broken(r, "Unexpected EOF in string");
+    pass true;
+};
+func:digits_until = int64(Reading->:r, int64:at, uint64:base) never fails {
+    int64:i = at;
+    while (i < r.ends) decreases r.ends - i {
+        uint8:c = raw letter(r, i);
+        uint64:x = is (raw is_digit(c)) : (c - 48u8) => uint64 : is (c >= 97u8 && c <= 102u8) : (c - 87u8) => uint64 : is (c >= 65u8 && c <= 70u8) : (c - 55u8) => uint64 : 99u64;
+        if (x >= base && c != 95u8) { break; }
+        i = i + 1i64;
+    }
+    pass i;
+};
+fixed string[12]:WHOLE_NAMES = ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "i128", "u128", "isize", "usize"];
+// The type of a number by its name, or -1.
+func:whole_named = int64(string:n) never fails { for (int64:i in 0i64...12i64) { if (raw same(n, string_from_bytes(WHOLE_NAMES[i].ptr, WHOLE_NAMES[i].len))) { pass T_I8 + i; } } pass 0i64 - 1i64; };
+func:word_from = int64(Reading->:r, int64:at) never fails { int64:i = at; while (i < r.ends) decreases r.ends - i { if (!(raw is_word(raw letter(r, i)))) { break; } i = i + 1i64; } pass i; };
+
+func:number_token = NIL(Reading->:r, int64:at) never fails {
+    uint8:n = raw letter(r, at + 1i64);
+    r.token = Token.Number;
+    uint64:base = 10u64;
+    if ((raw letter(r, at)) == 48u8) { base = is (n == 120u8) : 16u64 : is (n == 111u8) : 8u64 : is (n == 98u8) : 2u64 : 10u64; }
+    int64:i = raw digits_until(r, is (base == 10u64) : at : at + 2i64, base);
+    if (base != 10u64 && i == at + 2i64) { r.to = at + 1i64; pass NIL; }       // nothing behind the 0x
+    if (base == 10u64) {
+        uint8:next = raw letter(r, i + 1i64);
+        if ((raw letter(r, i)) == 46u8 && next != 46u8 && !(raw starts_name(next))) { r.token = Token.Real; i = raw digits_until(r, i + 1i64, 10u64); }
+        uint8:e = raw letter(r, i);
+        if (e == 101u8 || e == 69u8) {
+            int64:k = i + 1i64;
+            uint8:sign = raw letter(r, k);
+            if (sign == 43u8 || sign == 45u8) { k = k + 1i64; }
+            if (raw is_digit(raw letter(r, k))) { r.token = Token.Real; i = raw digits_until(r, k, 10u64); }
+        }
+    }
+    int64:ends = raw word_from(r, i);
+    string:suffix = raw copy_of(raw part(r.t, i, ends));
+    bool:real = r.token == Token.Real;
+    if (is (real) : (raw same(suffix, "f32")) || (raw same(suffix, "f64")) : (raw whole_named(suffix)) >= 0i64) { i = ends; }
+    r.to = i;
+    pass NIL;
+};
+
+pub func:rust_step = NIL(Reading->:r) never fails {
+    int64:at = r.to;
+    while (at < r.ends) decreases r.ends - at { if (!(raw is_blank(raw letter(r, at)))) { break; } at = at + 1i64; }
+    r.from_ = at;
+    if (at >= r.ends) { r.token = Token.Done; r.to = at; pass NIL; }
+    uint8:c = raw letter(r, at);
+    uint8:n = raw letter(r, at + 1i64);
+    if (raw is_digit(c)) { drop number_token(r, at); pass NIL; }
+    if (c == 36u8) {
+        r.token = Token.Dollar;
+        int64:i = at + 1i64;
+        while (i < r.ends) decreases r.ends - i { uint8:x = raw letter(r, i); if (!((raw is_word(x)) || (x == 36u8 && i == at + 1i64))) { break; } i = i + 1i64; }
+        r.to = i;
+        pass NIL;
+    }
+    if (c == 39u8) { drop quoted_until(r, at + 1i64, 39u8, Token.Char); pass NIL; }
+    if (c == 34u8) { drop quoted_until(r, at + 1i64, 34u8, Token.Text); pass NIL; }
+    if (c == 98u8 && n == 39u8) { drop quoted_until(r, at + 2i64, 39u8, Token.Byte); pass NIL; }
+    if (c == 98u8 && n == 34u8) { drop quoted_until(r, at + 2i64, 34u8, Token.Bytes); pass NIL; }
+    if (c == 114u8 && (n == 34u8 || n == 35u8)) { if (raw raw_text(r, at + 1i64, Token.Text)) { pass NIL; } }
+    if (c == 98u8 && n == 114u8) { if (raw raw_text(r, at + 2i64, Token.Bytes)) { pass NIL; } }
+    if (raw starts_name(c)) { r.token = Token.Name; r.to = raw word_from(r, at + 1i64); pass NIL; }
+    r.token = Token.Sign;
+    r.to = at + 1i64;
+    uint8:m = raw letter(r, at + 2i64);
+    if ((c == 60u8 && n == 60u8 && m == 61u8) || (c == 62u8 && n == 62u8 && m == 61u8) || (c == 46u8 && n == 46u8 && m == 61u8)) { r.to = at + 3i64; pass NIL; }
+    bool:two = (n == 61u8 && (raw find_byte("=!<>+-*/%&|^", c, 0i64)) >= 0i64) || (n == c && (raw find_byte("&|<>:.", c, 0i64)) >= 0i64) || (c == 45u8 && n == 62u8);
+    if (two) { r.to = at + 2i64; }
+    pass NIL;
+};
+
+// --- complaints -----------------------------------------------------------------------------------------------------------------------------------
+
+func:refused = int64(Desk->:d, Reading->:r, string:what) never fails {
+    if (d.failed) { pass 0i64; }
+    if (r.token == Token.Broken) { string:why = raw copy_of(r.trouble); drop wrong(d, Code.ExprSyntax, why); pass 0i64; }
+    drop wrong(d, Code.ExprSyntax, what);
+    pass 0i64;
+};
+func:named_refusal = int64(Desk->:d, Code:code, string:front, string:name, string:behind_) never fails { if (!d.failed) { drop wrong_name(d, code, front, name, behind_); } pass 0i64; };
+pub func:rust_syntax = NIL(Desk->:d, Reading->:r) never fails {
+    if (r.token == Token.Broken) { discard(raw refused(d, r, "")); pass NIL; }
+    discard(raw named_refusal(d, Code.ExprSyntax, "Syntax error near '", raw copy_of(raw part(r.t, r.from_, r.ends)), "'"));
+    pass NIL;
+};
+pub func:rust_expect = bool(Desk->:d, Reading->:r, string:s) never fails {
+    if (d.failed) { pass false; }
+    // `>>` closes two lists of types
+    if ((raw same(s, ">")) && r.token == Token.Sign && (raw letter(r, r.from_)) == 62u8) { r.to = r.from_ + 1i64; }
+    if (!(raw is_sign(r, s))) { discard(raw refused(d, r, string_concat(string_concat("'", s), "' expected"))); pass false; }
+    drop rust_step(r);
+    pass true;
+};
+func:unknown = int64(Desk->:d, string:name) never fails {
+    if (!(raw has_debug(@d.s, @d.f)) && !(raw runs(d))) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass 0i64; }
+    pass raw named_refusal(d, Code.NameUnknown, "No symbol '", name, "' in current context");
+};
+func:unknown_type = NIL(Desk->:d, string:name) never fails { discard(raw named_refusal(d, Code.NameUnknown, "No type name '", name, "' in current context")); pass NIL; };
+
+// --- names ----------------------------------------------------------------------------------------------------------------------------------------
+
+// The modules around the function where the program stands, from outside to inside.
+func:modules_here = List<string>(Desk->:d, Scene->:s) never fails {
+    List<string>:out = raw list_init::<string>(4i64);
+    if (s.function.of.i == 0i64) { pass out; }
+    string:own = raw scoped_name(d, raw declared_by(d, s.function));
+    List<NamePart>:parts = raw name_parts(own);
+    for (int64:i in 1i64...parts.count) {
+        string:front = raw copy_of(raw part(own, 0i64, parts[i - 1i64].to));
+        if ((raw byte_at(own, parts[i - 1i64].from_)) == 123u8) { break; }
+        Meaning:m = raw look_up_exactly(d, s, front);
+        if (m.kind != MeaningKind.Space && i > 1i64) { break; }                // a structure, whose function it is
+        drop list_push(@out, move(front));
+    }
+    pass out;
+};
+// `Point` or `Option<u32>` without the modules that they're in: the only one of this name in the program, or in this crate. A function or
+// a variable has to be named with some of them, or `print shelf` would find a function where there's no such variable any more.
+func:somewhere = Meaning(Desk->:d, Scene->:s, string:name) never fails {
+    List<string>:around = raw modules_here(d, s);
+    string:crate_ = is (around.count > 0i64) : string_concat(string_from_bytes(around[0i64].ptr, around[0i64].len), "::") : string_concat("", "");
+    Meaning:best = NO_MEANING;
+    string:best_name = "";
+    bool:best_ours = false;
+    bool:several = false;
+    bool:alone = (raw name_parts(name)).count < 2i64;
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        List<Found>:found = raw list_init::<Found>(4i64);
+        drop find_names(@d.s, @d.dw, f, name, @found);
+        for (int64:i in 0i64...found.count) {
+            Found:x = found[i];
+            if (x.kind == NameKind.Space || (x.flags & NAME_FOLDED) != 0u64 || !(raw is_rust_unit(d, x.entry.of))) { continue; }
+            if (alone && (x.kind == NameKind.Function || x.kind == NameKind.Variable)) { continue; }
+            string:whole = raw scoped_name(d, raw declared_by(d, x.entry));
+            // One without its arguments could be any
+            if ((raw find_byte(name, 60u8, 0i64)) < 0i64 && (raw ends_in(whole, ">"))) { continue; }
+            bool:ours = crate_.len > 0i64 && (raw begins(whole, crate_));
+            if (best.kind == MeaningKind.Nothing || (ours && !best_ours)) { best = raw meaning_of_found(x); best_name = move(whole); best_ours = ours; several = false; }
+            else if (ours == best_ours && !(raw same(whole, best_name))) { several = true; }
+        }
+    }
+    pass is (several) : NO_MEANING : best;
+};
+func:rust_meaning = Meaning(Desk->:d, Reading->:r, string:name) never fails {
+    Meaning:m = raw look_up(d, @r.scene, name);
+    if (m.kind == MeaningKind.Nothing || (m.kind == MeaningKind.Space && (raw find(name, "::", 0i64)) < 0i64)) { m = raw somewhere(d, @r.scene, name); }
+    pass m;
+};
+
+// A name with all its parts, up to where the text goes on: `self::shop::Colour`, `largest::<u8>`.
+struct:Trail = { string:text; bool:good; };
+func:path_here = Trail(Desk->:d, Reading->:r) never fails {
+    Buf:o = raw buf_new();
+    defer { drop buf_free(@o); }
+    Trail:none = Trail{ text: "", good: false };
+    int64:up = 0i64;
+    bool:from_module = false;
+    bool:whole = false;
+    if (raw is_sign(r, "::")) { whole = true; drop rust_step(r); }
+    if (raw is_word_here(r, "crate")) {
+        List<string>:around = raw modules_here(d, @r.scene);
+        drop rust_step(r);
+        if (around.count > 0i64) { drop put(@o, string_from_bytes(around[0i64].ptr, around[0i64].len)); }
+        if (!(raw rust_expect(d, r, "::"))) { pass none; }
+        if (around.count > 0i64) { drop put(@o, "::"); }
+    }
+    else {
+        if ((raw is_word_here(r, "self")) && (raw begins(raw from(r.t, r.to), "::"))) { drop rust_step(r); drop rust_step(r); from_module = true; }
+        while ((raw is_word_here(r, "super")) && (raw begins(raw from(r.t, r.to), "::"))) unbounded { drop rust_step(r); drop rust_step(r); from_module = true; up = up + 1i64; }       // each round takes a word
+        if (from_module) {
+            List<string>:around = raw modules_here(d, @r.scene);
+            if (up > 0i64 && up >= around.count) {
+                string:here_ = is (around.count > 0i64) : string_concat(string_from_bytes(around[around.count - 1i64].ptr, around[around.count - 1i64].len), "") : string_concat("", "");
+                discard(raw named_refusal(d, Code.NameUnknown, "Too many super:: uses from '", here_, "'"));
+                pass none;
+            }
+            if (around.count > 0i64) { drop put(@o, string_from_bytes(around[around.count - 1i64 - up].ptr, around[around.count - 1i64 - up].len)); drop put(@o, "::"); }
+        }
+    }
+    if (whole) { drop put(@o, "::"); }
+    if (r.token != Token.Name) { discard(raw refused(d, r, "identifier expected")); pass none; }
+    while (true) unbounded {                                   // each round takes a name
+        drop put(@o, raw word_here(r));
+        int64:ends = r.to;
+        drop rust_step(r);
+        // `Holder<f32>` is a type if there's one that's called so, and otherwise a comparison
+        if (r.from_ == ends && (raw is_sign(r, "<"))) {
+            int64:closes = raw bracket_end(r.t, r.from_);
+            if (closes > 0i64 && closes < r.ends) {
+                string:longer = string_concat(raw buf_copy(@o), raw copy_of(raw part(r.t, r.from_, closes + 1i64)));
+                Meaning:m = raw rust_meaning(d, r, longer);
+                if (m.kind == MeaningKind.TypeName || m.kind == MeaningKind.Function || (raw begins(raw from(r.t, closes + 1i64), "::"))) {
+                    drop put(@o, raw part(r.t, r.from_, closes + 1i64));
+                    r.to = closes + 1i64;
+                    drop rust_step(r);
+                }
+            }
+        }
+        if (!(raw is_sign(r, "::"))) { break; }
+        int64:at = r.from_;
+        drop rust_step(r);
+        if (raw is_sign(r, "<")) {
+            drop rust_step(r);
+            drop put_byte(@o, 60u8);
+            while (!d.failed) unbounded {                      // each round takes a type
+                RustType:t = raw rust_type(d, r);
+                if (d.failed) { pass none; }
+                drop put(@o, t.text);
+                if (!(raw is_sign(r, ","))) { break; }
+                drop rust_step(r);
+                drop put_byte(@o, 44u8);
+            }
+            if (!(raw rust_expect(d, r, ">"))) { pass none; }
+            drop put_byte(@o, 62u8);
+            if (!(raw is_sign(r, "::"))) { break; }
+            drop rust_step(r);
+        }
+        // {impl#1} and {closure#0} are names of the compiler's
+        if ((raw is_sign(r, "{")) && (raw letter(r, r.to)) != 32u8) {
+            int64:closes = raw find_byte(r.t, 125u8, r.from_);
+            if (closes > 0i64 && (raw find_byte(raw part(r.t, r.from_, closes), 35u8, 0i64)) > 0i64) { r.token = Token.Name; r.to = closes + 1i64; }
+        }
+        if (r.token != Token.Name) { r.to = at; r.from_ = at; drop rust_step(r); break; }
+        drop put(@o, "::");
+    }
+    pass Trail{ text: raw buf_take(@o), good: true };
+};
+
+// --- types -----------------------------------------------------------------------------------------------------------------------------------------
+
+// A type, and how the compiler writes its name.
+pub struct:RustType = { TypeId:type; string:text; };
+func:no_type = RustType() never fails { pass RustType{ type: NO_TYPE, text: "" }; };
+
+func:type_called = TypeId(Desk->:d, Reading->:r, string:name) never fails { Meaning:m = raw look_up_exactly(d, @r.scene, name); pass is (m.kind == MeaningKind.TypeName) : raw type_of(d, m.entry) : NO_TYPE; };
+pub func:plain_rust_type = TypeId(Desk->:d, string:n) never fails {
+    int64:whole = raw whole_named(n);
+    if (whole >= 0i64) { pass raw known_type(d, whole); }
+    if (raw same(n, "f32")) { pass raw known_type(d, T_F32); }
+    if (raw same(n, "f64")) { pass raw known_type(d, T_F64); }
+    if (raw same(n, "bool")) { pass raw known_type(d, T_BOOL); }
+    if (raw same(n, "char")) { pass raw known_type(d, T_RUST_CHAR); }
+    if (raw same(n, "str")) { pass raw known_type(d, T_RUST_STR); }
+    pass NO_TYPE;
+};
+// (i32, u8): that of the program, or one of ours with its parts in their order.
+pub func:tuple_type = TypeId(Desk->:d, Scene->:s, string:name, List<TypeId>->:parts) never fails {
+    Meaning:m = raw look_up_exactly(d, s, name);
+    if (m.kind == MeaningKind.TypeName) { pass raw type_of(d, m.entry); }
+    pass raw made_tuple(d, name, parts);
+};
+
+pub func:rust_type = RustType(Desk->:d, Reading->:r) never fails {
+    if (d.failed) { pass raw no_type(); }
+    if (r.depth > 200i64) { discard(raw refused(d, r, "This expression goes too deep")); pass raw no_type(); }
+    r.depth = r.depth + 1i64;
+    defer { r.depth = r.depth - 1i64; }
+    if (raw is_sign(r, "*")) {
+        drop rust_step(r);
+        bool:mut_ = raw is_word_here(r, "mut");
+        if (!mut_ && !(raw is_word_here(r, "const"))) { discard(raw refused(d, r, "'mut' or 'const' expected")); pass raw no_type(); }
+        drop rust_step(r);
+        RustType:to = raw rust_type(d, r);
+        if (d.failed) { pass raw no_type(); }
+        pass RustType{ type: raw pointer_to(d, to.type), text: string_concat(is (mut_) : "*mut " : "*const ", to.text) };
+    }
+    if ((raw is_sign(r, "&")) || (raw is_sign(r, "&&"))) {
+        if (raw is_sign(r, "&&")) { r.to = r.from_ + 1i64; }                    // two of them
+        drop rust_step(r);
+        bool:mut_ = raw is_word_here(r, "mut");
+        if (mut_) { drop rust_step(r); }
+        RustType:to = raw rust_type(d, r);
+        if (d.failed) { pass raw no_type(); }
+        string:text = string_concat(is (mut_) : "&mut " : "&", to.text);
+        pass RustType{ type: raw reference_type(d, @r.scene, to.type, text), text: raw copy_of(text) };
+    }
+    if (raw is_sign(r, "[")) {
+        drop rust_step(r);
+        RustType:one = raw rust_type(d, r);
+        if (d.failed) { pass raw no_type(); }
+        if (raw is_sign(r, "]")) { drop rust_step(r); pass RustType{ type: raw array_of(d, one.type, 0i64 - 1i64), text: string_concat(string_concat("[", one.text), "]") }; }
+        if (!(raw is_sign(r, ";"))) { discard(raw refused(d, r, "']' or ';' expected")); pass raw no_type(); }
+        drop rust_step(r);
+        if (r.token != Token.Number) { discard(raw refused(d, r, "integer expected")); pass raw no_type(); }
+        int64:n = raw count_here(d, r);
+        if (!(raw rust_expect(d, r, "]"))) { pass raw no_type(); }
+        Buf:o = raw buf_new();
+        defer { drop buf_free(@o); }
+        drop put_byte(@o, 91u8); drop put(@o, one.text); drop put(@o, "; "); drop put_signed(@o, n); drop put_byte(@o, 93u8);
+        pass RustType{ type: raw array_of(d, one.type, n), text: raw buf_take(@o) };
+    }
+    if (raw is_sign(r, "(")) {
+        drop rust_step(r);
+        if (raw is_sign(r, ")")) { drop rust_step(r); pass RustType{ type: raw known_type(d, T_VOID), text: "()" }; }
+        List<TypeId>:parts = raw list_init::<TypeId>(4i64);
+        Buf:o = raw buf_new();
+        defer { drop buf_free(@o); }
+        drop put_byte(@o, 40u8);
+        while (!d.failed) unbounded {                          // each round takes a type
+            RustType:one = raw rust_type(d, r);
+            if (d.failed) { pass raw no_type(); }
+            if (parts.count > 0i64) { drop put(@o, ", "); }
+            drop put(@o, one.text);
+            drop list_push(@parts, one.type);
+            if (!(raw is_sign(r, ","))) { break; }
+            drop rust_step(r);
+            if (raw is_sign(r, ")")) { break; }
+        }
+        if (!(raw is_sign(r, ")"))) { discard(raw refused(d, r, "',' or ')' expected")); pass raw no_type(); }
+        drop rust_step(r);
+        drop put_byte(@o, 41u8);
+        string:text = raw buf_take(@o);
+        pass RustType{ type: raw tuple_type(d, @r.scene, text, @parts), text: raw copy_of(text) };
+    }
+    if (raw is_word_here(r, "fn")) {
+        drop rust_step(r);
+        if (!(raw rust_expect(d, r, "("))) { pass raw no_type(); }
+        List<TypeId>:takes = raw list_init::<TypeId>(4i64);
+        Buf:o = raw buf_new();
+        defer { drop buf_free(@o); }
+        drop put(@o, "fn(");
+        while (!(raw is_sign(r, ")")) && !d.failed) unbounded {          // each round takes a type
+            RustType:one = raw rust_type(d, r);
+            if (d.failed) { pass raw no_type(); }
+            if (takes.count > 0i64) { drop put(@o, ", "); }
+            drop put(@o, one.text);
+            drop list_push(@takes, one.type);
+            if (raw is_sign(r, ",")) { drop rust_step(r); continue; }
+            break;
+        }
+        if (!(raw is_sign(r, ")"))) { discard(raw refused(d, r, "',' or ')' expected")); pass raw no_type(); }
+        drop rust_step(r);
+        drop put_byte(@o, 41u8);
+        TypeId:back_ = raw known_type(d, T_VOID);
+        if (raw is_sign(r, "->")) {
+            drop rust_step(r);
+            RustType:one = raw rust_type(d, r);
+            if (d.failed) { pass raw no_type(); }
+            back_ = one.type;
+            drop put(@o, " -> ");
+            drop put(@o, one.text);
+        }
+        pass RustType{ type: raw pointer_to(d, raw function_type(d, back_, @takes, false, false)), text: raw buf_take(@o) };
+    }
+    bool:dyn_ = raw is_word_here(r, "dyn");
+    if (dyn_) { drop rust_step(r); }
+    if (r.token != Token.Name && !(raw is_sign(r, "::"))) { discard(raw refused(d, r, "type expected")); pass raw no_type(); }
+    Trail:p = raw type_path(d, r);
+    if (!p.good) { pass raw no_type(); }
+    string:name = raw copy_of(p.text);
+    if (dyn_) {
+        // A trait has no entry of its own that says what it is
+        TypeId:t = raw type_called(d, r, string_concat("dyn ", name));
+        if (t.i == 0i64) { drop unknown_type(d, name); }
+        pass RustType{ type: t, text: string_concat("dyn ", name) };
+    }
+    TypeId:t = raw plain_rust_type(d, name);
+    if (t.i == 0i64) {
+        Meaning:m = raw rust_meaning(d, r, name);
+        if (m.kind == MeaningKind.TypeName) { t = raw type_of(d, m.entry); name = raw type_name(d, t); }
+    }
+    if (t.i == 0i64) { drop unknown_type(d, name); pass raw no_type(); }
+    pass RustType{ type: t, text: move(name) };
+};
+// Names of types take `<` without a colon in front of it.
+func:type_path = Trail(Desk->:d, Reading->:r) never fails {
+    Buf:o = raw buf_new();
+    defer { drop buf_free(@o); }
+    Trail:none = Trail{ text: "", good: false };
+    Trail:front = raw path_here(d, r);
+    if (!front.good) { pass none; }
+    drop put(@o, front.text);
+    if (!(raw is_sign(r, "<"))) { pass Trail{ text: raw buf_take(@o), good: true }; }
+    drop rust_step(r);
+    drop put_byte(@o, 60u8);
+    bool:first = true;
+    while (!d.failed) unbounded {                              // each round takes a type
+        RustType:t = raw rust_type(d, r);
+        if (d.failed) { pass none; }
+        if (!first) { drop put(@o, ", "); }
+        first = false;
+        drop put(@o, t.text);
+        if (!(raw is_sign(r, ","))) { break; }
+        drop rust_step(r);
+    }
+    if (!(raw rust_expect(d, r, ">"))) { pass none; }
+    drop put_byte(@o, 62u8);
+    pass Trail{ text: raw buf_take(@o), good: true };
+};
+// &T: a pointer, and one with a length or a table beside it for what has no size.
+pub func:reference_type = TypeId(Desk->:d, Scene->:s, TypeId:to, string:text) never fails {
+    TypeKind:k = d.s.types[to.i].kind;
+    Meaning:m = raw look_up_exactly(d, s, text);
+    if (m.kind == MeaningKind.TypeName) { pass raw type_of(d, m.entry); }
+    if (to.i == (raw known_type(d, T_RUST_STR)).i) { pass raw text_type(d); }
+    if (k == TypeKind.Array) { if ((raw array_len(d, to)) < 0i64) { pass raw slice_type(d, d.s.types[to.i].target); } }
+    pass raw pointer_to(d, to);
+};
+
+// --- constants ----------------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+struct:Counted = { uint128:value; int64:ends; bool:too_large; };
+func:counted = Counted(Reading->:r) never fails {
+    int64:at = r.from_;
+    uint8:n = raw letter(r, at + 1i64);
+    uint64:base = 10u64;
+    if ((raw letter(r, at)) == 48u8 && r.to > at + 1i64) { base = is (n == 120u8) : 16u64 : is (n == 111u8) : 8u64 : is (n == 98u8) : 2u64 : 10u64; }
+    int64:i = is (base == 10u64) : at : at + 2i64;
+    int64:ends = raw digits_until(r, i, base);
+    if (ends > r.to) { ends = r.to; }
+    Counted:x = Counted{ value: 0u128, ends: ends, too_large: false };
+    while (i < ends) decreases ends - i {
+        uint8:c = raw letter(r, i);
+        i = i + 1i64;
+        if (c == 95u8) { continue; }
+        uint64:v = is (raw is_digit(c)) : (c - 48u8) => uint64 : is (c >= 97u8) : (c - 87u8) => uint64 : (c - 55u8) => uint64;
+        if (x.value > (~0u128 - (v => uint128)) / (base => uint128)) { x.too_large = true; }
+        x.value = (x.value *% (base => uint128)) +% (v => uint128);
+    }
+    pass x;
+};
+func:count_here = int64(Desk->:d, Reading->:r) never fails {
+    Counted:x = raw counted(r);
+    if (x.too_large || x.value > 4611686018427387904u128) { drop wrong(d, Code.ExprSyntax, "Numeric constant too large."); pass 0i64; }
+    drop rust_step(r);
+    pass x.value =>! int64;
+};
+func:rust_number = int64(Desk->:d, Reading->:r) never fails {
+    if (r.token == Token.Real) {
+        Buf:clean = raw buf_new();
+        for (int64:i in r.from_...r.to) { uint8:c = raw letter(r, i); if (c == 102u8) { break; } if (c != 95u8) { drop put_byte(@clean, c); } }
+        string:w = raw buf_take(@clean);
+        bool:short_ = raw ends_in(raw word_here(r), "f32");
+        RealSaid:x = raw real_of_text(w, 0i64);
+        if (!x.good) { pass raw refused(d, r, "Invalid number"); }
+        drop rust_step(r);
+        pass raw add_value(r, raw value_of_real(d, raw known_type(d, is (short_) : T_F32 : T_F64), x.value));
+    }
+    Counted:x = raw counted(r);
+    if (x.too_large) { drop wrong(d, Code.ExprSyntax, "Integer literal is too large"); pass 0i64; }
+    string:suffix = raw copy_of(raw part(r.t, x.ends, r.to));
+    int64:known = raw whole_named(suffix);
+    if (known < 0i64) { known = is (x.value <= 2147483647u128) : T_I32 : is (x.value <= 9223372036854775807u128) : T_I64 : T_I128; }
+    drop rust_step(r);
+    pass raw add_value(r, raw value_of_bits(d, raw known_type(d, known), x.value));
+};
+
+// One character of a constant or a text, from `at` on. `at` moves behind it.
+#[derive(Copy)]
+struct:RustSign = { bool:good; uint32:code; };
+func:rust_sign = RustSign(Desk->:d, Reading->:r, int64->:at, int64:ends, bool:byte_) never fails {
+    int64:i = <-at;
+    uint8:c = raw letter(r, i);
+    if (c != 92u8) {
+        int64:n = is (byte_ || c < 192u8) : 1i64 : is (c >= 240u8) : 4i64 : is (c >= 224u8) : 3i64 : 2i64;
+        if (i + n > ends) { n = 1i64; }
+        (<-at) = i + n;
+        if (n == 1i64) { pass RustSign{ good: true, code: c => uint32 }; }
+        uint32:v = (c => uint32) & (is (n == 4i64) : 7u32 : is (n == 3i64) : 15u32 : 31u32);
+        for (int64:k in 1i64...n) { v = (v << 6u32) | (((raw letter(r, i + k)) & 63u8) => uint32); }
+        pass RustSign{ good: true, code: v };
+    }
+    uint8:e = raw letter(r, i + 1i64);
+    (<-at) = i + 2i64;
+    if (e == 120u8 || e == 117u8) {
+        if (e == 117u8 && byte_) { discard(raw refused(d, r, "Unicode escape in byte literal")); pass RustSign{ good: false, code: 0u32 }; }
+        int64:k = i + 2i64;
+        int64:most = 2i64;
+        if (e == 117u8) {
+            if ((raw letter(r, k)) != 123u8) { discard(raw refused(d, r, "Missing '{' in Unicode escape")); pass RustSign{ good: false, code: 0u32 }; }
+            k = k + 1i64;
+            most = 6i64;
+        }
+        int64:from_ = k;
+        uint32:v = 0u32;
+        while (k < ends && k - from_ < most) decreases ends - k {
+            int64:one = raw hex_digit(raw letter(r, k));
+            if (one < 0i64) { break; }
+            v = (v << 4u32) | (one =>! uint32);
+            k = k + 1i64;
+        }
+        if (k == from_ || (e == 120u8 && !byte_ && k - from_ < 2i64)) { discard(raw refused(d, r, "Not enough hex digits seen")); pass RustSign{ good: false, code: 0u32 }; }
+        if (e == 117u8) {
+            if ((raw letter(r, k)) != 125u8) { discard(raw refused(d, r, "Missing '}' in Unicode escape")); pass RustSign{ good: false, code: 0u32 }; }
+            k = k + 1i64;
+        }
+        (<-at) = k;
+        pass RustSign{ good: true, code: v };
+    }
+    if (e == 48u8) { pass RustSign{ good: true, code: 0u32 }; }
+    if (e == 110u8) { pass RustSign{ good: true, code: 10u32 }; }
+    if (e == 114u8) { pass RustSign{ good: true, code: 13u32 }; }
+    if (e == 116u8) { pass RustSign{ good: true, code: 9u32 }; }
+    if (e == 92u8 || e == 34u8 || e == 39u8) { pass RustSign{ good: true, code: e => uint32 }; }
+    Buf:o = raw buf_new();
+    defer { drop buf_free(@o); }
+    drop put_byte(@o, e);
+    discard(raw named_refusal(d, Code.ExprSyntax, "Invalid escape \\", raw buf_take(@o), " in literal"));
+    pass RustSign{ good: false, code: 0u32 };
+};
+func:hex_digit = int64(uint8:c) pure never fails {
+    pass is (c >= 48u8 && c <= 57u8) : (c - 48u8) => int64 : is (c >= 97u8 && c <= 102u8) : (c - 87u8) => int64 : is (c >= 65u8 && c <= 70u8) : (c - 55u8) => int64 : 0i64 - 1i64;
+};
+func:rust_character = int64(Desk->:d, Reading->:r) never fails {
+    bool:byte_ = r.token == Token.Byte;
+    int64:at = r.from_ + (is (byte_) : 2i64 : 1i64);
+    int64:ends = r.to - 1i64;
+    if (at >= ends) { pass raw refused(d, r, "empty character literal"); }
+    RustSign:c = raw rust_sign(d, r, @at, ends, byte_);
+    if (!c.good) { pass 0i64; }
+    if (at < ends) { pass raw refused(d, r, "overlong character literal"); }
+    drop rust_step(r);
+    pass raw add_value(r, raw value_of_bits(d, raw known_type(d, is (byte_) : T_U8 : T_RUST_CHAR), c.code => uint128));
+};
+func:rust_text = int64(Desk->:d, Reading->:r) never fails {
+    bool:bytes_ = r.token == Token.Bytes;
+    int64:at = r.from_ + (is (bytes_) : 1i64 : 0i64);
+    int64:ends = r.to;
+    Buf:o = raw buf_new();
+    defer { drop buf_free(@o); }
+    if ((raw letter(r, at)) == 114u8) {
+        // r##"…"##: as it stands
+        at = at + 1i64;
+        while (at < ends) decreases ends - at { if ((raw letter(r, at)) != 35u8) { break; } at = at + 1i64; ends = ends - 1i64; }
+        for (int64:i in (at + 1i64)...(ends - 1i64)) { drop put_byte(@o, raw letter(r, i)); }
+    }
+    else {
+        at = at + 1i64;
+        ends = ends - 1i64;
+        while (at < ends) unbounded {                          // `rust_sign` goes on
+            RustSign:c = raw rust_sign(d, r, @at, ends, bytes_);
+            if (!c.good) { pass 0i64; }
+            if (bytes_) { drop put_byte(@o, (c.code & 255u32) =>! uint8); } else { drop put_code(@o, c.code); }
+        }
+    }
+    drop rust_step(r);
+    string:said_ = raw buf_take(@o);
+    pass raw add_value(r, is (bytes_) : raw bytes_of_rust(d, said_) : raw text_of_rust(d, said_));
+};
+
+// --- expressions -----------------------------------------------------------------------------------------------------------------------------------------
+
+func:add_rust = int64(Reading->:r, RustNode:k, int64:a, int64:b) never fails { int64:n = raw add_node(r, NodeKind.Rust, a, b); r.tree.nodes[n].rust = k; pass n; };
+func:add_named = int64(Desk->:d, Reading->:r, RustNode:k, int64:a, string:name) never fails { int64:n = raw add_rust(r, k, a, 0i64); NameId:own = raw name_id(@d.s, @d.names, name); r.tree.nodes[n].name = own; pass n; };
+func:is_type_node = bool(Reading->:r, int64:n) never fails { pass r.tree.nodes[n].kind == NodeKind.TypeName; };
+
+// a, b, c up to `closes`, which hang on `to`. `what` is the complaint about anything else.
+func:rust_list = NIL(Desk->:d, Reading->:r, int64:to, int64:had, string:closes, string:what) never fails {
+    int64:last = 0i64;
+    int64:n = 0i64;
+    if (had != 0i64) { last = raw add_node(r, NodeKind.Comma, had, 0i64); r.tree.nodes[to].b = last; n = 1i64; }
+    while (!(raw is_sign(r, closes))) unbounded {              // each round takes an expression
+        int64:x = raw rust_assignment(d, r);
+        if (d.failed) { pass NIL; }
+        int64:link = raw add_node(r, NodeKind.Comma, x, 0i64);
+        if (last == 0i64) { r.tree.nodes[to].b = link; } else { r.tree.nodes[last].next = link; }
+        last = link;
+        n = n + 1i64;
+        if (raw is_sign(r, ",")) { drop rust_step(r); continue; }
+        if (!(raw is_sign(r, closes))) { discard(raw refused(d, r, what)); pass NIL; }
+    }
+    r.tree.nodes[to].number = n;
+    drop rust_step(r);
+    pass NIL;
+};
+
+// Type { x: 1, y: 2, ..other }
+func:made_node = int64(Desk->:d, Reading->:r, TypeId:t) never fails {
+    int64:x = raw add_rust(r, RustNode.Made, 0i64, 0i64);
+    r.tree.nodes[x].type = t;
+    drop rust_step(r);
+    int64:last = 0i64;
+    while (!(raw is_sign(r, "}")) && !d.failed) unbounded {    // each round takes a field
+        if (raw is_sign(r, "..")) {
+            drop rust_step(r);
+            int64:other = raw rust_assignment(d, r);
+            if (d.failed || !(raw rust_expect(d, r, "}"))) { pass 0i64; }
+            r.tree.nodes[x].c = other;
+            pass x;
+        }
+        if (r.token != Token.Name) { pass raw refused(d, r, "'}', '..', or identifier expected"); }
+        string:name = raw word_here(r);
+        drop rust_step(r);
+        int64:value = 0i64;
+        if ((raw is_sign(r, ",")) || (raw is_sign(r, "}"))) {
+            // `x` alone is a variable of the same name
+            Meaning:m = raw rust_meaning(d, r, name);
+            if (m.kind == MeaningKind.Nothing) { pass raw unknown(d, name); }
+            value = raw meaning_node(d, r, name, m, r.scene.frame);
+        }
+        else {
+            if (!(raw rust_expect(d, r, ":"))) { pass 0i64; }
+            value = raw rust_assignment(d, r);
+            if (d.failed) { pass 0i64; }
+        }
+        int64:link = raw add_node(r, NodeKind.Comma, value, 0i64);
+        NameId:own = raw name_id(@d.s, @d.names, name);
+        r.tree.nodes[link].name = own;
+        if (last == 0i64) { r.tree.nodes[x].b = link; } else { r.tree.nodes[last].next = link; }
+        last = link;
+        r.tree.nodes[x].number = r.tree.nodes[x].number + 1i64;
+        if (raw is_sign(r, ",")) { drop rust_step(r); continue; }
+        if (!(raw is_sign(r, "}"))) { pass raw refused(d, r, "'}', '..', or identifier expected"); }
+    }
+    drop rust_step(r);
+    pass is (d.failed) : 0i64 : x;
+};
+
+func:path_node = int64(Desk->:d, Reading->:r) never fails {
+    Trail:p = raw path_here(d, r);
+    if (!p.good) { pass 0i64; }
+    string:name = raw copy_of(p.text);
+    bool:several = (raw find(name, "::", 0i64)) >= 0i64;
+    Meaning:m = raw rust_meaning(d, r, name);
+    if (raw is_sign(r, "{")) {
+        if (m.kind != MeaningKind.TypeName) { pass raw named_refusal(d, Code.NameUnknown, "Could not find type '", name, "'"); }
+        pass raw made_node(d, r, raw type_of(d, m.entry));
+    }
+    if (m.kind == MeaningKind.Nothing || (m.kind == MeaningKind.Space && !several)) {
+        TypeId:t = is (several) : NO_TYPE : raw plain_rust_type(d, name);
+        if (t.i != 0i64) { pass raw add_type(r, NodeKind.TypeName, t, 0i64); }
+        pass raw unknown(d, name);
+    }
+    if (m.kind == MeaningKind.Space) { drop wrong(d, Code.ExprTypes, "Attempt to use a type name as an expression"); pass 0i64; }
+    pass raw meaning_node(d, r, name, m, r.scene.frame);
+};
+// <rust::Point as rust::Area>::area
+func:trait_function = int64(Desk->:d, Reading->:r) never fails {
+    drop rust_step(r);
+    RustType:own = raw rust_type(d, r);
+    if (d.failed) { pass 0i64; }
+    if (raw is_word_here(r, "as")) { drop rust_step(r); Trail:trait_ = raw type_path(d, r); if (!trait_.good) { pass 0i64; } }
+    if (!(raw rust_expect(d, r, ">")) || !(raw rust_expect(d, r, "::"))) { pass 0i64; }
+    if (r.token != Token.Name) { pass raw refused(d, r, "identifier expected"); }
+    string:name = raw word_here(r);
+    drop rust_step(r);
+    Meaning:m = raw method_of(d, @r.scene, own.type, name);
+    if (m.kind == MeaningKind.Nothing) { pass raw unknown(d, string_concat(string_concat(own.text, "::"), name)); }
+    pass raw meaning_node(d, r, name, m, r.scene.frame);
+};
+
+// Whether a type's name is also the name of its only value.
+func:stands_for_value = bool(Desk->:d, TypeId:t) never fails {
+    TypeId:p = raw plain_type(d, t);
+    if (!(raw is_struct_kind(d.s.types[p.i].kind))) { pass false; }
+    pass (raw rust_form(d, p)) == RustForm.Unit;
+};
+
+func:rust_primary = int64(Desk->:d, Reading->:r) never fails {
+    if (r.token == Token.Number || r.token == Token.Real) { pass raw rust_number(d, r); }
+    if (r.token == Token.Char || r.token == Token.Byte) { pass raw rust_character(d, r); }
+    if (r.token == Token.Text || r.token == Token.Bytes) { pass raw rust_text(d, r); }
+    if (r.token == Token.Dollar) { pass raw dollar(d, r); }
+    if (r.token == Token.Name) {
+        string:w = raw word_here(r);
+        if ((raw same(w, "true")) || (raw same(w, "false"))) { drop rust_step(r); pass raw add_value(r, raw value_of_int(d, T_BOOL, is (raw same(w, "true")) : 1i64 : 0i64)); }
+        if (raw same(w, "sizeof")) {
+            drop rust_step(r);
+            if (!(raw rust_expect(d, r, "("))) { pass 0i64; }
+            int64:x = raw rust_assignment(d, r);
+            if (d.failed || !(raw rust_expect(d, r, ")"))) { pass 0i64; }
+            pass raw add_node(r, NodeKind.SizeOf, x, 0i64);
+        }
+        if (raw same(w, "fn")) { RustType:t = raw rust_type(d, r); if (d.failed) { pass 0i64; } pass raw add_type(r, NodeKind.TypeName, t.type, 0i64); }
+        pass raw path_node(d, r);
+    }
+    if (raw is_sign(r, "::")) { pass raw path_node(d, r); }
+    if (raw is_sign(r, "<")) { pass raw trait_function(d, r); }
+    if (raw is_sign(r, "(")) {
+        int64:open = r.from_;
+        drop rust_step(r);
+        if (raw is_sign(r, ")")) { drop rust_step(r); pass raw add_value(r, raw nothing_value(d)); }
+        int64:x = raw rust_assignment(d, r);
+        if (d.failed) { pass 0i64; }
+        if ((raw is_sign(r, ",")) && (raw is_type_node(r, x)) && !(raw stands_for_value(d, r.tree.nodes[x].type))) {
+            // A tuple of types is read again as one
+            r.to = open;
+            drop rust_step(r);
+            RustType:t = raw rust_type(d, r);
+            if (d.failed) { pass 0i64; }
+            pass raw add_type(r, NodeKind.TypeName, t.type, 0i64);
+        }
+        if (raw is_sign(r, ",")) { drop rust_step(r); int64:t = raw add_rust(r, RustNode.Tuple, 0i64, 0i64); drop rust_list(d, r, t, x, ")", "',' or ')' expected"); pass is (d.failed) : 0i64 : t; }
+        if (!(raw is_sign(r, ")"))) { pass raw refused(d, r, "',' or ')' expected"); }
+        drop rust_step(r);
+        pass x;
+    }
+    if (raw is_sign(r, "[")) {
+        drop rust_step(r);
+        int64:x = raw rust_assignment(d, r);
+        if (d.failed) { pass 0i64; }
+        if (raw is_sign(r, ";")) {
+            drop rust_step(r);
+            if ((raw is_type_node(r, x)) && r.token == Token.Number) {
+                int64:count = raw count_here(d, r);
+                if (d.failed || !(raw rust_expect(d, r, "]"))) { pass 0i64; }
+                pass raw add_type(r, NodeKind.TypeName, raw array_of(d, r.tree.nodes[x].type, count), 0i64);
+            }
+            int64:n = raw rust_assignment(d, r);
+            if (d.failed || !(raw rust_expect(d, r, "]"))) { pass 0i64; }
+            pass raw add_rust(r, RustNode.Repeat, x, n);
+        }
+        if ((raw is_sign(r, "]")) && (raw is_type_node(r, x))) { drop rust_step(r); pass raw add_type(r, NodeKind.TypeName, raw array_of(d, r.tree.nodes[x].type, 0i64 - 1i64), 0i64); }
+        int64:all = raw add_node(r, NodeKind.Listed, 0i64, 0i64);
+        if (raw is_sign(r, ",")) { drop rust_step(r); }
+        else if (!(raw is_sign(r, "]"))) { pass raw refused(d, r, "',', ';', or ']' expected"); }
+        drop rust_list(d, r, all, x, "]", "',' or ']' expected");
+        pass is (d.failed) : 0i64 : all;
+    }
+    pass raw refused(d, r, "unexpected token");
+};
+
+func:rust_postfix = int64(Desk->:d, Reading->:r) never fails {
+    int64:x = raw rust_primary(d, r);
+    while (!d.failed) unbounded {                              // each round takes a sign
+        if (raw is_sign(r, "[")) {
+            drop rust_step(r);
+            int64:i = raw rust_assignment(d, r);
+            if (d.failed || !(raw rust_expect(d, r, "]"))) { pass 0i64; }
+            x = raw add_rust(r, RustNode.Index, x, i);
+            continue;
+        }
+        if (raw is_sign(r, ".")) {
+            // The number of a field is no more than its digits: `a.0.1`
+            int64:at = r.to;
+            while (at < r.ends) decreases r.ends - at { if (!(raw is_blank(raw letter(r, at)))) { break; } at = at + 1i64; }
+            int64:ends = is (raw is_digit(raw letter(r, at))) : raw digits_until(r, at, 10u64) : at;
+            if (ends > at) {
+                string:number = raw copy_of(raw part(r.t, at, ends));
+                r.to = ends;
+                drop rust_step(r);
+                x = raw add_named(d, r, RustNode.Field, x, number);
+                r.tree.nodes[x].flag = true;
+                continue;
+            }
+            drop rust_step(r);
+            if (r.token != Token.Name) { pass raw refused(d, r, "field name expected"); }
+            string:w = raw word_here(r);
+            drop rust_step(r);
+            if (raw is_sign(r, "(")) {
+                drop rust_step(r);
+                x = raw add_named(d, r, RustNode.Method, x, w);
+                r.tree.nodes[x].frame = r.scene.frame;
+                drop rust_list(d, r, x, 0i64, ")", "',' or ')' expected");
+                continue;
+            }
+            x = raw add_named(d, r, RustNode.Field, x, w);
+            continue;
+        }
+        if (raw is_sign(r, "(")) {
+            drop rust_step(r);
+            int64:c = raw add_node(r, NodeKind.Call, x, 0i64);
+            drop rust_list(d, r, c, 0i64, ")", "',' or ')' expected");
+            x = c;
+            continue;
+        }
+        break;
+    }
+    pass is (d.failed) : 0i64 : x;
+};
+
+func:rust_prefix = int64(Desk->:d, Reading->:r) never fails {
+    if (d.failed) { pass 0i64; }
+    if (r.depth > 200i64) { pass raw refused(d, r, "This expression goes too deep"); }
+    r.depth = r.depth + 1i64;
+    defer { r.depth = r.depth - 1i64; }
+    bool:minus = raw is_sign(r, "-");
+    if (minus || (raw is_sign(r, "+"))) { drop rust_step(r); int64:x = raw rust_prefix(d, r); pass is (d.failed) : 0i64 : is (minus) : raw add_op(r, NodeKind.Unary, Op.Minus, x, 0i64) : x; }
+    if (raw is_sign(r, "!")) { drop rust_step(r); int64:x = raw rust_prefix(d, r); pass is (d.failed) : 0i64 : raw add_rust(r, RustNode.Not, x, 0i64); }
+    if (raw is_sign(r, "*")) {
+        string:behind_ = raw copy_of(raw trim(raw part(r.t, r.to, r.ends)));
+        if ((raw begins(behind_, "mut ")) || (raw begins(behind_, "const "))) { RustType:t = raw rust_type(d, r); if (d.failed) { pass 0i64; } pass raw add_type(r, NodeKind.TypeName, t.type, 0i64); }
+        drop rust_step(r);
+        int64:x = raw rust_prefix(d, r);
+        pass is (d.failed) : 0i64 : raw add_node(r, NodeKind.Contents, x, 0i64);
+    }
+    if (raw is_sign(r, "&")) {
+        drop rust_step(r);
+        bool:mut_ = raw is_word_here(r, "mut");
+        if (mut_) { drop rust_step(r); }
+        int64:x = raw rust_prefix(d, r);
+        if (d.failed) { pass 0i64; }
+        if (raw is_type_node(r, x)) {
+            TypeId:to = r.tree.nodes[x].type;
+            string:text = string_concat(is (mut_) : "&mut " : "&", raw rust_type_text(d, to));
+            pass raw add_type(r, NodeKind.TypeName, raw reference_type(d, @r.scene, to, text), 0i64);
+        }
+        pass raw add_node(r, NodeKind.AddressOf, x, 0i64);
+    }
+    pass raw rust_postfix(d, r);
+};
+
+// How strongly the operator that stands here binds, or 0 if there's none.
+#[derive(Copy)]
+struct:Binds = { int64:rank; Op:op; };
+func:binds_here = Binds(Reading->:r) never fails {
+    if (r.token == Token.Name) { pass Binds{ rank: is (raw is_word_here(r, "as")) : 11i64 : 0i64, op: Op.Add }; }
+    if (r.token != Token.Sign) { pass Binds{ rank: 0i64, op: Op.Add }; }
+    string:s = raw word_here(r);
+    if (raw same(s, "@")) { pass Binds{ rank: 11i64, op: Op.Add }; }
+    if (raw same(s, "*")) { pass Binds{ rank: 10i64, op: Op.Multiply }; }
+    if (raw same(s, "/")) { pass Binds{ rank: 10i64, op: Op.Divide }; }
+    if (raw same(s, "%")) { pass Binds{ rank: 10i64, op: Op.Remainder }; }
+    if (raw same(s, "+")) { pass Binds{ rank: 9i64, op: Op.Add }; }
+    if (raw same(s, "-")) { pass Binds{ rank: 9i64, op: Op.Subtract }; }
+    if (raw same(s, "<<")) { pass Binds{ rank: 8i64, op: Op.Left }; }
+    if (raw same(s, ">>")) { pass Binds{ rank: 8i64, op: Op.Right }; }
+    if (raw same(s, "&")) { pass Binds{ rank: 7i64, op: Op.And }; }
+    if (raw same(s, "^")) { pass Binds{ rank: 6i64, op: Op.Exclusive }; }
+    if (raw same(s, "|")) { pass Binds{ rank: 5i64, op: Op.Or }; }
+    if (raw same(s, "==")) { pass Binds{ rank: 4i64, op: Op.Same }; }
+    if (raw same(s, "!=")) { pass Binds{ rank: 4i64, op: Op.Other }; }
+    if (raw same(s, "<")) { pass Binds{ rank: 4i64, op: Op.Less }; }
+    if (raw same(s, ">")) { pass Binds{ rank: 4i64, op: Op.More }; }
+    if (raw same(s, "<=")) { pass Binds{ rank: 4i64, op: Op.LessOrSame }; }
+    if (raw same(s, ">=")) { pass Binds{ rank: 4i64, op: Op.MoreOrSame }; }
+    if (raw same(s, "&&")) { pass Binds{ rank: 3i64, op: Op.Both }; }
+    if (raw same(s, "||")) { pass Binds{ rank: 2i64, op: Op.Either }; }
+    pass Binds{ rank: 0i64, op: Op.Add };
+};
+func:rust_infix = int64(Desk->:d, Reading->:r, int64:least) never fails {
+    int64:x = raw rust_prefix(d, r);
+    while (!d.failed) unbounded {                              // each round takes an operator
+        Binds:b = raw binds_here(r);
+        if (b.rank == 0i64 || b.rank < least) { break; }
+        if (raw is_word_here(r, "as")) { drop rust_step(r); RustType:t = raw rust_type(d, r); if (d.failed) { pass 0i64; } x = raw add_type(r, NodeKind.Cast, t.type, x); continue; }
+        bool:many = raw is_sign(r, "@");
+        drop rust_step(r);
+        int64:y = raw rust_infix(d, r, b.rank + 1i64);
+        if (d.failed) { pass 0i64; }
+        x = is (many) : raw add_node(r, NodeKind.Many, x, y) : raw add_op(r, NodeKind.Binary, b.op, x, y);
+    }
+    pass is (d.failed) : 0i64 : x;
+};
+func:ends_a_range = bool(Reading->:r) never fails { pass r.token == Token.Done || (raw is_sign(r, "]")) || (raw is_sign(r, ")")) || (raw is_sign(r, ",")) || (raw is_sign(r, "}")); };
+func:rust_range = int64(Desk->:d, Reading->:r) never fails {
+    int64:x = 0i64;
+    if (!(raw is_sign(r, "..")) && !(raw is_sign(r, "..="))) { x = raw rust_infix(d, r, 1i64); if (d.failed) { pass 0i64; } }
+    bool:last_too = raw is_sign(r, "..=");
+    if (!last_too && !(raw is_sign(r, ".."))) { pass x; }
+    drop rust_step(r);
+    int64:y = 0i64;
+    if (last_too || !(raw ends_a_range(r))) { y = raw rust_infix(d, r, 1i64); if (d.failed) { pass 0i64; } }
+    int64:n = raw add_rust(r, RustNode.Range, x, y);
+    r.tree.nodes[n].flag = last_too;
+    pass n;
+};
+pub func:rust_assignment = int64(Desk->:d, Reading->:r) never fails {
+    if (r.depth > 200i64) { pass raw refused(d, r, "This expression goes too deep"); }
+    r.depth = r.depth + 1i64;
+    defer { r.depth = r.depth - 1i64; }
+    int64:x = raw rust_range(d, r);
+    if (d.failed) { pass 0i64; }
+    if (raw is_sign(r, "=")) { drop rust_step(r); int64:y = raw rust_assignment(d, r); pass is (d.failed) : 0i64 : raw add_rust(r, RustNode.Assign, x, y); }
+    if (r.token == Token.Sign && r.to - r.from_ >= 2i64 && (raw letter(r, r.to - 1i64)) == 61u8) {
+        string:w = raw copy_of(raw part(r.t, r.from_, r.to - 1i64));
+        uint8:c = raw byte_at(w, 0i64);
+        Op:op = Op.Same;
+        if (raw same(w, "<<")) { op = Op.Left; } else if (raw same(w, ">>")) { op = Op.Right; }
+        else if (w.len == 1i64) {
+            op = is (c == 43u8) : Op.Add : is (c == 45u8) : Op.Subtract : is (c == 42u8) : Op.Multiply : is (c == 47u8) : Op.Divide : is (c == 37u8) : Op.Remainder
+                 : is (c == 38u8) : Op.And : is (c == 124u8) : Op.Or : is (c == 94u8) : Op.Exclusive : Op.Same;
+        }
+        if (op != Op.Same) { drop rust_step(r); int64:y = raw rust_assignment(d, r); if (d.failed) { pass 0i64; } int64:n = raw add_rust(r, RustNode.AssignWith, x, y); r.tree.nodes[n].op = op; pass n; }
+    }
+    pass x;
+};

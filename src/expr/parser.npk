@@ -39,15 +39,17 @@ use "../value/arith.npk".*;
 use "./scene.npk".*;
 use "./tree.npk".*;
 use "../lang/language.npk".*;
+use "../lang/rust_expr.npk".*;
 
 #[derive(Copy)]
-enum:Token = { Done; Number; Char; Text; Name; Quoted; Dollar; Sign; };
+pub enum:Token = { Done; Number; Char; Text; Name; Dollar; Sign; Real; Byte; Bytes; Broken; };          // the last four: only in Rust
 
-struct:Reading = {
+pub struct:Reading = {
     string:t;
     int64:ends;
     Scene:scene;
     bool:cpp;
+    bool:rust;
     bool:commas;                 // a comma at the top belongs to the expression
     int64:depth;
     Token:token;
@@ -56,12 +58,14 @@ struct:Reading = {
     Tree:tree;
     TypeId:seen_type;            // what `type_here` has found, up to in front of `seen_to`
     int64:seen_to;
+    string:trouble;              // why the token is broken
 };
 
-func:letter = uint8(Reading->:r, int64:at) never fails { if (at >= r.ends) { pass 0u8; } pass raw byte_at(r.t, at); };
+pub func:letter = uint8(Reading->:r, int64:at) never fails { if (at >= r.ends) { pass 0u8; } pass raw byte_at(r.t, at); };
 
 // Goes to the next token.
-func:step = NIL(Reading->:r) never fails {
+pub func:step = NIL(Reading->:r) never fails {
+    if (r.rust) { drop rust_step(r); pass NIL; }
     int64:at = r.to;
     while (at < r.ends) decreases r.ends - at { if (!(raw is_blank(raw letter(r, at)))) { break; } at = at + 1i64; }
     r.from_ = at;
@@ -118,17 +122,17 @@ func:step = NIL(Reading->:r) never fails {
     pass NIL;
 };
 
-func:word_here = string(Reading->:r) never fails { pass raw copy_of(raw part(r.t, r.from_, is (r.to < 0i64) : r.ends : r.to)); };
-func:is_sign = bool(Reading->:r, string:s) never fails { pass r.token == Token.Sign && (raw same(raw part(r.t, r.from_, r.to), s)); };
-func:is_word_here = bool(Reading->:r, string:s) never fails { pass r.token == Token.Name && (raw same(raw part(r.t, r.from_, r.to), s)); };
+pub func:word_here = string(Reading->:r) never fails { pass raw copy_of(raw part(r.t, r.from_, is (r.to < 0i64) : r.ends : r.to)); };
+pub func:is_sign = bool(Reading->:r, string:s) never fails { pass r.token == Token.Sign && (raw same(raw part(r.t, r.from_, r.to), s)); };
+pub func:is_word_here = bool(Reading->:r, string:s) never fails { pass r.token == Token.Name && (raw same(raw part(r.t, r.from_, r.to), s)); };
 
-func:add_node = int64(Reading->:r, NodeKind:k, int64:a, int64:b) never fails {
-    drop list_push(@r.tree.nodes, Node{ kind: k, op: Op.Add, a: a, b: b, c: 0i64, next: 0i64, type: NO_TYPE, value: NO_VALUE, meaning: NO_MEANING, frame: r.scene.frame, name: NO_NAME, face: NO_FACE, number: 0i64, flag: false });
+pub func:add_node = int64(Reading->:r, NodeKind:k, int64:a, int64:b) never fails {
+    drop list_push(@r.tree.nodes, Node{ kind: k, op: Op.Add, a: a, b: b, c: 0i64, next: 0i64, type: NO_TYPE, value: NO_VALUE, meaning: NO_MEANING, frame: r.scene.frame, name: NO_NAME, rust: RustNode.Nothing, face: NO_FACE, number: 0i64, flag: false });
     pass r.tree.nodes.count - 1i64;
 };
-func:add_op = int64(Reading->:r, NodeKind:k, Op:op, int64:a, int64:b) never fails { int64:n = raw add_node(r, k, a, b); r.tree.nodes[n].op = op; pass n; };
-func:add_value = int64(Reading->:r, ValueId:v) never fails { int64:n = raw add_node(r, NodeKind.Constant, 0i64, 0i64); r.tree.nodes[n].value = v; pass n; };
-func:add_type = int64(Reading->:r, NodeKind:k, TypeId:t, int64:a) never fails { int64:n = raw add_node(r, k, a, 0i64); r.tree.nodes[n].type = t; pass n; };
+pub func:add_op = int64(Reading->:r, NodeKind:k, Op:op, int64:a, int64:b) never fails { int64:n = raw add_node(r, k, a, b); r.tree.nodes[n].op = op; pass n; };
+pub func:add_value = int64(Reading->:r, ValueId:v) never fails { int64:n = raw add_node(r, NodeKind.Constant, 0i64, 0i64); r.tree.nodes[n].value = v; pass n; };
+pub func:add_type = int64(Reading->:r, NodeKind:k, TypeId:t, int64:a) never fails { int64:n = raw add_node(r, k, a, 0i64); r.tree.nodes[n].type = t; pass n; };
 
 // A sign that no expression has.
 func:is_strange = bool(Reading->:r) never fails { pass r.token == Token.Sign && (raw find_byte("`\\#;", raw letter(r, r.from_), 0i64)) >= 0i64; };
@@ -143,6 +147,7 @@ func:syntax = int64(Desk->:d, Reading->:r) never fails {
     pass 0i64;
 };
 func:expect = bool(Desk->:d, Reading->:r, string:s) never fails {
+    if (r.rust) { pass raw rust_expect(d, r, s); }
     if (d.failed) { pass false; }
     if (!(raw is_sign(r, s))) { discard(raw syntax(d, r)); pass false; }
     drop step(r);
@@ -665,7 +670,7 @@ func:not_known = int64(Desk->:d, string:name) never fails {
     pass 0i64;
 };
 
-func:meaning_node = int64(Desk->:d, Reading->:r, string:name, Meaning:m, FrameId:f) never fails {
+pub func:meaning_node = int64(Desk->:d, Reading->:r, string:name, Meaning:m, FrameId:f) never fails {
     if (m.kind == MeaningKind.TypeName) { pass raw add_type(r, NodeKind.TypeName, raw type_of(d, m.entry), 0i64); }
     int64:n = raw add_node(r, NodeKind.Name, 0i64, 0i64);
     NameId:own = raw name_id(@d.s, @d.names, name);
@@ -922,7 +927,7 @@ func:name = int64(Desk->:d, Reading->:r) never fails {
     pass raw meaning_node(d, r, w, m, r.scene.frame);
 };
 
-func:dollar = int64(Desk->:d, Reading->:r) never fails {
+pub func:dollar = int64(Desk->:d, Reading->:r) never fails {
     string:w = raw word_here(r);
     drop step(r);
     bool:two = (raw byte_at(w, 1i64)) == 36u8;
@@ -1162,6 +1167,7 @@ func:infix = int64(Desk->:d, Reading->:r, int64:least) never fails {
 };
 
 func:assignment = int64(Desk->:d, Reading->:r) never fails {
+    if (r.rust) { pass raw rust_assignment(d, r); }
     int64:x = raw infix(d, r, 1i64);
     if (d.failed) { pass 0i64; }
     if (raw is_sign(r, "?")) {
@@ -1208,9 +1214,19 @@ pub func:read_expression = Tree(Desk->:d, string:t, int64:at, Scene:scene, bool:
     bool:cpp = !(raw is_c_at(d, scene.in_unit));
     // Without a program that runs, names are meant as in the file of `main`
     if (cpp && scene.in_unit.i == 0i64) { scene.in_unit = raw main_unit(d); }
-    Reading:r = Reading{ t: raw copy_of(raw from(t, at)), ends: t.len - at, scene: scene, cpp: cpp, commas: commas, depth: 0i64, token: Token.Done, from_: 0i64, to: 0i64, tree: raw tree_new(), seen_type: NO_TYPE, seen_to: 0i64 };
-    drop list_push(@r.tree.nodes, Node{ kind: NodeKind.Constant, op: Op.Add, a: 0i64, b: 0i64, c: 0i64, next: 0i64, type: NO_TYPE, value: NO_VALUE, meaning: NO_MEANING, frame: NO_FRAME, name: NO_NAME, face: NO_FACE, number: 0i64, flag: false });
+    bool:rust = cpp && (raw same(raw language_at(d, scene.in_unit), "rust"));
+    Reading:r = Reading{ t: raw copy_of(raw from(t, at)), ends: t.len - at, scene: scene, cpp: cpp && !rust, rust: rust, commas: commas, depth: 0i64, token: Token.Done, from_: 0i64, to: 0i64, tree: raw tree_new(), seen_type: NO_TYPE, seen_to: 0i64, trouble: "" };
+    drop list_push(@r.tree.nodes, Node{ kind: NodeKind.Constant, op: Op.Add, a: 0i64, b: 0i64, c: 0i64, next: 0i64, type: NO_TYPE, value: NO_VALUE, meaning: NO_MEANING, frame: NO_FRAME, name: NO_NAME, rust: RustNode.Nothing, face: NO_FACE, number: 0i64, flag: false });
     drop step(@r);
+    if (rust) {
+        int64:own = raw rust_assignment(d, @r);
+        if (!d.failed && r.token != Token.Done && (commas || !(raw is_sign(@r, ",")))) { drop rust_syntax(d, @r); }
+        r.tree.root = own;
+        r.tree.good = !d.failed;
+        r.tree.rust = true;
+        r.tree.taken = at + r.from_;
+        pass move(r.tree);
+    }
     int64:x = raw comma(d, @r);
     // It was seen before anything was asked about the name in front of it
     if (d.failed && d.code == Code.NameUnknown && (raw is_strange(@r))) { drop strange_sign(d, @r); }

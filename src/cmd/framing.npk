@@ -140,6 +140,21 @@ func:arguments_of_frame = NIL(Desk->:d, FrameId:f, List<DieRef>->:out) never fai
     pass NIL;
 };
 
+// What a parameter holds. LLVM may forget that of a folded function, and know it of a variable with the same name beside it.
+func:value_of_argument = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
+    ValueId:v = raw value_of_entry(d, e, f);
+    if (d.failed || d.s.values[v.i].whereabouts != Whereabouts.Gone || (raw tag_at(d, d.s.frames[f.i].entry)) != TAG_INLINED_SUBROUTINE) { pass v; }
+    List<DieRef>:all = raw list_init::<DieRef>(8i64);
+    drop names_of_block(d, d.s.frames[f.i].entry, @all);
+    string:name = raw name_at(d, e);
+    for (int64:i in 0i64...all.count) {
+        if ((raw is_parameter(d, all[i])) || !(raw same(raw name_at(d, all[i]), name))) { continue; }
+        ValueId:twin = raw value_of_entry(d, all[i], f);
+        if (d.failed) { d.failed = false; continue; }
+        if (d.s.values[twin.i].whereabouts != Whereabouts.Gone) { pass twin; }
+    }
+    pass v;
+};
 // Whether what a reference leads to is still the same number.
 func:is_still = bool(Desk->:d, ValueId:v, TypeId:to, uint64:bits) never fails {
     ValueId:now = raw value_at(d, to, raw address_in(d, v));
@@ -160,7 +175,7 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
         string:name = raw name_at(d, all[i]);
         if (raw same(arguments, "none")) { drop put(o, name); drop put(o, "=..."); continue; }
         Mark:m = raw values_mark(d);
-        ValueId:v = raw value_of_entry(d, all[i], f);
+        ValueId:v = raw value_of_argument(d, all[i], f);
         string:why = "";
         bool:bad = d.failed;
         if (!bad && d.s.values[v.i].whereabouts != Whereabouts.Gone) { discard(raw fetched(d, v)); bad = d.failed; }
@@ -275,7 +290,7 @@ func:frame_file = string(Desk->:d, int64:file) never fails {
 };
 // Shows the line where something stands. `list` goes on around it.
 pub func:show_frame_line = NIL(Desk->:d, int64:file, int64:line) never fails {
-    drop say_source_line(d, file, line);
+    drop say_line_of_unit(d, file, line, is (raw runs(d)) : (raw here_at(d, raw look_at(d, raw chosen_frame(d)))).in_unit : UnitId{ i: 0i64 });
     int64:o = raw open_source(d, file);
     int64:size = raw number_of(d, S_LISTSIZE);
     if (size < 0i64) { size = 10i64; }
@@ -330,7 +345,7 @@ func:put_variable = NIL(Desk->:d, DieRef:e, FrameId:f, int64:indent) never fails
     drop put_times(@d.out, 32u8, indent);
     drop put(@d.out, raw name_at(d, e));
     drop put(@d.out, " = ");
-    ValueId:v = raw value_of_entry(d, e, f);
+    ValueId:v = is (raw is_parameter(d, e)) : raw value_of_argument(d, e, f) : raw value_of_entry(d, e, f);
     drop put_shown(d, @d.out, v, @l, raw name_at(d, e));
     drop put_byte(@d.out, 10u8);
     drop values_drop(d, m);

@@ -28,6 +28,7 @@ use "./parser.npk".*;
 use "../live/libraries.npk".*;
 use "../run/spaces.npk".*;
 use "../lang/exceptions.npk".*;
+use "../lang/rust_work.npk".*;
 
 func:refuse = ValueId(Desk->:d, string:what) never fails { drop wrong(d, Code.ExprTypes, what); pass NO_VALUE; };
 
@@ -37,6 +38,17 @@ pub struct:TextSaid = { bool:good; Block:bytes; int64:len; };
 pub func:text_in = TextSaid(Desk->:d, ValueId:v, int64:most) never fails {
     TextSaid:none = TextSaid{ good: false, bytes: NO_BLOCK, len: 0i64 };
     TypeKind:k = raw value_kind(d, v);
+    if (raw is_struct_kind(k)) {
+        // &str of Rust has no zero at its end
+        TextBytes:x = raw text_bytes(d, v);
+        if (d.failed) { pass none; }
+        if (x.is_text) {
+            Block:b = raw block_new(x.bytes.len + 1i64);
+            for (int64:i in 0i64...x.bytes.len) { drop put8(b, i, raw byte_at(x.bytes, i)); }
+            drop put8(b, x.bytes.len, 0u8);
+            pass TextSaid{ good: true, bytes: b, len: is (x.bytes.len > most) : most : x.bytes.len };
+        }
+    }
     if (k == TypeKind.Array && d.s.values[v.i].whereabouts != Whereabouts.Memory) {
         if (!(raw fetched(d, v))) { pass none; }
         Block:own = raw value_block(d, v);

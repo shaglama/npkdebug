@@ -109,4 +109,6 @@ What comes over the line is input like a file: lengths are checked, a packet has
 
 `print f(1)` and `call`: the registers are kept, the stack goes below the red zone to a multiple of 16, arguments are placed by the ABI's classes (`../npkcee/src/abi/sysv.npk` has them), and the return address leads to a trap. At its end the value is fetched as for `finish`, and the registers come back (`case:functions_that_return_structures_and_floats`). If the program has a shadow stack, the return address goes there as well.
 
+**Functions of Rust** have no such rules on paper. What the compiler does was found by trying (`src/lang/rust_call.npk`): whatever structures are around it, one number goes into one register and two into two; other things of up to 8 bytes go as a number, larger ones by their address, and what has no size not at all. Results come back the same way. A call is turned into one of C that puts the same into the same registers. A function whose symbol isn't one of Rust's goes by the rules of C (`case:functions_of_rust_give_back_two_numbers`).
+
 If it stops on the way, its frame stays, with `<function called from gdb>` below it (`case:a_call_that_stops_keeps_a_frame_of_its_own`), or it's taken off with `set unwind-on-signal`. Other threads run during a call unless `scheduler-locking` says otherwise.

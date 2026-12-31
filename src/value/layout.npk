@@ -14,6 +14,7 @@ use "../dwarf/type_store.npk".*;
 use "../cmd/table.npk".*;
 use "./print_type.npk".*;
 use "./value.npk".*;
+use "../lang/rust.npk".*;
 
 fixed int64:COLUMN = 27i64;                                    // how wide the notes in front are
 
@@ -81,8 +82,56 @@ func:put_members = NIL(Desk->:d, Buf->:o, TypeId:b, int64:level, int64:base, boo
     pass NIL;
 };
 
+// The same as Rust has it. Its compiler puts fields into an order of its own, and here they stand as they lie.
+func:put_rust_layout = NIL(Desk->:d, Buf->:o, TypeId:b, bool:hex) never fails {
+    RustForm:form = raw rust_form(d, b);
+    if (form == RustForm.Tuple || form == RustForm.Unit) { drop put_rust_opened(d, o, b, 0i64); pass NIL; }
+    bool:union_ = form == RustForm.Union;
+    bool:round = form == RustForm.TupleStruct;
+    drop put(o, is (union_) : "union " : "struct ");
+    drop put(o, raw type_name(d, b));
+    drop put(o, is (round) : " (\n" : " {\n");
+    int64:n = raw part_count(d, b);
+    List<int64>:order = raw list_init::<int64>(8i64);
+    for (int64:i in 0i64...n) {
+        int64:k = order.count;
+        drop list_push(@order, i);
+        while (k > 0i64) decreases k { if ((raw type_part(d, b, order[k - 1i64])).at <= (raw type_part(d, b, i)).at) { break; } order[k] = order[k - 1i64]; k = k - 1i64; }
+        order[k] = i;
+    }
+    int64:ends = 0i64;
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, b, order[i]);
+        int64:size = raw type_size(d, p.type);
+        if (union_) { drop put(o, "/*                "); }
+        else {
+            if (ends > 0i64 && p.at > ends) { drop put_hole(o, (p.at - ends) * 8i64, "hole"); }
+            drop put(o, "/* ");
+            drop put_wide_number(o, p.at, 6i64, hex);
+            drop put(o, "      |  ");
+            ends = p.at + size;
+        }
+        drop put_wide_number(o, size, 6i64, hex);
+        drop put(o, " */    ");
+        if (!round) { drop put(o, raw name_text(@d.s, p.name)); drop put(o, ": "); }
+        drop put_rust_type(d, o, p.type, 0i64);
+        drop put(o, ",\n");
+    }
+    int64:whole = raw type_size(d, b);
+    if (!union_ && ends > 0i64) { drop put_hole(o, (whole - ends) * 8i64, "padding"); }
+    drop put_byte(o, 10u8);
+    drop put_times(o, 32u8, COLUMN + 4i64);
+    drop put(o, "/* total size (bytes): ");
+    drop put_wide_number(o, whole, 4i64, false);
+    drop put(o, " */\n");
+    drop put_times(o, 32u8, COLUMN + 2i64);
+    drop put_byte(o, is (round) : 41u8 : 125u8);
+    pass NIL;
+};
+
 // `struct NAME { ... } name`, all of whose structures are opened.
 pub func:put_laid_out = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:level, int64:base, bool:hex) never fails {
+    if (raw speaks_rust(d)) { drop put_rust_layout(d, o, raw plain_type(d, t), hex); pass NIL; }
     Declared:x = raw declared(d, t, name, level == 0i64);
     TypeId:b = x.base;
     if (d.s.types[b.i].declared_only) { b = raw definition_of(d, b); }
@@ -107,6 +156,7 @@ pub func:put_laid_out = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:leve
 };
 // Whether a type is a structure in the end, so that it has a layout.
 pub func:has_layout = bool(Desk->:d, TypeId:t) never fails {
+    if (raw speaks_rust(d)) { TypeKind:k = d.s.types[(raw plain_type(d, t)).i].kind; pass (raw is_struct_kind(k)) && k != TypeKind.Variant; }
     TypeId:b = (raw declared(d, t, "", false)).base;
     b = raw plain_type(d, b);
     // A pointer behind a typedef leads on

@@ -14,6 +14,7 @@ use "../dwarf/type_store.npk".*;
 use "../dwarf/entries.npk".*;
 use "../contracts/dwarf_spec.npk".*;
 use "../lang/language.npk".*;
+use "../lang/rust.npk".*;
 
 // How a type is said: a name such as `int`, and around the thing that has it, stars, brackets and parameters.
 pub struct:Declared = { TypeId:base; string:front; string:around; string:nick; };           // `front` has const and the like; `nick` is another name for the base, or empty
@@ -127,9 +128,9 @@ pub func:parameters_from = string(Desk->:d, TypeId:f, bool:whole) never fails {
 };
 
 pub func:sort_of = string(TypeKind:k) pure never fails {
-    pass is (k == TypeKind.Structure) : "struct " : is (k == TypeKind.Class) : "class " : is (k == TypeKind.Union) : "union " : is (k == TypeKind.Enumeration || k == TypeKind.Flags) : "enum " : "";
+    pass is (k == TypeKind.Structure || k == TypeKind.Variant) : "struct " : is (k == TypeKind.Class) : "class " : is (k == TypeKind.Union) : "union " : is (k == TypeKind.Enumeration || k == TypeKind.Flags) : "enum " : "";
 };
-func:is_made = bool(TypeKind:k) pure never fails { pass k == TypeKind.Structure || k == TypeKind.Class || k == TypeKind.Union || k == TypeKind.Enumeration || k == TypeKind.Flags; };
+func:is_made = bool(TypeKind:k) pure never fails { pass k == TypeKind.Structure || k == TypeKind.Variant || k == TypeKind.Class || k == TypeKind.Union || k == TypeKind.Enumeration || k == TypeKind.Flags; };
 
 // What a base type is called, without its parts.
 pub func:base_name = string(Desk->:d, TypeId:t) never fails {
@@ -159,7 +160,7 @@ func:put_declared = NIL(Buf->:o, string:front, string:base, string:around) never
 };
 
 // `whatis`: the type in one line.
-pub func:type_text = string(Desk->:d, TypeId:t) never fails { pass raw type_text_of(d, t, ""); };
+pub func:type_text = string(Desk->:d, TypeId:t) never fails { if (raw speaks_rust(d)) { pass raw rust_type_text(d, t); } pass raw type_text_of(d, t, ""); };
 pub func:type_text_of = string(Desk->:d, TypeId:t, string:name) never fails {
     Declared:x = raw declared(d, t, name, false);
     Buf:o = raw buf_new();
@@ -190,6 +191,7 @@ pub func:put_values = NIL(Desk->:d, Buf->:o, TypeId:t) never fails {
 
 // A type with what it's made of. At depth 1 a structure is opened, at 0 only one without a name, and below that none.
 pub func:put_opened = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:indent, int64:depth) never fails {
+    if (raw speaks_rust(d)) { drop put_rust_opened(d, o, t, indent); pass NIL; }
     Declared:x = raw declared(d, t, name, depth == 1i64);
     TypeId:b = x.base;
     if (d.s.types[b.i].declared_only) { b = raw definition_of(d, b); }
@@ -202,7 +204,7 @@ pub func:put_opened = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:indent
     drop put(o, is (k.kind == TypeKind.Flags) : "flag " : raw sort_of(k.kind));
     if (scoped && k.kind == TypeKind.Enumeration) { if (raw is_enum_class(d, b)) { drop put(o, "class "); } }
     if (k.name.i != 0i64) { drop put(o, raw args_with_nicks(d, raw name_text(@d.s, k.name))); drop put_byte(o, 32u8); }
-    if (scoped && k.kind == TypeKind.Enumeration && k.target.i != 0i64 && k.target.i != (raw known_type(d, T_VOID)).i) { drop put(o, ": "); drop put(o, raw type_text(d, k.target)); drop put_byte(o, 32u8); }
+    if (scoped && k.kind == TypeKind.Enumeration && k.target.i != 0i64 && !(raw is_rust_unit(d, k.entry.of)) && k.target.i != (raw known_type(d, T_VOID)).i) { drop put(o, ": "); drop put(o, raw type_text(d, k.target)); drop put_byte(o, 32u8); }
     bool:made_nicks = false;
     int64:section = raw usual_access(k.kind);
     bool:is_class = scoped && (k.kind == TypeKind.Structure || k.kind == TypeKind.Class || k.kind == TypeKind.Union);

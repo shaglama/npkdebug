@@ -191,12 +191,28 @@ func:most_bytes = bool(Desk->:d, Value->:x) never fails {
     if (x.len <= (is (most < 0i64) : 4294967296i64 : most)) { pass true; }
     drop wrong(d, Code.ExprTypes, "");
     string:name = raw type_name(d, x.type);
-    if (name.len > 0i64) { drop put(@d.said, name); drop put(@d.said, " requires "); } else { drop put(@d.said, "value requires "); }
+    if (name.len > 0i64) { drop put(@d.said, "value of type `"); drop put(@d.said, name); drop put(@d.said, "' requires "); } else { drop put(@d.said, "value requires "); }
     drop put_signed(@d.said, x.len);
     drop put(@d.said, is (most < 0i64) : " bytes, which is more than there's room for" : " bytes, which is more than max-value-size");
     pass false;
 };
 
+// The same for an array that's shown, of which no more than so many elements are wanted (-1: all). If those aren't too many, it doesn't
+// matter that all of it would be: then as much is read as may be, and its `len` says how much that is.
+pub func:fetched_for = bool(Desk->:d, ValueId:v, int64:elements) never fails {
+    Value:x = d.s.values[v.i];
+    int64:most = raw number_of(d, S_MAX_VALUE_SIZE);
+    if (x.bytes_at >= 0i64 || x.whereabouts != Whereabouts.Memory || most < 0i64 || x.len <= most) { pass raw fetched(d, v); }
+    int64:each = raw type_size(d, d.s.types[(raw plain_type(d, x.type)).i].target);
+    // A length of more than 31 bits is junk, as that of an array which hasn't been made yet
+    if (each < 1i64 || elements < 0i64 || elements > most / each || x.len / each > 2147483647i64) { pass raw fetched(d, v); }
+    x.len = (most / each) * each;
+    d.s.values[v.i] = x;
+    if (raw fetched(d, v)) { pass true; }
+    x.len = raw type_size(d, x.type);
+    d.s.values[v.i] = x;
+    pass false;
+};
 // Makes sure that a value's bytes are there. False, with an error, if they can't be read.
 pub func:fetched = bool(Desk->:d, ValueId:v) never fails {
     Value:x = d.s.values[v.i];

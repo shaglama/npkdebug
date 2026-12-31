@@ -53,12 +53,11 @@ pub func:behind_start = uint64(Desk->:d, uint64:at) never fails {
     pass from_ +% (p =>! uint64);
 };
 
-func:made_by_clang = bool(Desk->:d, Here:h) never fails {
-    if (h.in_unit.i == 0i64) { pass false; }
-    if (h.in_unit.i >= d.dw.names.count) { pass false; }
-    string:maker = raw said_text(d.dw.names[h.in_unit.i].maker);
-    pass (raw find(maker, "clang", 0i64)) >= 0i64 || (raw find(maker, "rustc", 0i64)) >= 0i64;
+func:maker_of = string(Desk->:d, Here:h) never fails {
+    if (h.in_unit.i == 0i64 || h.in_unit.i >= d.dw.names.count) { pass ""; }
+    pass raw copy_of(raw said_text(d.dw.names[h.in_unit.i].maker));
 };
+func:made_by_clang = bool(Desk->:d, Here:h) never fails { string:maker = raw maker_of(d, h); pass (raw find(maker, "clang", 0i64)) >= 0i64 || (raw find(maker, "rustc", 0i64)) >= 0i64; };
 
 // Whoever writes in assembler wants to see all of it, so nothing is a beginning there.
 func:by_assembler = bool(Desk->:d, Here:h) never fails {
@@ -86,10 +85,25 @@ pub func:after_prologue = uint64(Desk->:d, uint64:start) never fails {
         }
         if (second != 0u64) { pass second +% bias; }
     }
-    pass raw step_place(d, start);
+    pass raw behind_pushes(d, start);
 };
-// Where `step` stops in a function that it goes into: behind the frame pointer, and at the beginning of a line.
+// Where `step` stops in a function that it goes into. If the name of the compiler begins with `clang`, as that of rustc does and that of
+// Ubuntu's clang doesn't, gdb goes to the first line behind the beginning that isn't above it in the file: what a function has folded
+// in often stands further up. (Found by looking where it stops.)
 pub func:step_place = uint64(Desk->:d, uint64:start) never fails {
+    Here:h = raw here_at(d, start);
+    if (!(raw begins(raw maker_of(d, h), "clang ")) || !h.line.good) { pass raw behind_pushes(d, start); }
+    FunctionRow:f = raw function_here(d, h);
+    UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, h.in_unit);
+    for (int64:i in l.first...(l.first + l.count)) {
+        LineRow:r = d.src.rows[i];
+        if (r.address <= h.address || r.address >= f.high || r.ends || r.joined || r.line == 0i32) { continue; }
+        if (r.statement && (((r.line => int64) >= h.line.line) || ((r.file => int64) != h.line.file))) { pass r.address +% (start -% h.address); }
+    }
+    pass raw after_prologue(d, start);
+};
+// By the code alone: behind the frame pointer, and at the beginning of a line.
+func:behind_pushes = uint64(Desk->:d, uint64:start) never fails {
     Here:h = raw here_at(d, start);
     if (raw by_assembler(d, h)) { pass start; }
     uint64:bias = start -% h.address;

@@ -7,6 +7,7 @@ mod:eval;
 
 use "../lang/cpp_casts.npk".*;
 use "../lang/overloads.npk".*;
+use "../lang/rust_work.npk".*;
 use "../lang/cpp.npk".*;
 use "../lang/cpp_types.npk".*;
 use "../lang/cpp_names.npk".*;
@@ -80,7 +81,7 @@ func:placeless = ValueId(Desk->:d, TypeId:t) never fails {
     pass v;
 };
 
-func:name_value = ValueId(Desk->:d, Node:x, bool:quiet) never fails {
+pub func:name_value = ValueId(Desk->:d, Node:x, bool:quiet) never fails {
     if (x.meaning.kind == MeaningKind.Symbol) { pass raw symbol_value(d, x, quiet, false); }
     if (quiet && x.meaning.kind == MeaningKind.Data) {
         bool:was = d.failed;
@@ -630,6 +631,7 @@ func:call_value = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:as_type, bool:quie
 
 pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
     if (d.failed || n == 0i64) { pass NO_VALUE; }
+    if (t.rust) { d.cpp_now = false; bool:done = false; ValueId:own = raw rust_worked(d, t, n, quiet, @done); if (done || d.failed) { pass own; } }
     Node:x = t.nodes[n];
     bool:cpp = t.scoped;
     d.cpp_now = cpp;
@@ -916,7 +918,8 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             // What it is may be asked of a virtual one too
             if (quiet) { List<Candidate>:all = raw members_named(d, x.type, name, 0i64); if (all.count > 0i64) { pass raw value_at(d, all[0i64].type, raw method_address(d, all[0i64].entry)); } }
             pass raw member_of_class(d, x.type, name, false);
-        }
+        },
+        (NodeKind.Rust) { }                                    // `rust_worked` has done it
     }
     pass NO_VALUE;
 };

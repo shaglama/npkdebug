@@ -67,8 +67,12 @@ A `TypeId` is a row: kind, size, name, and the first and number of its parts. Ro
 
 - **C++**: base classes also virtual ones, whose place is in the object's table; static members; member functions with overloads, chosen by the types of the arguments; operators and conversions that the program has; references that are looked through; `this` whose members have their short names; templates by name with parameters; anonymous namespaces and `inline` ones; the true type of an object from its table of virtual functions (`set print object`) (`case:objects_and_their_bases`, `case:this_is_an_object`).
 - **Exceptions** are caught at `__cxa_throw`, `__cxa_begin_catch` and `__cxa_rethrow` of the C++ runtime (`case:exceptions_are_caught`).
-- **Rust**: paths with `::`, enums with data as variants, `&str` and slices as text and lists, tuples, `Option` and `Box`, and Rust's own way of writing values and types.
+- **Rust** writes values and types its own way: `Point {x: 1, y: -2}`, `Pair (3, 120 'x')`, `(7, true)`, `*mut i32`, `[u8; 3]` (`case:rust_values_are_written_as_in_rust`, `case:types_of_rust_are_opened`). To the debug information a tuple, a slice and a text are structures, and only their names and fields tell them from others: `&str` is a pointer with a length.
+- **An enum of Rust** has a `DW_TAG_variant_part`: a member, often one that a variant uses itself, holds a number, and each variant says for which numbers it's there (`case:an_enum_shows_the_variant_that_is_there`). An object behind a trait, `&dyn Area`, is a pointer with a table of functions beside it. The variable that stands for the table names the type that it's for (`case:what_stands_behind_a_trait`).
+- **The `main` of a program in Rust** has the mark `DW_AT_main_subprogram`. The one that the linker sees only starts it.
 - **Names in symbols** of both, the older and the newer kind of Rust's among them, are made readable by the code of `../npkld/src/resolve/demangle.npk` and `rust_name.npk` (`case:names_of_cpp_are_made_readable`).
+
+**What the linker has left out**, because nobody needed it, is still told of, at address 0 or at the highest one. Such functions and variables aren't there for anybody who asks.
 
 Other languages in DWARF are shown by the rules of C, with their own names.
 
