@@ -24,6 +24,7 @@ pub struct:CoreThread = {
     int64:wide_at;               // that of XSAVE, or 0
     int64:wide_len;
     int64:reason_at;             // siginfo, or 0
+    int64:shadow_at;             // the pointer of the shadow stack, or 0
 };
 #[derive(Copy)]
 pub struct:CoreMap = { uint64:low; uint64:high; uint64:offset; int64:name_at; int64:name_len; int64:file; };      // what was mapped where. `file` is a row of `files`, or -1 as long as nobody has asked
@@ -41,12 +42,14 @@ pub struct:CoreFile = {
     int64:auxv_len;
     XLayout:layout;              // where the parts of XSAVE stand on the machine that wrote it, if the file says so
     bool:has_layout;
+    bool:has_shadow;             // the machine that wrote it can keep a shadow stack
 };
 fixed int64:MOST_THREADS = 100000i64;
+fixed uint64:NT_GDB_REGISTERS = 0FF000000hexu64;                // gdb's own note: which registers there are, as XML
 
 pub func:no_core = CoreFile(string:path, string:fault) never fails {
     pass CoreFile{ path: raw copy_of(path), fault: raw copy_of(fault), held: FileBytes{ fault: 0i64, held: NO_BLOCK, len: 0i64, mapped: false, changed: 0i64 }, loads: raw list_init::<CoreLoad>(32i64), threads: raw list_init::<CoreThread>(4i64),
-                   maps: raw list_init::<CoreMap>(32i64), files: raw list_init::<FileBytes>(4i64), process: 0i64, command: "", auxv_at: 0i64, auxv_len: 0i64, layout: X_OLD, has_layout: false };
+                   maps: raw list_init::<CoreMap>(32i64), files: raw list_init::<FileBytes>(4i64), process: 0i64, command: "", auxv_at: 0i64, auxv_len: 0i64, layout: X_OLD, has_layout: false, has_shadow: false };
 };
 pub func:is_empty_core = bool(CoreFile->:c) never fails { pass c.held.len == 0i64; };
 
@@ -102,7 +105,7 @@ func:read_notes = NIL(CoreFile->:c, uint8[]:b, int64:from_, int64:len) never fai
 func:read_note = NIL(CoreFile->:c, uint8[]:b, uint64:kind, int64:at, int64:size) never fails {
     int64:last = c.threads.count - 1i64;
     if (kind == NT_PRSTATUS && size >= 328i64 && last < MOST_THREADS) {
-        drop list_push(@c.threads, CoreThread{ task: (raw u32_at(b, at + 32i64)) =>! int64, signal: (raw u16_at(b, at + 12i64)) =>! int64, general_at: at + 112i64, float_at: 0i64, wide_at: 0i64, wide_len: 0i64, reason_at: 0i64 });
+        drop list_push(@c.threads, CoreThread{ task: (raw u32_at(b, at + 32i64)) =>! int64, signal: (raw u16_at(b, at + 12i64)) =>! int64, general_at: at + 112i64, float_at: 0i64, wide_at: 0i64, wide_len: 0i64, reason_at: 0i64, shadow_at: 0i64 });
         pass NIL;
     }
     if (kind == NT_PRPSINFO && size >= 136i64) {
@@ -115,11 +118,14 @@ func:read_note = NIL(CoreFile->:c, uint8[]:b, uint64:kind, int64:at, int64:size)
     if (kind == NT_AUXV) { c.auxv_at = at; c.auxv_len = size; pass NIL; }
     if (kind == NT_FILE) { drop read_maps(c, b, at, size); pass NIL; }
     if (kind == NT_X86_XSAVE_LAYOUT) { drop read_layout(c, b, at, size); pass NIL; }
+    // gdb puts in which registers there are, in words
+    if (kind == NT_GDB_REGISTERS) { if ((raw find(raw view(b, TextAt{ at: at, len: size }), "pl3_ssp", 0i64)) >= 0i64) { c.has_shadow = true; } pass NIL; }
     if (last < 0i64) { pass NIL; }
     CoreThread:t = c.threads[last];
     if (kind == NT_FPREGSET && size >= 512i64) { t.float_at = at; }
     if (kind == NT_X86_XSTATE && size >= 576i64) { t.wide_at = at; t.wide_len = size; }
     if (kind == NT_SIGINFO && size >= 128i64) { t.reason_at = at; }
+    if (kind == NT_X86_SHSTK && size >= 8i64) { t.shadow_at = at; c.has_shadow = true; }
     c.threads[last] = t;
     pass NIL;
 };
@@ -153,6 +159,22 @@ func:read_layout = NIL(CoreFile->:c, uint8[]:b, int64:at, int64:size) never fail
         c.has_layout = true;
     }
     pass NIL;
+};
+
+// Where the parts of XSAVE stand that a thread's area has. If the file doesn't say it, the size does, for each kind of processor has
+// its own. The answer is whether that's known.
+pub func:core_layout = bool(CoreFile->:c, int64:len, XLayout->:out) never fails {
+    if (c.has_layout) { (<-out) = c.layout; pass true; }
+    if (len == 832i64) { (<-out) = XLayout{ ymm: 576i64, k: 0i64, zmm_low: 0i64, zmm_high: 0i64, pkru: 0i64 }; pass true; }
+    if (len == 2696i64) { (<-out) = XLayout{ ymm: 576i64, k: 1088i64, zmm_low: 1152i64, zmm_high: 1664i64, pkru: 2688i64 }; pass true; }
+    if (len == 2432i64 || len == 2440i64) { (<-out) = XLayout{ ymm: 576i64, k: 832i64, zmm_low: 896i64, zmm_high: 1408i64, pkru: is (len == 2440i64) : 2432i64 : 0i64 }; pass true; }
+    pass false;
+};
+// The shadow stack's pointer of a thread, or false.
+pub func:core_shadow = bool(CoreFile->:c, int64:task, uint64->:out) never fails {
+    uint8[]:b = raw file_view(c.held);
+    for (int64:i in 0i64...c.threads.count) { if (c.threads[i].task == task && c.threads[i].shadow_at != 0i64) { (<-out) = raw u64_at(b, c.threads[i].shadow_at); pass true; } }
+    pass false;
 };
 
 // --- memory --------------------------------------------------------------------------------------------------------------------------------

@@ -19,6 +19,7 @@ use "../cmd/running.npk".*;
 use "../stack/frames.npk".*;
 use "./value_store.npk".*;
 use "./value.npk".*;
+use "../target/target.npk".*;
 
 // What a name behind a $ means: a register, or some bytes of one, or several in a row.
 #[derive(Copy)]
@@ -191,7 +192,7 @@ pub func:register_value = ValueId(Desk->:d, Face:f, FrameId:frame, bool:type_onl
     if (type_only && !(raw runs(d))) { pass raw zero_value(d, t); }
     if (!(raw runs(d))) { drop wrong(d, Code.RunRegister, "No registers."); pass NO_VALUE; }
     if (f.reg > RIP && (raw frame_bytes(d, frame, f.reg)).len == 0i64) {
-        if (f.reg != PL3_SSP || !d.g.live.has_shadow) { pass NO_VALUE; }
+        if (f.reg != PL3_SSP || !(raw t_has_shadow(@d.s, @d.g, d.s.here_thread))) { pass NO_VALUE; }
         // The program hasn't asked for a shadow stack
         ValueId:none = raw gone_value(d, t);
         ValueMore:x = d.vals.more[none.i];

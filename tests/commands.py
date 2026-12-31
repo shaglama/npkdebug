@@ -22,6 +22,7 @@ import os
 import pathlib
 import random
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -253,11 +254,12 @@ def threads(ours):
 
 
 # How each program comes to where it ends, and what's asked about its core file
+WIDE = re.compile(r"(k\d|[xyz]mm\d+|pkru|mxcsr|pl3_ssp|Invalid register|[a-z0-9_]+ +<unavailable>)")
 CORES = {
     "signals fault": ["handle SIGUSR1 nostop noprint", "handle SIGUSR2 nostop noprint", "run"], "threads": ["break 16", "run", "continue"], "calls-pie": ["break leaf", "run"], "fast": ["break last", "run"],
     "spaces": ["break look", "run"], "registers": ["break 60", "run"], "values": ["break main", "run"], "bare": ["starti", "stepi 3"], "calls-static": ["break leaf", "run"], "folded-2": ["break main", "run", "step 6"],
 }
-ASKED = ["info threads", "bt", "thread apply all bt", "info frame", "info registers", "info registers mxcsr st0 xmm1 ymm3 k1 fs_base", "info all-registers", "info locals", "info args", "x/8i $pc", "x/64xb $sp", "x/16xg $sp",
+ASKED = ["info threads", "bt", "thread apply all bt", "info frame", "info registers", "info registers mxcsr st0 xmm1 fs_base ymm3 k1", "info all-registers", "info locals", "info args", "x/8i $pc", "x/64xb $sp", "x/16xg $sp",
          "info sharedlibrary", "info auxv", "info proc", "info proc mappings", "info proc stat", "info files", "print $_siginfo", "print $_", "info inferiors", "info program", "up", "info locals", "print $sp", "frame 0", "info symbol $pc",
          "info line *$pc", "disassemble $pc,+30", "print $rip = 5", "set var *(char *)$sp = 1", "print *(char *)0", "stepi", "next", "continue", "finish", "until", "print getpid()", "call (int)getpid()", "checkpoint", "break main", "info breakpoints",
          "generate-core-file x", "kill", "thread 2", "bt 1", "print/x $rsp", "x/2xg $sp", "detach", "bt", "info inferiors", "info registers rip"]
@@ -282,6 +284,13 @@ def cores(ours):
         program, what, who, path = row
         said = [ask(tool, [f"core-file {path}", *ASKED], program=(program,), size=len(ASKED) + 1) for tool in (run.GDB, ours)]
         rows = [(f"{what}, by {who}: {c}", *(talks_.plain(re.sub(rf"(?m)^(?:{harness.OF_ITSELF.pattern})\n", "", t)) for t in pair)) for c, *pair in zip(["core-file", *ASKED], *said)]
+        # Some processors keep the wide registers in an area of a size that gdb doesn't know. Then it leaves them out, also those of
+        # its own files, or has no values for them (doc 02 §9)
+        there = [ask(tool, [f"core-file {path}", "info registers xmm1 ymm1 k1 pl3_ssp"], program=(program,), size=2)[-1] for tool in (run.GDB, ours)]
+        if ".reg-xstate" in said[0][0] or len(re.findall(r"(?m)^(ymm1|k1) ", there[0])) < len(re.findall(r"(?m)^(ymm1|k1) ", there[1])):
+            blind.add(who)
+            rows = [(c, *("".join(sorted(line for line in re.sub(r"(?m)^warning: .*\.reg-xstate/.*\n", "", t).splitlines(True) if not (" registers" in c or "all-registers" in c) or not WIDE.match(line))) for t in pair))
+                    for c, *pair in rows]
         # gdb's own file lacks the stack of a thread (doc 02 §9). It takes the whole command line for the name of the program, and doesn't
         # know a thread's address in a static program
         def allowed(r):
@@ -316,6 +325,51 @@ def cores(ours):
         bad.unlink()
         return [] if ended in (0, 1) and "something is wrong in npkdebug itself" not in said else [(f"damaged file {number} of {path}", "an end", f"{ended}: {said[-300:]}")]
 
+    def relaid(path):
+        """The registers are the same if the file comes from another kind of processor, whose wide ones lie elsewhere."""
+        data = pathlib.Path(path).read_bytes()
+        heads = struct.unpack_from("<Q", data, 32)[0]
+        kind, _, at, _, _, size = next(h for h in (struct.unpack_from("<IIQQQQ", data, heads + i * 56) for i in range(struct.unpack_from("<H", data, 56)[0])) if h[0] == 4)
+        notes, end = [], at + size
+        while at < end:
+            name, length, number = struct.unpack_from("<III", data, at)
+            body = at + 12 + ((name + 3) & ~3)
+            notes.append((number, data[at + 12:at + 12 + name], data[body:body + length]))
+            at = body + ((length + 3) & ~3)
+        parts = {p: (where, n) for number, _, body in notes if number == 0x205 for p, _, where, n in struct.iter_unpack("<4I", body)}
+        ways = {"amd": ({2: 576, 5: 832, 6: 896, 7: 1408, 9: 2432}, 2440), "amd without keys": ({2: 576, 5: 832, 6: 896, 7: 1408}, 2432), "avx": ({2: 576}, 832), "intel": ({2: 576, 5: 1088, 6: 1152, 7: 1664, 9: 2688}, 2696)}
+        asked_ = [f"print {w}" for w in ("$mxcsr", "$xmm1", "$ymm1", "$ymm15", "$zmm1", "$zmm20", "$k1", "$k7", "$pkru")]
+        known = dict(zip(asked_, ask(ours, [f"core-file {path}", *asked_], size=20)[1:]))
+        needs = {"$ymm1": 2, "$ymm15": 2, "$zmm1": 6, "$zmm20": 7, "$k1": 5, "$k7": 5, "$pkru": 9}
+        bad, n = [], 0
+        for way, (places, length) in ways.items():
+            for said in (True, False):
+                new = []
+                for number, name, body in notes:
+                    if number == 0x202:
+                        x = bytearray(body[:576]) + bytes(length - 576)
+                        for p, where in places.items():
+                            if p in parts:
+                                x[where:where + parts[p][1]] = body[parts[p][0]:parts[p][0] + parts[p][1]]
+                        body = bytes(x)
+                    if number == 0x205:
+                        if not said:
+                            continue
+                        body = b"".join(struct.pack("<4I", p, 0, where, parts[p][1]) for p, where in places.items() if p in parts)
+                    new.append(struct.pack("<III", len(name), len(body), number) + name + bytes(-len(name) % 4) + body + bytes(-len(body) % 4))
+                # Only the head, one segment and the notes: there's no memory to ask for
+                text = b"".join(new)
+                out = pathlib.Path(f"{path}.relaid")
+                out.write_bytes(data[:32] + struct.pack("<Q", 64) + data[40:56] + struct.pack("<H", 1) + data[58:64] + struct.pack("<IIQQQQQQ", 4, 4, 120, 0, 0, len(text), 0, 4) + text)
+                for c, x in zip(asked_, ask(ours, [f"core-file {out}", *asked_], size=20)[1:]):
+                    part = needs.get(c.split()[1])
+                    if part is None or part in places and part in parts:
+                        n += 1
+                        if re.sub(r"^\$\d+ = ", "", x) != re.sub(r"^\$\d+ = ", "", known[c]):
+                            bad.append((f"registers laid out as on {way}, {'said' if said else 'not said'}: {c}", known[c], x))
+        return n, bad
+
+    blind = set()
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as folder, concurrent.futures.ThreadPoolExecutor(6) as pool:
         made = list(pool.map(written, [(folder, row) for row in CORES.items()]))
         # The kernel writes one too, if this machine lets it, or its service keeps it
@@ -329,12 +383,29 @@ def cores(ours):
         for bad in pool.map(damaged, [(i, made[i % 2][2]["npkdebug"]) for i in range(120)]):
             asked += 1
             wrong += bad
+        n, bad = relaid(made[0][2]["npkdebug"])
+        asked += n
+        wrong += bad
+    if blind:
+        print(f"cores: gdb can't read this processor's wide registers from the files by {' and '.join(sorted(blind))}, so they weren't compared")
     return asked, wrong
 
 
 def calls(ours):
     with tempfile.TemporaryDirectory() as folder:
         return calls_.run(ours, pathlib.Path(folder))
+
+
+def apart(theirs, ours):
+    """Two answers from the first line on that differs, for a long one is the same for most of its length."""
+    a, b = theirs.split("\n"), ours.split("\n")
+    n = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    # Also a line may be long
+    x, y = "\n".join(a[n:]), "\n".join(b[n:])
+    k = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+    k = max(0, k - 150)
+    where = "" if n == 0 else f"(line {n + 1}) "
+    return where + repr(x[k:k + 400]), where + repr(y[k:k + 400])
 
 
 def main():
@@ -354,7 +425,8 @@ def main():
         for part, (asked, wrong) in zip(chosen, pool.map(lambda p: parts[p]([a.tool, *run.GDB[-2:]]), chosen)):
             bad += len(wrong)
             for command, theirs, ours in wrong if a.all else wrong[:12]:
-                print(f"{part}: {command}\n  gdb:      {theirs[:400]!r}\n  npkdebug: {ours[:400]!r}")
+                x, y = apart(theirs, ours)
+                print(f"{part}: {command}\n  gdb:      {x}\n  npkdebug: {y}")
             print(f"{part}: {asked - len(wrong)} of {asked} have gdb's answer")
     return 1 if bad else 0
 

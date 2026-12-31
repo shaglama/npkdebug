@@ -70,10 +70,17 @@ pub func:t_register = RegBytes(Session->:s, Target->:g, ThreadId:t, int64:reg) n
     if (t.i <= 0i64) { pass NO_BYTES; }
     int64:core = raw core_of(s, t);
     if (core != 0i64) {
-        if (reg >= YMM0H && reg <= PL3_SSP && !g.cores[core].has_layout) { drop learn_layout(@g.live); }
+        if (reg == PL3_SSP) {
+            uint64:at = 0u64;
+            if (!(raw core_shadow(@g.cores[core], s.threads[t.i].task, @at))) { pass NO_BYTES; }
+            pass RegBytes{ len: 8i64, first: at, second: 0u64, third: 0u64, fourth: 0u64 };
+        }
+        XLayout:said = X_OLD;
+        bool:is_said = reg >= YMM0H && (raw core_layout(@g.cores[core], (raw store_of(@g.live, t)).wide_len, @said));
+        if (reg >= YMM0H && !is_said) { drop learn_layout(@g.live); }
         XLayout:own = g.live.layout;
-        if (g.cores[core].has_layout) { g.live.layout = g.cores[core].layout; }
-        RegBytes:r = is (reg == PL3_SSP) : NO_BYTES : raw read_register(@g.live, t, 0i64, reg);
+        if (is_said) { g.live.layout = said; }
+        RegBytes:r = raw read_register(@g.live, t, 0i64, reg);
         g.live.layout = own;
         pass r;
     }
@@ -81,6 +88,8 @@ pub func:t_register = RegBytes(Session->:s, Target->:g, ThreadId:t, int64:reg) n
     if (reg >= YMM0H && reg <= PL3_SSP) { drop learn_layout(@g.live); }
     pass raw read_register(@g.live, t, s.threads[t.i].task, reg);
 };
+// Whether there is a register for a shadow stack, with a value or without.
+pub func:t_has_shadow = bool(Session->:s, Target->:g, ThreadId:t) never fails { int64:core = raw core_of(s, t); pass is (core != 0i64) : g.cores[core].has_shadow : g.live.has_shadow; };
 pub func:t_set_register = bool(Session->:s, Target->:g, ThreadId:t, int64:reg, RegBytes:v) never fails {
     if (g.kind != TargetKind.Living || t.i <= 0i64) { pass false; }
     if ((raw core_of(s, t)) != 0i64) { pass false; }

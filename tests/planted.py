@@ -318,9 +318,10 @@ PLANTED = [
     ("src/target/core.npk", "general_at: at + 112i64", "general_at: at + 104i64", "cores"),
     ("src/target/core.npk", "if (body > ends || size > ends - body) { break; }", "", "cores"),
     ("src/target/core.npk", "if (!same_) { drop file_free(@f);", "if (false) { drop file_free(@f);", "cases"),
-    ("src/target/core_out.npk", "drop put_note(o, \"LINUX\", NT_X86_XSTATE, @b);", "drop buf_clear(@b);", "cores", FEW),
+    ("src/target/core_out.npk", "drop put_note(o, \"LINUX\", NT_X86_XSTATE, b);", "drop buf_clear(b);", "cores", FEW),
     ("src/target/core_out.npk", "drop put_number(@b, task =>! uint64, 4i64);", "drop put_number(@b, id =>! uint64, 4i64);", "cores"),
     ("src/target/core_out.npk", "drop put_number(@b, p.offset / (PAGE =>! uint64), 8i64);", "drop put_number(@b, p.offset, 8i64);", "cores"),
+    ("src/target/core.npk", "if (len == 2432i64 || len == 2440i64)", "if (len == 2432i64)", "cores"),
     # What the random talks found
     ("src/value/value.npk", "if (!(raw same_bytes(d.vals.room, d.s.values[back.i].bytes_at, d.vals.room, d.s.values[v.i].bytes_at, d.s.values[v.i].len))) {", "if (false) {", "talks casts"),
     ("src/expr/eval.npk", "d.s.values[v.i].whereabouts != Whereabouts.Memory && !(raw is_reference_kind(raw value_kind(d, v)));", "false;", "talks placeless", FEW),
