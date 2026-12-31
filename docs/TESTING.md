@@ -134,7 +134,7 @@ A talk that needs no loop is a file in [`tests/questions`](../tests/questions): 
 
 Scripts are tested with files: [`tests/scripts`](../tests/scripts) has one for each part of the language, in pieces with a line of dashes between them. Both debuggers read piece after piece in one run, so an error ends only the piece that it's in.
 
-`ALLOWED` lists the few answers that differ on purpose, each with its reason, and `even()` takes gdb's own mistakes out. Before an answer counts as different, gdb is asked once more: now and then it loses its list of libraries as a program ends. What a new talk finds is repaired, or gets a reason there.
+`ALLOWED` lists the few answers that differ on purpose, each with its reason, and `even()` takes gdb's own mistakes out. With some builds of the C library gdb loses its list of libraries on the way; `tests/commands.py` notices that, and leaves out what gdb says of them from there on. What a new talk finds is repaired, or gets a reason there.
 
 ## On GitHub
 

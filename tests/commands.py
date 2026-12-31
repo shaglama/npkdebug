@@ -215,10 +215,10 @@ def talks(ours):
 
         theirs, mine = told(run.GDB), told(ours)
         bad = [i for i, c in enumerate(commands) if talks_.even(name, theirs[i]) != talks_.even(name, mine[i]) and not any(re.fullmatch(p, c) for p, _ in talks_.ALLOWED)]
-        if bad:
-            # Now and then gdb loses its list of libraries as a program ends. Where it says something else the next time, that counts as well
-            again = told(run.GDB)
-            bad = [i for i in bad if talks_.even(name, again[i]) != talks_.even(name, mine[i])]
+        # With some builds of the C library gdb loses its list of libraries when several of them go away at once, and shows the kernel's
+        # own, which has no file, as one that's missing. What it says of libraries from there on isn't of use
+        lost = next((i for i, t in enumerate(theirs) if "linux-vdso.so.1" in t), len(commands))
+        bad = [i for i in bad if i < lost or not re.fullmatch(r"info sharedlibrary|(print|info symbol) _dl_\w+", commands[i])]
         return len(commands), [(f"{name}: {commands[i]}", theirs[i], mine[i]) for i in bad]
 
     asked, wrong = 0, []
