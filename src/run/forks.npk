@@ -1,0 +1,282 @@
+// When the program makes another process or becomes another program: which of the two goes on under our eyes, and what's told about
+// it (plan doc 03 §8, WP-30).
+
+mod:forks;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../live/memory.npk".*;
+use "../live/libraries.npk".*;
+use "../target/target.npk".*;
+use "../stack/frames.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/files.npk".*;
+use "./run_store.npk".*;
+use "./stops.npk".*;
+use "./spaces.npk".*;
+use "./watched.npk".*;
+use "./going.npk".*;
+
+pub func:numbered = string(string:words, int64:n) never fails { Buf:b = raw buf_new(); drop put(@b, words); drop put_signed(@b, n); pass raw buf_take(@b); };
+pub func:tells_of_inferiors = bool(Desk->:d) never fails { pass raw is_on(d, S_PRINT_INFERIOR_EVENTS); };
+// `[Inferior 1 (process 1234) detached]`
+pub func:say_gone = NIL(Desk->:d, int64:number, int64:id, string:how) never fails {
+    if (!(raw tells_of_inferiors(d))) { pass NIL; }
+    drop say(d, "[Inferior ");
+    drop say_number(d, number);
+    drop say(d, " (process ");
+    drop say_number(d, id);
+    drop say(d, ") ");
+    drop say(d, how);
+    drop say(d, "]\n");
+    pass NIL;
+};
+
+// --- a process is made ---------------------------------------------------------------------------------------------------------------------
+
+// A thread has made another process, which stands at its first instruction. With `shares` both have the same memory, until the new
+// one becomes another program or ends. No trap of ours is in either of them afterwards.
+pub func:process_made = NIL(Desk->:d, ThreadId:by, int64:id, bool:shares) never fails {
+    if (!(raw take_early(d, id))) { discard(raw t_news(@d.g, id)); }
+    if (!shares) {
+        int64:own = raw inferior_number(d);
+        for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted && l.inferior == own) { drop clean_child(d, id, l.address, l.covered); } }
+        for (int64:i in 0i64...d.run.goals.count) { Goal:g = d.run.goals[i]; if (g.inserted) { drop clean_child(d, id, g.address, g.covered); } }
+    }
+    drop put_traps(d, false, 0u64);
+    d.run.made = Made{ id: id, by: by, shares: shares };
+    pass NIL;
+};
+func:clean_child = NIL(Desk->:d, int64:id, uint64:at, uint8:covered) never fails {
+    uint64:inside = at & 7u64;
+    int64:word_at = (at -% inside) =>! int64;
+    Block:b = Block{ at: d.b.at + 64768i64, len: 16i64 };
+    if ((raw k_ptrace(PTRACE_PEEKTEXT, id, word_at, b.at)) < 0i64) { pass NIL; }
+    drop put8(b, inside =>! int64, covered);
+    discard(raw k_ptrace(PTRACE_POKETEXT, id, word_at, raw int64_at(b, 0i64)));
+    pass NIL;
+};
+
+// Decides about the process that was made last, as `follow-fork-mode` and `detach-on-fork` say. False if the program can't go on.
+pub func:follow_fork = bool(Desk->:d) never fails {
+    Made:m = d.run.made;
+    d.run.made = NOBODY_MADE;
+    bool:to_child = raw same(raw text_value(d, S_FOLLOW_FORK_MODE), "child");
+    bool:lets_go = raw is_on(d, S_DETACH_ON_FORK);
+    string:kind = is (m.shares) : "vfork" : "fork";
+    bool:tells = raw tells_of_inferiors(d);
+    drop come_to(d, m.by);
+    if (!to_child && lets_go) {
+        // The new one has the memory for itself as long as it needs it, and no traps may be in there
+        if (m.shares) { d.run.lent = true; }
+        drop write_out(d);
+        discard(raw k_ptrace(PTRACE_DETACH, m.id, 0i64, 0i64));
+        if (tells) { drop say(d, "[Detaching after "); drop say(d, kind); drop say(d, " from child process "); drop say_number(d, m.id); drop say(d, "]\n"); }
+        drop write_out(d);
+        pass true;
+    }
+    if (!to_child && m.shares && !(raw is_on(d, S_SCHEDULE_MULTIPLE))) {
+        // Each would wait for the other one
+        d.run.made = m;
+        d.run.why = Why.Trap;
+        drop say_line(d, "Can not resume the parent process over vfork in the foreground while\nholding the child stopped.  Try \"set detach-on-fork\" or \"set schedule-multiple\".");
+        pass false;
+    }
+    int64:parent = raw inferior_here(d);
+    ProcId:theirs = d.s.here_process;
+    int64:parent_id = d.s.processes[theirs.i].id;
+    if (to_child && tells) {
+        drop say(d, "[Attaching after ");
+        drop put_thread(d, @d.out, m.by);
+        drop say(d, " ");
+        drop say(d, kind);
+        drop say(d, " to child process ");
+        drop say_number(d, m.id);
+        drop say(d, "]\n");
+    }
+    int64:child = raw new_inferior(d, d.run.inferiors[parent].space);
+    d.run.inferiors[child].by_fork = true;
+    drop copy_texts(@d.environment, @d.run.inferiors[child].environment);
+    ProcId:p = raw add_process(@d.s, m.id, d.program, d.s.processes[theirs.i].ours);
+    d.s.processes[p.i].number = d.run.inferiors[child].number;
+    d.run.inferiors[child].process = p;
+    d.run.inferiors[child].connection = d.run.inferiors[parent].connection;
+    ThreadId:t = raw note_thread(d, p, m.id);
+    if (tells) { drop say(d, "[New inferior "); drop say_number(d, d.run.inferiors[child].number); drop say(d, " (process "); drop say_number(d, m.id); drop say(d, ")]\n"); }
+    bool:moves = to_child && lets_go;
+    drop share_locations(d, d.run.inferiors[parent].number, d.run.inferiors[child].number, !moves);
+    if (m.shares) { d.run.lender = theirs; d.run.borrower = p; d.run.lender_goes = moves; }
+    if (moves) {
+        string:path = raw path_of(d, parent);
+        d.run.inferiors[parent].path = move(path);
+        if (!m.shares) {
+            if (tells) { drop say(d, "[Detaching after fork from parent process "); drop say_number(d, parent_id); drop say(d, "]\n"); }
+            drop let_process_go(d, theirs);
+            drop say_gone(d, d.run.inferiors[parent].number, parent_id, "detached");
+        }
+        d.run.inferiors[parent].space = 0i64;
+    }
+    if (to_child) { drop come_to(d, t); d.run.goal_thread = t; }
+    if (d.run.inferiors.count > 1i64) { d.run.together = raw is_on(d, S_SCHEDULE_MULTIPLE); }
+    drop write_out(d);
+    pass true;
+};
+
+// The chosen process had borrowed the memory of the one that made it, and doesn't need it any more: it has become another program
+// (`exec`) or ended (`exit`). Our traps are still in there.
+pub func:give_back = NIL(Desk->:d, string:why) never fails {
+    if (d.run.borrower.i == 0i64 || d.run.borrower.i != d.s.here_process.i) { pass NIL; }
+    ProcId:p = d.run.lender;
+    bool:goes_ = d.run.lender_goes;
+    d.run.borrower = NO_PROC;
+    d.run.lender = NO_PROC;
+    int64:id = d.s.processes[p.i].id;
+    if (id == 0i64) { pass NIL; }
+    int64:own = raw inferior_number(d);
+    for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted && l.inferior == own) { discard(raw t_untrap(@d.s, @d.g, p, l.address, l.covered)); l.inserted = false; d.s.locations[i] = l; } }
+    for (int64:i in 0i64...d.run.goals.count) { Goal:g = d.run.goals[i]; if (g.inserted) { discard(raw t_untrap(@d.s, @d.g, p, g.address, g.covered)); g.inserted = false; d.run.goals[i] = g; } }
+    if (!goes_) { pass NIL; }
+    int64:number = d.s.processes[p.i].number;
+    if (raw tells_of_inferiors(d)) { drop say(d, "[Detaching vfork parent process "); drop say_number(d, id); drop say(d, " after child "); drop say(d, why); drop say(d, "]\n"); }
+    drop let_process_go(d, p);
+    drop say_gone(d, number, id, "detached");
+    drop write_out(d);
+    pass NIL;
+};
+
+// A process that we came to later, or that the user wants to go on without us.
+pub func:detach_from = NIL(Desk->:d, ProcId:p) never fails {
+    int64:id = d.s.processes[p.i].id;
+    int64:number = d.s.processes[p.i].number;
+    if (!d.s.options.batch) {
+        int64:i = raw inferior_of(d, p);
+        string:path = is (i >= 0i64) : raw path_of(d, i) : "";
+        drop say(d, is (path.len > 0i64) : "Detaching from program: " : "Detaching from ");
+        drop say(d, path);
+        drop say(d, is (path.len > 0i64) : ", process " : "process ");
+        drop say_number(d, id);
+        drop say(d, "\n");
+    }
+    drop write_out(d);
+    drop let_process_go(d, p);
+    drop say_gone(d, number, id, "detached");
+    pass NIL;
+};
+
+// --- letting go -----------------------------------------------------------------------------------------------------------------------------
+
+// Lets a stopped process go as if nobody had ever looked at it: without a trap, a debug register, or a signal that only we know of.
+pub func:let_process_go = NIL(Desk->:d, ProcId:p) never fails {
+    bool:here_ = d.s.here_process.i == p.i;
+    if (d.run.made.id != 0i64 && d.s.threads[d.run.made.by.i].process.i == p.i) { discard(raw k_ptrace(PTRACE_DETACH, d.run.made.id, 0i64, 0i64)); d.run.made = NOBODY_MADE; }
+    int64:number = d.s.processes[p.i].number;
+    for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted && l.inferior == number) { discard(raw t_untrap(@d.s, @d.g, p, l.address, l.covered)); l.inserted = false; d.s.locations[i] = l; } }
+    for (int64:i in 1i64...d.s.threads.count) {
+        if (d.s.threads[i].process.i != p.i || d.s.threads[i].state != RunState.Stopped) { continue; }
+        ThreadId:t = ThreadId{ i: i };
+        // A process that it has just made, and that nobody has looked at yet, goes too
+        if (d.s.threads[i].status >= 0i64) {
+            Status:s = raw status_of(d.s.threads[i].status);
+            if (s.told == Told.Event && (s.event == PTRACE_EVENT_FORK || s.event == PTRACE_EVENT_VFORK)) {
+                int64:made = raw event_message(@d.g.live, d.s.threads[i].task);
+                if (!(raw take_early(d, made))) { discard(raw t_news(@d.g, made)); }
+                discard(raw k_ptrace(PTRACE_DETACH, made, 0i64, 0i64));
+            }
+        }
+        if (i < d.run.armed.count) { if (d.run.armed[i] != 0u64) { discard(raw t_set_debug(@d.s, @d.g, t, 7i64, 0u64)); d.run.armed[i] = 0u64; } }
+        discard(raw t_let_go(@d.s, @d.g, t, raw signal_to_leave(d, t)));
+    }
+    for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].process.i == p.i) { d.s.threads[i].state = RunState.Gone; } }
+    drop forget_calls(d, p);
+    drop let_go_of(@d.s, @d.g, p);
+    drop note_gone(d, p);
+    if (here_) { drop nobody_here(d); }
+    pass NIL;
+};
+// What a thread still has to get: the signal that it was stopped with, or one that has stopped it meanwhile and that nobody has
+// looked at. A trap of ours leaves none, but the thread stands behind it.
+func:signal_to_leave = int64(Desk->:d, ThreadId:t) never fails {
+    if (d.s.threads[t.i].status < 0i64) { pass d.s.threads[t.i].signal; }
+    Status:s = raw status_of(d.s.threads[t.i].status);
+    if (s.told != Told.Stopped) { pass 0i64; }
+    if (s.code != SIGTRAP) { pass s.code; }
+    if (d.s.threads[t.i].trap_code >= 0i64) { pass 0i64; }       // it has come to rest already
+    uint64:pc = raw register_of(d, t, RIP);
+    // Our traps are out already
+    if (raw was_ours(d, t, pc -% 1u64)) { drop set_pc(d, t, pc -% 1u64); }
+    pass 0i64;
+};
+
+// --- another program --------------------------------------------------------------------------------------------------------------------------
+
+// Where the program of a process lies, as the kernel knows it.
+pub func:program_of = string(int64:id) never fails {
+    Block:b = raw block_new(4097i64);
+    int64:n = raw k_readlink(string_concat(raw numbered("/proc/", id), "/exe"), b);
+    string:path = is (n > 0i64) : raw copy_of(raw text_at(b, 0i64, n)) : "";
+    drop block_free(@b);
+    pass path;
+};
+// The chosen process has become another program. All its threads but the one that did it are gone.
+pub func:became_another = NIL(Desk->:d) never fails {
+    drop give_back(d, "exec");
+    drop traps_are_gone(d);
+    drop watches_end(d);
+    drop forget_calls(d, d.s.here_process);
+    ProcId:p = d.s.here_process;
+    // Whoever called `execve` goes by the number of the process now
+    int64:id = d.s.processes[p.i].id;
+    int64:first = 0i64;
+    for (int64:i in 1i64...d.s.threads.count) {
+        if (d.s.threads[i].process.i != p.i || d.s.threads[i].state == RunState.Gone) { continue; }
+        if (d.s.threads[i].task == id && first == 0i64) { first = i; } else { d.s.threads[i].state = RunState.Gone; }
+    }
+    if (first == 0i64) { first = (raw note_thread(d, p, id)).i; }
+    if (first < d.run.bases.count) { d.run.bases[first] = 0u64; }
+    if (first < d.run.armed.count) { d.run.armed[first] = 0u64; }
+    d.s.here_thread = ThreadId{ i: first };
+    drop forget_frames(d);
+    drop memory_is_new(@d.g.live);
+    string:path = raw program_of(id);
+    drop say(d, "process ");
+    drop say_number(d, id);
+    drop say(d, " is executing new program: ");
+    drop say_line(d, path);
+    drop write_out(d);
+    if (raw same(raw text_value(d, S_FOLLOW_EXEC_MODE), "new")) {
+        // The program that was keeps its place, and the process moves to a new one
+        int64:n = raw new_inferior(d, raw new_space(d));
+        d.run.inferiors[n].by_fork = true;
+        drop copy_texts(@d.environment, @d.run.inferiors[n].environment);
+        int64:connection = d.run.inferiors[d.run.here_inferior].connection;
+        drop note_gone(d, p);
+        d.s.threads[first].state = RunState.Gone;
+        d.s.processes[p.i].number = d.run.inferiors[n].number;
+        d.s.processes[p.i].last_thread = 0i64;
+        d.run.inferiors[n].process = p;
+        d.run.inferiors[n].connection = connection;
+        first = (raw note_thread(d, p, id)).i;
+        d.run.inferiors[n].by = ThreadId{ i: first };
+        drop enter_inferior(d, n);
+        if (raw tells_of_inferiors(d)) { drop say(d, "[New inferior "); drop say_number(d, d.run.inferiors[n].number); drop say(d, "]\n"); }
+        if (raw say_events(d)) { drop say(d, "[New "); drop put_thread(d, @d.out, ThreadId{ i: first }); drop say(d, "]\n"); }
+    }
+    else { drop leave_shared(d); }
+    if (path.len > 0i64) { drop exchange_program(d, path); }
+    d.s.processes[p.i].program = d.program;
+    drop place_program(d);
+    drop begin_libraries(d);
+    drop renew_stops(d);
+    pass NIL;
+};

@@ -237,3 +237,296 @@ Breakpoint 1, local (n=3) at watched.c:8
 ! The program has no registers now.
 > print total
 $1 = 0
+
+== a_goal_is_reached_in_the_child
+program: family
+differs: A gdb forgets where it was to stop when it follows the child
+> set follow-fork-mode child
+> break 20
+Breakpoint 1 at {addr}: file family.c, line 20.
+>> run
+> advance 23
+[Attaching after Thread {addr} (LWP {n}) fork to child process {n}]
+[New inferior 2 (process {n})]
+[Detaching after fork from parent process {n}]
+[Inferior 1 (process {n}) detached]
+[Switching to Thread {addr} (LWP {n})]
+main () at family.c:23
+23	        _exit(child(4));
+> print who
+$1 = 0
+
+== nobody_can_go_on_after_vfork
+program: lends
+differs: A gdb names a command that isn't there
+> set detach-on-fork off
+> run
+Can not resume the parent process over vfork in the foreground while
+holding the child stopped.  Try "set detach-on-fork" or "set schedule-multiple".
+{addr} in vfork () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    process {n}    1 (native)           {built}/lends
+> set schedule-multiple on
+> continue
+[New inferior 2 (process {n})]
+[Inferior 2 (process {n}) exited with code 03]
+> inferior 1
+{...}
+> continue
+{...}
+> kill inferiors 1 3
+
+== a_child_with_borrowed_memory
+program: lends
+> set follow-fork-mode child
+> break second
+Breakpoint 1 at {addr}: file lends.c, line 6.
+> tbreak 12
+Temporary breakpoint 2 at {addr}: file lends.c, line 12.
+> run
+[Attaching after Thread {addr} (LWP {n}) vfork to child process {n}]
+[New inferior 2 (process {n})]
+[Switching to Thread {addr} (LWP {n})]
+
+Thread 2.1 "lends" hit Temporary breakpoint 2, borrow (program=0x0) at lends.c:12
+12	        if (program)
+> print lent
+$1 = 2
+> info inferiors
+  Num  Description       Connection           Executable
+  1    process {n}    1 (native)           {built}/lends
+	is vfork parent of inferior 2
+* 2    process {n}    1 (native)           {built}/lends
+	is vfork child of inferior 1
+> continue
+[Detaching vfork parent process {n} after child exit]
+[Inferior 1 (process {n}) detached]
+[Inferior 2 (process {n}) exited with code 03]
+
+== a_copy_is_nobodys_child
+program: reads
+differs: A the program waits for ever, for gdb's copy of it is a child that it never made
+> break 22
+Breakpoint 1 at {addr}: file reads.c, line 22.
+> tbreak 21
+Temporary breakpoint 2 at {addr}: file reads.c, line 21.
+>> run
+> checkpoint
+> continue
+Breakpoint 1, main (argc=1, argv={addr}) at reads.c:22
+22	    int first = sum;
+> print none
+$1 = 1
+
+== a_copy_has_its_own_watched_values
+program: reads
+differs: A gdb compares with the value of the other copy
+> break 20
+Breakpoint 1 at {addr}: file reads.c, line 20.
+>> run
+> watch sum
+Hardware watchpoint 2: sum
+> checkpoint
+> continue
+Hardware watchpoint 2: sum
+
+Old value = 0
+New value = 203
+read_on (file=3) at reads.c:13
+13	        places[i] = lseek(file, 0, SEEK_CUR);
+>> restart 1
+> continue
+Hardware watchpoint 2: sum
+
+Old value = 0
+New value = 203
+read_on (file=3) at reads.c:13
+13	        places[i] = lseek(file, 0, SEEK_CUR);
+
+== a_copy_is_named_by_its_number
+program: watched
+differs: A gdb takes any word for the number 0
+>> break 17
+>> run
+> checkpoint
+> restart 1
+Switching to process {n}
+#0  main () at watched.c:17
+17	    plain = 1;
+> restart x
+! No symbol "x" in current context.
+> restart plain-1
+Switching to process {n}
+#0  main () at watched.c:17
+17	    plain = 1;
+
+== copies_can_be_left_and_made_again
+program: watched
+differs: B gdb ends itself when the last one of them ends
+>> break 17
+>> run
+> checkpoint
+> checkpoint
+> detach
+> next
+18	    plain = 2;
+> checkpoint
+> info checkpoints
+  Id Active Target Id       Frame
+*  1 y      process {n} at {addr}, file watched.c, line 18
+   2 n      process {n} at {addr}, file watched.c, line 17
+   3 n      process {n} at {addr}, file watched.c, line 18
+> continue
+[Inferior 1 (process {n}) exited normally]
+[Switching to process {n}]
+> continue
+[Inferior 1 (process {n}) exited normally]
+[Switching to process {n}]
+> info checkpoints
+No checkpoints.
+> continue
+[Inferior 1 (process {n}) exited normally]
+> info inferiors
+  Num  Description       Connection           Executable
+* 1    <null>                                 {built}/watched
+
+== a_copy_reads_the_same_file
+program: reads
+> break 20
+Breakpoint 1 at {addr}: file reads.c, line 20.
+>> run
+> checkpoint
+> next
+21	    none = wait(0) < 0 && errno == ECHILD;
+> print sum
+$1 = 73115
+> print places
+$2 = {3, 6, 9, 12}
+>> restart 1
+> next
+21	    none = wait(0) < 0 && errno == ECHILD;
+> print sum
+$3 = 73115
+> print places
+$4 = {3, 6, 9, 12}
+
+== what_the_system_knows_of_a_process
+program: calls
+> info proc
+! No current process: you must name one.
+> info auxv
+! The program has no auxiliary information now.
+>> break leaf
+>> run
+> info proc
+process {n}
+cmdline = '{built}/calls'
+cwd = '{*}'
+exe = '{built}/calls'
+> info proc cmdline
+process {n}
+cmdline = '{built}/calls'
+> info proc exe extra
+! Too many parameters: extra
+> info proc mappings
+process {n}
+Mapped address spaces:
+
+Start Addr         End Addr           Size               Offset             Perms File
+{addr} {addr} 0x1000             0x0                r--p  {built}/calls
+{addr} {addr} 0x1000             0x1000             r-xp  {built}/calls
+{...}
+> info auxv
+{...}
+3    AT_PHDR              Program headers for program    {addr}
+4    AT_PHENT             Size of program header entry   56
+5    AT_PHNUM             Number of program headers      {n}
+{...}
+9    AT_ENTRY             Entry point of program         {addr}
+{...}
+31   AT_EXECFN            File name of executable        {addr} "{built}/calls"
+{...}
+0    AT_NULL              End of vector                  0x0
+> info proc status
+process {n}
+Name:	calls
+{...}
+
+== numbers_of_a_process_by_their_names
+program: calls
+differs: A gdb names two numbers by what they were in old kernels, and takes a group of -1 for a large number
+>> break leaf
+>> run
+> info proc stat
+process {n}
+Process: {n}
+Exec file: calls
+State: t
+{...}
+TTY owner process group: -1
+{...}
+priority: {n}
+'nice' value: {n}
+threads: 1
+{...}
+
+== two_programs_side_by_side
+program: calls
+> add-inferior -exec {built}/family
+[New inferior 2]
+Added inferior 2
+> break leaf
+Breakpoint 1 at {addr}: file calls.c, line 8.
+> break parent
+Breakpoint 2 at {addr}: file family.c, line 14.
+> break main
+Breakpoint 3 at {addr}: main. (2 locations)
+>> run
+> inferior 2
+[Switching to inferior 2 [<null>] ({built}/family)]
+> run
+Thread 2.1 "family" hit Breakpoint 3.1, main () at family.c:19
+19	{
+> info threads
+  Id   Target Id                                    Frame
+  1.1  Thread {addr} (LWP {n}) "calls"  main (argc=1, argv={addr}) at calls.c:31
+* 2.1  Thread {addr} (LWP {n}) "family" main () at family.c:19
+> thread 1.1
+[Switching to thread 1.1 (Thread {addr} (LWP {n}))]
+#0  main (argc=1, argv={addr}) at calls.c:31
+31	{
+> print $_inferior
+$1 = 1
+> continue
+Thread 1.1 "calls" hit Breakpoint 1, leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> thread apply all print $_thread
+Thread 2.1 (Thread {addr} (LWP {n}) "family"):
+$2 = 1
+
+Thread 1.1 (Thread {addr} (LWP {n}) "calls"):
+$3 = 1
+
+== all_programs_at_once
+program: family
+differs: A gdb can't take its traps out of a program that has ended, and says that nothing can go on
+> set detach-on-fork off
+> set schedule-multiple on
+> tbreak child
+Temporary breakpoint 1 at {addr}: file family.c, line 8.
+>> run
+> next
+9	    shared *= 2;
+> continue
+[Inferior 2 (process {n}) exited with code 012]
+> info threads
+  Id   Target Id                                    Frame
+  1.1  Thread {addr} (LWP {n}) "family" {*}
+> inferior 1
+[Switching to inferior 1 [process {n}] ({built}/family)]
+[Switching to thread 1.1 (Thread {addr} (LWP {n}))]
+{...}
+> continue
+-3 10
+[Inferior 1 (process {n}) exited normally]

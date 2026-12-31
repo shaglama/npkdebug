@@ -21,6 +21,9 @@ use "./typed.npk".*;
 use "./running.npk".*;
 use "./script.npk".*;
 use "../value/value.npk".*;
+use "../run/spaces.npk".*;
+use "../contracts/rows.npk".*;
+use "../run/going.npk".*;
 
 // What stands behind a backslash, as in C. `at` is behind it, and moves on.
 pub func:escaped = int64(string:s, int64->:at) never fails {
@@ -61,6 +64,7 @@ func:echo = NIL(Desk->:d, string:words) never fails {
 
 pub func:shell = NIL(Desk->:d, string:words) never fails {
     drop write_out(d);
+    drop settle_all(d);
     Status:r = raw run_command(@d.g.live, raw shell_path(d), words, @d.environment);
     drop note_shell(d, r);
     pass NIL;
@@ -89,21 +93,34 @@ func:change_folder = NIL(Desk->:d, string:words) never fails {
     pass NIL;
 };
 
+// Whether the user really wants to leave, if programs are still there.
+pub func:may_leave = bool(Desk->:d) never fails {
+    if (raw has_live(d)) {
+        Buf:q = raw buf_new();
+        defer { drop buf_free(@q); }
+        drop put(@q, "A debugging session is active.\n\n");
+        for (int64:i in 0i64...d.run.inferiors.count) {
+            if (!(raw is_live(d, i))) { continue; }
+            Process:p = d.s.processes[d.run.inferiors[i].process.i];
+            drop put(@q, "\tInferior ");
+            drop put_signed(@q, p.number);
+            drop put(@q, " [process ");
+            drop put_signed(@q, p.id);
+            drop put(@q, is (p.ours) : "] will be killed.\n" : "] will be detached.\n");
+        }
+        drop put(@q, "\nQuit anyway? ");
+        string:question = raw buf_copy(@q);
+        pass raw yes_to(d, question);
+    }
+    pass true;
+};
 func:quit = NIL(Desk->:d, string:words) never fails {
     if (words.len > 0i64) {
         Number:n = raw digits(words, 0i64, 10u64);
         if (!n.good || n.len != words.len) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass NIL; }
         d.s.last_result = (n.value & 255u64) =>! int32;
     }
-    if (raw runs(d)) {
-        Buf:q = raw buf_new();
-        defer { drop buf_free(@q); }
-        drop put(@q, "A debugging session is active.\n\n\tInferior 1 [process ");
-        drop put_signed(@q, d.s.processes[d.s.here_process.i].id);
-        drop put(@q, "] will be killed.\n\nQuit anyway? ");
-        string:question = raw buf_copy(@q);
-        if (!(raw yes_to(d, question))) { pass NIL; }
-    }
+    if (!(raw may_leave(d))) { pass NIL; }
     d.quit = true;
     pass NIL;
 };

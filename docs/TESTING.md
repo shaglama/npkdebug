@@ -61,6 +61,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 | `commands` | AT-08 | npkdebug answers in gdb's words, errors too, over 35,000 times: to each beginning of a command's name, to each setting with each of its values, and in [long talks](#the-long-talks) about values, types, the stack, breakpoints and steps. It also calls 540 functions with random parameters, and runs a program with threads 80 times. |
 | `terminal` | AT-08 | Whoever types the same keys to npkdebug and to gdb, sees the same screen: editing, old lines, search, completion, long lines. |
 | `insns` | AT-13 | Each instruction has the length and the text that gdb gives it, in both ways of writing: over 13,000 forms, random bytes, and the code of the C library, gdb and Clang, where `llvm-objdump` finds the same ones. |
+| `stress` | AT-16 | Many things at once: 200 threads pass a breakpoint, a thousand signals a second come while the program is stepped, a hundred children come and go, npkdebug attaches 500 times to a program that adds up, and is killed at random moments. The programs count themselves whether all went right. |
 | `symbols` | AT-08 | npkdebug names 10,000 addresses in 23 programs as gdb does, also where the names are in another file or packed. |
 | `plan` | AT-04 | The plan, the list of commands, the cases, the scripts and all documents agree with each other. |
 | `tracer` | AT-05 | A small program in Nitpick traces others, and lets one go that lives on. |
@@ -71,7 +72,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 
 ## The cases
 
-A case is a small talk with a debugger, with every answer known: 215 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
+A case is a small talk with a debugger, with every answer known: 238 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
 
 Where gdb does something else than the case says, the case has a line `differs`, with a letter and a reason. It then **has to** fail with gdb. So a reason can't stay when it no longer holds, and npkdebug can't be given an expectation that nobody else shares without a word about it.
 
@@ -101,6 +102,7 @@ A case asks one question; its name says what's right.
 | :--- | :--- |
 | `== name` | a case begins |
 | `program: calls one two` | the program and its arguments. The names are in `PROGRAMS` in [`harness.py`](../tests/cases/harness.py) |
+| `beside: stays` | a program that runs already. `{pid}` in a command is its number. It has to go on afterwards with no trace of a debugger, unless `ends` stands behind its name |
 | `differs: C why` | gdb does otherwise, for one of the reasons in [doc 00 §2](../roadmap/plan/00-ARCHITECTURE-AND-NITPICK-STRESS-MATRIX.md#2-the-rule-for-differences) |
 | `>> command` | a command whose answer doesn't matter |
 | `> command` | a command, and below it all that it has to say on standard output |
@@ -132,11 +134,13 @@ A talk that needs no loop is a file in [`tests/questions`](../tests/questions): 
 
 Scripts are tested with files: [`tests/scripts`](../tests/scripts) has one for each part of the language, in pieces with a line of dashes between them. Both debuggers read piece after piece in one run, so an error ends only the piece that it's in.
 
-`ALLOWED` lists the few answers that differ on purpose, each with its reason, and `even()` takes gdb's own mistakes out. What a new talk finds is repaired, or gets a reason there.
+`ALLOWED` lists the few answers that differ on purpose, each with its reason, and `even()` takes gdb's own mistakes out. With some builds of the C library gdb loses its list of libraries on the way; `tests/commands.py` notices that, and leaves out what gdb says of them from there on. What a new talk finds is repaired, or gets a reason there.
 
 ## On GitHub
 
 Every pull request goes through the gates on one of GitHub's machines, and so does what gets into `main`. [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs `scripts/verify_all.sh` as you do here, on Ubuntu 26.04. [`setup-tools.sh`](../.github/ci/setup-tools.sh) gets the tools, and stops if one doesn't have the version or the checksum that's in `tests/tools.toml` or [`pins.env`](../.github/ci/pins.env).
+
+Several machines work side by side: one goes through the gates, and four share the faults of `planted`, each of which needs a build of its own. `PLANTED_PART=2/4 scripts/verify_all.sh planted` tries the share of the second one.
 
 `nikos` is left out there, because GitHub's machines don't have NIKOS. Run it here before you merge a change to the arithmetic, and at every checkpoint.
 

@@ -33,6 +33,7 @@ gates=(
     "terminal|tests/terminal.py|AT-08: the same keys leave the same screen as in gdb"
     "insns|tests/insns.py|AT-13: instructions have gdb's text and length, and llvm-objdump finds the same"
     "commands|tests/commands.py|AT-08: commands, settings and errors have gdb's words"
+    "stress|tests/stress.py|AT-16: threads, signals, processes, coming and going, all at once"
     "symbols|tests/symbols.py|AT-08: addresses in many programs have the names that gdb gives them"
     "plan|python3 tests/check_plan.py --self-test|AT-04: plan, ledger, cases, scripts and documents agree"
     "tracer|tests/at05_tracer.sh|AT-05: a program in Nitpick traces others"

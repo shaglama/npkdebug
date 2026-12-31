@@ -40,7 +40,7 @@ def holes(line):
 
 def record(path):
     cases = {case.name: case for case in harness.parse(pathlib.Path(path))}
-    harness.build_all({case.program for case in cases.values() if case.program} | {"plugin.so", "plain.so"})
+    harness.build_all({p for case in cases.values() for p in (case.program, case.beside) if p} | {"plugin.so", "plain.so"})
     with concurrent.futures.ThreadPoolExecutor() as pool:
         said = dict(zip(cases, pool.map(lambda case: harness.try_case(GDB, case)[1], cases.values())))
     case = None
@@ -92,7 +92,7 @@ def main():
         return 2
     pending = set(pathlib.Path(want.pending).read_text().split()) if want.pending else set()
     unknown = pending - harness.load().keys()
-    harness.build_all({case.program for case in cases.values() if case.program} | {"plugin.so", "plain.so"})
+    harness.build_all({p for case in cases.values() for p in (case.program, case.beside) if p} | {"plugin.so", "plain.so"})
     if want.dirty:
         harness.SETTINGS.append(f"set environment LD_PRELOAD {harness.build('dirt.so')}")
     bad = [f"{want.pending} names {name}, and there's no such case" for name in sorted(unknown)]

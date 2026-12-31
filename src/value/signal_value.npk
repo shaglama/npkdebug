@@ -95,7 +95,9 @@ func:signal_type = TypeId(Desk->:d) never fails {
 // Nothing (void) without a program.
 pub func:signal_value = ValueId(Desk->:d) never fails {
     if (!(raw runs(d))) { pass raw nothing_value(d); }
-    if (!(raw read_signal(@d.g.live, d.s.threads[d.s.here_thread.i].task))) { pass raw nothing_value(d); }
+    // It may have come to rest since, and then the kernel knows nothing of the signal any more
+    if (d.run.last_signal_of.i == d.s.here_thread.i && d.s.here_thread.i != 0i64) { drop block_copy(d.g.live.words, W_SIGNAL, d.run.last_signal, 0i64, SIGNAL_LEN); }
+    else if (!(raw read_signal(@d.g.live, d.s.threads[d.s.here_thread.i].task))) { pass raw nothing_value(d); }
     ValueId:v = raw value_of_bytes(d, raw signal_type(d), d.g.live.words, W_SIGNAL, SIGNAL_LEN);
     ValueMore:m = d.vals.more[v.i];
     m.signal = true;

@@ -1,0 +1,87 @@
+// Coming to a process that runs already: every thread of it is seized and stopped, and nobody in there notices (plan doc 03 §3,
+// WP-30). `ptrace` can seize a thread without sending it a signal, so a program that somebody has stopped stays that way too.
+
+mod:attach;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../target/target.npk".*;
+use "../cmd/table.npk".*;
+use "../run/going.npk".*;
+use "../run/forks.npk".*;
+use "../run/spaces.npk".*;
+use "./trace.npk".*;
+use "./wait.npk".*;
+
+// The kernel's numbers of the threads that a process has now, in descending order.
+pub func:threads_of = List<int64>(int64:id) never fails { pass raw numbers_in_folder(string_concat(raw numbered("/proc/", id), "/task")); };
+// The names in a folder of the kernel's that are numbers, in descending order.
+pub func:numbers_in_folder = List<int64>(string:folder) never fails {
+    List<int64>:all = raw list_init::<int64>(8i64);
+    int64:f = raw k_open(folder, OPEN_READ);
+    if (f < 0i64) { pass all; }
+    Block:b = raw block_new(4096i64);
+    // ends with the folder
+    while (true) unbounded {
+        int64:n = raw k_names(f, b);
+        if (n <= 0i64) { break; }
+        int64:at = 0i64;
+        while (at + 19i64 < n) unbounded {                     // each round takes an entry, and none is empty
+            int64:len = (raw get16(b, at + 16i64)) =>! int64;
+            if (len <= 0i64) { break; }
+            int64:task = 0i64;
+            int64:k = at + 19i64;
+            while (k < n) decreases n - k { uint8:c = raw get8(b, k); if (c < 48u8 || c > 57u8) { break; } task = (task * 10i64) + ((c - 48u8) =>! int64); k = k + 1i64; }
+            if (task > 0i64) { drop list_push(@all, task); }
+            at = at + len;
+        }
+    }
+    drop k_close(f);
+    drop block_free(@b);
+    for (int64:i in 1i64...all.count) {
+        int64:x = all[i];
+        int64:k = i;
+        while (k > 0i64) decreases k { if (all[k - 1i64] >= x) { break; } int64:y = all[k - 1i64]; all[k] = y; k = k - 1i64; }
+        all[k] = x;
+    }
+    pass all;
+};
+
+// 0, or the error of the first thread. A thread that another one makes while we're at it is found in the next round.
+pub func:attach_to = int64(Desk->:d, ProcId:p, int64:id) never fails {
+    d.g.kind = TargetKind.Living;
+    int64:options = raw all_options(false);
+    int64:r = raw k_ptrace(PTRACE_SEIZE, id, 0i64, options);
+    if (r < 0i64) { pass r; }
+    drop take_in(d, p, id);
+    d.s.here_process = p;
+    drop stop_others(d);
+    bool:some = true;
+    while (some) unbounded {                                   // until a round finds nobody new; all who are known stand still
+        some = false;
+        List<int64>:there = raw threads_of(id);
+        for (int64:i in 0i64...there.count) {
+            if (raw is_known(d, p, there[i])) { continue; }
+            // A thread that has just ended can't be seized, and one that we saw being made is ours already
+            if ((raw k_ptrace(PTRACE_SEIZE, there[i], 0i64, options)) < 0i64) { continue; }
+            some = true;
+            drop take_in(d, p, there[i]);
+        }
+        drop stop_others(d);
+    }
+    pass 0i64;
+};
+func:take_in = NIL(Desk->:d, ProcId:p, int64:task) never fails {
+    ThreadId:t = raw note_thread(d, p, task);
+    d.s.threads[t.i].state = RunState.Running;
+    pass NIL;
+};
+func:is_known = bool(Desk->:d, ProcId:p, int64:task) never fails {
+    for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].process.i == p.i && d.s.threads[i].task == task) { pass true; } }
+    pass false;
+};

@@ -4,6 +4,9 @@
 # One gate isn't run here:
 #   nikos   needs NIKOS, which would have to be built together with LLVM's libraries
 # Run scripts/verify_all.sh on a machine that has it at every checkpoint (docs/TESTING.md).
+#
+# One has machines of its own:
+#   planted   builds npkdebug anew for each fault, so several machines share the faults
 name: CI
 
 on:
@@ -20,6 +23,17 @@ concurrency:
 
 jobs:
   gates:
+    name: ${{ matrix.name }}
+    strategy:
+      # What the others find is of interest also when one has failed
+      fail-fast: false
+      matrix:
+        include:
+          - { name: gates, run: --skip nikos --skip planted }
+          - { name: planted 1, run: planted, part: 1/4 }
+          - { name: planted 2, run: planted, part: 2/4 }
+          - { name: planted 3, run: planted, part: 3/4 }
+          - { name: planted 4, run: planted, part: 4/4 }
     # The version of Ubuntu whose gdb and GCC the cases were written with.
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -41,4 +55,6 @@ jobs:
         run: .github/ci/setup-tools.sh
 
       - name: Gates
-        run: scripts/verify_all.sh --skip nikos
+        env:
+          PLANTED_PART: ${{ matrix.part }}
+        run: scripts/verify_all.sh ${{ matrix.run }}

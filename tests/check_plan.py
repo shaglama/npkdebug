@@ -203,6 +203,9 @@ for name in re.findall(r"--skip (\S+)", workflow):
         fault(".github/workflows/ci.yml", f"it leaves out {name}, which there isn't")
     if not re.search(rf"^#\s+{re.escape(name)}\b", workflow, re.M):
         fault(".github/workflows/ci.yml", f"its head doesn't say why {name} is left out")
+shares = re.findall(r"run: planted, part: (\d+)/(\d+)", workflow)
+if sorted(shares) != [(str(i + 1), str(len(shares))) for i in range(len(shares))] or not shares:
+    fault(".github/workflows/ci.yml", "its machines don't share all planted faults")
 
 # --- the help ---
 
@@ -357,6 +360,7 @@ PLANTED = [
     ("tests/cases/nitpick.talk", "differs: C it takes the last part of a Nitpick name for an index\n", "", "gdb doesn't differ there"),
     ("scripts/verify_all.sh", "|AT-01: ", "|AT-02: ", "seed is AT-01"),
     (".github/workflows/ci.yml", "--skip nikos", "--skip nikos --skip seed", "why seed is left out"),
+    (".github/workflows/ci.yml", "part: 3/4", "part: 2/4", "don't share all planted faults"),
     ("docs/TESTING.md", "| `seed` | AT-01 |", "| `sead` | AT-01 |", "doesn't name the gate seed"),
     ("docs/TESTING.md", "(#writing-a-case)", "(#writing-cases)", "no such heading"),
     ("README.md", "(docs/TESTING.md)", "(docs/TESTS.md)", "leads nowhere"),

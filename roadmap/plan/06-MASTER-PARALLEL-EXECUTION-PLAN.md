@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 215 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 238 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -70,7 +70,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-27` | 5 | `open` | `src/live/signals.npk`, `src/live/signal_names.npk`, `src/live/syscall_names.npk`, `src/value/signal_value.npk`, `scripts/gen_signals.py`, `scripts/gen_syscalls.py` | `PORT-12 -> NONE` | `WP-25`, `WP-26` | `AT-08` |
 | `WP-28` | 5 | `open` | `src/live/libraries.npk`, `src/image/probes.npk`, `src/cmd/probing.npk` | `PORT-05, PORT-12 -> NONE` | `WP-25` | `AT-08` |
 | `WP-29` | 5 | `open` | `src/live/thread_local.npk`, `src/cmd/threads.npk` | `PORT-11, PORT-12 -> NONE` | `WP-27`, `WP-28` | `AT-08` |
-| `WP-30` | 5 | `open` | `src/live/forks.npk`, `src/live/attach.npk`, `src/cmd/inferiors.npk`, `src/cmd/proc.npk`, `tests/stress.py` | `PORT-12 -> NONE` | `WP-29` | `AT-08`, `AT-16` |
+| `WP-30` | 5 | `open` | `src/run/spaces.npk`, `src/run/forks.npk`, `src/run/checkpoints.npk`, `src/live/attach.npk`, `src/cmd/inferiors.npk`, `src/cmd/proc.npk`, `tests/stress.py` | `PORT-12 -> NONE` | `WP-29` | `AT-08`, `AT-16` |
 | `WP-31` | 5 | `open` | `src/target/core.npk`, `src/target/core_out.npk`, `tests/diff_gdb.py` | `PORT-04, PORT-11 -> NONE` | `WP-30` | `AT-08`, `AT-15` |
 | `WP-32` | 6 | `open` | `src/lang/cpp.npk`, `src/lang/cpp_names.npk`, `src/lang/overloads.npk`, `src/lang/demangle.npk` | `PORT-08, PORT-09, PORT-12 -> NONE` | `WP-31` | `AT-08` |
 | `WP-33` | 6 | `open` | `src/lang/rust.npk`, `src/lang/rust_expr.npk` | `PORT-08, PORT-09 -> NONE` | `WP-32` | `AT-08` |

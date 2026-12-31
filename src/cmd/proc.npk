@@ -1,0 +1,792 @@
+// What the system knows of processes and of itself: info proc, info auxv, info os, info terminal (plan doc 02 §3, WP-30). All of it is
+// read from /proc, but for the terminal.
+
+mod:proc;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../run/run_store.npk".*;
+use "../run/going.npk".*;
+use "../run/forks.npk".*;
+use "../live/attach.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./typed.npk".*;
+use "./framing.npk".*;
+use "./running.npk".*;
+
+// --- files that the kernel makes up -----------------------------------------------------------------------------------------------------
+
+// All of such a file. Its size isn't known before the end. False if it can't be opened.
+func:read_whole = bool(string:path, Buf->:to) never fails {
+    int64:f = raw k_open(path, OPEN_READ);
+    if (f < 0i64) { pass false; }
+    Block:b = raw block_new(65536i64);
+    // ends with the file
+    while (true) unbounded {
+        int64:n = raw k_read(f, b.at, 65536i64);
+        if (n <= 0i64) { break; }
+        drop put(to, raw text_at(b, 0i64, n));
+        if (to.len > 67108864i64) { break; }                   // no such file is that long
+    }
+    drop k_close(f);
+    drop block_free(@b);
+    pass true;
+};
+pub func:whole = string(string:path) never fails {
+    Buf:b = raw buf_new();
+    discard(raw read_whole(path, @b));
+    pass raw buf_take(@b);
+};
+pub func:link_of = string(string:path) never fails {
+    Block:b = raw block_new(4097i64);
+    int64:n = raw k_readlink(path, b);
+    string:to = is (n > 0i64) : raw copy_of(raw text_at(b, 0i64, n)) : "";
+    drop block_free(@b);
+    pass to;
+};
+pub func:in_proc = string(int64:id, string:file) never fails { pass string_concat(raw numbered("/proc/", id), file); };
+// The next line of a text, without its end.
+func:next_line = string(string:t, int64->:at) never fails {
+    int64:from_ = <-at;
+    int64:ends = raw find_byte(t, 10u8, from_);
+    if (ends < 0i64) { ends = t.len; }
+    (<-at) = ends + 1i64;
+    pass raw copy_of(raw part(t, from_, ends));
+};
+// A command line as it's typed: the kernel has a zero behind each word.
+func:command_line = string(int64:id) never fails {
+    string:raw_ = raw whole(raw in_proc(id, "/cmdline"));
+    Buf:o = raw buf_new();
+    int64:n = raw_.len;
+    while (n > 0i64) decreases n { if ((raw byte_at(raw_, n - 1i64)) != 0u8) { break; } n = n - 1i64; }
+    for (int64:i in 0i64...n) { uint8:c = raw byte_at(raw_, i); drop put_byte(@o, is (c == 0u8) : 32u8 : c); }
+    pass raw buf_take(@o);
+};
+func:comm_of = string(int64:id) never fails { string:t = raw whole(raw in_proc(id, "/comm")); pass raw copy_of(raw trim(t)); };
+
+// --- info proc -----------------------------------------------------------------------------------------------------------------------------
+
+// What each number in /proc/PID/stat is: which one, whether it's decimal (d), hexadecimal (x) or no number, and its name.
+fixed string[27]:STATS = [
+    "1d|Process: ", "2s|Exec file: ", "3c|State: ", "4d|Parent process: ", "5d|Process group: ", "6d|Session id: ", "7d|TTY: ", "8d|TTY owner process group: ", "9x|Flags: ",
+    "10d|Minor faults (no memory page): ", "11d|Minor faults, children: ", "12d|Major faults (memory page faults): ", "13d|Major faults, children: ", "14d|utime: ", "15d|stime: ",
+    "16d|utime, children: ", "17d|stime, children: ", "18d|priority: ", "19d|'nice' value: ", "20d|threads: ", "22d|start time (jiffies since system boot): ",
+    "23d|Virtual memory size: ", "24d|Resident set size: ", "25d|rlim: ", "26x|Start of text: ", "27x|End of text: ", "28x|Start of stack: "];
+
+func:say_stat = NIL(Desk->:d, int64:id) never fails {
+    string:t = raw whole(raw in_proc(id, "/stat"));
+    // `1234 (name) S 1 ...`, and the name may have blanks and brackets itself
+    int64:open_ = raw find_byte(t, 40u8, 0i64);
+    int64:close = t.len - 1i64;
+    while (close > 0i64) decreases close { if ((raw byte_at(t, close)) == 41u8) { break; } close = close - 1i64; }
+    if (open_ < 0i64 || close <= open_) { pass NIL; }
+    List<string>:fields = raw list_init::<string>(52i64);
+    drop list_push(@fields, "");
+    drop list_push(@fields, raw copy_of(raw trim(raw part(t, 0i64, open_))));
+    drop list_push(@fields, raw copy_of(raw part(t, open_ + 1i64, close)));
+    int64:at = close + 1i64;
+    while (at < t.len) unbounded {                             // each round takes a word
+        string:w = raw copy_of(raw trim(raw next_word(t, @at)));
+        if (w.len > 0i64) { drop list_push(@fields, move(w)); }
+    }
+    for (int64:i in 0i64...27i64) {
+        string:row = string_from_bytes(STATS[i].ptr, STATS[i].len);
+        Number:n = raw digits(row, 0i64, 10u64);
+        int64:field = n.value =>! int64;
+        if (field >= fields.count) { break; }
+        drop say(d, raw from(row, n.len + 2i64));
+        string:v = string_from_bytes(fields[field].ptr, fields[field].len);
+        if ((raw byte_at(row, n.len)) == 120u8) { Number:x = raw digits(v, 0i64, 10u64); drop say_hex(d, x.value); } else { drop say(d, v); }
+        drop say(d, "\n");
+    }
+    pass NIL;
+};
+func:put_cell = NIL(Desk->:d, string:words, int64:width) never fails {
+    int64:from_ = d.out.len;
+    drop say(d, words);
+    drop pad(@d.out, from_, width);
+    drop say(d, " ");
+    pass NIL;
+};
+func:put_hex_cell = NIL(Desk->:d, uint64:n, int64:width) never fails { int64:from_ = d.out.len; drop say_hex(d, n); drop pad(@d.out, from_, width); drop say(d, " "); pass NIL; };
+func:say_mappings = NIL(Desk->:d, int64:id) never fails {
+    if ((raw k_access(raw in_proc(id, "/maps"), 4i64)) < 0i64) { drop warn(d, string_concat(string_concat("unable to open /proc file '", raw in_proc(id, "/maps")), "'")); pass NIL; }
+    drop say(d, "Mapped address spaces:\n\nStart Addr         End Addr           Size               Offset             Perms File \n");
+    string:t = raw whole(raw in_proc(id, "/maps"));
+    int64:at = 0i64;
+    while (at < t.len) unbounded {                             // each round takes a line: `55e0-55e1 r--p 00000000 103:02 1234   /bin/sh`
+        string:line = raw next_line(t, @at);
+        Number:low = raw digits(line, 0i64, 16u64);
+        Number:high = raw digits(line, low.len + 1i64, 16u64);
+        int64:k = low.len + high.len + 2i64;
+        if (!low.good || !high.good || k + 14i64 > line.len) { continue; }
+        string:rights = raw copy_of(raw part(line, k, k + 4i64));
+        Number:offset = raw digits(line, k + 5i64, 16u64);
+        k = k + 6i64 + offset.len;
+        discard(raw copy_of(raw next_word(line, @k)));           // the device, and the number of the file there
+        discard(raw copy_of(raw next_word(line, @k)));
+        drop put_address(@d.out, low.value);
+        drop say(d, " ");
+        drop put_address(@d.out, high.value);
+        drop say(d, " ");
+        drop put_hex_cell(d, high.value - low.value, 18i64);
+        drop put_hex_cell(d, offset.value, 18i64);
+        drop put_cell(d, rights, 5i64);
+        drop say(d, raw trim(raw from(line, k)));
+        drop say(d, " \n");
+    }
+    pass NIL;
+};
+func:say_link = NIL(Desk->:d, int64:id, string:file, string:name) never fails {
+    string:path = raw in_proc(id, file);
+    string:to = raw link_of(path);
+    if (to.len == 0i64) { drop warn(d, string_concat(string_concat("unable to read link '", path), "'")); pass NIL; }
+    drop say(d, name);
+    drop say(d, " = '");
+    drop say(d, to);
+    drop say(d, "'\n");
+    pass NIL;
+};
+fixed int64:P_CMDLINE = 1i64;
+fixed int64:P_CWD = 2i64;
+fixed int64:P_EXE = 4i64;
+fixed int64:P_MAPPINGS = 8i64;
+fixed int64:P_STATUS = 16i64;
+fixed int64:P_STAT = 32i64;
+func:info_proc = NIL(Desk->:d, string:words, int64:parts) never fails {
+    int64:id = is (raw runs(d)) : d.s.processes[d.s.here_process.i].id : 0i64;
+    if (words.len > 0i64) {
+        Number:n = raw digits(words, 0i64, 10u64);
+        if (n.good && n.value < 4294967296u64) { id = n.value =>! int64; }
+        string:rest = raw copy_of(raw trim(raw from(words, is (n.good) : n.len : 0i64)));
+        if (rest.len > 0i64) { drop wrong_name(d, Code.CliWords, "Too many parameters: ", rest, ""); pass NIL; }
+    }
+    if (id == 0i64) { drop wrong(d, Code.RunNoProgram, "No current process: you must name one."); pass NIL; }
+    drop say(d, "process ");
+    drop say_number(d, id);
+    drop say(d, "\n");
+    if ((parts & P_CMDLINE) != 0i64) {
+        string:line = raw command_line(id);
+        if ((raw k_access(raw in_proc(id, "/cmdline"), 4i64)) < 0i64) { drop warn(d, string_concat(string_concat("unable to open /proc file '", raw in_proc(id, "/cmdline")), "'")); }
+        else { drop say(d, "cmdline = '"); drop say(d, line); drop say(d, "'\n"); }
+    }
+    if ((parts & P_CWD) != 0i64) { drop say_link(d, id, "/cwd", "cwd"); }
+    if ((parts & P_EXE) != 0i64) { drop say_link(d, id, "/exe", "exe"); }
+    if ((parts & P_MAPPINGS) != 0i64) { drop say_mappings(d, id); }
+    if ((parts & P_STATUS) != 0i64) {
+        Buf:all = raw buf_new();
+        if (raw read_whole(raw in_proc(id, "/status"), @all)) { drop say(d, raw buf_view(@all)); }
+        else { drop warn(d, string_concat(string_concat("unable to open /proc file '", raw in_proc(id, "/status")), "'")); }
+        drop buf_free(@all);
+    }
+    if ((parts & P_STAT) != 0i64) {
+        if ((raw k_access(raw in_proc(id, "/stat"), 4i64)) < 0i64) { drop warn(d, string_concat(string_concat("unable to open /proc file '", raw in_proc(id, "/stat")), "'")); }
+        else { drop say_stat(d, id); }
+    }
+    pass NIL;
+};
+
+// --- info auxv --------------------------------------------------------------------------------------------------------------------------------
+
+// What the kernel tells a program at its start: the number, how the value is shown, its name, and what it is.
+fixed string[30]:TOLD = [
+    "0x|AT_NULL|End of vector", "1x|AT_IGNORE|Entry should be ignored", "2d|AT_EXECFD|File descriptor of program", "3x|AT_PHDR|Program headers for program", "4d|AT_PHENT|Size of program header entry",
+    "5d|AT_PHNUM|Number of program headers", "6d|AT_PAGESZ|System page size", "7x|AT_BASE|Base address of interpreter", "8x|AT_FLAGS|Flags", "9x|AT_ENTRY|Entry point of program", "10d|AT_NOTELF|Program is not ELF",
+    "11d|AT_UID|Real user ID", "12d|AT_EUID|Effective user ID", "13d|AT_GID|Real group ID", "14d|AT_EGID|Effective group ID", "15s|AT_PLATFORM|String identifying platform", "16x|AT_HWCAP|Machine-dependent CPU capability hints",
+    "17d|AT_CLKTCK|Frequency of times()", "23d|AT_SECURE|Boolean, was exec setuid-like?", "24s|AT_BASE_PLATFORM|String identifying base platform", "25x|AT_RANDOM|Address of 16 random bytes", "26x|AT_HWCAP2|Extension of AT_HWCAP",
+    "27d|AT_RSEQ_FEATURE_SIZE|rseq supported feature size", "28d|AT_RSEQ_ALIGN|rseq allocation alignment", "29x|AT_HWCAP3|Extension of AT_HWCAP", "30x|AT_HWCAP4|Extension of AT_HWCAP", "31s|AT_EXECFN|File name of executable",
+    "32x|AT_SYSINFO|Special system info/entry points", "33x|AT_SYSINFO_EHDR|System-supplied DSO's ELF header", "51x|AT_MINSIGSTKSZ|Minimum stack size for signal delivery"];
+
+func:info_auxv = NIL(Desk->:d) never fails {
+    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "The program has no auxiliary information now."); pass NIL; }
+    Block:b = raw block_new(8192i64);
+    defer { drop block_free(@b); }
+    int64:f = raw k_open(raw in_proc(d.s.processes[d.s.here_process.i].id, "/auxv"), OPEN_READ);
+    int64:n = is (f < 0i64) : 0i64 : raw k_read(f, b.at, 8192i64);
+    drop k_close(f);
+    int64:at = 0i64;
+    while (at + 16i64 <= n) decreases n - at {
+        uint64:kind = raw get64(b, at);
+        uint64:value = raw get64(b, at + 8i64);
+        at = at + 16i64;
+        uint8:way = 120u8;
+        string:name = "???";
+        string:what = "";
+        for (int64:i in 0i64...30i64) {
+            string:row = string_from_bytes(TOLD[i].ptr, TOLD[i].len);
+            Number:k = raw digits(row, 0i64, 10u64);
+            if (k.value != kind) { continue; }
+            int64:bar = raw find_byte(row, 124u8, k.len + 2i64);
+            way = raw byte_at(row, k.len);
+            name = raw copy_of(raw part(row, k.len + 2i64, bar));
+            what = raw copy_of(raw from(row, bar + 1i64));
+        }
+        int64:from_ = d.out.len;
+        drop put_unsigned(@d.out, kind);
+        drop pad(@d.out, from_, 4i64);
+        drop say(d, " ");
+        drop put_cell(d, name, 20i64);
+        drop put_cell(d, what, 30i64);
+        if (way == 100u8) { drop put_unsigned(@d.out, value); } else { drop say_hex(d, value); }
+        if (way == 115u8) {
+            // The text that it points to
+            Buf:s = raw buf_new();
+            Block:c = Block{ at: d.b.at + 64784i64, len: 8i64 };
+            for (int64:i in 0i64...4096i64) {
+                if ((raw memory(d, value +% (i =>! uint64), c, 0i64, 1i64)) != 1i64) { break; }
+                uint8:x = raw get8(c, 0i64);
+                if (x == 0u8) { break; }
+                drop put_byte(@s, x);
+            }
+            drop say(d, " \"");
+            drop say(d, raw buf_view(@s));
+            drop say(d, "\"");
+            drop buf_free(@s);
+        }
+        drop say(d, "\n");
+        if (kind == 0u64) { break; }
+    }
+    pass NIL;
+};
+
+// --- info os ------------------------------------------------------------------------------------------------------------------------------------
+
+fixed string[10]:LISTS = ["cpus|Listing of all cpus/cores on the system", "files|Listing of all file descriptors", "modules|Listing of all loaded kernel modules", "msg|Listing of all message queues",
+    "processes|Listing of all processes", "procgroups|Listing of all process groups", "semaphores|Listing of all semaphores", "shm|Listing of all shared-memory regions", "sockets|Listing of all internet-domain sockets", "threads|Listing of all threads"];
+
+// A row of a list: cells with a bar in between.
+func:say_row = NIL(Desk->:d, string:cells) never fails {
+    int64:at = 0i64;
+    while (at <= cells.len) decreases cells.len - at + 1i64 {
+        int64:bar = raw find_byte(cells, 1u8, at);
+        if (bar < 0i64) { bar = cells.len; }
+        drop put_cell(d, raw part(cells, at, bar), 10i64);
+        at = bar + 1i64;
+    }
+    drop say(d, "\n");
+    pass NIL;
+};
+// The same for a head, whose cells are written with bars.
+func:say_head = NIL(Desk->:d, string:names) never fails { drop say_row(d, raw with_marks(names)); pass NIL; };
+func:with_marks = string(string:t) never fails {
+    Buf:o = raw buf_new();
+    for (int64:i in 0i64...t.len) { uint8:c = raw byte_at(t, i); drop put_byte(@o, is (c == 124u8) : 1u8 : c); }
+    pass raw buf_take(@o);
+};
+struct:Row_ = { Buf:cells; bool:some; };
+func:row_new = Row_() never fails { pass Row_{ cells: raw buf_new(), some: false }; };
+func:cell = NIL(Row_->:r, string:words) never fails { if (r.some) { drop put_byte(@r.cells, 1u8); } r.some = true; drop put(@r.cells, words); pass NIL; };
+func:number_cell = NIL(Row_->:r, int64:n) never fails { if (r.some) { drop put_byte(@r.cells, 1u8); } r.some = true; drop put_signed(@r.cells, n); pass NIL; };
+func:say_and_free = NIL(Desk->:d, Row_->:r) never fails { drop say_row(d, raw buf_view(@r.cells)); drop buf_free(@r.cells); r.some = false; pass NIL; };
+
+// The numbers of all processes, in the order in which the system has them.
+func:all_processes = List<int64>() never fails {
+    List<int64>:down = raw numbers_in_folder("/proc");
+    List<int64>:up = raw list_init::<int64>(256i64);
+    for (int64:i in 0i64...down.count) { drop list_push(@up, down[down.count - i - 1i64]); }
+    pass up;
+};
+// The name of a user or a group, or the number if nobody has one for it.
+func:name_in = string(string:file, int64:number) never fails {
+    string:t = raw whole(file);
+    int64:at = 0i64;
+    while (at < t.len) unbounded {                             // each round takes a line: `name:x:1000:...`
+        string:line = raw next_line(t, @at);
+        int64:a = raw find_byte(line, 58u8, 0i64);
+        if (a < 0i64) { continue; }
+        int64:b = raw find_byte(line, 58u8, a + 1i64);
+        if (b < 0i64) { continue; }
+        Number:n = raw digits(line, b + 1i64, 10u64);
+        if (n.good && n.value == (number =>! uint64)) { pass raw copy_of(raw part(line, 0i64, a)); }
+    }
+    pass raw numbered("", number);
+};
+func:user = string(int64:number) never fails { pass raw name_in("/etc/passwd", number); };
+func:group = string(int64:number) never fails { pass raw name_in("/etc/group", number); };
+// Field `n` of a line whose fields have blanks in between, from 0 on.
+func:field = string(string:line, int64:n) never fails {
+    int64:at = 0i64;
+    string:w = "";
+    for (int64:i in 0i64...(n + 1i64)) { w = raw copy_of(raw next_word(line, @at)); }
+    pass w;
+};
+func:field_number = int64(string:line, int64:n) never fails { Number:x = raw digits(raw field(line, n), 0i64, 10u64); pass is (x.good) : (x.value & 9223372036854775807u64) =>! int64 : 0i64; };
+// A field of /proc/PID/stat behind the name, counted as the kernel's manual does. The state is number 3.
+func:stat_field = int64(string:stat, int64:n) never fails {
+    int64:close = stat.len - 1i64;
+    while (close > 0i64) decreases close { if ((raw byte_at(stat, close)) == 41u8) { break; } close = close - 1i64; }
+    pass raw field_number(raw copy_of(raw trim(raw from(stat, close + 1i64))), n - 3i64);
+};
+func:user_of = int64(int64:id) never fails {
+    Block:b = raw block_new(512i64);
+    FileFacts:f = raw k_facts(raw numbered("/proc/", id), b);
+    drop block_free(@b);
+    pass f.owner;
+};
+func:say_processes = NIL(Desk->:d) never fails {
+    drop say_head(d, "pid|user|command|cores");
+    List<int64>:all = raw all_processes();
+    for (int64:i in 0i64...all.count) {
+        int64:id = all[i];
+        string:command = raw command_line(id);
+        if (command.len == 0i64) {
+            string:own = raw comm_of(id);
+            if (own.len == 0i64) { continue; }                 // it has ended meanwhile
+            command = string_concat(string_concat("[", own), "]");
+        }
+        // Where its threads ran last
+        List<int64>:cores = raw list_init::<int64>(4i64);
+        List<int64>:tasks = raw threads_of(id);
+        for (int64:k in 0i64...tasks.count) {
+            int64:c = raw stat_field(raw whole(string_concat(string_concat(raw in_proc(id, "/task/"), raw numbered("", tasks[k])), "/stat")), 39i64);
+            int64:to = cores.count;
+            bool:there = false;
+            for (int64:q in 0i64...cores.count) { if (cores[q] == c) { there = true; } }
+            if (there) { continue; }
+            drop list_push(@cores, c);
+            while (to > 0i64) decreases to { if (cores[to - 1i64] <= c) { break; } int64:y = cores[to - 1i64]; cores[to] = y; to = to - 1i64; }
+            cores[to] = c;
+        }
+        Row_:r = raw row_new();
+        drop number_cell(@r, id);
+        drop cell(@r, raw user(raw user_of(id)));
+        drop cell(@r, command);
+        Buf:o = raw buf_new();
+        for (int64:q in 0i64...cores.count) { if (q > 0i64) { drop put_byte(@o, 44u8); } drop put_signed(@o, cores[q]); }
+        drop cell(@r, raw buf_take(@o));
+        drop say_and_free(d, @r);
+    }
+    pass NIL;
+};
+func:say_tasks = NIL(Desk->:d) never fails {
+    drop say_head(d, "pid|command|tid|core");
+    List<int64>:all = raw all_processes();
+    for (int64:i in 0i64...all.count) {
+        string:command = raw comm_of(all[i]);
+        List<int64>:tasks = raw threads_of(all[i]);
+        for (int64:k in 0i64...tasks.count) {
+            int64:task = tasks[tasks.count - k - 1i64];
+            string:stat = raw whole(string_concat(string_concat(raw in_proc(all[i], "/task/"), raw numbered("", task)), "/stat"));
+            if (stat.len == 0i64) { continue; }
+            Row_:r = raw row_new();
+            drop number_cell(@r, all[i]);
+            drop cell(@r, command);
+            drop number_cell(@r, task);
+            drop number_cell(@r, raw stat_field(stat, 39i64));
+            drop say_and_free(d, @r);
+        }
+    }
+    pass NIL;
+};
+func:say_groups = NIL(Desk->:d) never fails {
+    drop say_head(d, "pgid|leader command|pid|command line");
+    List<int64>:all = raw all_processes();
+    List<int64>:groups = raw list_init::<int64>(64i64);
+    List<int64>:members = raw list_init::<int64>(64i64);
+    // By the group, its leader first, and then by number
+    for (int64:i in 0i64...all.count) {
+        int64:g = raw stat_field(raw whole(raw in_proc(all[i], "/stat")), 5i64);
+        if (g == 0i64) { continue; }
+        drop list_push(@groups, g);
+        drop list_push(@members, all[i]);
+        int64:k = groups.count - 1i64;
+        while (k > 0i64) decreases k {
+            int64:og = groups[k - 1i64];
+            int64:om = members[k - 1i64];
+            if (og < g || (og == g && (om == g || (om < all[i] && all[i] != g)))) { break; }
+            groups[k] = og;
+            members[k] = om;
+            k = k - 1i64;
+        }
+        groups[k] = g;
+        members[k] = all[i];
+    }
+    for (int64:i in 0i64...groups.count) {
+        string:line = raw command_line(members[i]);
+        if (line.len == 0i64) { line = raw comm_of(members[i]); }
+        Row_:r = raw row_new();
+        drop number_cell(@r, groups[i]);
+        string:leader = raw comm_of(groups[i]);
+        if (leader.len > 0i64) { drop cell(@r, leader); } else { drop number_cell(@r, groups[i]); }
+        drop number_cell(@r, members[i]);
+        drop cell(@r, line);
+        drop say_and_free(d, @r);
+    }
+    pass NIL;
+};
+func:say_open_files = NIL(Desk->:d) never fails {
+    drop say_head(d, "pid|command|file descriptor|name");
+    List<int64>:all = raw all_processes();
+    for (int64:i in 0i64...all.count) {
+        List<int64>:open_ = raw numbers_in_folder(raw in_proc(all[i], "/fd"));
+        if (open_.count == 0i64) { continue; }
+        string:command = raw comm_of(all[i]);
+        for (int64:k in 0i64...open_.count) {
+            int64:n = open_[open_.count - k - 1i64];
+            Row_:r = raw row_new();
+            drop number_cell(@r, all[i]);
+            drop cell(@r, command);
+            drop number_cell(@r, n);
+            drop cell(@r, raw link_of(string_concat(raw in_proc(all[i], "/fd/"), raw numbered("", n))));
+            drop say_and_free(d, @r);
+        }
+    }
+    pass NIL;
+};
+// `0100007F` in the kernel's file is 127.0.0.1: four bytes at a time, the last one first.
+func:address_said = string(string:digits_) never fails {
+    List<uint64>:bytes = raw list_init::<uint64>(16i64);
+    int64:words = digits_.len / 8i64;
+    for (int64:w in 0i64...words) {
+        Number:n = raw digits(raw part(digits_, w * 8i64, (w * 8i64) + 8i64), 0i64, 16u64);
+        for (int64:k in 0i64...4i64) { drop list_push(@bytes, (n.value >> ((k * 8i64) =>! uint64)) & 255u64); }
+    }
+    Buf:o = raw buf_new();
+    if (words == 1i64) { for (int64:k in 0i64...4i64) { if (k > 0i64) { drop put_byte(@o, 46u8); } drop put_unsigned(@o, bytes[k]); } pass raw buf_take(@o); }
+    // The longest row of zeros is written as `::`
+    int64:from_ = 0i64;
+    int64:most = 0i64;
+    int64:run_ = 0i64;
+    for (int64:k in 0i64...8i64) {
+        if (bytes[k * 2i64] == 0u64 && bytes[(k * 2i64) + 1i64] == 0u64) { run_ = run_ + 1i64; if (run_ > most && run_ >= 2i64) { most = run_; from_ = k - run_ + 1i64; } } else { run_ = 0i64; }
+    }
+    // An address of the older kind inside of the newer one
+    if (from_ == 0i64 && ((most == 5i64 && bytes[10i64] == 255u64 && bytes[11i64] == 255u64) || (most == 6i64))) {
+        drop put(@o, is (most == 5i64) : "::ffff:" : "::");
+        for (int64:k in 12i64...16i64) { if (k > 12i64) { drop put_byte(@o, 46u8); } drop put_unsigned(@o, bytes[k]); }
+        pass raw buf_take(@o);
+    }
+    int64:k = 0i64;
+    while (k < 8i64) decreases 8i64 - k {
+        if (most > 0i64 && k == from_) { drop put(@o, "::"); k = k + most; continue; }
+        if (k > 0i64 && !(most > 0i64 && k == from_ + most)) { drop put_byte(@o, 58u8); }
+        drop put_base(@o, (bytes[k * 2i64] << 8u64) | bytes[(k * 2i64) + 1i64], 16u64, 1i64);
+        k = k + 1i64;
+    }
+    pass raw buf_take(@o);
+};
+fixed string[13]:SOCKET_STATES = ["", "ESTABLISHED", "SYN_SENT", "SYN_RECV", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE", "CLOSE_WAIT", "LAST_ACK", "LISTEN", "CLOSING", "NEW_SYN_RECV"];
+func:say_sockets_of = NIL(Desk->:d, string:file, string:family, string:kind) never fails {
+    string:t = raw whole(file);
+    int64:at = 0i64;
+    discard(raw next_line(t, @at));                              // the head
+    while (at < t.len) unbounded {                             // each round takes a line
+        string:line = raw copy_of(raw trim(raw next_line(t, @at)));
+        string:here_ = raw field(line, 1i64);
+        string:there = raw field(line, 2i64);
+        int64:a = raw find_byte(here_, 58u8, 0i64);
+        int64:b = raw find_byte(there, 58u8, 0i64);
+        if (a < 0i64 || b < 0i64) { continue; }
+        Number:s = raw digits(raw field(line, 3i64), 0i64, 16u64);
+        Row_:r = raw row_new();
+        drop cell(@r, raw address_said(raw part(here_, 0i64, a)));
+        drop number_cell(@r, (raw digits(here_, a + 1i64, 16u64)).value =>! int64);
+        drop cell(@r, raw address_said(raw part(there, 0i64, b)));
+        drop number_cell(@r, (raw digits(there, b + 1i64, 16u64)).value =>! int64);
+        drop cell(@r, is (s.value > 0u64 && s.value < 13u64) : string_from_bytes(SOCKET_STATES[s.value =>! int64].ptr, SOCKET_STATES[s.value =>! int64].len) : "(unknown)");
+        drop cell(@r, raw user(raw field_number(line, 7i64)));
+        drop cell(@r, family);
+        drop cell(@r, kind);
+        drop say_and_free(d, @r);
+    }
+    pass NIL;
+};
+func:say_modules = NIL(Desk->:d) never fails {
+    drop say_head(d, "name|size|num uses|dependencies|status|address");
+    string:t = raw whole("/proc/modules");
+    int64:at = 0i64;
+    while (at < t.len) unbounded {                             // each round takes a line
+        string:line = raw next_line(t, @at);
+        Row_:r = raw row_new();
+        for (int64:k in 0i64...5i64) { drop cell(@r, raw field(line, k)); }
+        Number:where_ = raw digits(raw field(line, 5i64), 2i64, 16u64);
+        Buf:o = raw buf_new();
+        drop put_base(@o, where_.value, 16u64, 1i64);
+        drop cell(@r, raw buf_take(@o));
+        drop say_and_free(d, @r);
+    }
+    pass NIL;
+};
+// The processors, with a column for each thing that the kernel says of them.
+func:say_processors = NIL(Desk->:d) never fails {
+    string:t = raw whole("/proc/cpuinfo");
+    int64:at = 0i64;
+    bool:first = true;
+    Row_:head = raw row_new();
+    Row_:r = raw row_new();
+    while (at < t.len) unbounded {                             // each round takes a line, and an empty one ends a processor
+        string:line = raw next_line(t, @at);
+        int64:colon = raw find_byte(line, 58u8, 0i64);
+        if (colon < 0i64) {
+            if (!r.some) { continue; }
+            if (first) { drop say_and_free(d, @head); first = false; }
+            drop say_and_free(d, @r);
+            r = raw row_new();
+            continue;
+        }
+        if (first) { drop cell(@head, raw trim(raw part(line, 0i64, colon))); }
+        drop cell(@r, raw trim(raw from(line, colon + 1i64)));
+    }
+    if (first) { drop buf_free(@head.cells); }
+    drop buf_free(@r.cells);
+    pass NIL;
+};
+// What programs share by numbers that they have agreed on. `s` in `what` is a column as it is, `u` a user, `g` a group, `p` the program
+// with this number, and `t` a time. A space leaves the kernel's column out.
+func:say_shared = NIL(Desk->:d, string:file, string:names, string:what) never fails {
+    drop say_head(d, names);
+    string:t = raw whole(file);
+    int64:at = 0i64;
+    discard(raw next_line(t, @at));                              // the head
+    while (at < t.len) unbounded {                             // each round takes a line
+        string:line = raw copy_of(raw trim(raw next_line(t, @at)));
+        Row_:r = raw row_new();
+        for (int64:k in 0i64...what.len) {
+            uint8:c = raw byte_at(what, k);
+            int64:n = raw field_number(line, k);
+            if (c == 115u8) { drop cell(@r, raw field(line, k)); }
+            if (c == 117u8) { drop cell(@r, raw user(n)); }
+            if (c == 103u8) { drop cell(@r, raw group(n)); }
+            if (c == 112u8) { string:own = raw comm_of(n); if (own.len > 0i64) { drop cell(@r, own); } else { drop number_cell(@r, n); } }
+            if (c == 116u8) { if (n == 0i64) { drop cell(@r, ""); } else { drop cell(@r, raw time_said(n)); } }
+        }
+        drop say_and_free(d, @r);
+    }
+    pass NIL;
+};
+
+func:info_os = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) {
+        drop say(d, "Type       Description \n");
+        for (int64:i in 0i64...10i64) {
+            string:row = string_from_bytes(LISTS[i].ptr, LISTS[i].len);
+            int64:bar = raw find_byte(row, 124u8, 0i64);
+            drop put_cell(d, raw part(row, 0i64, bar), 10i64);
+            drop say(d, raw from(row, bar + 1i64));
+            drop say(d, " \n");
+        }
+        pass NIL;
+    }
+    if (raw same(words, "processes")) { drop say_processes(d); pass NIL; }
+    if (raw same(words, "procgroups")) { drop say_groups(d); pass NIL; }
+    if (raw same(words, "files")) { drop say_open_files(d); pass NIL; }
+    if (raw same(words, "threads")) { drop say_tasks(d); pass NIL; }
+    if (raw same(words, "modules")) { drop say_modules(d); pass NIL; }
+    if (raw same(words, "cpus")) { drop say_processors(d); pass NIL; }
+    if (raw same(words, "sockets")) {
+        drop say_head(d, "local address|local port|remote address|remote port|state|user|family|protocol");
+        drop say_sockets_of(d, "/proc/net/tcp", "INET", "STREAM");
+        drop say_sockets_of(d, "/proc/net/udp", "INET", "DGRAM");
+        drop say_sockets_of(d, "/proc/net/tcp6", "INET6", "STREAM");
+        drop say_sockets_of(d, "/proc/net/udp6", "INET6", "DGRAM");
+        pass NIL;
+    }
+    if (raw same(words, "shm")) {
+        drop say_shared(d, "/proc/sysvipc/shm", "key|shmid|permissions|size|creator command|last op. command|num attached|user|group|creator user|creator group|last shmat() time|last shmdt() time|last shmctl() time", "ssssppsugugttt");
+        pass NIL;
+    }
+    if (raw same(words, "semaphores")) { drop say_shared(d, "/proc/sysvipc/sem", "key|semid|permissions|num semaphores|user|group|creator user|creator group|last semop() time|last semctl() time", "ssssugugtt"); pass NIL; }
+    if (raw same(words, "msg")) {
+        drop say_shared(d, "/proc/sysvipc/msg", "key|msqid|permissions|num used bytes|num messages|last msgsnd() command|last msgrcv() command|user|group|creator user|creator group|last msgsnd() time|last msgrcv() time|last msgctl() time", "sssssppugugttt");
+        pass NIL;
+    }
+    drop warn(d, "Empty data returned by target.  Wrong osdata type?");
+    drop wrong(d, Code.CliWords, "Can not fetch data now.");
+    pass NIL;
+};
+
+// --- the time -----------------------------------------------------------------------------------------------------------------------------------
+
+fixed string[7]:DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+fixed string[12]:MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+// By how many seconds the clocks here differ from the world's at this time: /etc/localtime has a list of when that has changed.
+func:shift_here = int64(int64:when_) never fails {
+    int64:f = raw k_open("/etc/localtime", OPEN_READ);
+    if (f < 0i64) { pass 0i64; }
+    Block:b = raw block_new(65536i64);
+    int64:n = raw k_read(f, b.at, 65536i64);
+    drop k_close(f);
+    int64:shift = 0i64;
+    // The first part has numbers of 4 bytes, and the second one the same with 8. Each has a head of 44 bytes with six counts
+    if (n > 44i64 && (raw big(b, 0i64, 4i64)) == 1415211366i64) {
+        int64:second = 44i64 + ((raw big(b, 32i64, 4i64)) * 5i64) + ((raw big(b, 36i64, 4i64)) * 6i64) + (raw big(b, 40i64, 4i64)) + ((raw big(b, 28i64, 4i64)) * 8i64) + (raw big(b, 24i64, 4i64)) + raw big(b, 20i64, 4i64);
+        if ((raw get8(b, 4i64)) >= 50u8 && second + 44i64 < n) {
+            int64:changes = raw big(b, second + 32i64, 4i64);
+            int64:kinds = raw big(b, second + 36i64, 4i64);
+            int64:times = second + 44i64;
+            int64:which = times + (changes * 8i64);
+            int64:rows = which + changes;
+            int64:kind = 0i64;
+            if (changes >= 0i64 && changes < 4096i64 && kinds > 0i64 && rows + (kinds * 6i64) <= n) {
+                for (int64:i in 0i64...changes) { if ((raw big(b, times + (i * 8i64), 8i64)) <= when_) { kind = (raw get8(b, which + i)) =>! int64; } }
+                if (kind < kinds) { shift = raw big(b, rows + (kind * 6i64), 4i64); }
+                // Behind the last change a rule in words goes on: `EST5EDT,M3.2.0,M11.1.0`
+                int64:words = rows + (kinds * 6i64) + (raw big(b, second + 40i64, 4i64)) + ((raw big(b, second + 28i64, 4i64)) * 12i64) + (raw big(b, second + 24i64, 4i64)) + raw big(b, second + 20i64, 4i64);
+                bool:over = changes == 0i64;
+                if (!over) { over = when_ >= raw big(b, times + ((changes - 1i64) * 8i64), 8i64); }
+                if (over && words > 0i64 && words < n) { shift = raw shift_by_rule(raw copy_of(raw trim(raw text_at(b, words, n - words))), when_, shift); }
+            }
+        }
+    }
+    drop block_free(@b);
+    pass shift;
+};
+// The same from a rule in words, or `otherwise` if that says nothing that's understood.
+func:shift_by_rule = int64(string:rule, int64:when_, int64:otherwise) never fails {
+    int64:at = raw behind_name(rule, 0i64);
+    int64:standard = 0i64 - raw clock(rule, @at);
+    if (at >= rule.len) { pass standard; }
+    at = raw behind_name(rule, at);
+    int64:summer = standard + 3600i64;
+    if ((raw byte_at(rule, at)) != 44u8) { summer = 0i64 - raw clock(rule, @at); }
+    int64:year = raw year_of(when_ + standard);
+    int64:from_ = raw change_in(rule, @at, year);
+    int64:till_ = raw change_in(rule, @at, year);
+    if (from_ < 0i64 || till_ < 0i64) { pass otherwise; }
+    int64:begins_ = from_ - standard;
+    int64:ends = till_ - summer;
+    bool:is_summer = is (begins_ < ends) : when_ >= begins_ && when_ < ends : !(when_ >= ends && when_ < begins_);
+    pass is (is_summer) : summer : standard;
+};
+func:behind_name = int64(string:t, int64:at) never fails {
+    int64:i = at;
+    if ((raw byte_at(t, i)) == 60u8) { while (i < t.len) decreases t.len - i { if ((raw byte_at(t, i)) == 62u8) { pass i + 1i64; } i = i + 1i64; } pass i; }
+    while (i < t.len) decreases t.len - i { if (!(raw is_letter(raw byte_at(t, i)))) { break; } i = i + 1i64; }
+    pass i;
+};
+// `5`, `-3:30` or `2:00:00`, in seconds.
+func:clock = int64(string:t, int64->:at) never fails {
+    int64:i = <-at;
+    bool:minus = (raw byte_at(t, i)) == 45u8;
+    if (minus || (raw byte_at(t, i)) == 43u8) { i = i + 1i64; }
+    int64:v = 0i64;
+    int64:unit_ = 3600i64;
+    for (int64:k in 0i64...3i64) {
+        Number:n = raw digits(t, i, 10u64);
+        if (!n.good || n.value > 1000u64) { break; }
+        v = v + ((n.value =>! int64) * unit_);
+        unit_ = unit_ / 60i64;
+        i = i + n.len;
+        if ((raw byte_at(t, i)) != 58u8) { break; }
+        i = i + 1i64;
+    }
+    (<-at) = i;
+    pass is (minus) : 0i64 - v : v;
+};
+// `,M3.2.0/2`: the second Sunday of March at two, by the clock there. In seconds since 1970, or -1.
+func:change_in = int64(string:t, int64->:at, int64:year) never fails {
+    int64:i = <-at;
+    if ((raw byte_at(t, i)) != 44u8 || (raw byte_at(t, i + 1i64)) != 77u8) { pass 0i64 - 1i64; }
+    Number:m = raw digits(t, i + 2i64, 10u64);
+    Number:w = raw digits(t, i + 3i64 + m.len, 10u64);
+    Number:day = raw digits(t, i + 4i64 + m.len + w.len, 10u64);
+    if (!m.good || !w.good || !day.good || m.value < 1u64 || m.value > 12u64 || w.value < 1u64 || w.value > 5u64 || day.value > 6u64) { pass 0i64 - 1i64; }
+    i = i + 4i64 + m.len + w.len + day.len;
+    int64:clock_ = 7200i64;
+    if ((raw byte_at(t, i)) == 47u8) { i = i + 1i64; clock_ = raw clock(t, @i); }
+    (<-at) = i;
+    int64:month = m.value =>! int64;
+    int64:first = raw days_to(year, month);
+    int64:next = is (month == 12i64) : (raw days_to(year + 1i64, 1i64)) : raw days_to(year, month + 1i64);
+    int64:d = first + (((day.value =>! int64) - ((first + 4i64) % 7i64) + 7i64) % 7i64) + (((w.value =>! int64) - 1i64) * 7i64);
+    if (d >= next) { d = d - 7i64; }                           // week 5 is the last one
+    pass (d * 86400i64) + clock_;
+};
+// The days from 1970 to the first of a month.
+func:days_to = int64(int64:year, int64:month) never fails {
+    int64:y = is (month <= 2i64) : year - 1i64 : year;
+    int64:of_era = y % 400i64;
+    int64:m = is (month > 2i64) : month - 3i64 : month + 9i64;
+    int64:of_year = ((153i64 * m) + 2i64) / 5i64;
+    pass ((y / 400i64) * 146097i64) + (of_era * 365i64) + (of_era / 4i64) - (of_era / 100i64) + of_year - 719468i64;
+};
+func:year_of = int64(int64:when_) never fails {
+    int64:year = 1970i64 + (when_ / 31556952i64);
+    if (when_ < (raw days_to(year, 1i64)) * 86400i64) { pass year - 1i64; }
+    if (when_ >= (raw days_to(year + 1i64, 1i64)) * 86400i64) { pass year + 1i64; }
+    pass year;
+};
+// A number with its highest byte first, and a sign.
+func:big = int64(Block:b, int64:at, int64:len) never fails {
+    if (at < 0i64 || at + len > b.len) { pass 0i64; }
+    uint64:v = 0u64;
+    for (int64:i in 0i64...len) { v = (v << 8u64) | ((raw get8(b, at + i)) => uint64); }
+    if (len == 4i64) { pass is (v >= 2147483648u64) : ((v & 2147483647u64) =>! int64) - 2147483648i64 : v =>! int64; }
+    pass v =>! int64;
+};
+// `Tue Dec 29 01:40:46 2026`
+func:time_said = string(int64:when_) never fails {
+    int64:t = when_ + raw shift_here(when_);
+    int64:days = t / 86400i64;
+    int64:left = t % 86400i64;
+    int64:weekday = (days + 4i64) % 7i64;
+    // Years begin with March here, so that the odd day comes last
+    int64:z = days + 719468i64;
+    int64:era = z / 146097i64;
+    int64:of_era = z % 146097i64;
+    int64:year = (of_era - (of_era / 1460i64) + (of_era / 36524i64) - (of_era / 146096i64)) / 365i64;
+    int64:of_year = of_era - ((365i64 * year) + (year / 4i64) - (year / 100i64));
+    int64:m = ((5i64 * of_year) + 2i64) / 153i64;
+    int64:day = of_year - (((153i64 * m) + 2i64) / 5i64) + 1i64;
+    int64:month = is (m < 10i64) : m + 2i64 : m - 10i64;       // from 0 on
+    Buf:o = raw buf_new();
+    drop put(@o, string_from_bytes(DAYS[weekday].ptr, DAYS[weekday].len));
+    drop put_byte(@o, 32u8);
+    drop put(@o, string_from_bytes(MONTHS[month].ptr, MONTHS[month].len));
+    drop put_byte(@o, 32u8);
+    if (day < 10i64) { drop put_byte(@o, 32u8); }
+    drop put_signed(@o, day);
+    drop put_byte(@o, 32u8);
+    drop put_base(@o, (left / 3600i64) =>! uint64, 10u64, 2i64);
+    drop put_byte(@o, 58u8);
+    drop put_base(@o, ((left / 60i64) % 60i64) =>! uint64, 10u64, 2i64);
+    drop put_byte(@o, 58u8);
+    drop put_base(@o, (left % 60i64) =>! uint64, 10u64, 2i64);
+    drop put_byte(@o, 32u8);
+    drop put_signed(@o, year + (era * 400i64) + (is (month < 2i64) : 1i64 : 0i64));
+    pass raw buf_take(@o);
+};
+
+// --- info terminal ---------------------------------------------------------------------------------------------------------------------------------
+
+func:info_terminal = NIL(Desk->:d) never fails {
+    if (!(raw runs(d))) { drop say_line(d, "No saved terminal information."); pass NIL; }
+    Block:b = Block{ at: d.b.at + 64768i64, len: 64i64 };
+    if (!d.input.terminal || (raw k_ioctl(0i64, 21505i64, b.at)) < 0i64) { drop say_line(d, "This debugger does not control a terminal."); pass NIL; }
+    drop say(d, "Inferior's terminal status (currently saved by npkdebug):\nFile descriptor flags = O_RDWR\nProcess group = ");
+    drop say_number(d, raw k_getpgid(d.s.processes[d.s.here_process.i].id));
+    string[4]:names = ["\nc_iflag = ", ", c_oflag = ", ",\nc_cflag = ", ", c_lflag = "];
+    for (int64:i in 0i64...4i64) { drop say(d, string_from_bytes(names[i].ptr, names[i].len)); drop say_hex(d, (raw get32(b, i * 4i64)) => uint64); }
+    drop say(d, "\nc_cc: ");
+    for (int64:i in 0i64...19i64) { drop say_hex(d, (raw get8(b, 17i64 + i)) => uint64); drop say(d, " "); }
+    // The C library has room for more of them than the kernel
+    for (int64:i in 19i64...32i64) { drop say(d, "0x0 "); }
+    drop say(d, "\n");
+    pass NIL;
+};
+
+pub func:proc_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_INFO_PROC) { drop info_proc(d, words, P_CMDLINE | P_CWD | P_EXE); },
+        (C_INFO_PROC_ALL) { drop info_proc(d, words, P_CMDLINE | P_CWD | P_EXE | P_MAPPINGS | P_STATUS | P_STAT); },
+        (C_INFO_PROC_CMDLINE) { drop info_proc(d, words, P_CMDLINE); },
+        (C_INFO_PROC_CWD) { drop info_proc(d, words, P_CWD); },
+        (C_INFO_PROC_EXE) { drop info_proc(d, words, P_EXE); },
+        (C_INFO_PROC_FILES) { drop info_proc(d, words, 0i64); },
+        (C_INFO_PROC_MAPPINGS) { drop info_proc(d, words, P_MAPPINGS); },
+        (C_INFO_PROC_STAT) { drop info_proc(d, words, P_STAT); },
+        (C_INFO_PROC_STATUS) { drop info_proc(d, words, P_STATUS); },
+        (C_INFO_AUXV) { drop info_auxv(d); },
+        (C_INFO_OS) { drop info_os(d, words); },
+        (C_INFO_TERMINAL) { drop info_terminal(d); },
+        (*) { pass false; }
+    }
+    pass true;
+};
