@@ -223,9 +223,16 @@ def talks(ours):
             answers = ask(tool, commands, program=(str(harness.build(program)),), folder=str(harness.SOURCES), size=len(commands))
             return [talks_.plain(re.sub(rf"(?m)^(?:{harness.OF_ITSELF.pattern})\n", "", t)) for t in answers]
 
-        theirs, mine = told(run.GDB), told(ours)
         allowed = [p for p, _ in [*talks_.ALLOWED, *talks_.ALLOWED_IN.get(name, [])]]
-        bad = [i for i, c in enumerate(commands) if talks_.even(name, theirs[i]) != talks_.even(name, mine[i]) and not any(re.fullmatch(p, c) for p in allowed)]
+        def differ():
+            return [i for i, c in enumerate(commands) if talks_.even(name, theirs[i]) != talks_.even(name, mine[i]) and not any(re.fullmatch(p, c) for p in allowed)]
+
+        theirs, mine = told(run.GDB), told(ours)
+        bad = differ()
+        if bad:
+            # On rare occasions gdb falls silent in the middle of a talk. Asked again, it answers. What npkdebug said counts
+            theirs = told(run.GDB)
+            bad = differ()
         # Who gives too many answers or too few gives the wrong ones to all questions behind them
         for i, c in enumerate(commands):
             if c.startswith("explore") and len(re.findall(QUESTION, theirs[i])) != (len(c.split(" <<< ")[1].split("|")) if " <<< " in c else 0):
