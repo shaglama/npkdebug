@@ -54,8 +54,11 @@ jobs:
 
       - name: Look
         run: |
+          set +e
           grep -m1 'model name' /proc/cpuinfo; gcc tests/tmp/xs.c -o xs && ./xs
           export LLVM_BIN=/usr/lib/llvm-20/bin
           scripts/build.sh src/npkdebug.npk build/npkdebug
-          tests/commands.py --all cores > out 2>&1; cut -c1-900 out | head -150
+          tests/commands.py --all cores > out 2>&1; grep '^cores' out | sed 's/.*by /by /' | sort | uniq -c; cut -c1-900 out | head -60
           for t in gdb build/npkdebug; do $t -q -nx -batch -ex 'break main' -ex run -ex "generate-core-file c.$(basename $t)" build/programs/values > /dev/null 2>&1; readelf -nW c.$(basename $t) | grep -a XSTATE | cut -c1-120; done
+          for c in c.gdb c.npkdebug; do for t in gdb build/npkdebug; do echo "== $c with $t"; $t -q -nx -batch -ex 'info registers' -ex 'info registers k1 pkru ymm1 zmm1 zmm20' build/programs/values $c 2>&1 | tail -n +20 | cut -c1-300; done; done
+          exit 0
