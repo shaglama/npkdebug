@@ -38,6 +38,7 @@ use "./framing.npk".*;
 use "./display.npk".*;
 use "./running.npk".*;
 use "../source/spots.npk".*;
+use "./dump.npk".*;
 
 // Puts a core file away again, if the chosen program is one.
 pub func:leave_core = NIL(Desk->:d) never fails {
@@ -132,6 +133,17 @@ pub func:core_command = bool(Desk->:d, int64:id, string:words) never fails {
     pick (id) {
         (C_CORE_FILE) { drop core_file(d, words); },
         (C_TARGET_CORE) { drop core_file(d, words); },
+        (C_TARGET_NATIVE) {
+            // Programs run here in any case. One that runs already is in the way, as it is for gdb
+            if (raw runs(d)) { if (!(raw yes_to(d, "A program is being debugged already.  Kill it? "))) { drop wrong(d, Code.CliWords, "Program not killed."); pass true; } drop kill_it(d); }
+        },
+        (C_ADD_SYMBOL_FILE_FROM_MEMORY) {
+            if (words.len == 0i64) { drop wrong(d, Code.CliWords, "add-symbol-file-from-memory requires an expression argument"); pass true; }
+            uint64:at = raw address_of_words(d, words);
+            if (d.failed) { pass true; }
+            if (d.program.i == 0i64) { drop wrong(d, Code.CliWords, "Must use symbol-file or exec-file before add-symbol-file-from-memory."); pass true; }
+            if (!(raw add_from_memory(d, at))) { drop wrong(d, Code.FileKind, "Failed to read a valid object file image from memory."); }
+        },
         (C_GENERATE_CORE_FILE) { drop generate(d, words); },
         (*) { pass false; }
     }

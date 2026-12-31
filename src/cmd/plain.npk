@@ -223,6 +223,12 @@ func:unset_environment = NIL(Desk->:d, string:words) never fails {
     pass NIL;
 };
 
+// What the program will find there, or an empty text.
+pub func:environment_of = string(Desk->:d, string:name) never fails {
+    int64:i = raw place_in_environment(d, name);
+    if (i < 0i64) { pass ""; }
+    pass raw copy_of(raw from(string_from_bytes(d.environment[i].ptr, d.environment[i].len), name.len + 1i64));
+};
 func:show_environment = NIL(Desk->:d, string:name) never fails {
     if (name.len == 0i64) {
         for (int64:i in 0i64...d.environment.count) { drop say_line(d, string_from_bytes(d.environment[i].ptr, d.environment[i].len)); }
@@ -241,6 +247,14 @@ func:show_environment = NIL(Desk->:d, string:name) never fails {
 
 pub fixed string:VERSION = "npkdebug 0.0.1";
 
+pub func:say_license = NIL(Desk->:d) never fails {
+    drop say(d, "npkdebug is free software under the Apache License, Version 2.0. The file LICENSE has the text, and so has\nhttps://www.apache.org/licenses/LICENSE-2.0. You may use, change and pass it on under its terms.\n");
+    pass NIL;
+};
+pub func:say_warranty = NIL(Desk->:d) never fails {
+    drop say(d, "There is no warranty, neither expressed nor implied. Section 7 of the Apache License says so in full.\n");
+    pass NIL;
+};
 func:show = NIL(Desk->:d, string:words) never fails {
     int64:at = 0i64;
     string:word = raw copy_of(raw next_word(words, @at));
@@ -253,6 +267,13 @@ func:show = NIL(Desk->:d, string:words) never fails {
     if ((raw begins("environment", word)) && word.len >= 3i64) { drop show_environment(d, rest); pass NIL; }
     if ((raw begins("commands", word)) && word.len >= 3i64) { drop show_commands(d, rest); pass NIL; }
     if ((raw begins("user", word)) && word.len >= 2i64) { drop show_user(d, rest); pass NIL; }
+    if ((raw begins("copying", word)) && word.len >= 3i64) { drop say_license(d); pass NIL; }
+    if ((raw begins("warranty", word)) && word.len >= 3i64) { drop say_warranty(d); pass NIL; }
+    if ((raw begins("configuration", word)) && word.len >= 4i64) {
+        drop say(d, VERSION);
+        drop say(d, " for 64-bit x86 Linux, one static file. It brings what it needs with it, so there is nothing to configure.\nIt answers as gdb 17.1 does, and has no Python.\n");
+        pass NIL;
+    }
     if (raw show_setting(d, words)) { pass NIL; }
     drop wrong_name(d, Code.CliCommand, "Undefined show command: \"", words, "\".  Try \"help show\".");
     pass NIL;

@@ -3,7 +3,8 @@
 //
 //   lines PROGRAM
 //
-// A line is: address, line, column, s for a statement, p behind a prologue, e at the end, and the file with its folder.
+// A line is: address, line, column, s for a statement, p behind a prologue, b where
+// the end of the function begins, e at the end, and the file with its folder.
 
 mod:lines;
 
@@ -39,10 +40,11 @@ func:main = int32(cstring[]:argv) {
             drop put_byte(@o, 32u8);
             drop put_signed(@o, row.line => int64);
             drop put_byte(@o, 32u8);
-            drop put_signed(@o, row.column => int64);
+            drop put_signed(@o, ((row.column =>! uint32) & (EPILOGUE_BEGINS - 1u32)) => int64);
             drop put_byte(@o, 32u8);
             if (row.statement) { drop put_byte(@o, 115u8); }
             if (row.behind_prologue) { drop put_byte(@o, 112u8); }
+            if (((row.column =>! uint32) & EPILOGUE_BEGINS) != 0u32) { drop put_byte(@o, 98u8); }
             if (row.ends) { drop put_byte(@o, 101u8); }
             drop put_byte(@o, 32u8);
             drop put(@o, raw name_text(@s, src.files[row.file => int64].full));

@@ -15,6 +15,7 @@ fixed int64:NR_WRITE       = 1i64;
 fixed int64:NR_CLOSE       = 3i64;
 fixed int64:NR_POLL        = 7i64;
 fixed int64:NR_LSEEK       = 8i64;
+fixed int64:NR_MPROTECT    = 10i64;
 fixed int64:NR_SIGACTION   = 13i64;
 fixed int64:NR_SIGPROCMASK = 14i64;
 fixed int64:NR_IOCTL       = 16i64;
@@ -105,6 +106,8 @@ pub func:k_close = NIL(int64:file) never fails {
     pass NIL;
 };
 pub func:k_read = int64(int64:file, int64:at, int64:n) never fails { pass raw ask(NR_READ, file, at, n, 0i64, 0i64); };
+// The same for what somebody types: -EINTR says that a signal came instead.
+pub func:k_read_typed = int64(int64:at, int64:n) never fails { Result<int64>:r = sys(NR_READ, 0i64, at, n); pass raw said(r); };
 pub func:k_write = int64(int64:file, int64:at, int64:n) never fails { pass raw ask(NR_WRITE, file, at, n, 0i64, 0i64); };
 pub func:k_pread = int64(int64:file, int64:at, int64:n, int64:from) never fails { pass raw ask(NR_PREAD, file, at, n, from, 0i64); };
 pub func:k_pwrite = int64(int64:file, int64:at, int64:n, int64:to) never fails { pass raw ask(NR_PWRITE, file, at, n, to, 0i64); };
@@ -145,8 +148,8 @@ pub func:k_facts = FileFacts(string:path, Block:b) never fails {
     pass FileFacts{ fault: 0i64, mode: (raw get16(b, 28i64)) => int64, size: raw int64_at(b, 40i64), changed: raw int64_at(b, 112i64),
                     owner: raw int32_at(b, 20i64) };
 };
-pub func:is_regular = bool(FileFacts:f) never fails { pass f.fault == 0i64 && (f.mode & 61440i64) == 32768i64; };
 pub func:is_folder = bool(FileFacts:f) never fails { pass f.fault == 0i64 && (f.mode & 61440i64) == 16384i64; };
+pub func:is_regular = bool(FileFacts:f) never fails { pass f.fault == 0i64 && (f.mode & 61440i64) == 32768i64; };
 
 // All of a text, in as many pieces as it takes.
 pub func:k_write_all = int64(int64:file, int64:at, int64:n) never fails {
@@ -219,6 +222,16 @@ pub func:k_signal_ignore = int64(int64:signal, Block:b) never fails {
     drop put64(b, 0i64, 1u64);
     pass raw ask(NR_SIGACTION, signal, b.at, 0i64, 8i64, 0i64);
 };
+// `handler` is called when the signal comes, and goes back by `restorer`. What was waited for then ends with -EINTR.
+pub func:k_signal_handler = int64(int64:signal, int64:handler, int64:restorer, Block:b) never fails {
+    drop block_clear(b, 0i64, 32i64);
+    drop put_int(b, 0i64, handler);
+    drop put64(b, 8i64, 67108864u64);                                        // SA_RESTORER
+    drop put_int(b, 16i64, restorer);
+    pass raw ask(NR_SIGACTION, signal, b.at, 0i64, 8i64, 0i64);
+};
+// Pages that were written become code: they can be read and run, and not be written any more.
+pub func:k_make_code = int64(int64:at, int64:len) never fails { pass raw ask(NR_MPROTECT, at, len, 5i64, 0i64, 0i64); };
 // A file that can be read when one of the set has come. They have to be blocked as well.
 pub func:k_signal_file = int64(uint64:set, Block:b) never fails {
     drop put64(b, 0i64, set);

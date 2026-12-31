@@ -224,7 +224,7 @@ def lines(program, folder):
             run_ = []
             for a, line, column, f, flags in re.findall(r"^0x([0-9a-f]{16}) +(\d+) +(\d+) +(\d+) +\d+ +\d+ +\d+ *(.*)$", table, re.M):
                 ends = "end_sequence" in flags
-                run_.append(f"{int(a, 16):x} {0 if ends else line} {column} {'s' * ('is_stmt' in flags)}{'p' * ('prologue_end' in flags)}{'e' * ends} {files.get(int(f), '')}")
+                run_.append(f"{int(a, 16):x} {0 if ends else line} {column} {'s' * ('is_stmt' in flags)}{'p' * ('prologue_end' in flags)}{'b' * ('epilogue_begin' in flags)}{'e' * ends} {files.get(int(f), '')}")
                 if ends:
                     if not run_[0].startswith("0 "):
                         want.append(run_)

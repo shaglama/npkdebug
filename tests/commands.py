@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Asks gdb and npkdebug the same small things and compares every word, errors too (AT-08).
 
-    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|libraries|calls|threads|cores|strings]
+    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|libraries|beginnings|calls|threads|cores|strings]
 
 names      what each beginning of each command's name means, about three thousand of them, by `help`
 settings   what each setting says at the start, takes and refuses, and says then
 lines      the rows of LINES below, each in one run
 talks      long talks about values, types, memory and places to stop (tests/talks.py), each in one run
 libraries  what npkdebug says of containers, with the C++ library of GCC and with that of LLVM
+beginnings the files with settings that are read at the start
 calls      540 functions with random parameters, called at -O0 and -O2 (tests/calls.py)
 threads    programs whose threads come and go, 80 times
 cores      core files that gdb, npkdebug and the kernel wrote, each read by both, and damaged ones
@@ -24,6 +25,7 @@ import os
 import pathlib
 import random
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -38,7 +40,7 @@ import calls as calls_  # noqa: E402
 import talks as talks_  # noqa: E402
 
 NAMES = (harness.ROOT / "src/cmd/gdb_names.npk").read_text()
-ENV = dict(os.environ, TERM="xterm-256color", LC_ALL="C.UTF-8")
+ENV = dict(os.environ, TERM="xterm-256color", LC_ALL="C.UTF-8", EDITOR="echo EDIT")
 
 
 def table(name):
@@ -55,7 +57,7 @@ def ask(tool, commands, program=(), folder="/", size=250):
         for i, c in enumerate(part):
             words += ["-ex", f"echo @@{i}@@\\n", "-ex", c]
         said = subprocess.run([*words, *program], input=typed, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-                              env=ENV, cwd=folder, timeout=120).stdout
+                              env=ENV, cwd=folder, timeout=400).stdout      # gdb alone takes 90 seconds for some
         parts = re.split(r"@@(\d+)@@\n", said)
         out = dict(zip(parts[1::2], parts[2::2]))
         return [out.get(str(i), "(nothing)") for i in range(len(part))]
@@ -105,7 +107,7 @@ def names(ours):
 # Set in this test, or gdb's words depend on where it runs or on what belongs to a later package
 NOT_ASKED = re.compile(r"(args|language|environment|prompt|extended-prompt|logging .*|style enabled|width|height|debug-file-directory|history .*|cwd|sysroot|data-directory|interactive-mode"
                        r"|remote .*|.*radix|.*charset|architecture|osabi|agent|directories|disassembler-options|exec-direction|extension-language|range-stepping|substitute-path"
-                       r"|trace-.*|record .*|pagination|print characters|breakpoint condition-evaluation|case-sensitive|check .*|max-value-size|scheduler-locking|tui .*)$")
+                       r"|trace-.*|record .*|auto-load .*|pagination|print characters|breakpoint condition-evaluation|case-sensitive|check .*|max-value-size|scheduler-locking|tui .*)$")
 VALUES = {
     "Switch": ["on", "off", "1", "0", "yes", "no", "enable", "disable", "", "x", "o"], "Tri": ["on", "off", "auto", "1", "0", "-1", "a", "au", "yes", "nosuch", ""],
     "Count": ["5", "1", "0", "unlimited", "-1", "-7", "x", "u", "3000000000", ""], "Number": ["5", "0", "-1", "-3", "x", ""], "Text": ["abc"],
@@ -271,6 +273,37 @@ def libraries(ours):
                 if (x == y) == (command.split()[1] in OTHERWISE[program]):
                     wrong.append((f"libraries: {command}", x, y))
     return asked, wrong
+
+
+def beginnings(ours):
+    """The files with settings that are read at the start: which of them, when, and what's said if one isn't safe. npkdebug's have other names."""
+    with tempfile.TemporaryDirectory(prefix="npkdebug-beginnings-") as folder:
+        root, program = pathlib.Path(folder), str(harness.build("calls"))
+        own, here = "echo own\\n\nset listsize 3\n", "echo here\\n\nprint sizeof(int)\nbreak leaf\n"
+        def told(tool, names, own_text, where, words):
+            for path in (root / "home", root / "work"):
+                shutil.rmtree(path, ignore_errors=True)
+                path.mkdir()
+            home = root / "home" / names[where]
+            home.parent.mkdir(parents=True, exist_ok=True)
+            home.write_text(own_text.replace("WORK", str(root / "work")))
+            (root / "work" / names[0]).write_text(here)
+            words = [w.replace("WORK", str(root / "work")) for w in words]
+            env = {"PATH": os.environ["PATH"], "HOME": str(root / "home"), "LC_ALL": "C.UTF-8", "TERM": "dumb", "SHELL": "/bin/sh"}
+            said = subprocess.run([tool, "-q", *words, program], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, cwd=root / "work", timeout=60).stdout
+            said = re.sub(r"(?s)warning: File \"[^\n]*(auto-loading has been declined|isn't read).*?\n(ex\n|$|Num )", r"(not read)\n\2", said)
+            return re.sub(r"\.(gdbinit|npkdebuginit)|\.config/(gdb/gdbinit|npkdebug/init)", "INIT", said.replace("(gdb)", "(npkdebug)"))
+
+        last = ["-ex", "echo ex\\n", "-ex", "show listsize", "-ex", "info auto-load local-gdbinit", "-ex", "info breakpoints"]
+        ways = [(own_text, where, [*first, *last]) for own_text in (own, own + "add-auto-load-safe-path WORK\n", own + "add-auto-load-safe-path WORK/\n", own + "add-auto-load-safe-path /nowhere:WORK\n", own + "set auto-load safe-path /\n",
+                                                                   own + "set auto-load local-gdbinit off\n", "nosuch\n" + own, own + "add-auto-load-safe-path\n")
+                for where in (1, 2) for first in ([], ["-batch"], ["-nh"], ["-nx"], ["-iex", "echo iex\\n"], ["-iex", "set auto-load safe-path WORK"])]
+        wrong = []
+        for own_text, where, words in ways:
+            x, y = told("gdb", (".gdbinit", ".gdbinit", ".config/gdb/gdbinit"), own_text, where, words), told(ours[0], (".npkdebuginit", ".npkdebuginit", ".config/npkdebug/init"), own_text, where, words)
+            if x != y:
+                wrong.append((f"beginnings: {own_text!r} in {('', 'HOME', '.config')[where]}, {' '.join(words[:len(words) - len(last)])}", x, y))
+        return len(ways), wrong
 
 
 def threads(ours):
@@ -507,7 +540,7 @@ def main():
     if a.only:
         talks_.TALKS = {k: v for k, v in talks_.TALKS.items() if any(w in k for w in a.only.split(","))}
         assert talks_.TALKS, f"no talk has {a.only} in its name"
-    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "libraries": libraries, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
+    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "libraries": libraries, "beginnings": beginnings, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
     bad = 0
     chosen = a.parts or list(parts)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:

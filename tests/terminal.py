@@ -78,6 +78,26 @@ CASES = [
     ("keys_of_vi", ["echo one two\\n", WAIT, "\x1b", WAIT, "0wcwONE", "\x1b", WAIT, "$bbx", "u", "A!", WAIT, "\r"], ["vi"], ["ONE two"]),
 ]
 
+# The same with a program at the terminal: whose keys they are, how the terminal is set, and what Ctrl-C means
+WITH_A_PROGRAM = [
+    ("a_program_stops_and_goes_on", ["break stop\r", "run a\r", "Ann\r", "up\r", "print name\r", "next\r", "continue\r", "echo x\\n\r"]),
+    ("a_program_ends_and_begins_again", ["run\r", "run\r", "echo x\\n\r", "start\r", "kill\r", "echo y\\n\r"]),
+    ("a_program_has_its_own_settings", ["break stop\r", "run k\r", "print 1\r", "finish\r", "print 2\r", "continue\r", "q", WAIT, "echo x\\n\r"]),
+    ("a_function_is_called", ["break stop\r", "run a\r", "Bob\r", "print (int) puts(\"called\")\r", "print ask()\r", "Cy\r", "bt\r", "continue\r", "continue\r"]),
+    ("ctrl_c_stops_the_program", ["run w\r", ctrl("c"), WAIT, "print signals\r", "signal 0\r", ctrl("c"), WAIT, "print signals\r", "signal SIGINT\r", "echo x\\n\r"]),
+    ("ctrl_c_at_a_step", ["break wait_for\r", "run w\r", "next\r", "next\r", "next\r", "next\r", "next\r", WAIT, ctrl("c"), WAIT, "print signals\r", "echo x\\n\r"]),
+    ("ctrl_c_ends_a_loop", ["set $i = 0\r", "while 1\r", "set $i = $i + 1\r", "end\r", ctrl("c"), WAIT, "print $i > 100\r", "echo x\\n\r"]),
+    ("ctrl_c_ends_commands_of_ones_own", ["define again\r", "while 1\r", "echo\r", "end\r", "echo never\\n\r", "end\r", "again\r", ctrl("c"), WAIT, "echo x\\n\r"]),
+    ("ctrl_c_at_a_question", ["set confirm on\r", "start\r", "kill\r", ctrl("c"), WAIT, "echo x\\n\r", "kill\r", "y\r"],
+     ["Kill the program being debugged? (y or n) ^CQuit\n(gdb) echo x\\n\nx\n(gdb) kill\nKill the program being debugged? (y or n) y\n[Inferior 1 "]),
+    # gdb lets the program go on at once, and there's no way out
+    ("ctrl_c_ends_a_loop_that_goes_on", ["tbreak wait_for\r", "run w\r", "while 1\r", "continue\r", "end\r", ctrl("c"), WAIT, "print signals\r", "echo x\\n\r"],
+     ["waiting?^C\nProgram received signal SIGINT, Interrupt.", "\n(gdb) print signals\n$1 = 0\n(gdb) echo x\\n\nx\n"]),
+    ("the_program_is_still_there_at_the_end", ["start\r", ctrl("d"), WAIT, "n\r", "echo x\\n\r"]),
+]
+# What gdb says of itself, and numbers of processes. Both screens are as wide, so a number has to stay as long as it is
+OF_ITSELF = re.compile(r"\[Thread debugging using libthread_db enabled\]\nUsing host libthread_db library \"[^\"]*\"\.\n|(?<=process )\d+")
+
 
 class Screen:
     """As much of a terminal as both programs use."""
@@ -224,7 +244,7 @@ def type_into(words, keys, folder, home, patience=1):
             limit = time.time() + 5
             while not over and time.time() < limit:
                 read(0.02 * patience)
-                if written > before and re.search(r"(\(gdb\)|\(y or n\)|--)$", screen.text()):
+                if written > before and re.search(r"(\(gdb\)|\(y or n\)|--|\?|\n *>)$", screen.text()):
                     break
             continue
         limit = time.time() + 0.15 * patience
@@ -255,12 +275,14 @@ def main():
     parser.add_argument("--show", action="store_true")
     parser.add_argument("words", nargs="*")
     a = parser.parse_args()
-    cases = [c for c in CASES if not a.words or any(w in c[0] for w in a.words)]
+    cases = [c for c in [*CASES, *WITH_A_PROGRAM] if not a.words or any(w in c[0] for w in a.words)]
+    program = str(harness.build("typed"))
     bad = 0
 
     def one(case, patience=1):
         name, keys, *more = case
         want = more[-1] if more else None
+        given = ["-iex", "set width 0", program] if case in WITH_A_PROGRAM else []
         with tempfile.TemporaryDirectory() as folder:
             home = pathlib.Path(folder, "home")
             home.mkdir()
@@ -270,10 +292,11 @@ def main():
             (at / "sub").mkdir(parents=True)
             for f in ("alpha", "alps", "beta"):
                 (at / f).write_text("")
-            ours = re.sub(re.escape(folder), "{dir}", type_into([a.tool, "-q", "-nx", "-iex", "set prompt (gdb) "], keys, at, home, patience))
+            ours = re.sub(re.escape(folder), "{dir}", type_into([a.tool, "-q", "-nx", "-iex", "set prompt (gdb) ", "-iex", "set debug-file-directory /nonexistent", *given], keys, at, home, patience))
             if want:
                 return name, "\n".join(want), ours, all(w in ours for w in want)
-            theirs = re.sub(re.escape(folder), "{dir}", type_into([*run.GDB, "-q", "-nx", "-iex", "set style enabled off"], keys, at, home, patience))
+            theirs = re.sub(re.escape(folder), "{dir}", type_into([*run.GDB, "-q", "-nx", "-iex", "set style enabled off", *given], keys, at, home, patience))
+            theirs, ours = OF_ITSELF.sub("", theirs), OF_ITSELF.sub("", ours)
             return name, theirs, ours, theirs == ours
 
     with concurrent.futures.ThreadPoolExecutor(8) as pool:

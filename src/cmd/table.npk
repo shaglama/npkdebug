@@ -99,6 +99,11 @@ pub struct:Desk = {
     List<PieceAt>:pieces;        // of values that lie here and there
     RulesStore:rules;            // how the stack is gone up, for each image
     NpkStore:npk;                // what programs in Nitpick say about themselves
+    Block:asked;                 // which signal wants something of us (live/interrupts.npk)
+    bool:ends_loops;             // Ctrl-C has stopped the program, and no loop goes on after that
+    int64:ended_by;              // the signal that npkdebug ends for, or 0
+    string:settings_here;        // the .npkdebuginit of the folder where npkdebug was started, or empty
+    bool:settings_read;
     ViewStore:views;             // how values of some types are shown
     bool:beyond_main;            // the stack goes on past `main` for a moment
     bool:stack_done;             // no frame is further out than those that are there
@@ -166,7 +171,7 @@ func:write_pages = NIL(Desk->:d) never fails {
             drop put(@d.out, "--Type <RET> for more, q to quit, c to continue without paging--");
             discard(raw flush_to(@d.out, 1i64));
             d.page_used = 0i64;
-            if (!(raw read_line(@d.input, @answer))) { d.page = 0i64; }
+            if (!(raw read_line(@d.input, @answer))) { if (d.input.left_) { d.page_left = true; break; } d.page = 0i64; }
             uint8:c = raw byte_at(raw buf_view(@answer), 0i64);
             if (c == 113u8) { d.page_left = true; break; }
             if (c == 99u8) { d.page = 0i64; }
@@ -178,6 +183,10 @@ func:write_pages = NIL(Desk->:d) never fails {
     pass NIL;
 };
 
+// Whether somebody has pressed Ctrl-C, or wants us to end. Whoever does the same thing many times looks here each time, and leaves off:
+// what's still said isn't shown, and `Quit` is the answer of the command.
+pub func:wants_out = bool(Desk->:d) never fails { if (d.asked.len == 0i64) { pass false; } pass (raw get32(d.asked, 0i64)) != 0u32; };
+
 // Writes what was said. The program that we debug writes to the same place, so this comes before it goes on.
 pub func:write_out = NIL(Desk->:d) never fails {
     if (d.held > 0i64) { pass NIL; }
@@ -185,7 +194,7 @@ pub func:write_out = NIL(Desk->:d) never fails {
         discard(raw k_write_text(d.log, raw buf_view(@d.out)));
         if (d.log_only) { drop buf_clear(@d.out); pass NIL; }
     }
-    if (d.page_left) { drop buf_clear(@d.out); pass NIL; }
+    if (d.page_left || (raw wants_out(d))) { drop buf_clear(@d.out); pass NIL; }
     if (d.page > 0i64) { drop write_pages(d); }
     // What's behind the last end of a line
     int64:i = d.out.len;
@@ -420,7 +429,7 @@ pub func:refuse_command = NIL(Desk->:d, int64:id) never fails {
 // --- lines to be done ------------------------------------------------------------------------------------------------------------
 
 pub func:desk_new = Desk() never fails {
-    pass Desk{ s: raw session_init(), f: raw files_new(), dw: raw debug_new(), src: raw sources_new(), functions: raw functions_new(), scopes: raw scopes_new(), main_files: 0i64 - 1i64, main_name: "main", missing: 0i64, missing_unit: UnitId{ i: 0i64 }, main_unit: UnitId{ i: 0i64 }, place_front: "", whole_names: false, language_warned: false, cpp_now: false, demangler: raw demangler_new(), types: raw types_new(), vals: raw value_store_new(), run: raw run_store_new(), pieces: raw list_init::<PieceAt>(8i64), rules: raw rules_new(), npk: raw npk_store_new(), views: raw view_store_new(),
+    pass Desk{ s: raw session_init(), f: raw files_new(), dw: raw debug_new(), src: raw sources_new(), functions: raw functions_new(), scopes: raw scopes_new(), main_files: 0i64 - 1i64, main_name: "main", missing: 0i64, missing_unit: UnitId{ i: 0i64 }, main_unit: UnitId{ i: 0i64 }, place_front: "", whole_names: false, language_warned: false, cpp_now: false, demangler: raw demangler_new(), types: raw types_new(), vals: raw value_store_new(), run: raw run_store_new(), pieces: raw list_init::<PieceAt>(8i64), rules: raw rules_new(), npk: raw npk_store_new(), asked: NO_BLOCK, ends_loops: false, ended_by: 0i64, settings_here: "", settings_read: false, views: raw view_store_new(),
                beyond_main: false, stack_done: false, stack_ends: "",
                frames: raw list_init::<FrameMore>(16i64), opened: raw list_init::<OpenSource>(8i64), substitutes: raw list_init::<string>(4i64),
                searched: "", shown: NOTHING_SHOWN, g: raw target_new(), names: raw name_table(), b: raw block_new(65536i64), out: raw buf_new(),

@@ -28,7 +28,7 @@ Options have one dash or two, and a value behind `=` or as the next word.
 
 `-readnow`, `-readnever`, `-statistics`, `-data-directory` and the like, which are about gdb's insides, are taken and do nothing. `-P` and other options for Python are refused.
 
-**Files with settings**: `$XDG_CONFIG_HOME/npkdebug/init`, then `.npkdebuginit` in the current folder if `set auto-load safe-path` has it. gdb's own files aren't read: they often have Python in them.
+**Files with settings**: `$XDG_CONFIG_HOME/npkdebug/init`, or `~/.npkdebuginit` if that isn't there, before the program is loaded; then `.npkdebuginit` in the current folder, if `set auto-load safe-path` has it. The second may come from somebody else, so npkdebug says how to allow it and reads it only then. gdb's own files aren't read: they often have Python in them.
 
 ## 2. The language of commands
 
@@ -190,6 +190,8 @@ The number, the address unless the frame is at the start of a line, the function
 
 **Small ones** that no case asks for are named in `ALLOWED` of `tests/talks.py`, each with its reason: gdb loses the sign of a `_Float16`, or a character in front of an incomplete one; it takes the bits around a bit field for its own when that's cast to a structure; it doesn't add up two `_Bool`. `print/a main` has the address of `main`, and gdb says that it can't be converted. In a core file it finds the wide registers only if their area has a size that it knows: on processors with AMX, and on some of AMD's, it leaves them out or has no values, while `npkdebug` reads and writes where each part lies. Of `rwatch` for more than the processor can look after, npkdebug says so at once, and gdb when the program starts, which then can't go on. Of several functions with one name, gdb goes over them in the order of its own memory, and `npkdebug` by their addresses. `print x@entry` of a reference is what it led to when the function was called. A step into `memcpy`, with the C library's debug information at hand: gdb waits at the code that once chose the function, and the program runs to its end; `npkdebug` goes into the chosen one. gdb damages its own memory over some arrays larger than `max-value-size`. It takes a parameter of a folded function for unknown if a variable of the same name is, and `npkdebug` shows whichever is known. A field of a text or a slice of Rust can be asked for by its name. Behind `struct` Tab offers only structures and behind a `$` only variables and registers, where gdb lists the linker's names as well.
 
+**At a terminal**, where a case can't go (`tests/terminal.py`): Ctrl-C that stops the program also ends a loop that would let it go on at once (D). gdb goes on in the loop, and there's no way out of it.
+
 **Letter E, without a case**, for the harness leaves these lines out or no case asks:
 
 - `[Thread debugging using libthread_db enabled]` and the line behind it. There's no `libthread_db` here.
@@ -240,6 +242,6 @@ An error is one line on standard error, in plain words, with the name or address
 
 ## 11. The ledger
 
-[`commands.tsv`](./commands.tsv) has every command and setting that `help all` of gdb 17.1 lists, 1,622 of them, with the package that brings it or the reason why it's left out. 1,096 are brought and 526 are left out: 359 about gdb's insides, 91 for other processors and languages, 60 for Python or Guile, and 16 old ones.
+[`commands.tsv`](./commands.tsv) has every command and setting that `help all` of gdb 17.1 lists, 1,622 of them, with the package that brings it or the reason why it's left out. 1,105 are brought and 517 are left out: 359 about gdb's insides, 91 for other processors and languages, 51 for Python or Guile, and 16 old ones.
 
 `tests/check_plan.py` compares it with gdb. A command that's `out` answers with `NPKDEBUG-CLI-003`, and one whose package isn't done with `NPKDEBUG-CLI-005`. So nobody wonders whether a word was misspelt.

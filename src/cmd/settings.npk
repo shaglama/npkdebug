@@ -339,8 +339,17 @@ pub func:show_setting = bool(Desk->:d, string:words) never fails {
     defer { drop buf_free(@name); }
     SettingAt:s = raw find_setting(words, @name);
     if (s.id >= 0i64) { drop say_sentence(d, s.id); pass true; }
-    if (name.len == 0i64 || s.taken < words.len) { pass false; }
+    if (name.len == 0i64) { pass false; }
     if (raw why_left_out(d, raw part(raw buf_view(@name), 0i64, name.len - 1i64))) { pass true; }
+    if (s.taken < words.len) {
+        string:group = raw copy_of(raw part(raw buf_view(@name), 0i64, name.len - 1i64));
+        drop wrong_name(d, Code.CliCommand, "Undefined show ", group, " command: \"");
+        drop put(@d.said, raw trim(raw from(words, s.taken)));
+        drop put(@d.said, "\".  Try \"help show ");
+        drop put(@d.said, group);
+        drop put(@d.said, "\".");
+        pass true;
+    }
     // A group: all that's in it, each behind its name
     for (int64:i in 0i64...SETTING_COUNT) {
         string:n = raw setting_name(i);

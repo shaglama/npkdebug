@@ -7,6 +7,7 @@ use "./contracts/session.npk".*;
 use "./contracts/diag_catalog.npk".*;
 use "./io/text.npk".*;
 use "./live/start.npk".*;
+use "./live/interrupts.npk".*;
 use "./driver/cli.npk".*;
 use "./expr/helpers.npk".*;
 use "./cmd/gdb_names.npk".*;
@@ -23,6 +24,7 @@ use "./dwarf/index_threads.npk".*;
 use "./cmd/inferiors.npk".*;
 use "./run/forks.npk".*;
 use "./cmd/cores.npk".*;
+use "./cmd/beginning.npk".*;
 
 // Writes one text to standard output or standard error, and ends.
 func:say_and_end = NIL(string:text, int64:file) never fails {
@@ -66,11 +68,14 @@ async func:main = int32(cstring[]:argv) {
     if (a.version) { drop say_and_end(VERSION, 1i64); exit EXIT_OK; }
     Desk:d = raw desk_new();
     drop desk_begin(@d);
+    d.asked = raw interrupts_begin();
+    d.input.asked = d.asked;
     d.s.options = move(a.options);
     drop environment_begin(@d);
     drop settings_begin(@d);
     if (d.s.options.batch) { drop set_value(@d, S_HEIGHT, "unlimited"); drop set_value(@d, S_WIDTH, "unlimited"); }
     drop variables_begin(@d);
+    drop read_own_settings(@d);
     drop do_work(@d, true);
     if (d.s.options.program.len > 0i64 && !d.quit) {
         string:program = raw copy_of(string_from_bytes(d.s.options.program.ptr, d.s.options.program.len));
@@ -88,11 +93,12 @@ async func:main = int32(cstring[]:argv) {
     if (words.len > 0i64) { drop set_value(@d, S_ARGS, words); }
     if (d.s.options.core.len > 0i64 && !d.quit) { drop core_file(@d, raw copy_of(string_from_bytes(d.s.options.core.ptr, d.s.options.core.len))); drop say_error(@d); d.failed = false; }
     if (d.s.options.attach_to != 0i64 && !d.quit) { drop attach(@d, raw numbered("", d.s.options.attach_to)); drop say_error(@d); d.failed = false; }
+    if (!d.quit) { drop read_settings_here(@d); }
     drop do_work(@d, false);
     if (!d.s.options.batch && !d.quit) { drop listen(@d); }
     drop leave_all(@d);
     drop write_out(@d);
-    int32:code = is (d.s.options.batch || d.quit) : d.s.last_result : EXIT_OK;
+    int32:code = is (d.ended_by != 0i64) : (128i64 + d.ended_by) =>! int32 : is (d.s.options.batch || d.quit) : d.s.last_result : EXIT_OK;
     drop desk_free(@d);
     exit code;
 };

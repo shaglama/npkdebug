@@ -1,0 +1,305 @@
+// What a file is made of, for those who write compilers and linkers: `maintenance info sections` and `maintenance info line-table`.
+// And small things about the program and its surroundings: `info main`, `edit`, `path` (plan doc 02 §8, WP-37).
+
+mod:inside;
+
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../base/pattern.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/paths.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../dwarf/lines.npk".*;
+use "../dwarf/units.npk".*;
+use "../lang/language.npk".*;
+use "../source/files.npk".*;
+use "../source/spots.npk".*;
+use "../source/list.npk".*;
+use "./gdb_names.npk".*;
+use "./plain.npk".*;
+use "./running.npk".*;
+use "./settings.npk".*;
+use "./table.npk".*;
+use "../dwarf/forms.npk".*;
+use "../io/calls.npk".*;
+
+// --- sections -----------------------------------------------------------------------------------------------------------------------------
+
+// The words for what a section is, each with a blank behind it.
+func:section_words = string(Section:c) never fails {
+    bool:loaded = (c.flags & SHF_ALLOC) != 0u64;
+    bool:empty = c.kind == SHT_NOBITS;
+    string:w = is (loaded) : "ALLOC " : "";
+    if (loaded && !empty) { w = string_concat(w, "LOAD "); }
+    if ((c.flags & SHF_WRITE) == 0u64) { w = string_concat(w, "READONLY "); }
+    if (loaded && (c.flags & SHF_EXECINSTR) != 0u64) { w = string_concat(w, "CODE "); }
+    else if (loaded && !empty) { w = string_concat(w, "DATA "); }
+    if (!empty) { w = string_concat(w, "HAS_CONTENTS "); }
+    pass w;
+};
+// Without words all sections are meant, and else those with one of these names or kinds.
+func:is_section_wanted = bool(string:name, string:kinds, string:words) never fails {
+    if (words.len == 0i64) { pass true; }
+    int64:at = 0i64;
+    while (at < words.len) unbounded {                         // each round takes a word
+        string:w = raw copy_of(raw next_word(words, @at));
+        if (w.len == 0i64) { break; }
+        if ((raw same(w, name)) || (raw find(string_concat(" ", kinds), string_concat(string_concat(" ", w), " "), 0i64)) >= 0i64) { pass true; }
+    }
+    pass false;
+};
+func:put_padded_hex = NIL(Desk->:d, uint64:n, int64:digits_) never fails { drop say(d, "0x"); drop put_base(@d.out, n, 16u64, digits_); pass NIL; };
+func:say_sections_of = NIL(Desk->:d, ImageId:i, string:words, bool:program) never fails {
+    drop say(d, is (program) : "Exec file: `" : "Object file: `");
+    drop say(d, raw name_text(@d.s, d.s.images[i.i].path));
+    drop say(d, "', file type elf64-x86-64.\n");
+    // Addresses are as wide as the program's own ones need them
+    uint64:bias = d.s.images[i.i].bias;
+    int64:wide = is (bias > 4294967295u64) : 12i64 : 8i64;
+    int64:number = 0i64;
+    int64:most = 0i64;
+    for (int64:k in 1i64...d.f.sections.count) { Section:c = d.f.sections[k]; if (c.image.i == i.i && (raw is_content(c))) { most = most + 1i64; } }
+    for (int64:k in 1i64...d.f.sections.count) {
+        Section:c = d.f.sections[k];
+        if (c.image.i != i.i || !(raw is_content(c))) { continue; }
+        string:name = raw section_name(@d.s, @d.f, k);
+        string:kinds = raw section_words(c);
+        if (raw is_section_wanted(name, kinds, words)) {
+            Buf:n = raw buf_new();
+            drop put(@n, " [");
+            drop put_signed(@n, number);
+            drop put(@n, "] ");
+            drop put_times(@n, 32u8, 10i64 - n.len);
+            drop say(d, raw buf_view(@n));
+            drop buf_free(@n);
+            uint64:at = is ((c.flags & SHF_ALLOC) != 0u64) : c.address +% bias : 0u64;
+            drop put_padded_hex(d, at, wide);
+            drop say(d, "->");
+            drop put_padded_hex(d, at +% (c.len =>! uint64), wide);
+            drop say(d, " at ");
+            drop put_padded_hex(d, c.at =>! uint64, 8i64);
+            drop say(d, ": ");
+            drop say(d, name);
+            drop say(d, " ");
+            drop say_line(d, raw trim(kinds));
+        }
+        number = number + 1i64;
+    }
+    pass NIL;
+};
+// The tables of names and symbols are the file's own business.
+func:is_content = bool(Section:c) pure never fails { pass c.kind != 0u64 && !((c.flags & SHF_ALLOC) == 0u64 && (c.kind == SHT_SYMTAB || c.kind == SHT_STRTAB)); };
+func:sections_told = NIL(Desk->:d, string:given) never fails {
+    bool:everywhere = false;
+    string:words = raw copy_of(raw trim(given));
+    if (raw begins(words, "-")) {
+        int64:at = 0i64;
+        string:w = raw copy_of(raw next_word(words, @at));
+        if (w.len < 2i64 || !(raw begins("-all-objects", w))) { drop wrong_name(d, Code.CliWords, "Unrecognized option at: ", words, ""); pass NIL; }
+        everywhere = true;
+        words = raw copy_of(raw trim(raw from(words, at)));
+    }
+    if (d.program.i == 0i64) { pass NIL; }
+    drop say_sections_of(d, d.program, words, true);
+    if (!everywhere) { pass NIL; }
+    ImageId:linker = d.run.linker;
+    if (linker.i != 0i64) { drop say_sections_of(d, linker, words, false); }
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Kernel) { drop say_sections_of(d, ImageId{ i: i }, words, false); } }
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Library && i != linker.i) { drop say_sections_of(d, ImageId{ i: i }, words, false); } }
+    pass NIL;
+};
+
+// --- line tables ----------------------------------------------------------------------------------------------------------------------------
+
+func:put_cell = NIL(Buf->:o, string:s, int64:width) never fails { drop put(o, s); drop put_times(o, 32u8, width - s.len); pass NIL; };
+func:line_tables = NIL(Desk->:d, string:words) never fails {
+    Pattern:p = raw pattern_of(words, false);
+    if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; }
+    ImageId:of = NO_IMAGE;
+    for (int64:u in 1i64...d.s.units.count) {
+        UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, UnitId{ i: u });
+        if (!l.ready || l.count == 0i64) { continue; }
+        // The files of a unit, in the order in which its table comes to them
+        List<int64>:files = raw list_init::<int64>(4i64);
+        for (int64:r in l.first...(l.first + l.count)) {
+            int64:f = d.src.rows[r].file => int64;
+            if (f == 0i64) { continue; }
+            bool:known = false;
+            for (int64:k in 0i64...files.count) { if (files[k] == f) { known = true; } }
+            if (!known) { drop list_push(@files, f); }
+        }
+        // The unit's own file goes first
+        UnitName:n = d.dw.names[u];
+        for (int64:k in 1i64...files.count) { if (raw same(raw shown_name(d, files[k]), raw said_text(n.name))) { int64:own = files[k]; files[k] = files[0i64]; files[0i64] = own; } }
+        uint64:bias = d.s.images[d.s.units[u].image.i].bias;
+        for (int64:k in 0i64...files.count) {
+            string:full = raw full_name(d, files[k]);
+            if (words.len > 0i64) { if (!(raw fits(@p, full))) { continue; } }
+            if (of.i != d.s.units[u].image.i) {
+                of = d.s.units[u].image;
+                drop say(d, "objfile: ");
+                drop say_line(d, raw name_text(@d.s, d.s.images[of.i].path));
+            }
+            drop say(d, "compunit_symtab: ");
+            drop say_line(d, raw said_text(n.name));
+            drop say(d, "symtab: ");
+            drop say_line(d, full);
+            drop say(d, "INDEX  LINE   REL-ADDRESS        UNREL-ADDRESS      IS-STMT PROLOGUE-END EPILOGUE-BEGIN \n");
+            int64:index = 0i64;
+            for (int64:r in l.first...(l.first + l.count)) {
+                LineRow:x = d.src.rows[r];
+                if (x.joined) { continue; }
+                // Where the table goes on in another file, this one's ends
+                bool:ends = (x.file => int64) != files[k] || x.ends;
+                // What stands where it ends has no code
+                bool:is_empty = false;
+                int64:next = r + 1i64;
+                while (!ends && next < l.first + l.count) decreases (l.first + l.count) - next {
+                    LineRow:y = d.src.rows[next];
+                    if (y.address != x.address) { break; }
+                    if (y.ends || (y.file => int64) != files[k]) { is_empty = true; break; }
+                    next = next + 1i64;
+                }
+                if (is_empty) { continue; }
+                if (ends && (r == l.first || (d.src.rows[r - 1i64].file => int64) != files[k] || d.src.rows[r - 1i64].ends)) { continue; }
+                Buf:o = raw buf_new();
+                Buf:cell = raw buf_new();
+                drop put_signed(@cell, index);
+                drop put_cell(@o, raw buf_view(@cell), 7i64);
+                drop buf_clear(@cell);
+                if (ends) { drop put(@cell, "END"); } else { drop put_signed(@cell, x.line => int64); }
+                drop put_cell(@o, raw buf_view(@cell), 7i64);
+                drop buf_free(@cell);
+                drop put_address(@o, x.address +% bias);
+                drop put_byte(@o, 32u8);
+                drop put_address(@o, x.address);
+                drop put_byte(@o, 32u8);
+                drop put_cell(@o, is (x.statement || ends) : "Y" : "", 8i64);
+                drop put_cell(@o, is (x.behind_prologue && !ends) : "Y" : "", 13i64);
+                drop put_cell(@o, is (((x.column =>! uint32) & EPILOGUE_BEGINS) != 0u32 && !ends) : "Y" : "", 15i64);
+                drop say_line(d, raw buf_view(@o));
+                drop buf_free(@o);
+                index = index + 1i64;
+            }
+            drop say_line(d, "");
+        }
+    }
+    pass NIL;
+};
+
+// --- the program and its surroundings ------------------------------------------------------------------------------------------------------
+
+fixed string[12]:EXTENSIONS = [".c", ".C", ".cc", ".cp", ".cpp", ".cxx", ".c++", ".rs", ".s", ".sx", ".S", ".npk"];
+fixed string[12]:LANGUAGES = ["c", "c++", "c++", "c++", "c++", "c++", "c++", "rust", "asm", "asm", "asm", "nitpick"];
+func:info_extensions = NIL(Desk->:d) never fails {
+    drop say(d, "Filename extensions and the languages they represent:\n\n");
+    for (int64:i in 0i64...12i64) {
+        drop say(d, "\t");
+        drop say(d, string_from_bytes(EXTENSIONS[i].ptr, EXTENSIONS[i].len));
+        drop say(d, "\t- ");
+        drop say_line(d, string_from_bytes(LANGUAGES[i].ptr, LANGUAGES[i].len));
+    }
+    pass NIL;
+};
+
+// Puts folders in front of the PATH that the program will have. Those that are there already move.
+func:add_to_path = NIL(Desk->:d, string:words) never fails {
+    string:rest = "";
+    string:front = "";
+    string:given = string_concat(raw copy_of(words), ":");
+    int64:from_ = 0i64;
+    for (int64:i in 0i64...given.len) {
+        uint8:c = raw byte_at(given, i);
+        if (c != 58u8 && !(raw is_blank(c))) { continue; }
+        string:one = raw copy_of(raw part(given, from_, i));
+        from_ = i + 1i64;
+        if (one.len == 0i64) { continue; }
+        if (raw begins(one, "~")) { one = string_concat(raw from_environment(d, "HOME"), raw from(one, 1i64)); }
+        one = raw absolute(one);
+        if (!(raw is_folder(raw k_facts(one, d.b)))) { drop warn(d, string_concat(raw copy_of(one), ": No such file or directory")); }
+        if (front.len > 0i64) { front = string_concat(front, ":"); }
+        front = string_concat(front, one);
+    }
+    string:before = raw environment_of(d, "PATH");
+    string:all = string_concat(raw copy_of(before), ":");
+    from_ = 0i64;
+    for (int64:i in 0i64...all.len) {
+        if ((raw byte_at(all, i)) != 58u8) { continue; }
+        string:one = raw copy_of(raw part(all, from_, i));
+        from_ = i + 1i64;
+        if (one.len == 0i64 || (raw find(string_concat(string_concat(":", front), ":"), string_concat(string_concat(":", one), ":"), 0i64)) >= 0i64) { continue; }
+        if (rest.len > 0i64) { rest = string_concat(rest, ":"); }
+        rest = string_concat(rest, one);
+    }
+    if (front.len > 0i64) {
+        string:joined_ = raw either(rest.len > 0i64, string_concat(string_concat(front, ":"), rest), front);
+        drop set_environment(d, string_concat("PATH=", joined_));
+    }
+    pass NIL;
+};
+
+// Opens the editor of $EDITOR at a line.
+func:edit = NIL(Desk->:d, string:words) never fails {
+    int64:file = 0i64;
+    int64:line = 0i64;
+    if (words.len == 0i64) {
+        if (d.shown.file == 0i64) { drop begin_shown(d); }
+        if (d.shown.file == 0i64) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass NIL; }
+        file = d.shown.file;
+        // The middle of what was listed last
+        line = is (d.shown.last > 0i64) : d.shown.first + ((raw page(d)) / 2i64) : d.shown.line;
+    } else {
+        Where:w = raw read_where_shown(d, words, true);
+        if (!w.good) { pass NIL; }
+        if ((raw trim(raw from(words, w.next))).len > 0i64) { drop wrong(d, Code.CliWords, "Junk at end of line specification."); pass NIL; }
+        if (w.spots.count > 1i64) { string:name = raw copy_of(w.name); drop say_spots(d, @w.spots, "", name); pass NIL; }
+        if (w.spots.count == 0i64) { pass NIL; }
+        Spot:x = w.spots[0i64];
+        file = x.file;
+        line = x.line;
+        if (x.by_line && w.line > 0i64) { line = w.line; }
+        if ((raw byte_at(words, 0i64)) == 42u8) {
+            drop say_hex(d, x.address);
+            drop say(d, " is in ");
+            drop say(d, raw function_name(d, raw function_here(d, raw here_at(d, x.address))));
+            drop say(d, " (");
+            drop say(d, raw shown_name(d, file));
+            drop say(d, ":");
+            drop say_number(d, line);
+            drop say_line(d, ").");
+        }
+    }
+    string:editor = raw from_environment(d, "EDITOR");
+    if (editor.len == 0i64) { editor = "/bin/ex"; }
+    string:path = raw whereabouts(d, file);
+    if (path.len == 0i64) { path = raw shown_name(d, file); }
+    Buf:o = raw buf_new();
+    drop put(@o, editor);
+    drop put(@o, " +");
+    drop put_signed(@o, line);
+    drop put(@o, " \"");
+    drop put(@o, path);
+    drop put(@o, "\"");
+    drop shell(d, raw buf_take(@o));
+    pass NIL;
+};
+
+pub func:inside_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_MAINTENANCE_INFO_SECTIONS) { drop sections_told(d, words); },
+        (C_MAINTENANCE_INFO_LINE_TABLE) { drop line_tables(d, words); },
+        (C_INFO_MAIN) { drop say_line(d, raw main_name(d)); },
+        (C_INFO_EXTENSIONS) { drop info_extensions(d); },
+        (C_INFO_COPYING) { drop say_license(d); },
+        (C_INFO_WARRANTY) { drop say_warranty(d); },
+        (C_PATH) { drop add_to_path(d, words); if (!d.s.options.batch) { drop say_path(d); } },
+        (C_EDIT) { drop edit(d, words); },
+        (*) { pass false; }
+    }
+    pass true;
+};

@@ -42,6 +42,8 @@ use "./forks.npk".*;
 use "./checkpoints.npk".*;
 use "../target/core.npk".*;
 use "./steps.npk".*;
+use "../live/foreground.npk".*;
+use "../live/interrupts.npk".*;
 
 // Why the SIGTRAP came, if a step has led into the handler of a signal: the kernel puts the signal's own number there
 fixed int64:ENTERED = 5i64;
@@ -776,6 +778,11 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
         if (raw wants_trap(d, t, pc)) { if (raw hit_at(d, pc)) { d.run.why = Why.Place; drop list_clear(@d.run.goals); drop hide_folded(d); pass NIL; } }
     }
     bool:meanwhile = false;
+    // One instruction needs no terminal, unless it's a system call
+    int64:process = raw process_id_of(d, t.i);
+    if (d.s.processes[d.s.here_process.i].ours && (!one || (raw is_system_call(d, raw register_of(d, t, RIP))))) { drop give_terminal(@d.g.live.front, process); }
+    // Who presses Ctrl-C where npkdebug is means the program
+    drop pass_on_to(d.asked, process);
     // Each round lets the program run once
     while (d.run.why == Why.Nothing) unbounded {
         if (raw has_kept_news(d)) {
@@ -847,6 +854,15 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
         if (v == Verdict.Done) { d.run.why = Why.Nothing; }
     }
     drop stop_others(d);
+    drop take_terminal(@d.g.live.front, d.run.why != Why.Ended);
+    drop pass_on_to(d.asked, 0i64);
+    // Whoever stops the program with Ctrl-C wants to type something, and no loop that lets it go on at once
+    bool:pressed = (raw asked_for(d.asked)) == ASKED_TO_STOP;
+    if (pressed) { drop nothing_asked(d.asked); }                                            // the program got it
+    if (d.run.why == Why.Signal && d.run.signal == SIGINT) {
+        if (!pressed && (raw read_signal(@d.g.live, d.s.threads[d.s.here_thread.i].task))) { pressed = (raw signal_code(@d.g.live)) == SI_KERNEL; }
+        d.ends_loops = pressed;
+    }
     drop put_traps(d, false, 0u64);
     drop list_clear(@d.run.goals);
     drop rest_easily(d);

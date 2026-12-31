@@ -1,0 +1,102 @@
+// Files with settings that are read at the start (plan doc 02 §1, WP-37): one for all programs, and one for the folder where npkdebug
+// was started. The second may come from somebody else, so it counts only if the first one says that its folder is safe.
+
+mod:beginning;
+
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/errors.npk".*;
+use "../io/paths.npk".*;
+use "../io/text.npk".*;
+use "./gdb_names.npk".*;
+use "./interp.npk".*;
+use "./plain.npk".*;
+use "./running.npk".*;
+use "./settings.npk".*;
+use "./table.npk".*;
+
+func:is_there = bool(Desk->:d, string:path) never fails { pass raw is_regular(raw k_facts(path, d.b)); };
+// $XDG_CONFIG_HOME/npkdebug/init, or ~/.npkdebuginit if that isn't there.
+func:own_file = string(Desk->:d) never fails {
+    string:home = raw from_environment(d, "HOME");
+    string:folder = raw from_environment(d, "XDG_CONFIG_HOME");
+    if (folder.len == 0i64) { if (home.len == 0i64) { pass ""; } folder = string_concat(raw copy_of(home), "/.config"); }
+    string:first = string_concat(raw copy_of(folder), "/npkdebug/init");
+    string:second = string_concat(raw copy_of(home), "/.npkdebuginit");
+    if (!(raw is_there(d, first)) && home.len > 0i64 && (raw is_there(d, second))) { pass second; }
+    pass first;
+};
+func:read_now = NIL(Desk->:d, string:path) never fails {
+    drop source(d, path);
+    drop do_lines(d, 0i64);
+    drop say_error(d);
+    // What's wrong in it is said, and the rest of the start goes on
+    d.failed = false;
+    pass NIL;
+};
+// Before the program is loaded.
+pub func:read_own_settings = NIL(Desk->:d) never fails {
+    if (d.s.options.no_settings || d.s.options.no_home_settings) { pass NIL; }
+    string:path = raw own_file(d);
+    if (path.len > 0i64 && (raw is_there(d, path))) { drop read_now(d, path); }
+    pass NIL;
+};
+
+// Whether a file lies in one of the folders that are safe, or is one of them itself. `/` is every folder.
+func:is_safe = bool(Desk->:d, string:path) never fails {
+    string:all = string_concat(raw copy_of(raw text_value(d, S_AUTO_LOAD_SAFE_PATH)), ":");
+    int64:from_ = 0i64;
+    for (int64:i in 0i64...all.len) {
+        if ((raw byte_at(all, i)) != 58u8) { continue; }
+        string:one = raw copy_of(raw trim(raw part(all, from_, i)));
+        from_ = i + 1i64;
+        if (one.len == 0i64) { continue; }
+        if (raw begins(one, "~")) { one = string_concat(raw from_environment(d, "HOME"), raw from(one, 1i64)); }
+        one = raw absolute(one);
+        while (one.len > 1i64 && (raw ends_in(one, "/"))) decreases one.len { one = raw copy_of(raw part(one, 0i64, one.len - 1i64)); }
+        if ((raw same(one, "/")) || (raw same(one, path)) || (raw begins(path, string_concat(one, "/")))) { pass true; }
+    }
+    pass false;
+};
+// Behind the program, so that it may set breakpoints in it.
+pub func:read_settings_here = NIL(Desk->:d) never fails {
+    string:path = raw absolute(".npkdebuginit");
+    if (!(raw is_there(d, path)) || (raw same(path, raw own_file(d)))) { pass NIL; }
+    d.settings_here = raw copy_of(path);
+    if (d.s.options.no_settings || !(raw is_on(d, S_AUTO_LOAD_LOCAL_GDBINIT))) { pass NIL; }
+    if (raw is_safe(d, path)) { d.settings_read = true; drop read_now(d, path); pass NIL; }
+    Buf:o = raw buf_new();
+    drop put(@o, "File \"");
+    drop put(@o, path);
+    drop put(@o, "\" isn't read, for anybody could have written it. To have it read, put this line\ninto \"");
+    drop put(@o, raw own_file(d));
+    drop put(@o, "\":\n\tadd-auto-load-safe-path ");
+    drop put(@o, path);
+    drop warn(d, raw buf_view(@o));
+    drop buf_free(@o);
+    pass NIL;
+};
+
+func:say_settings_here = NIL(Desk->:d) never fails {
+    if (d.settings_here.len == 0i64) { drop say_line(d, "Local .npkdebuginit file was not found."); pass NIL; }
+    drop say(d, "Local .npkdebuginit file \"");
+    drop say(d, d.settings_here);
+    drop say_line(d, is (d.settings_read) : "\" has been loaded." : "\" has not been loaded.");
+    pass NIL;
+};
+pub func:beginning_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_ADD_AUTO_LOAD_SAFE_PATH) {
+            if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Directory argument required.\nUse 'set auto-load safe-path /' for disabling the auto-load safe-path security."); pass true; }
+            string:before = raw copy_of(raw text_value(d, S_AUTO_LOAD_SAFE_PATH));
+            string:all = raw either(before.len > 0i64, string_concat(string_concat(before, ":"), words), words);
+            drop set_value(d, S_AUTO_LOAD_SAFE_PATH, all);
+        },
+        (C_INFO_AUTO_LOAD) { drop say(d, "local-gdbinit:  "); drop say_settings_here(d); },
+        (C_INFO_AUTO_LOAD_LOCAL_GDBINIT) { drop say_settings_here(d); },
+        (*) { pass false; }
+    }
+    pass true;
+};

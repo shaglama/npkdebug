@@ -30,6 +30,7 @@ OWN_VALUE = {
     "logging enabled": "off", "mem inaccessible-by-default": "on",
     "radix": "10", "output-radix": "10", "host-charset": "auto", "target-charset": "auto", "target-wide-charset": "auto", "sysroot": "", "disassembler-options": "",
     "architecture": "auto", "solib-search-path": "", "history size": "256", "editing": "off", "style enabled": "off", "charset": "auto", "data-directory": "", "print sevenbit-strings": "off",
+    "auto-load safe-path": "",
 }
 
 
@@ -40,6 +41,9 @@ OWN_SENTENCE = {
            "The inferior will inherit npkdebug's cwd if native debugging, or the remote\nserver's cwd if remote debugging.",
     "architecture": f"The target architecture is set to \"{HOLE}\".\x02auto\x03The target architecture is set to \"auto\" (currently \"i386:x86-64\").",
 }
+OWN_SENTENCE["auto-load safe-path"] = (f"List of directories from which it is safe to auto-load files is {HOLE}.\x02/\x03Auto-load files are safe to load from any directory."
+                                       "\x02\x03There is no directory from which it is safe to auto-load files.")
+OWN_SENTENCE["auto-load local-gdbinit"] = (f"Auto-loading of .npkdebuginit script from current directory is {HOLE}.")
 # Names that gdb knows and doesn't list any more. They take part in what a short name could mean.
 OLD = ["flushregs", "goto-bookmark", "info auto-load-scripts", "save-tracepoints", "tabset", "target record"]
 
@@ -124,7 +128,7 @@ def settings(names):
         parts = [t.strip("\n") for t in re.split(r"^##\n", reply + "\n", flags=re.M)[1:]]
         said = {t: (parts[2 * i], parts[2 * i + 1]) for i, t in enumerate(tries)} if len(parts) == 2 * len(tries) else {t: ("", sentence) for t in tries}
         wrong, none = said["qqzz"][0], said[""][0]
-        if "must be followed by the name of a subcommand" in none or none.startswith("List of ") or wrong.startswith("Undefined set "):
+        if name == "auto-load" or "must be followed by the name of a subcommand" in none or none.startswith("List of ") or wrong.startswith("Undefined set "):
             continue                                    # a group: its parts have rows of their own
         choices = re.search(r"Valid arguments are (.*)\.$", none, re.S)
         takes, more = [], []

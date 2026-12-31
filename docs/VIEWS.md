@@ -13,7 +13,7 @@ Where gdb needs a program in Python for that, npkdebug reads a small text. You c
 
 | Command | |
 | :--- | :--- |
-| `source FILE.view` | reads the views of a file |
+| `source FILE.view` | reads the views of a file. In `~/.config/npkdebug/init`, or in the `.npkdebuginit` of a folder that's [safe](../roadmap/plan/02-COMMANDS-AND-ANSWERS-SPEC.md#1-the-command-line), it does so each time |
 | `info pretty-printer` | which views there are |
 | `disable pretty-printer NAME`, `enable pretty-printer NAME` | switches one off and on again, or all without a name |
 | `print -raw-values -- X`, `print/r X` | the value as it's made, this time only |

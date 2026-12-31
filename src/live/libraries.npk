@@ -73,16 +73,25 @@ func:read_library = ImageId(Desk->:d, string:path, uint64:bias) never fails {
 // The library that the kernel itself puts into every program. It's nowhere but in memory.
 func:add_kernel_library = NIL(Desk->:d) never fails {
     uint64:at = raw auxiliary(d, AUX_SYSINFO_EHDR);
-    if (at == 0u64) { pass NIL; }
-    Block:b = raw block_new(8192i64);
-    int64:got = raw memory(d, at, b, 0i64, 8192i64);
-    if (got < 4096i64) { drop block_free(@b); pass NIL; }
-    b.len = got;
+    if (at != 0u64) { discard(raw add_from_memory(d, at)); }
+    pass NIL;
+};
+// A file that lies in memory as a whole, up to its table of sections. False if there's none at this address.
+pub func:add_from_memory = bool(Desk->:d, uint64:at) never fails {
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Kernel && d.s.images[i].bias == at) { pass true; } }
+    Block:head = Block{ at: d.b.at, len: 64i64 };
+    if ((raw memory(d, at, head, 0i64, 64i64)) != 64i64 || (raw get32(head, 0i64)) != (ELF_MAGIC =>! uint32)) { pass false; }
+    int64:table = (raw get64(head, 40i64)) =>! int64;
+    if (table < 64i64 || table > 67108864i64) { pass false; }
+    int64:len = table + (((raw get16(head, 58i64)) => int64) * ((raw get16(head, 60i64)) => int64));
+    Block:b = raw block_new(len);
+    int64:got = raw memory(d, at, b, 0i64, len);
+    if (got < len) { drop block_free(@b); pass false; }
     Buf:name = raw buf_new();
     drop put(@name, "system-supplied DSO at ");
     drop put_hex(@name, at);
     Loaded:l = raw load_bytes(@d.s, @d.names, @d.f, FileBytes{ fault: 0i64, held: b, len: got, mapped: false, changed: 0i64 }, raw buf_take(@name), ImageKind.Kernel, at);
-    pass NIL;
+    pass l.image.i != 0i64;
 };
 
 // At the first instruction of the program: its linker is there, and all else comes later.

@@ -30,7 +30,6 @@ pub struct:Started = { int64:process; string:fault; };       // the process, or 
 pub fixed string:BECOME = "--npkdebug-become";
 fixed int64:CHANNEL = 3i64;                                  // the child's end of the socket
 fixed int64:TIOCSPGRP = 21520i64;
-fixed int64:TIOCGPGRP = 21519i64;
 
 // --- words in a block ---------------------------------------------------------------------------------------------------
 
@@ -346,21 +345,4 @@ pub func:run_command = Status(Live->:l, string:shell, string:command, List<strin
     driver_retire(slot);
     drop k_close(file);
     pass none;
-};
-
-// --- the terminal -------------------------------------------------------------------------------------------------------------
-
-// Whose the terminal is, or an error if there's none. A program in the background that writes to it would be stopped,
-// so we ignore that signal.
-pub func:terminal_group = int64(Live->:l) never fails {
-    drop put32(l.words, W_SMALL, 0u32);
-    int64:r = raw k_ioctl(0i64, TIOCGPGRP, l.words.at + W_SMALL);
-    pass is (r < 0i64) : r : raw int32_at(l.words, W_SMALL);
-};
-pub func:terminal_to = NIL(Live->:l, int64:group) never fails {
-    int64:r = raw k_signal_ignore(SIGTTOU, Block{ at: l.words.at + W_SMALL, len: 64i64 });
-    drop put32(l.words, W_SMALL, group =>! uint32);
-    r = raw k_ioctl(0i64, TIOCSPGRP, l.words.at + W_SMALL);
-    if (r < 0i64) { }
-    pass NIL;
 };
