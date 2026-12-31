@@ -5,6 +5,7 @@
 
 mod:call;
 
+use "../lang/cpp_names.npk".*;
 use "../contracts/handles.npk".*;
 use "../contracts/diag_catalog.npk".*;
 use "../contracts/x64_spec.npk".*;
@@ -34,6 +35,10 @@ use "../value/abi.npk".*;
 use "../run/watched.npk".*;
 use "../source/spots.npk".*;
 use "../dwarf/scopes.npk".*;
+use "../dwarf/index.npk".*;
+use "../lang/cpp_types.npk".*;
+use "../io/names.npk".*;
+use "../lang/cpp.npk".*;
 
 // What an argument becomes for a parameter: of its type, or by C's rules if nobody knows the parameter.
 func:ready_argument = ValueId(Desk->:d, ValueId:given, TypeId:wanted) never fails {
@@ -149,7 +154,112 @@ pub func:called = ValueId(Desk->:d, ValueId:f, TypeId:back_, List<ValueId>->:giv
     if (raw runs(d)) { target = raw chosen_function(d, target); if (d.failed) { pass NO_VALUE; } }
     pass raw called_at(d, f, target, back_, given);
 };
+
+// --- objects that need a place ----------------------------------------------------------------------------------------------------------------
+
+// Keeps so many bytes of the stack for an object of ours, below all that a call may still use, and says where. What's called afterwards
+// begins below it, until `reserved` is what it was before.
+pub func:keep_room = uint64(Desk->:d, int64:n) never fails {
+    uint64:sp = (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first;
+    uint64:top = is (d.run.reserved > 0i64) : sp -% (d.run.reserved =>! uint64) : sp -% 128u64;
+    uint64:at = (top -% ((n + 16i64) =>! uint64)) & ~63u64;
+    d.run.reserved = (sp -% at) =>! int64;
+    pass at;
+};
+// Keeps calls away from an object that a function has just given back, below the stack.
+pub func:keep_off = NIL(Desk->:d, uint64:at) never fails {
+    uint64:sp = (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first;
+    if (at >= sp || sp -% at > 1048576u64) { pass NIL; }
+    int64:n = ((sp -% at) =>! int64) + 64i64;
+    if (n > d.run.reserved) { d.run.reserved = (n + 63i64) & ~63i64; }
+    pass NIL;
+};
+func:special_function = uint64(Desk->:d, TypeId:class_, bool:ends_) never fails {
+    TypeId:own = raw plain_type(d, class_);
+    string:whole = raw type_name(d, own);
+    List<NamePart>:parts = raw name_parts(whole);
+    if (parts.count == 0i64) { pass 0u64; }
+    string:name = raw copy_of(raw part(whole, parts[parts.count - 1i64].from_, parts[parts.count - 1i64].to));
+    int64:words = raw find_byte(name, 60u8, 0i64);
+    if (words > 0i64) { name = raw copy_of(raw part(name, 0i64, words)); }
+    List<Method>:all = raw methods_of(d, own);
+    for (int64:i in 0i64...all.count) {
+        string:n = raw copy_of(raw name_text(@d.s, all[i].name));
+        if (ends_) { if ((raw byte_at(n, 0i64)) == 126u8) { pass raw method_address(d, all[i].entry); } continue; }
+        if ((raw same(n, name)) && (raw takes_own_class(d, all[i].entry, own))) { uint64:at = raw method_address(d, all[i].entry); if (at != 0u64) { pass at; } }
+    }
+    pass 0u64;
+};
+func:call_special = NIL(Desk->:d, uint64:target, TypeId:class_, uint64:object, uint64:other) never fails {
+    TypeId:pointer = raw pointer_to(d, class_);
+    List<TypeId>:takes = raw list_init::<TypeId>(2i64);
+    List<ValueId>:given = raw list_init::<ValueId>(2i64);
+    drop list_push(@takes, pointer);
+    drop list_push(@given, raw value_of_address(d, pointer, object));
+    if (other != 0u64) { drop list_push(@takes, pointer); drop list_push(@given, raw value_of_address(d, pointer, other)); }
+    ValueId:f = raw value_at(d, raw function_type(d, raw known_type(d, T_VOID), @takes, false, false), target);
+    discard(raw called_at(d, f, target, raw known_type(d, T_VOID), @given));
+    pass NIL;
+};
+// An object where the program can reach it: itself, or a copy of its bytes.
+pub func:placed_object = ValueId(Desk->:d, ValueId:v) never fails {
+    Value:x = d.s.values[v.i];
+    if (x.whereabouts == Whereabouts.Memory) { drop keep_off(d, x.address); pass v; }
+    if (!(raw fetched(d, v))) { pass NO_VALUE; }
+    x = d.s.values[v.i];
+    uint64:at = raw keep_room(d, x.len);
+    if (!(raw change_memory(d, at, d.vals.room, x.bytes_at, x.len))) { pass NO_VALUE; }
+    pass raw value_at(d, x.type, at);
+};
+// A call that takes objects by their places gets copies of them, made and ended by their classes, as the program itself would do it.
 func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<ValueId>->:given) never fails {
+    TypeId:ft = raw plain_type(d, raw value_type(d, f));
+    bool:unknown = (raw is_bare_code(d, ft)) || d.types.more[ft.i].no_words;
+    int64:count = is (unknown) : 0i64 : raw part_count(d, ft);
+    bool:some = false;
+    for (int64:i in 0i64...(is (count < (<-given).count) : count : (<-given).count)) { if (raw goes_by_place(d, (raw type_part(d, ft, i)).type, 0i64)) { some = true; } }
+    if (!some || !(raw can_go(d)) || !(raw is_on(d, S_MAY_CALL_FUNCTIONS))) { pass raw called_plainly(d, f, target, back_, given); }
+    int64:was = d.run.reserved;
+    List<ValueId>:ready_ = raw list_init::<ValueId>(4i64);
+    List<uint64>:places = raw list_init::<uint64>(2i64);
+    List<TypeId>:classes = raw list_init::<TypeId>(2i64);
+    List<TypeId>:takes = raw list_init::<TypeId>(4i64);
+    for (int64:i in 0i64...(<-given).count) {
+        TypeId:wanted = is (i < count) : (raw type_part(d, ft, i)).type : raw value_type(d, (<-given)[i]);
+        ValueId:v = raw followed_reference(d, (<-given)[i]);
+        bool:by_place = i < count && (raw goes_by_place(d, wanted, 0i64)) && (raw is_struct_kind(raw value_kind(d, v)));
+        if (d.failed) { d.run.reserved = was; pass NO_VALUE; }
+        if (!by_place) { drop list_push(@ready_, (<-given)[i]); if (i < count) { drop list_push(@takes, wanted); } continue; }
+        TypeId:class_ = raw plain_type(d, wanted);
+        ValueId:base = raw as_base(d, v, class_, 0i64);
+        if (d.failed) { d.run.reserved = was; pass NO_VALUE; }
+        if (base.i != 0i64) { v = base; }
+        if (!(raw fetched(d, v))) { d.run.reserved = was; pass NO_VALUE; }
+        Value:x = d.s.values[v.i];
+        if (x.whereabouts == Whereabouts.Memory) { drop keep_off(d, x.address); }
+        uint64:at = raw keep_room(d, x.len);
+        uint64:copy = is (x.whereabouts == Whereabouts.Memory) : raw special_function(d, class_, false) : 0u64;
+        if (copy != 0u64) { drop call_special(d, copy, class_, at, x.address); }
+        else { discard(raw change_memory(d, at, d.vals.room, x.bytes_at, x.len)); }
+        if (d.failed) { d.run.reserved = was; pass NO_VALUE; }
+        drop list_push(@places, at);
+        drop list_push(@classes, class_);
+        TypeId:pointer = raw pointer_to(d, class_);
+        drop list_push(@takes, pointer);
+        drop list_push(@ready_, raw value_of_address(d, pointer, at));
+    }
+    ValueId:own = raw value_at(d, raw function_type(d, back_, @takes, unknown || d.types.more[ft.i].more_words, false), target);
+    ValueId:v = raw called_plainly(d, own, target, back_, @ready_);
+    if (!d.failed && v.i != 0i64) { discard(raw fetched(d, v)); }
+    for (int64:i in 0i64...places.count) {
+        if (d.failed) { break; }
+        uint64:finish_ = raw special_function(d, classes[i], true);
+        if (finish_ != 0u64) { drop call_special(d, finish_, classes[i], places[i], 0u64); }
+    }
+    d.run.reserved = was;
+    pass is (d.failed) : NO_VALUE : v;
+};
+func:called_plainly = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<ValueId>->:given) never fails {
     if (!(raw can_go(d))) { drop wrong(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass NO_VALUE; }
     if (!(raw is_on(d, S_MAY_CALL_FUNCTIONS))) { drop wrong(d, Code.RunCall, "Cannot call functions in the program: may-call-functions is off."); pass NO_VALUE; }
     TypeId:ft = raw plain_type(d, raw value_type(d, f));
@@ -167,8 +277,8 @@ func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<
     int64:level = d.s.frames[(raw chosen_frame(d)).i].level;
     int64:own = raw keep_registers(d);
     uint64:sp = (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first;
-    // Behind the red zone of the function that stands still
-    sp = (sp -% 128u64) & ~15u64;
+    // Behind the red zone of the function that stands still, and behind objects of ours
+    sp = (sp -% (is (d.run.reserved > 128i64) : d.run.reserved =>! uint64 : 128u64)) & ~15u64;
     // Where the function comes back to: a place on the stack that's nobody's. Coming there stops the program, whether it may run
     // code on its stack or not
     uint64:home = sp -% 1u64;
@@ -260,12 +370,19 @@ func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<
     // A condition may call a function while the program runs for something else, and that goes on afterwards
     Going_:outer = raw keep_going(d);
     drop list_push(@d.run.goals, raw goal_anywhere(home, NO_DIE));
+    // An exception can't leave the function, for nobody around it knows our place on the stack. It would end the program
+    uint64:end_of_all = 0u64;
+    if (raw is_on(d, S_UNWIND_ON_TERMINATING_EXCEPTION)) {
+        Named:last = raw symbol_named(@d.s, @d.f, "_ZSt9terminatev");
+        if (last.symbol.i != 0i64 && d.s.symbols[last.symbol.i].address != 0u64) { end_of_all = last.address; drop list_push(@d.run.goals, raw goal_anywhere(end_of_all, NO_DIE)); }
+    }
     string:name = "";
     Named:n = raw symbol_at(@d.s, @d.f, target, true);
-    if (n.symbol.i != 0i64) { name = raw symbol_name(@d.s, @d.f, n.image, n.symbol); }
+    if (n.symbol.i != 0i64) { name = raw known_as(d, n, false); }
     // As the source calls it, if that's known: the compiler may have changed the symbol
     FunctionRow:own_name = raw function_here(d, raw here_at(d, target));
-    if (own_name.entry.of.i != 0i64) { name = raw function_name(d, own_name); }
+    if (own_name.entry.of.i != 0i64) { name = raw function_known_as(d, own_name.entry, false); }
+    if (name.len == 0i64) { Buf:o = raw buf_new(); drop put(@o, "at "); drop put_hex(@o, target); name = raw buf_take(@o); }
     // What was changed by hand is what the function finds
     for (int64:i in 0i64...d.run.watches.count) { if (d.run.watches[i].is_old && (raw watches_here(d, i))) { drop learn_value(d, i); d.run.watches[i].is_old = false; } }
     // It may begin with a breakpoint
@@ -279,6 +396,14 @@ func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<
     drop restore_going(d, @outer);
     d.run.why = how;
     if (d.run.why == Why.Ended || !(raw runs(d))) { drop wrong(d, Code.RunCall, "The program being debugged exited while in a function called from GDB.\nEvaluation of the expression containing the function\n("); drop put(@d.said, name); drop put(@d.said, ") will be abandoned."); pass NO_VALUE; }
+    if (d.run.why == Why.Trap && end_of_all != 0u64 && (raw t_register(@d.s, @d.g, d.s.here_thread, RIP)).first == end_of_all) {
+        drop end_call(d, own);
+        if (raw has_frame(d, level)) { d.s.here_frame = FrameId{ i: level + 1i64 }; }
+        drop wrong(d, Code.RunCall, "The program being debugged entered a std::terminate call, most likely\ncaused by an unhandled C++ exception.  GDB blocked this call in order\nto prevent the program from being terminated, and has restored the\ncontext to its original state before the call.\nTo change this behavior use \"set unwind-on-terminating-exception off\".\nEvaluation of the expression containing the function (");
+        drop put(@d.said, name);
+        drop put(@d.said, ")\nwill be abandoned.");
+        pass NO_VALUE;
+    }
     if (d.run.why != Why.Trap || (raw t_register(@d.s, @d.g, d.s.here_thread, RIP)).first != home) {
         if (d.failed) {
             if (d.run.why != Why.Nothing) { pass NO_VALUE; }

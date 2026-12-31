@@ -194,7 +194,9 @@ def index(program, folder):
             chain, up = [text], sayer["above"]
             while up and up["tag"] != "DW_TAG_compile_unit":
                 own = called(up)[0]
-                if own and "declaration" not in up["says"] and not (up["tag"] == "DW_TAG_enumeration_type" and "enum_class" not in up["says"]):
+                # A class of C++ that's only declared has its functions in it all the same
+                here = "declaration" not in up["says"] or up["tag"] in into and not up["plain"]
+                if own and here and not (up["tag"] == "DW_TAG_enumeration_type" and "enum_class" not in up["says"]):
                     chain.insert(0, own)
                 up = up["above"]
             want.append(f"{node['at']:x}\t{kind}\t{'::'.join(chain)}")

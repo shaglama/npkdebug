@@ -5,6 +5,11 @@
 
 mod:eval;
 
+use "../lang/cpp_casts.npk".*;
+use "../lang/overloads.npk".*;
+use "../lang/cpp.npk".*;
+use "../lang/cpp_types.npk".*;
+use "../lang/cpp_names.npk".*;
 use "../contracts/handles.npk".*;
 use "../contracts/diag_catalog.npk".*;
 use "../contracts/dwarf_spec.npk".*;
@@ -32,6 +37,13 @@ use "./helpers.npk".*;
 use "./call.npk".*;
 use "../dwarf/describe.npk".*;
 use "../contracts/x64_spec.npk".*;
+use "../dwarf/index.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../source/spots.npk".*;
+use "../dwarf/units.npk".*;
 
 func:trouble = ValueId(Desk->:d, string:what) never fails { drop wrong(d, Code.ExprTypes, what); pass NO_VALUE; };
 
@@ -100,8 +112,8 @@ func:member = bool(Desk->:d, ValueId:v, string:name, ValueId->:out, int64:depth)
     for (int64:i in 0i64...n) {
         TypePart:x = raw type_part(d, p, i);
         if (raw same(raw name_text(@d.s, x.name), name)) {
-            if (x.shared) { drop wrong_name(d, Code.ExprNoPlace, "static field ", name, " has been optimized out"); pass true; }
-            (<-out) = raw field_value(d, v, x);
+            (<-out) = is (x.shared) : raw shared_member(d, p, x) : raw field_value(d, v, x);
+            if (!d.failed && x.shared && d.s.values[(<-out).i].whereabouts == Whereabouts.Gone) { drop wrong_name(d, Code.ExprNoPlace, "static field ", name, " has been optimized out"); }
             pass true;
         }
     }
@@ -110,7 +122,7 @@ func:member = bool(Desk->:d, ValueId:v, string:name, ValueId->:out, int64:depth)
         TypePart:x = raw type_part(d, p, i);
         if (!x.base && x.name.i != 0i64 && (raw name_text(@d.s, x.name)).len > 0i64) { continue; }
         if (!(raw is_struct_kind(d.s.types[(raw plain_type(d, x.type)).i].kind))) { continue; }
-        ValueId:inner = raw field_value(d, v, x);
+        ValueId:inner = is (x.base) : raw base_value(d, v, p, x) : raw field_value(d, v, x);
         if (d.failed) { pass true; }
         if (raw member(d, inner, name, out, depth + 1i64)) { pass true; }
     }
@@ -127,9 +139,42 @@ pub func:member_value = ValueId(Desk->:d, ValueId:given, string:name, bool:quiet
         k = raw value_kind(d, v);
     }
     if (!(raw is_struct_kind(k))) { pass raw trouble(d, is (arrow) : "Attempt to extract a component of a value that is not a structure pointer." : "Attempt to extract a component of a value that is not a structure."); }
+    if (d.cpp_now && !quiet && (raw is_on(d, S_PRINT_OBJECT))) { v = raw whole_object(d, v); if (d.failed) { pass NO_VALUE; } }
     ValueId:out = NO_VALUE;
-    if (!(raw member(d, v, name, @out, 0i64))) { drop wrong_name(d, Code.NameUnknown, "There is no member named ", name, "."); pass NO_VALUE; }
+    // `object.Base::field`
+    int64:own = raw find(name, "::", 0i64);
+    if (own > 0i64) {
+        List<NamePart>:parts = raw name_parts(name);
+        if (parts.count > 1i64) {
+            string:front = raw copy_of(raw part(name, 0i64, parts[parts.count - 2i64].to));
+            Scene:s = raw scene_of_type(d, raw plain_type(d, raw value_type(d, v)));
+            Meaning:m = raw look_up_global(d, @s, front);
+            TypeId:class_ = is (m.kind == MeaningKind.TypeName) : raw plain_type(d, raw type_of(d, m.entry)) : raw base_called(d, raw value_type(d, v), front, 0i64);
+            if (class_.i == 0i64) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", front, "\" in current context."); pass NO_VALUE; }
+            ValueId:base = raw as_base(d, v, class_, 0i64);
+            if (d.failed) { pass NO_VALUE; }
+            if (base.i != 0i64 && !quiet && (raw is_many_times(d, v, raw value_type(d, base)))) {
+                drop wrong_name(d, Code.ExprTypes, "base class '", front, "' is ambiguous in type '");
+                drop put(@d.said, raw type_name(d, raw plain_type(d, raw value_type(d, v))));
+                drop put(@d.said, "'");
+                pass NO_VALUE;
+            }
+            if (base.i == 0i64) { drop wrong_name(d, Code.ExprTypes, "base class '", front, "' is ambiguous or not a base"); pass NO_VALUE; }
+            pass raw member_value(d, base, raw copy_of(raw from(name, parts[parts.count - 1i64].from_)), quiet, arrow);
+        }
+    }
+    if (!(raw member(d, v, name, @out, 0i64))) {
+        if (!d.cpp_now) { drop wrong_name(d, Code.NameUnknown, "There is no member named ", name, "."); pass NO_VALUE; }
+        // A function of the class, without calling it
+        List<Candidate>:all = raw members_named(d, raw value_type(d, v), name, 0i64);
+        if (all.count == 0i64) { drop wrong_name(d, Code.NameUnknown, "There is no member or method named ", name, "."); pass NO_VALUE; }
+        if (all.count > 1i64) { drop wrong_name(d, Code.ExprTypes, "cannot resolve overloaded method `", name, "': no arguments supplied"); pass NO_VALUE; }
+        uint64:at = raw method_address(d, all[0i64].entry);
+        if (at == 0u64) { drop wrong_name(d, Code.ExprTypes, "Cannot take address of method ", name, "."); pass NO_VALUE; }
+        pass raw value_at(d, all[0i64].type, at);
+    }
     if (d.failed) { pass NO_VALUE; }
+    if (d.cpp_now) { if (raw is_ambiguous(d, v, name)) { pass NO_VALUE; } }
     pass is (quiet && d.s.values[out.i].whereabouts != Whereabouts.Memory) : raw placeless(d, raw value_type(d, out)) : out;
 };
 
@@ -184,10 +229,11 @@ func:no_place = ValueId(Desk->:d, Node:x, ValueId:v) never fails {
 };
 
 // The complaint about an operator that has another sign behind it, as += and ++.
-func:user_operator_with = ValueId(Desk->:d, Op:op, string:more) never fails {
-    discard(raw user_operator(d, op));
+func:user_operator_with = ValueId(Desk->:d, Op:op, string:more, bool:cpp) never fails {
+    if (cpp) { drop wrong_name(d, Code.ExprTypes, "No symbol \"operator", string_concat(raw sign_of(op), more), "\" in current context."); pass NO_VALUE; }
+    discard(raw user_operator(d, op, false));
     string:whole = raw copy_of(raw buf_view(@d.said));
-    pass raw trouble(d, string_concat(raw part(whole, 0i64, whole.len - 1i64), more));
+    pass raw trouble(d, string_concat(string_concat(raw part(whole, 0i64, whole.len - 1i64), more), "."));
 };
 
 func:changed = ValueId(Desk->:d, Tree->:t, int64:to, ValueId:left, ValueId:right, bool:quiet) never fails {
@@ -313,9 +359,221 @@ func:worked_as = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:goal, bool:quiet) n
     pass raw worked(d, t, n, quiet);
 };
 
-// A call. `as_type` is what a cast around it says that it back_ back, or NO_TYPE.
+// What `->` begins with: an object may have an operator that leads to another one.
+func:led_on = ValueId(Desk->:d, ValueId:given, bool:quiet) never fails {
+    ValueId:v = raw followed_reference(d, given);
+    for (int64:turn in 0i64...16i64) {
+        if (d.failed || !(raw is_struct_kind(raw value_kind(d, v)))) { break; }
+        List<Candidate>:all = raw members_named(d, raw value_type(d, v), "operator->", 0i64);
+        if (all.count == 0i64) { break; }
+        List<ValueId>:none = raw list_init::<ValueId>(1i64);
+        v = raw followed_reference(d, raw call_member(d, v, "operator->", @none, false, quiet));
+    }
+    pass is (d.failed) : NO_VALUE : v;
+};
+// The object in front of `.` or `->`.
+func:object_in = ValueId(Desk->:d, ValueId:given, bool:quiet) never fails {
+    ValueId:v = raw followed_reference(d, given);
+    if (d.failed) { pass NO_VALUE; }
+    if ((raw value_kind(d, v)) == TypeKind.Pointer) {
+        TypeId:to = d.s.types[(raw plain_type(d, raw value_type(d, v))).i].target;
+        v = is (quiet) : raw model_of(d, to) : raw pointed_to(d, v);
+    }
+    pass v;
+};
+// The one of several functions that takes exactly these types. It fails if there's none.
+func:one_taking = Candidate(Desk->:d, Tree->:t, int64:first, List<Candidate>->:all) never fails {
+    List<TypeId>:wanted = raw list_init::<TypeId>(4i64);
+    int64:n = first;
+    while (n > 0i64) unbounded {                               // each argument was read behind the one before
+        Node:own = t.nodes[t.nodes[n].a];
+        if (own.kind != NodeKind.TypeName) { break; }
+        drop list_push(@wanted, own.type);
+        n = t.nodes[n].next;
+    }
+    for (int64:i in 0i64...(<-all).count) {
+        List<TypeId>:takes = raw written_parameters(d, (<-all)[i].type);
+        if (n > 0i64 || takes.count != wanted.count) { continue; }
+        bool:fits = true;
+        for (int64:k in 0i64...takes.count) { if (!(raw same(raw type_text(d, takes[k]), raw type_text(d, wanted[k])))) { fits = false; } }
+        if (fits) { pass (<-all)[i]; }
+    }
+    drop wrong(d, Code.ExprTypes, "Attempt to use a type name as an expression");
+    pass Candidate{ entry: NO_DIE, type: NO_TYPE, owner: NO_TYPE, has_object: false, is_virtual: false };
+};
+// Calls that go by a name in C++: of a member, or of the function among several that fits. `done` says whether it was one.
+func:call_by_name = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet, bool->:done) never fails {
+    Node:x = t.nodes[n];
+    Node:f = t.nodes[x.a];
+    if (f.kind == NodeKind.Field || f.kind == NodeKind.Arrow) {
+        ValueId:v = raw worked(d, t, f.a, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        if (f.kind == NodeKind.Arrow) { v = raw led_on(d, v, quiet); if (d.failed) { pass NO_VALUE; } }
+        v = raw object_in(d, v, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        if (!(raw is_struct_kind(raw value_kind(d, v)))) { pass raw trouble(d, "Attempt to extract a component of a value that is not a struct or union"); }
+        string:name = raw copy_of(raw name_text(@d.s, f.name));
+        bool:straight = false;
+        List<NamePart>:parts = raw name_parts(name);
+        if (parts.count > 1i64) {
+            // `object.Base::walk()`
+            Scene:s = raw scene_of_type(d, raw plain_type(d, raw value_type(d, v)));
+            string:front = raw copy_of(raw part(name, 0i64, parts[parts.count - 2i64].to));
+            Meaning:m = raw look_up_global(d, @s, front);
+            TypeId:class_ = is (m.kind == MeaningKind.TypeName) : raw plain_type(d, raw type_of(d, m.entry)) : raw base_called(d, raw value_type(d, v), front, 0i64);
+            if (class_.i == 0i64) { pass NO_VALUE; }
+            ValueId:part = raw as_base(d, v, class_, 0i64);
+            if (d.failed || part.i == 0i64) { pass NO_VALUE; }
+            v = part;
+            name = raw copy_of(raw from(name, parts[parts.count - 1i64].from_));
+            straight = true;
+        }
+        List<Candidate>:all = raw members_named(d, raw value_type(d, v), name, 0i64);
+        if (all.count == 0i64) {
+            // It may be a pointer to a function
+            ValueId:field = NO_VALUE;
+            if (raw member(d, v, name, @field, 0i64)) { pass NO_VALUE; }
+            drop wrong_name(d, Code.ExprTypes, "Couldn't find method ", string_concat(string_concat(raw type_name(d, raw plain_type(d, raw value_type(d, v))), "::"), name), "");
+            pass NO_VALUE;
+        }
+        List<ValueId>:given = raw arguments_of(d, t, n, NO_TYPE, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        (<-done) = true;
+        pass raw call_member(d, v, name, @given, straight, quiet);
+    }
+    if (f.kind == NodeKind.Member) {
+        // A static one, or one of the object that this function belongs to
+        string:name = raw copy_of(raw name_text(@d.s, f.name));
+        List<Candidate>:all = raw members_named(d, f.type, name, 0i64);
+        if (all.count == 0i64) { pass NO_VALUE; }
+        List<ValueId>:given = raw arguments_of(d, t, n, NO_TYPE, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        (<-done) = true;
+        ValueId:none = raw zero_value(d, f.type);
+        bool:lone = false;
+        for (int64:i in 0i64...all.count) { if (!all[i].has_object) { lone = true; } }
+        if (!lone) {
+            // The object of the function where the program stands, if it's one of that class
+            Scene:here_ = raw scene_here(d);
+            if (d.failed) { pass NO_VALUE; }
+            Meaning:m = raw look_up(d, @here_, "this");
+            ValueId:me = NO_VALUE;
+            if (m.kind == MeaningKind.Data) { me = raw value_of_entry(d, m.entry, raw chosen_frame(d)); if (d.failed) { pass NO_VALUE; } me = raw object_in(d, me, quiet); if (d.failed) { pass NO_VALUE; } me = raw as_base(d, me, raw plain_type(d, f.type), 0i64); }
+            if (d.failed) { pass NO_VALUE; }
+            if (me.i == 0i64) { pass raw not_resolved(d, "Cannot resolve method ", string_concat(string_concat(raw type_name(d, raw plain_type(d, f.type)), "::"), name)); }
+            none = me;
+        }
+        pass raw call_member(d, none, name, @given, true, quiet);
+    }
+    if (f.kind == NodeKind.Name && f.meaning.kind == MeaningKind.Function) {
+        string:name = raw scoped_name(d, f.meaning.entry);
+        List<Candidate>:all = raw functions_named(d, name);
+        // `add(int, int)` is the one that takes these
+        if (x.b != 0i64) {
+            if (t.nodes[t.nodes[x.b].a].kind == NodeKind.TypeName) {
+                Candidate:c = raw one_taking(d, t, x.b, @all);
+                if (d.failed) { pass NO_VALUE; }
+                Place:p = raw place_of(@d.s, @d.dw, c.entry);
+                uint64:at = raw function_start(@d.dw, @p.walk, p.entry);
+                (<-done) = true;
+                pass raw value_at(d, c.type, at +% (raw bias_of(d, raw file_of(@d.s, @d.dw, c.entry.of))));
+            }
+        }
+        if (all.count == 0i64) { pass NO_VALUE; }
+        List<ValueId>:given = raw arguments_of(d, t, n, NO_TYPE, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        (<-done) = true;
+        pass raw call_named(d, name, @given, quiet);
+    }
+    if (f.kind == NodeKind.ToMember) {
+        ValueId:v = raw object_in(d, raw worked(d, t, f.a, quiet), quiet);
+        if (d.failed) { pass NO_VALUE; }
+        ValueId:to = raw worked(d, t, f.b, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        TypeId:p = raw plain_type(d, raw value_type(d, to));
+        if (d.s.types[p.i].kind != TypeKind.MemberPointer || d.s.types[d.s.types[p.i].target.i].kind != TypeKind.Function) { pass NO_VALUE; }
+        List<ValueId>:given = raw list_init::<ValueId>(4i64);
+        uint64:me = 0u64;
+        ValueId:code = raw bound_function(d, v, to, @me);
+        if (d.failed) { pass NO_VALUE; }
+        (<-done) = true;
+        drop list_push(@given, raw value_of_address(d, raw pointer_to(d, raw value_type(d, v)), me));
+        List<ValueId>:rest = raw arguments_of(d, t, n, NO_TYPE, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        for (int64:i in 0i64...rest.count) { drop list_push(@given, rest[i]); }
+        if (quiet) { pass raw result_of(d, d.s.types[p.i].target); }
+        pass raw called(d, code, d.s.types[d.s.types[p.i].target.i].target, @given);
+    }
+    // An object that can be called
+    ValueId:v = raw worked(d, t, x.a, quiet);
+    if (d.failed) { pass NO_VALUE; }
+    v = raw followed_reference(d, v);
+    if (d.failed || !(raw is_struct_kind(raw value_kind(d, v)))) { pass NO_VALUE; }
+    List<ValueId>:given = raw arguments_of(d, t, n, NO_TYPE, quiet);
+    if (d.failed) { pass NO_VALUE; }
+    (<-done) = true;
+    pass raw call_member(d, v, "operator()", @given, false, quiet);
+};
+// The code that a pointer to a member function stands for with an object, and what it gets as `this`.
+func:bound_function = ValueId(Desk->:d, ValueId:object, ValueId:to, uint64->:me) never fails {
+    TypeId:p = raw plain_type(d, raw value_type(d, to));
+    TypeId:f = d.s.types[p.i].target;
+    if (!(raw fetched(d, to))) { pass NO_VALUE; }
+    uint64:first = raw get64(d.vals.room, d.s.values[to.i].bytes_at);
+    uint64:adjust = raw get64(d.vals.room, d.s.values[to.i].bytes_at + 8i64);
+    if (d.s.values[object.i].whereabouts != Whereabouts.Memory) { pass raw trouble(d, "Attempt to take address of value not located in memory."); }
+    (<-me) = d.s.values[object.i].address +% adjust;
+    if ((first & 1u64) == 1u64) {
+        Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+        if ((raw memory(d, (<-me), b, 0i64, 8i64)) != 8i64) { drop no_access(d, (<-me)); pass NO_VALUE; }
+        uint64:slot = (raw get64(b, 0i64)) +% (first -% 1u64);
+        if ((raw memory(d, slot, b, 0i64, 8i64)) != 8i64) { drop no_access(d, slot); pass NO_VALUE; }
+        first = raw get64(b, 0i64);
+    }
+    pass raw value_at(d, f, first);
+};
+func:to_member = ValueId(Desk->:d, ValueId:object, ValueId:to, bool:quiet) never fails {
+    TypeId:p = raw plain_type(d, raw value_type(d, to));
+    if (d.s.types[p.i].kind != TypeKind.MemberPointer) { pass raw trouble(d, "non-pointer-to-member value used in pointer-to-member construct"); }
+    // It counts from the beginning of the class that it's for
+    TypeId:owner = d.types.more[p.i].owner;
+    if (!quiet && owner.i != 0i64) { ValueId:part = raw as_base(d, object, raw plain_type(d, owner), 0i64); if (d.failed) { pass NO_VALUE; } if (part.i != 0i64) { pass raw at_member(d, part, to, quiet); } }
+    pass raw at_member(d, object, to, quiet);
+};
+func:at_member = ValueId(Desk->:d, ValueId:object, ValueId:to, bool:quiet) never fails {
+    TypeId:p = raw plain_type(d, raw value_type(d, to));
+    TypeId:f = d.s.types[p.i].target;
+    if (quiet) { pass raw model_of(d, f); }
+    if (d.s.types[(raw plain_type(d, f)).i].kind == TypeKind.Function) { uint64:me = 0u64; pass raw bound_function(d, object, to, @me); }
+    if (!(raw fetched(d, to))) { pass NO_VALUE; }
+    int64:at = (raw get64(d.vals.room, d.s.values[to.i].bytes_at)) =>! int64;
+    pass raw part_of_value(d, object, f, at, raw type_size(d, f));
+};
+// An operator that the program has for its objects. `done` says whether there's one.
+func:own_operator = ValueId(Desk->:d, Tree->:t, string:sign, List<ValueId>->:given, bool:quiet, bool->:done) never fails {
+    if (!t.scoped) { pass NO_VALUE; }
+    bool:some = false;
+    for (int64:i in 0i64...(<-given).count) { ValueId:v = raw followed_reference(d, (<-given)[i]); if (d.failed) { pass NO_VALUE; } if (raw is_struct_kind(raw value_kind(d, v))) { some = true; } }
+    if (!some) { pass NO_VALUE; }
+    ValueId:v = raw call_operator(d, sign, given, quiet);
+    if (v.i != 0i64 || d.failed) { (<-done) = true; }
+    pass v;
+};
+func:operator_of_one = ValueId(Desk->:d, Tree->:t, string:sign, ValueId:a, bool:quiet, bool->:done) never fails {
+    List<ValueId>:given = raw list_init::<ValueId>(1i64);
+    drop list_push(@given, a);
+    pass raw own_operator(d, t, sign, @given, quiet, done);
+};
+func:operator_of_two = ValueId(Desk->:d, Tree->:t, string:sign, ValueId:a, ValueId:b, bool:quiet, bool->:done) never fails {
+    List<ValueId>:given = raw list_init::<ValueId>(2i64);
+    drop list_push(@given, a);
+    drop list_push(@given, b);
+    pass raw own_operator(d, t, sign, @given, quiet, done);
+};
+// A call. `as_type` is what a cast around it says that it gives back, or NO_TYPE.
 func:call_value = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:as_type, bool:quiet) never fails {
     Node:x = t.nodes[n];
+    if (t.scoped) { bool:done = false; ValueId:v = raw call_by_name(d, t, n, quiet, @done); if (done || d.failed) { pass v; } }
     ValueId:f = raw worked(d, t, x.a, quiet);
     if (d.failed) { pass NO_VALUE; }
     f = raw followed_reference(d, f);
@@ -330,8 +588,16 @@ func:call_value = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:as_type, bool:quie
     bool:unknown = raw is_bare_code(d, ft);
     TypeId:back_ = is (unknown) : as_type : d.s.types[ft.i].target;
     if (!unknown && d.s.types[ft.i].kind != TypeKind.Function) {
+        if (t.scoped && as_type.i == 0i64 && (raw is_number_kind(d.s.types[ft.i].kind))) {
+            uint64:at = raw address_in(d, f);
+            if (d.failed) { pass NO_VALUE; }
+            drop wrong(d, Code.ExprTypes, "'at ");
+            drop put_hex(@d.said, at);
+            drop put(@d.said, "' has unknown return type; cast the call to its declared return type");
+            pass NO_VALUE;
+        }
         if (raw is_number_kind(d.s.types[ft.i].kind)) {
-            // A number is taken as the address of a function that back_ an int
+            // A number is taken as the address of a function that gives back an int
             uint64:at = raw address_in(d, f);
             if (d.failed) { pass NO_VALUE; }
             List<TypeId>:none = raw list_init::<TypeId>(1i64);
@@ -365,12 +631,16 @@ func:call_value = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:as_type, bool:quie
 pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
     if (d.failed || n == 0i64) { pass NO_VALUE; }
     Node:x = t.nodes[n];
-    bool:cpp = false;
+    bool:cpp = t.scoped;
+    d.cpp_now = cpp;
     pick (x.kind) {
         (NodeKind.Constant) { pass x.value; },
         (NodeKind.Name) { pass raw name_value(d, x, quiet); },
         (NodeKind.AtEntry) {
-            ValueId:v = raw value_at_entry(d, x.meaning.entry, x.frame);
+            DataThen:data = DataThen{ said: false, known: false, bits: 0u64 };
+            ValueId:v = raw both_at_entry(d, x.meaning.entry, x.frame, @data);
+            // What the reference led to then may be something else by now
+            if (!d.failed && data.known) { pass raw value_of_bits(d, d.s.types[(raw plain_type(d, raw value_type(d, v))).i].target, data.bits => uint128); }
             if (d.failed || v.i != 0i64) { pass v; }
             pass raw gone_value(d, raw type_of_entry(d, x.meaning.entry));
         },
@@ -387,6 +657,7 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
         (NodeKind.Unary) {
             ValueId:v = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
+            if (cpp) { bool:done = false; ValueId:own = raw operator_of_one(d, t, raw sign_of(x.op), v, quiet, @done); if (done || d.failed) { pass own; } }
             pass raw unary(d, x.op, v, cpp);
         },
         (NodeKind.Binary) {
@@ -395,10 +666,11 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             if ((x.op == Op.Both || x.op == Op.Either) && !(raw is_struct_kind(raw value_kind(d, a)))) {
                 bool:yes = raw is_true(d, a);
                 if (d.failed) { pass NO_VALUE; }
-                if (yes == (x.op == Op.Either)) { pass raw value_of_int(d, T_INT, is (yes) : 1i64 : 0i64); }
+                if (yes == (x.op == Op.Either)) { pass raw value_of_int(d, is (cpp) : T_BOOL : T_INT, is (yes) : 1i64 : 0i64); }
             }
             ValueId:b = raw worked_as(d, t, x.b, is (x.op == Op.Same || x.op == Op.Other) : raw value_type(d, a) : NO_TYPE, quiet);
             if (d.failed) { pass NO_VALUE; }
+            if (cpp) { bool:done = false; ValueId:own = raw operator_of_two(d, t, raw sign_of(x.op), a, b, quiet, @done); if (done || d.failed) { pass own; } }
             if (x.op == Op.Add || x.op == Op.Subtract) {
                 // An array would stand for its address there, and it has none
                 if ((raw value_kind(d, a)) == TypeKind.Array && (raw is_nowhere(d, t, x.a, a)) && !(raw has_vector(d, a))) { pass raw no_place(d, t.nodes[x.a], a); }
@@ -412,6 +684,7 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             if (d.failed) { pass NO_VALUE; }
             ValueId:b = raw worked_as(d, t, x.b, is (t.nodes[x.a].kind == NodeKind.Convenience) : NO_TYPE : raw value_type(d, a), quiet);
             if (d.failed) { pass NO_VALUE; }
+            if (cpp && t.nodes[x.a].kind != NodeKind.Convenience) { bool:done = false; ValueId:own = raw operator_of_two(d, t, "=", a, b, quiet, @done); if (d.failed) { pass NO_VALUE; } if (done) { pass raw followed_reference(d, own); } a = raw followed_reference(d, a); if (d.failed) { pass NO_VALUE; } }
             pass raw changed(d, t, x.a, a, b, quiet);
         },
         (NodeKind.AssignWith) {
@@ -419,9 +692,8 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             if (d.failed) { pass NO_VALUE; }
             ValueId:b = raw worked(d, t, x.b, quiet);
             if (d.failed) { pass NO_VALUE; }
-            if (raw has_operators(raw value_kind(d, a))) {
-                pass raw user_operator_with(d, x.op, "=.");
-            }
+            if (cpp) { bool:done = false; ValueId:own = raw operator_of_two(d, t, string_concat(raw sign_of(x.op), "="), a, b, quiet, @done); if (done || d.failed) { pass own; } }
+            if (raw has_operators(raw value_kind(d, a))) { pass raw user_operator_with(d, x.op, "=", cpp); }
             ValueId:v = is (raw is_void(d, a)) : b : raw binary(d, x.op, a, b, cpp);
             if (d.failed) { pass NO_VALUE; }
             pass raw changed(d, t, x.a, a, v, quiet);
@@ -429,8 +701,9 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
         (NodeKind.Before) {
             ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
+            if (cpp) { bool:done = false; ValueId:own = raw operator_of_one(d, t, string_concat(raw sign_of(x.op), raw sign_of(x.op)), a, quiet, @done); if (done || d.failed) { pass own; } }
             if (raw is_void(d, a)) { pass raw trouble(d, "Not a numeric type."); }
-            if (raw has_operators(raw value_kind(d, a))) { pass raw user_operator_with(d, x.op, is (x.op == Op.Add) : "+." : "-."); }
+            if (raw has_operators(raw value_kind(d, a))) { pass raw user_operator_with(d, x.op, raw sign_of(x.op), cpp); }
             ValueId:v = raw binary(d, x.op, a, raw value_of_int(d, T_INT, 1i64), cpp);
             if (d.failed) { pass NO_VALUE; }
             pass raw changed(d, t, x.a, a, v, quiet);
@@ -438,13 +711,15 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
         (NodeKind.After) {
             ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
+            // The program tells `a++` from `++a` by a number that says nothing else
+            if (cpp) { bool:done = false; ValueId:own = raw operator_of_two(d, t, string_concat(raw sign_of(x.op), raw sign_of(x.op)), a, raw value_of_int(d, T_INT, 0i64), quiet, @done); if (done || d.failed) { pass own; } }
             if (quiet) { pass a; }
             if (!(raw fetched(d, a))) { pass NO_VALUE; }
             // What it was before, without its place
             Value:was = d.s.values[a.i];
             ValueId:old_ = raw value_of_bytes(d, was.type, d.vals.room, was.bytes_at, was.len);
             if (raw is_void(d, a)) { pass raw trouble(d, "Not a numeric type."); }
-            if (raw has_operators(raw value_kind(d, a))) { pass raw user_operator_with(d, x.op, is (x.op == Op.Add) : "+." : "-."); }
+            if (raw has_operators(raw value_kind(d, a))) { pass raw user_operator_with(d, x.op, raw sign_of(x.op), cpp); }
             ValueId:v = raw binary(d, x.op, a, raw value_of_int(d, T_INT, 1i64), cpp);
             if (d.failed) { pass NO_VALUE; }
             discard(raw changed(d, t, x.a, a, v, quiet));
@@ -458,15 +733,19 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             pass raw worked(d, t, is (yes) : x.b : x.c, quiet);
         },
         (NodeKind.Comma) {
-            discard(raw worked(d, t, x.a, quiet));
+            ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
-            pass raw worked(d, t, x.b, quiet);
+            ValueId:b = raw worked(d, t, x.b, quiet);
+            if (d.failed) { pass NO_VALUE; }
+            if (cpp) { bool:done = false; ValueId:own = raw operator_of_two(d, t, ",", a, b, quiet, @done); if (done || d.failed) { pass own; } }
+            pass b;
         },
         (NodeKind.Index) {
             ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
             ValueId:b = raw worked(d, t, x.b, quiet);
             if (d.failed) { pass NO_VALUE; }
+            if (cpp) { bool:done = false; ValueId:own = raw operator_of_two(d, t, "[]", a, b, quiet, @done); if (done || d.failed) { pass own; } }
             pass raw indexed(d, a, b, quiet);
         },
         (NodeKind.Field) {
@@ -477,6 +756,7 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
         (NodeKind.Arrow) {
             ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
+            if (cpp) { a = raw led_on(d, a, quiet); if (d.failed) { pass NO_VALUE; } }
             if (!quiet && d.s.values[a.i].whereabouts != Whereabouts.Memory && (raw is_struct_kind(raw value_kind(d, a)))) { pass raw trouble(d, "Attempt to take address of value not located in memory."); }
             pass raw member_value(d, a, raw copy_of(raw name_text(@d.s, x.name)), quiet, true);
         },
@@ -492,12 +772,32 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             }
             ValueId:v = is (t.nodes[x.a].kind == NodeKind.Call) : raw call_value(d, t, x.a, x.type, quiet) : raw worked_as(d, t, x.a, x.type, quiet);
             if (d.failed) { pass NO_VALUE; }
+            if (cpp) {
+                TypeKind:goal = d.s.types[(raw plain_type(d, x.type)).i].kind;
+                ValueId:object = raw followed_reference(d, v);
+                if (d.failed) { pass NO_VALUE; }
+                if ((raw is_struct_kind(raw value_kind(d, object))) && !(raw is_struct_kind(goal)) && !(raw is_reference_kind(goal)) && goal != TypeKind.Void) {
+                    ValueId:own = raw converted(d, object, x.type, quiet);
+                    if (own.i != 0i64 || d.failed) { pass own; }
+                }
+            }
             pass raw cast_to(d, x.type, v);
         },
         (NodeKind.Recast) {
             ValueId:v = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
-            pass raw cast_to(d, x.type, v);
+            pass raw reinterpret_cast_to(d, x.type, v);
+        },
+        (NodeKind.DynamicCast) {
+            ValueId:v = raw worked(d, t, x.a, quiet);
+            if (d.failed) { pass NO_VALUE; }
+            pass raw dynamic_cast_to(d, x.type, v, quiet);
+        },
+        (NodeKind.TypeInfo) {
+            if (x.a == 0i64) { pass raw type_info_of(d, x.type, quiet); }
+            ValueId:v = raw worked(d, t, x.a, quiet);
+            if (d.failed) { pass NO_VALUE; }
+            pass raw type_info_of_value(d, v, quiet);
         },
         (NodeKind.Up) { pass raw trouble(d, "npkdebug doesn't have this cast yet"); },
         (NodeKind.SizeOf) {
@@ -547,6 +847,15 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
         (NodeKind.Contents) {
             ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
+            if (cpp) {
+                bool:done = false;
+                ValueId:own = raw operator_of_one(d, t, "*", a, quiet, @done);
+                if (done || d.failed) { pass own; }
+                TypeKind:k = raw value_kind(d, raw followed_reference(d, a));
+                if (raw is_struct_kind(k)) { pass raw user_operator(d, Op.Multiply, true); }
+                if (k == TypeKind.MemberPointer) { pass raw trouble(d, "Attempt to dereference pointer to member without an object"); }
+                if (k == TypeKind.Function && (t.nodes[x.a].kind == NodeKind.Field || t.nodes[x.a].kind == NodeKind.Arrow)) { pass raw trouble(d, "Attempt to take contents of a non-pointer value."); }
+            }
             if (quiet) {
                 TypeId:p = raw plain_type(d, raw value_type(d, a));
                 TypeKind:k = d.s.types[p.i].kind;
@@ -574,6 +883,7 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
                 if (d.failed) { pass NO_VALUE; }
                 pass raw address_of(d, v);
             }
+            if (t.nodes[x.a].kind == NodeKind.Member) { pass raw member_of_class(d, t.nodes[x.a].type, raw copy_of(raw name_text(@d.s, t.nodes[x.a].name)), true); }
             ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
             if (raw is_nowhere(d, t, x.a, a)) {
@@ -590,7 +900,23 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             if (d.failed) { pass NO_VALUE; }
             pass raw helped(d, raw copy_of(raw name_text(@d.s, x.name)), @given);
         },
-        (NodeKind.This) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", "this", "\" in current context."); pass NO_VALUE; }
+        (NodeKind.This) {
+            if (x.meaning.kind != MeaningKind.Data) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", "this", "\" in current context."); pass NO_VALUE; }
+            pass raw name_value(d, x, quiet);
+        },
+        (NodeKind.ToMember) {
+            ValueId:a = raw object_in(d, raw worked(d, t, x.a, quiet), quiet);
+            if (d.failed) { pass NO_VALUE; }
+            ValueId:b = raw worked(d, t, x.b, quiet);
+            if (d.failed) { pass NO_VALUE; }
+            pass raw to_member(d, a, b, quiet);
+        },
+        (NodeKind.Member) {
+            string:name = raw copy_of(raw name_text(@d.s, x.name));
+            // What it is may be asked of a virtual one too
+            if (quiet) { List<Candidate>:all = raw members_named(d, x.type, name, 0i64); if (all.count > 0i64) { pass raw value_at(d, all[0i64].type, raw method_address(d, all[0i64].entry)); } }
+            pass raw member_of_class(d, x.type, name, false);
+        }
     }
     pass NO_VALUE;
 };

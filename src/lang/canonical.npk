@@ -1,0 +1,125 @@
+// Names of C++ in one way of writing: `std::pair<const std::string, long int>` is `std::pair<std::string const, long>`. Compilers, the
+// linker's names and people each have their own (plan doc 01 §6, WP-32).
+
+mod:canonical;
+
+use "../io/text.npk".*;
+use "../dwarf/types.npk".*;
+
+// Where a bracket ends that begins at `at`, or -1.
+pub func:bracket_end = int64(string:t, int64:at) never fails {
+    int64:depth = 0i64;
+    for (int64:i in at...t.len) {
+        uint8:c = raw byte_at(t, i);
+        if (c == 60u8 || c == 40u8 || c == 91u8) { depth = depth + 1i64; }
+        // `->` in what a function gives back is no bracket
+        if ((c == 62u8 && !((raw byte_at(t, i - 1i64)) == 45u8)) || c == 41u8 || c == 93u8) { depth = depth - 1i64; if (depth == 0i64) { pass i; } }
+    }
+    pass 0i64 - 1i64;
+};
+func:last_byte = uint8(Buf->:o) never fails { pass is (o.len > 0i64) : raw byte_at(raw buf_view(o), o.len - 1i64) : 0u8; };
+
+// All that's between two brackets, with its commas.
+func:put_list = NIL(Buf->:o, string:t, int64:depth) never fails {
+    int64:from_ = 0i64;
+    int64:i = 0i64;
+    bool:first = true;
+    while (i <= t.len) unbounded {                             // each round goes on, over whole brackets
+        uint8:c = raw byte_at(t, i);
+        if (c == 60u8 || c == 40u8 || c == 91u8) { int64:ends = raw bracket_end(t, i); if (ends > i) { i = ends + 1i64; continue; } }
+        if (c == 44u8 || i == t.len) {
+            if (!first) { drop put(o, ", "); }
+            first = false;
+            drop put_type(o, raw copy_of(raw trim(raw part(t, from_, i))), depth + 1i64);
+            from_ = i + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// One type, or a name with what stands behind it.
+func:put_type = NIL(Buf->:o, string:given, int64:depth) never fails {
+    if (depth > 60i64) { drop put(o, given); pass NIL; }
+    string:t = raw copy_of(given);
+    bool:constant = false;
+    bool:changing = false;
+    for (int64:turn in 0i64...4i64) {
+        if (raw begins(t, "const ")) { constant = true; t = raw copy_of(raw from(t, 6i64)); }
+        else if (raw begins(t, "volatile ")) { changing = true; t = raw copy_of(raw from(t, 9i64)); }
+        else { break; }
+    }
+    // The name, up to what's around it
+    Buf:base = raw buf_new();
+    int64:i = 0i64;
+    while (i < t.len) unbounded {                              // each round goes on, over whole brackets
+        uint8:c = raw byte_at(t, i);
+        if (c == 42u8 || c == 38u8 || c == 91u8) { break; }
+        if (c == 60u8) {
+            int64:ends = raw bracket_end(t, i);
+            if (ends < 0i64) { drop put(@base, raw from(t, i)); i = t.len; break; }
+            drop put_byte(@base, 60u8);
+            drop put_list(@base, raw copy_of(raw part(t, i + 1i64, ends)), depth);
+            if ((raw last_byte(@base)) == 62u8) { drop put_byte(@base, 32u8); }
+            drop put_byte(@base, 62u8);
+            i = ends + 1i64;
+            continue;
+        }
+        if (c == 40u8) {
+            // `(anonymous namespace)::` and `main()::` belong to the name
+            int64:ends = raw bracket_end(t, i);
+            if (ends < 0i64 || (raw byte_at(t, ends + 1i64)) != 58u8) { break; }
+            drop put(@base, raw part(t, i, ends + 1i64));
+            i = ends + 1i64;
+            continue;
+        }
+        drop put_byte(@base, c);
+        i = i + 1i64;
+    }
+    string:name = raw copy_of(raw trim(raw buf_view(@base)));
+    drop buf_free(@base);
+    drop put(o, raw number_name(name));
+    if (constant) { drop put(o, " const"); }
+    if (changing) { drop put(o, " volatile"); }
+    if ((raw byte_at(t, i)) == 40u8 && i > 0i64 && (raw byte_at(t, i - 1i64)) == 32u8) { drop put_byte(o, 32u8); }
+    if ((raw byte_at(t, i)) == 91u8 && i > 0i64) { drop put_byte(o, 32u8); }
+    // What's around it
+    while (i < t.len) unbounded {                              // the same
+        uint8:c = raw byte_at(t, i);
+        if (c == 40u8) {
+            int64:ends = raw bracket_end(t, i);
+            if (ends < 0i64) { drop put(o, raw from(t, i)); break; }
+            string:inner = raw copy_of(raw trim(raw part(t, i + 1i64, ends)));
+            uint8:first = raw byte_at(inner, 0i64);
+            drop put_byte(o, 40u8);
+            if (first == 42u8 || first == 38u8 || (raw find(inner, "::*", 0i64)) >= 0i64) { drop put(o, inner); }
+            else if (!(raw same(inner, "void"))) { if (inner.len > 0i64) { drop put_list(o, inner, depth); } }
+            drop put_byte(o, 41u8);
+            i = ends + 1i64;
+            // `char const (&) [6]`
+            if ((raw byte_at(t, i)) == 91u8) { drop put_byte(o, 32u8); }
+            continue;
+        }
+        // Nothing stands in front of a star
+        if (c == 32u8 && ((raw byte_at(t, i + 1i64)) == 42u8 || (raw byte_at(t, i + 1i64)) == 38u8)) { i = i + 1i64; continue; }
+        drop put_byte(o, c);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// Whether there's anything about a name that could be written otherwise.
+func:is_plain = bool(string:t) never fails {
+    if ((raw find(t, "const ", 0i64)) >= 0i64 || (raw find(t, "volatile ", 0i64)) >= 0i64 || (raw find(t, " int", 0i64)) >= 0i64 || (raw find(t, ")[", 0i64)) >= 0i64) { pass false; }
+    pass (raw find(t, " *", 0i64)) < 0i64 && (raw find(t, " &", 0i64)) < 0i64 && (raw find(t, "(void)", 0i64)) < 0i64;
+};
+pub func:canonical_name = string(string:t) never fails {
+    if ((raw is_plain(t)) || (raw find(t, "operator", 0i64)) >= 0i64) { pass raw copy_of(t); }
+    Buf:o = raw buf_new();
+    drop put_type(@o, t, 0i64);
+    pass raw buf_take(@o);
+};
+// The same for what stands behind a function's name: `(const char *, long int) const` is `(char const*, long) const`.
+pub func:canonical_words = string(string:t) never fails {
+    Buf:o = raw buf_new();
+    drop put_type(@o, t, 0i64);
+    pass raw buf_take(@o);
+};

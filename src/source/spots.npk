@@ -3,6 +3,7 @@
 
 mod:spots;
 
+use "../lang/cpp_names.npk".*;
 use "../contracts/handles.npk".*;
 use "../contracts/dwarf_spec.npk".*;
 use "../contracts/elf_spec.npk".*;
@@ -30,6 +31,9 @@ use "../expr/parser.npk".*;
 use "../expr/eval.npk".*;
 use "./files.npk".*;
 use "../cmd/probing.npk".*;
+use "../lang/signatures.npk".*;
+use "../lang/cpp_scope.npk".*;
+use "../lang/language.npk".*;
 
 #[derive(Copy)]
 pub struct:Spot = {
@@ -71,7 +75,8 @@ pub func:here_at = Here(Desk->:d, uint64:address) never fails {
 
 pub func:function_name = string(Desk->:d, FunctionRow:f) never fails {
     if (f.entry.of.i == 0i64) { pass ""; }
-    pass raw copy_of(raw said_text(raw entry_name(@d.s, @d.dw, f.entry)));
+    if (!(raw is_made_readable(d, false))) { string:own = raw linkage_name(d, f.entry); if (own.len > 0i64) { pass own; } }
+    pass raw scoped_name(d, f.entry);
 };
 pub func:function_here = FunctionRow(Desk->:d, Here:h) never fails { pass raw function_at(@d.s, @d.dw, @d.functions, h.in_unit, h.address); };
 
@@ -248,10 +253,19 @@ pub func:declared_at = DeclaredAt(Desk->:d, DieRef:e) never fails {
 
 // Functions with a name, and with `data` variables too, in the order of the files and of their entries.
 pub func:places_of_name = NIL(Desk->:d, string:name, bool:data, List<Spot>->:out) never fails {
+    string:bare = raw bare_name(name);
+    if ((raw find_byte(bare, 60u8, 0i64)) > 0i64 && !(raw ends_in(bare, "<")) && !(raw ends_in(bare, "<="))) { bare = raw tidied(bare); }
+    int64:before = (<-out).count;
     for (int64:f in 1i64...d.dw.files.count) {
         if (d.dw.files[f].unit_count == 0i64) { continue; }
         List<Found>:found = raw list_init::<Found>(4i64);
-        drop find_names(@d.s, @d.dw, f, name, @found);
+        drop find_names_in(@d.s, @d.dw, f, bare, d.whole_names, @found);
+        // With parameters, only those that take them
+        if (bare.len < name.len) {
+            int64:n = 0i64;
+            for (int64:k in 0i64...found.count) { Found:x = found[k]; if (x.kind == NameKind.Function) { if (raw is_meant(raw signature_of(d, x.entry), name, false)) { found[n] = x; n = n + 1i64; } } }
+            drop list_truncate(@found, n);
+        }
         // By their place in the file
         for (int64:k in 1i64...found.count) {
             Found:x = found[k];
@@ -267,6 +281,23 @@ pub func:places_of_name = NIL(Desk->:d, string:name, bool:data, List<Spot>->:out
             if ((found[k].flags & NAME_DECLARED) != 0u64 && defined) { continue; }
             if ((found[k].flags & NAME_FOLDED) != 0u64) { drop folded_copies(d, f, found[k].entry, out); continue; }
             drop add_spot(out, raw spot_of_entry(d, f, found[k].entry));
+        }
+    }
+    // An argument of a template may go by another name: `Cache<std::string, int>`
+    if ((<-out).count == before && (raw find_byte(bare, 60u8, 0i64)) > 0i64 && !(raw is_c_at(d, UnitId{ i: 0i64 }))) {
+        Scene:s = NO_SCENE;
+        s.in_unit = raw main_unit(d);
+        string:real_ = raw with_real_arguments(d, @s, bare);
+        if (real_.len > 0i64 && !(raw same(real_, bare))) { drop places_of_name(d, string_concat(real_, raw copy_of(raw from(name, (raw bare_name(name)).len))), data, out); }
+    }
+    // The scope may go by another name: `namespace store = shop::deep;`
+    if ((<-out).count == before && (raw find(bare, "::", 0i64)) > 0i64 && !(raw is_c_at(d, UnitId{ i: 0i64 }))) {
+        Scene:s = NO_SCENE;
+        s.in_unit = raw main_unit(d);
+        Meaning:m = raw look_up_global(d, @s, bare);
+        if (m.kind == MeaningKind.Function && m.entry.of.i != 0i64) {
+            string:full = raw scoped_name(d, m.entry);
+            if (!(raw same(full, bare)) && full.len > 0i64) { drop places_of_name(d, string_concat(full, raw copy_of(raw from(name, (raw bare_name(name)).len))), data, out); }
         }
     }
     pass NIL;
@@ -293,10 +324,11 @@ func:has_symbols = bool(Desk->:d) never fails { for (int64:i in 1i64...d.s.image
 pub func:has_lines = bool(Desk->:d) never fails { for (int64:f in 1i64...d.dw.files.count) { if (d.dw.files[f].unit_count > 0i64) { pass true; } } pass false; };
 
 // The same for commands that go by what was shown last, and not by where `list` goes on.
-pub func:read_where_shown = Where(Desk->:d, string:words) never fails {
+pub func:read_where_shown = Where(Desk->:d, string:words, bool:data) never fails {
     int64:file = d.shown.file;
     if (d.shown.counts_in != 0i64) { d.shown.file = d.shown.counts_in; }
     Where:w = raw read_where(d, words, 0i64, false);
+    if (!w.good && data && d.code == Code.NameUnknown) { d.failed = false; w = raw read_where(d, words, 0i64, true); }
     if (d.shown.counts_in != 0i64) { d.shown.file = file; }
     pass w;
 };
@@ -392,6 +424,17 @@ func:line_of_function = bool(Desk->:d, string:name, string:line, Where->:w) neve
 // Functions with a name that no debug information tells of, in all files, by their addresses.
 func:places_of_code = NIL(Desk->:d, string:name, List<Spot>->:out) never fails {
     int64:first = (<-out).count;
+    List<Named>:meant = raw list_init::<Named>(2i64);
+    drop symbols_meant(d, name, d.whole_names, @meant);
+    for (int64:i in 0i64...meant.count) {
+        if (!(raw lies_in_code(d, meant[i].address)) || (raw is_described(d, meant[i].address))) { continue; }
+        Spot:x = NO_SPOT;
+        x.address = meant[i].address;
+        // The compiler's own steps to a function have its lines
+        Here:h = raw here_at(d, x.address);
+        if (h.line.good) { x.debug = h.debug; x.in_unit = h.in_unit; x.file = h.line.file; x.line = h.line.line; }
+        drop add_spot(out, x);
+    }
     for (int64:i in 1i64...d.s.images.count) {
         Image:m = d.s.images[i];
         if (m.kind == ImageKind.Debug || m.file < 0i64) { continue; }
@@ -564,6 +607,10 @@ pub func:read_where = Where(Desk->:d, string:t, int64:at, bool:data) never fails
     Named:y = raw symbol_known_as(@d.s, @d.f, name);
     if (y.symbol.i != 0i64 && (data || (raw lies_in_code(d, y.address)))) {
         Spot:x = NO_SPOT;
+        // By the linker's name of a function that more is known of
+        Here:h = raw here_at(d, y.address);
+        FunctionRow:f = raw function_here(d, h);
+        if (f.entry.of.i != 0i64) { x = raw spot_of_entry(d, h.debug, f.entry); }
         x.address = y.address;
         if (!data && d.s.symbols[y.symbol.i].kind == SymbolKind.Resolver) {
             uint64:to = raw chosen_by(d, name, y.address);

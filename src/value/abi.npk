@@ -14,6 +14,7 @@ use "../dwarf/type_store.npk".*;
 use "../cmd/table.npk".*;
 use "./value.npk".*;
 use "./floats.npk".*;
+use "../lang/cpp_types.npk".*;
 
 #[derive(Copy)]
 pub enum:Class = { Nothing; Whole; Real; RealUp; Old; OldUp; OldPair; Memory; };        // Old: the registers of the 8087
@@ -112,6 +113,8 @@ pub func:classes_of = Classes(Desk->:d, TypeId:t) never fails {
     TypeId:p = raw plain_type(d, t);
     int64:size = raw type_size(d, p);
     bool:vector = d.s.types[p.i].kind == TypeKind.Array && d.types.more[p.i].vector;
+    // A class of C++ that can't just be copied byte by byte
+    if (raw is_struct_kind(d.s.types[p.i].kind)) { if (raw goes_by_place(d, p, 0i64)) { c.first = Class.Memory; c.second = Class.Memory; pass c; } }
     if (vector && (size == 32i64 || size == 64i64)) { c.first = Class.Real; c.second = Class.RealUp; c.wide = true; pass c; }
     if (size > 16i64 && d.s.types[p.i].kind != TypeKind.Complex) { c.first = Class.Memory; pass c; }
     drop into(d, p, 0i64, @c, 0i64);

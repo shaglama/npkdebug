@@ -1,0 +1,420 @@
+// Objects of C++: members of all kinds, base classes wherever they lie, pointers to members, and what an object really is (plan doc 01
+// §6, WP-32).
+
+mod:cpp;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/placed.npk".*;
+use "../dwarf/places.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/print_type.npk".*;
+use "../expr/scene.npk".*;
+use "../cmd/table.npk".*;
+use "./cpp_names.npk".*;
+use "./cpp_types.npk".*;
+use "../cmd/running.npk".*;
+use "./cpp_casts.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../source/spots.npk".*;
+
+pub func:scene_of_type = Scene(Desk->:d, TypeId:t) never fails {
+    Scene:s = NO_SCENE;
+    s.in_unit = d.s.types[t.i].entry.of;
+    pass s;
+};
+
+// --- static members ----------------------------------------------------------------------------------------------------------------
+
+// The value of a static member: its class declares it, and somewhere it's defined, unless it's a constant.
+pub func:shared_member = ValueId(Desk->:d, TypeId:owner, TypePart:p) never fails {
+    DieRef:said_ = DieRef{ of: d.s.types[owner.i].entry.of, at: p.at };
+    if (said_.of.i == 0i64) { pass raw gone_value(d, p.type); }
+    Scene:s = raw scene_of_type(d, owner);
+    Meaning:m = raw look_up_exactly(d, @s, raw scoped_name(d, said_));
+    if (m.kind == MeaningKind.Data && m.entry.of.i != 0i64 && m.entry.at != said_.at) { pass raw value_of_entry(d, m.entry, NO_FRAME); }
+    if (raw is_written_down(d, said_)) { pass raw value_of_entry(d, said_, NO_FRAME); }
+    string:link = raw linkage_name(d, said_);
+    if (link.len > 0i64) {
+        Named:n = raw symbol_known_as(@d.s, @d.f, link);
+        if (n.symbol.i != 0i64) { pass raw value_at(d, p.type, n.address); }
+    }
+    pass raw gone_value(d, p.type);
+};
+
+// --- base classes ------------------------------------------------------------------------------------------------------------------
+
+// The part of an object that's of a base class. Where a virtual base lies says the object's table, so its place is worked out like that
+// of a variable, beginning with the object's address.
+pub func:base_value = ValueId(Desk->:d, ValueId:v, TypeId:owner, TypePart:p) never fails {
+    if (!p.virtual_base) { pass raw field_value(d, v, p); }
+    Value:x = d.s.values[v.i];
+    if (x.whereabouts != Whereabouts.Memory) { pass raw gone_value(d, p.type); }
+    // One that only stands for its type has bytes, and no place
+    if (x.address == 0u64 && x.bytes_at >= 0i64) { pass raw value_at(d, p.type, ((raw plain_type(d, p.type)).i =>! uint64) << 32u64); }
+    Place:at = raw place_of(@d.s, @d.dw, DieRef{ of: d.s.types[owner.i].entry.of, at: p.at });
+    Walk:w = at.walk;
+    Saying:place = raw said_by(@d.dw.abbrevs, @w, at.entry, AT_DATA_MEMBER_LOCATION);
+    if (place.what != Said.Bytes) { TypePart:plain = p; plain.at = place.number =>! int64; pass raw field_value(d, v, plain); }
+    Asking:a = raw asking_at(d, w, NO_FRAME);
+    Placed:found = raw follow_begun(d, @a, raw said_bytes(place), true, x.address);
+    if (d.failed) { pass NO_VALUE; }
+    pass raw value_at(d, p.type, found.number);
+};
+// An object as one of a class that it's derived from, however far. NO_VALUE without an error if it's none.
+pub func:as_base = ValueId(Desk->:d, ValueId:v, TypeId:class_, int64:depth) never fails {
+    TypeId:own = raw plain_type(d, raw value_type(d, v));
+    if (own.i == class_.i || (raw same(raw type_name(d, own), raw type_name(d, class_)))) { pass v; }
+    if (depth > 30i64) { pass NO_VALUE; }
+    int64:n = raw part_count(d, own);
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, own, i);
+        if (!p.base) { continue; }
+        ValueId:inner = raw as_base(d, raw base_value(d, v, own, p), class_, depth + 1i64);
+        if (inner.i != 0i64 || d.failed) { pass inner; }
+    }
+    pass NO_VALUE;
+};
+// A class or one of its bases by the last part of its name: within `Gift`, `Item` is `shop::Item`. NO_TYPE if there's none.
+pub func:base_called = TypeId(Desk->:d, TypeId:t, string:name, int64:depth) never fails {
+    TypeId:own = raw plain_type(d, t);
+    string:n = raw type_name(d, own);
+    List<NamePart>:parts = raw name_parts(n);
+    if (parts.count > 0i64) { if (raw same(raw part(n, parts[parts.count - 1i64].from_, parts[parts.count - 1i64].to), name)) { pass own; } }
+    if (depth > 30i64) { pass NO_TYPE; }
+    int64:count = raw part_count(d, own);
+    for (int64:i in 0i64...count) {
+        TypePart:p = raw type_part(d, own, i);
+        if (!p.base) { continue; }
+        TypeId:x = raw base_called(d, p.type, name, depth + 1i64);
+        if (x.i != 0i64) { pass x; }
+    }
+    pass NO_TYPE;
+};
+// How far into a class one of its bases begins. False if that depends on the object, or if it's no base at all.
+func:base_at = bool(Desk->:d, TypeId:t, TypeId:base, int64->:at, int64:depth) never fails {
+    TypeId:own = raw plain_type(d, t);
+    if (own.i == base.i || (raw same(raw type_name(d, own), raw type_name(d, base)))) { pass true; }
+    if (depth > 30i64) { pass false; }
+    int64:n = raw part_count(d, own);
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, own, i);
+        if (!p.base || p.virtual_base) { continue; }
+        if (raw base_at(d, p.type, base, at, depth + 1i64)) { (<-at) = (<-at) + p.at; pass true; }
+    }
+    pass false;
+};
+// An object as one of a class that it's derived from, or that's derived from its own. NO_VALUE without an error if they have nothing to do
+// with each other.
+pub func:as_related = ValueId(Desk->:d, ValueId:v, TypeId:to) never fails {
+    TypeId:wanted = raw plain_type(d, to);
+    TypeId:own = raw plain_type(d, raw value_type(d, v));
+    if (own.i == wanted.i || (raw type_name(d, own)).len == 0i64 || (raw type_name(d, wanted)).len == 0i64) { pass NO_VALUE; }
+    if (raw is_derived(d, own, wanted, 0i64)) { pass raw as_base(d, v, wanted, 0i64); }
+    if (d.s.values[v.i].whereabouts != Whereabouts.Memory || !(raw is_derived(d, wanted, own, 0i64))) { pass NO_VALUE; }
+    // What it is really, as its table says
+    ValueId:whole = raw whole_object(d, v);
+    if (whole.i != v.i) { if (raw is_derived(d, raw value_type(d, whole), wanted, 0i64)) { pass raw as_base(d, whole, wanted, 0i64); } }
+    int64:at = 0i64;
+    if (!(raw base_at(d, wanted, own, @at, 0i64))) { pass NO_VALUE; }
+    pass raw value_at(d, wanted, d.s.values[v.i].address -% (at =>! uint64));
+};
+// Whether a class is derived from another one, or is the same.
+pub func:is_derived = bool(Desk->:d, TypeId:t, TypeId:from_, int64:depth) never fails {
+    TypeId:own = raw plain_type(d, t);
+    TypeId:wanted = raw plain_type(d, from_);
+    if (own.i == wanted.i || ((raw type_name(d, own)).len > 0i64 && (raw same(raw type_name(d, own), raw type_name(d, wanted))))) { pass true; }
+    if (depth > 30i64 || !(raw is_struct_kind(d.s.types[own.i].kind))) { pass false; }
+    int64:n = raw part_count(d, own);
+    for (int64:i in 0i64...n) { TypePart:p = raw type_part(d, own, i); if (p.base) { if (raw is_derived(d, p.type, wanted, depth + 1i64)) { pass true; } } }
+    pass false;
+};
+
+// --- which one of several ------------------------------------------------------------------------------------------------------------------
+
+// A member that an object has by one of its bases: where, and the way there.
+struct:Heir = { uint64:address; string:said; };
+func:heirs_of = NIL(Desk->:d, ValueId:v, string:name, string:way, int64:depth, List<Heir>->:out) never fails {
+    TypeId:own = raw plain_type(d, raw value_type(d, v));
+    int64:n = raw part_count(d, own);
+    string:own_name = raw type_name(d, own);
+    string:here_ = is (way.len > 0i64) : string_concat(string_concat(way, " -> "), own_name) : string_concat("", own_name);
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, own, i);
+        if (p.base || !(raw same(raw name_text(@d.s, p.name), name))) { continue; }
+        uint64:at = is (p.shared) : (p.at =>! uint64) : d.s.values[v.i].address +% (p.at =>! uint64);
+        for (int64:k in 0i64...(<-out).count) { if ((<-out)[k].address == at) { pass NIL; } }
+        string:said_ = string_concat("  '", raw type_text_of(d, p.type, string_concat(string_concat(own_name, "::"), name)));
+        said_ = string_concat(string_concat(said_, "' ("), string_concat(here_, ")"));
+        drop list_push(out, Heir{ address: at, said: move(said_) });
+        pass NIL;
+    }
+    if (depth > 30i64) { pass NIL; }
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, own, i);
+        if (!p.base) { continue; }
+        ValueId:e = raw base_value(d, v, own, p);
+        if (d.failed) { d.failed = false; continue; }
+        drop heirs_of(d, e, name, here_, depth + 1i64, out);
+    }
+    pass NIL;
+};
+func:base_count = int64(Desk->:d, TypeId:t, int64:depth) never fails {
+    TypeId:own = raw plain_type(d, t);
+    int64:most = 0i64;
+    int64:n = raw part_count(d, own);
+    int64:here_ = 0i64;
+    for (int64:i in 0i64...n) { TypePart:p = raw type_part(d, own, i); if (!p.base) { continue; } here_ = here_ + 1i64; if (depth < 30i64) { int64:more = raw base_count(d, p.type, depth + 1i64); if (more > most) { most = more; } } }
+    pass is (here_ > most) : here_ : most;
+};
+// Whether an object has several members with a name, by different bases. That's an error then.
+pub func:is_ambiguous = bool(Desk->:d, ValueId:v, string:name) never fails {
+    TypeId:own = raw plain_type(d, raw value_type(d, v));
+    // Only who has two bases somewhere can have a thing twice
+    if ((raw base_count(d, own, 0i64)) < 2i64) { pass false; }
+    List<Heir>:all = raw list_init::<Heir>(2i64);
+    drop heirs_of(d, v, name, "", 0i64, @all);
+    if (all.count < 2i64) { pass false; }
+    drop wrong_name(d, Code.ExprTypes, "Request for member '", name, "' is ambiguous in type '");
+    drop put(@d.said, raw type_name(d, own));
+    drop put(@d.said, "'. Candidates are:");
+    for (int64:i in 0i64...all.count) { drop put_byte(@d.said, 10u8); drop put(@d.said, all[i].said); }
+    pass true;
+};
+// Whether an object has a base class more than once, at different places.
+pub func:is_many_times = bool(Desk->:d, ValueId:v, TypeId:class_) never fails {
+    if ((raw base_count(d, raw value_type(d, v), 0i64)) < 2i64) { pass false; }
+    List<ObjectPart>:all = raw parts_of_object(d, v);
+    if (d.failed) { d.failed = false; pass false; }
+    uint64:at = 0u64;
+    pass (raw places_of(d, @all, raw plain_type(d, class_), false, @at)) > 1i64;
+};
+
+// --- pointers to members -----------------------------------------------------------------------------------------------------------
+
+// A member at a distance from the beginning of a class, also one of a base: the class that has it, and its name.
+func:member_at = string(Desk->:d, TypeId:class_, int64:at, int64:depth) never fails {
+    TypeId:own = raw plain_type(d, class_);
+    if (depth > 30i64) { pass ""; }
+    int64:n = raw part_count(d, own);
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, own, i);
+        if (p.shared || p.virtual_base) { continue; }
+        if (p.base) {
+            if (at >= p.at && at < p.at + (raw type_size(d, p.type))) { string:inner = raw member_at(d, p.type, at - p.at, depth + 1i64); if (inner.len > 0i64) { pass inner; } }
+            continue;
+        }
+        if (p.at == at && p.bit_len == 0i32 && p.name.i != 0i64) { pass string_concat(string_concat(raw type_name(d, own), "::"), raw copy_of(raw name_text(@d.s, p.name))); }
+    }
+    pass "";
+};
+// The virtual function with a place in the table of a class, or an empty text.
+func:virtual_at = string(Desk->:d, TypeId:class_, int64:slot, int64:depth) never fails {
+    TypeId:own = raw plain_type(d, class_);
+    if (depth > 30i64) { pass ""; }
+    List<Method>:all = raw methods_of(d, own);
+    for (int64:i in 0i64...all.count) { if (all[i].is_virtual) { if ((raw virtual_slot(d, all[i].entry)) == slot) { pass raw signature_of(d, all[i].entry); } } }
+    int64:n = raw part_count(d, own);
+    for (int64:i in 0i64...n) { TypePart:p = raw type_part(d, own, i); if (p.base && p.at == 0i64 && !p.virtual_base) { string:inner = raw virtual_at(d, p.type, slot, depth + 1i64); if (inner.len > 0i64) { pass inner; } } }
+    pass "";
+};
+// Which place in the table a virtual function has, or -1.
+pub func:virtual_slot = int64(Desk->:d, DieRef:e) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    Saying:v = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_VTABLE_ELEM_LOCATION);
+    if (v.what == Said.Nothing) { pass 0i64 - 1i64; }
+    if (v.what != Said.Bytes) { pass v.number =>! int64; }
+    Asking:a = raw asking_at(d, w, NO_FRAME);
+    Placed:found = raw follow(d, @a, raw said_bytes(v));
+    if (d.failed) { d.failed = false; pass 0i64 - 1i64; }
+    pass found.number =>! int64;
+};
+pub func:put_member_pointer = NIL(Desk->:d, Buf->:o, ValueId:v) never fails {
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    TypeId:owner = d.types.more[p.i].owner;
+    int64:at = d.s.values[v.i].bytes_at;
+    uint64:first = raw get64(d.vals.room, at);
+    if (d.s.types[(raw plain_type(d, d.s.types[p.i].target)).i].kind != TypeKind.Function) {
+        if (first == ~0u64) { drop put(o, "NULL"); pass NIL; }
+        string:own = raw member_at(d, owner, first =>! int64, 0i64);
+        if (own.len > 0i64) { drop put_byte(o, 38u8); drop put(o, own); pass NIL; }
+        drop put_signed(o, first =>! int64);
+        pass NIL;
+    }
+    uint64:adjust = is (d.s.values[v.i].len >= 16i64) : raw get64(d.vals.room, at + 8i64) : 0u64;
+    if (first == 0u64) { drop put(o, "NULL"); pass NIL; }
+    if ((first & 1u64) == 1u64) {
+        // One more than its place in the table of the class, or of the base that lies so far in
+        TypeId:of = owner;
+        if (adjust != 0u64) { int64:n = raw part_count(d, raw plain_type(d, owner)); for (int64:i in 0i64...n) { TypePart:q = raw type_part(d, raw plain_type(d, owner), i); if (q.base && !q.virtual_base && q.at == (adjust =>! int64)) { of = q.type; } } }
+        string:own = raw virtual_at(d, of, ((first -% 1u64) / 8u64) =>! int64, 0i64);
+        if (own.len > 0i64) { drop put(o, "&virtual "); drop put(o, own); pass NIL; }
+        drop put(o, "&virtual table offset ");
+        drop put_unsigned(o, first -% 1u64);
+        pass NIL;
+    }
+    drop put_byte(o, 40u8);
+    drop put(o, raw type_text(d, raw value_type(d, v)));
+    drop put(o, ") ");
+    drop put_hex(o, first);
+    Named:n = raw symbol_at(@d.s, @d.f, first, true);
+    if (n.symbol.i != 0i64 && n.offset == 0u64) { drop put(o, " <"); drop put(o, raw known_as(d, n, false)); drop put_byte(o, 62u8); }
+    if (adjust != 0u64) { drop put(o, ", this adjustment "); drop put_unsigned(o, adjust); }
+    pass NIL;
+};
+
+// The type of a pointer to a member of a class.
+pub func:member_pointer_type = TypeId(Desk->:d, TypeId:owner, TypeId:to) never fails {
+    Type:t = d.s.types[(raw pointer_to(d, to)).i];
+    t.kind = TypeKind.MemberPointer;
+    t.name = NO_NAME;
+    t.target = to;
+    t.size = is (d.s.types[(raw plain_type(d, to)).i].kind == TypeKind.Function) : 16i64 : 8i64;
+    TypeId:own = raw new_type(d, t);
+    TypeMore:m = NO_MORE;
+    m.owner = owner;
+    d.types.more[own.i] = m;
+    pass own;
+};
+func:member_wrong = ValueId(Desk->:d, string:before, string:name, string:behind) never fails { drop wrong_name(d, Code.ExprTypes, before, name, behind); pass NO_VALUE; };
+// CLASS::NAME without an object. With `address` it's what & gives.
+pub func:member_of_class = ValueId(Desk->:d, TypeId:class_, string:name, bool:address) never fails {
+    TypeId:own = raw plain_type(d, class_);
+    if (d.s.types[own.i].declared_only) { own = raw definition_of(d, own); }
+    ValueId:v = raw member_in_class(d, own, own, name, address, 0i64, 0i64);
+    if (v.i != 0i64 || d.failed) { pass v; }
+    pass raw member_wrong(d, "There is no field named ", name, "");
+};
+func:member_in_class = ValueId(Desk->:d, TypeId:outer, TypeId:own, string:name, bool:address, int64:before, int64:depth) never fails {
+    if (depth > 30i64) { pass NO_VALUE; }
+    int64:n = raw part_count(d, own);
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, own, i);
+        if (p.base || !(raw same(raw name_text(@d.s, p.name), name))) { continue; }
+        if (p.shared) { ValueId:v = raw shared_member(d, own, p); if (d.failed) { pass NO_VALUE; } pass is (address) : raw address_of(d, v) : v; }
+        if (!address) { pass raw member_wrong(d, "Cannot reference non-static field \"", name, "\""); }
+        if (p.bit_len != 0i32) { pass raw member_wrong(d, "pointers to bitfield members not allowed", "", ""); }
+        ValueId:v = raw value_of_bits(d, raw member_pointer_type(d, own, p.type), (p.at =>! uint64) => uint128);
+        pass v;
+    }
+    List<Method>:all = raw methods_of(d, own);
+    for (int64:i in 0i64...all.count) {
+        Method:m = all[i];
+        if (!(raw same(raw name_text(@d.s, m.name), name))) { continue; }
+        TypeId:f = raw type_of(d, m.entry);
+        if (!address && m.is_virtual) { pass raw member_wrong(d, "Cannot reference virtual member function \"", name, "\""); }
+        if (address && m.is_virtual) {
+            int64:slot = raw virtual_slot(d, m.entry);
+            ValueId:v = raw value_of_bits(d, raw member_pointer_type(d, own, f), ((slot * 8i64 + 1i64) =>! uint64) => uint128);
+            pass v;
+        }
+        uint64:at = raw method_address(d, m.entry);
+        if (at == 0u64) { pass raw member_wrong(d, "Cannot take address of method ", name, "."); }
+        if (m.is_static || !address) { ValueId:v = raw value_at(d, f, at); pass is (address) : raw address_of(d, v) : v; }
+        ValueId:v = raw value_of_bits(d, raw member_pointer_type(d, own, f), at => uint128);
+        pass v;
+    }
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, own, i);
+        if (!p.base) { continue; }
+        ValueId:v = raw member_in_class(d, outer, raw plain_type(d, p.type), name, address, before + (is (p.virtual_base) : 0i64 : p.at), depth + 1i64);
+        if (v.i != 0i64 || d.failed) { pass v; }
+    }
+    pass NO_VALUE;
+};
+// Where the code of a member function is, or 0 if there's none: it was folded in everywhere, or nobody calls it.
+pub func:method_address = uint64(Desk->:d, DieRef:e) never fails {
+    // That of a class in a function has its code right there
+    Place:own_place = raw place_of(@d.s, @d.dw, e);
+    uint64:own_start = raw function_start(@d.dw, @own_place.walk, own_place.entry);
+    if (own_start != 0u64) { pass own_start +% (raw bias_of(d, raw file_of(@d.s, @d.dw, e.of))); }
+    string:link = raw linkage_name(d, e);
+    if (link.len > 0i64) { Named:n = raw symbol_known_as(@d.s, @d.f, link); if (n.symbol.i != 0i64) { pass n.address; } }
+    // A class in a function has no such name, and constructors have several: then the definition says it
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        List<Found>:found = raw list_init::<Found>(4i64);
+        Place:p = raw place_of(@d.s, @d.dw, e);
+        string:own = raw copy_of(raw said_text(raw said_by(@d.dw.abbrevs, @p.walk, p.entry, AT_NAME)));
+        drop find_names(@d.s, @d.dw, f, own, @found);
+        for (int64:i in 0i64...found.count) {
+            Found:x = found[i];
+            if (x.kind != NameKind.Function || x.entry.of.i != e.of.i || (x.flags & NAME_FOLDED) != 0u64) { continue; }
+            DieRef:from_ = raw declared_by(d, x.entry);
+            if (from_.of.i != e.of.i || from_.at != e.at) { continue; }
+            Place:q = raw place_of(@d.s, @d.dw, x.entry);
+            uint64:at = raw function_start(@d.dw, @q.walk, q.entry);
+            if (at != 0u64) { pass at +% (raw bias_of(d, f)); }
+        }
+    }
+    // That of a class within a function stands within it too, where no index looks
+    Walk:w = raw walk_of(@d.s, @d.dw, e.of);
+    int64:next = e.at;
+    while (next > 0i64 && next < w.head.ends) unbounded {      // entries only go on to higher places
+        Entry:x = raw entry_at(@d.dw.abbrevs, @w, next);
+        if (x.tag == TAG_SUBPROGRAM && next != e.at) {
+            uint64:at = raw function_start(@d.dw, @w, x);
+            if (at != 0u64) { DieRef:from_ = raw declared_by(d, DieRef{ of: e.of, at: next }); if (from_.at == e.at) { pass at +% (raw bias_of(d, raw file_of(@d.s, @d.dw, e.of))); } }
+        }
+        int64:behind_ = raw behind(@d.dw.abbrevs, @w, x);
+        if (behind_ <= next) { break; }
+        next = behind_;
+    }
+    pass 0u64;
+};
+
+// --- what an object really is ------------------------------------------------------------------------------------------------------
+
+// The pointer to the table of virtual functions that a class has, if any: an object's own, or that of its first base.
+pub func:has_table = bool(Desk->:d, TypeId:t, int64:depth) never fails {
+    TypeId:own = raw plain_type(d, t);
+    if (depth > 30i64 || !(raw is_struct_kind(d.s.types[own.i].kind))) { pass false; }
+    int64:n = raw part_count(d, own);
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, own, i);
+        if (raw begins(raw name_text(@d.s, p.name), "_vptr")) { pass true; }
+        if (p.base) { if (p.virtual_base || (raw has_table(d, p.type, depth + 1i64))) { pass true; } }
+    }
+    pass false;
+};
+// The table that belongs to an address: `vtable for zoo::Dog` gives the class. The answer is NO_TYPE if it's none.
+pub func:class_of_table = TypeId(Desk->:d, uint64:table) never fails {
+    Named:n = raw symbol_at(@d.s, @d.f, table, false);
+    if (n.symbol.i == 0i64) { pass NO_TYPE; }
+    string:said_ = raw readable(d, raw symbol_name(@d.s, @d.f, n.image, n.symbol), false);
+    string:front = "vtable for ";
+    if (!(raw begins(said_, front))) { pass NO_TYPE; }
+    string:name = raw copy_of(raw from(said_, front.len));
+    Scene:s = NO_SCENE;
+    Meaning:m = raw look_up_exactly(d, @s, name);
+    if (m.kind != MeaningKind.TypeName) { pass NO_TYPE; }
+    pass raw type_of(d, m.entry);
+};
+// The whole object that one is a part of, by the table that it points to. The same value if nothing else is known.
+pub func:whole_object = ValueId(Desk->:d, ValueId:v) never fails {
+    TypeId:t = raw plain_type(d, raw value_type(d, v));
+    if (d.s.values[v.i].whereabouts != Whereabouts.Memory || !(raw has_table(d, t, 0i64))) { pass v; }
+    uint64:at = d.s.values[v.i].address;
+    Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+    if ((raw memory(d, at, b, 0i64, 8i64)) != 8i64) { pass v; }
+    uint64:table = raw get64(b, 0i64);
+    TypeId:whole = raw class_of_table(d, table);
+    if (whole.i == 0i64) { pass v; }
+    if ((raw memory(d, table -% 16u64, b, 0i64, 8i64)) != 8i64) { pass v; }
+    pass raw value_at(d, whole, at +% (raw get64(b, 0i64)));
+};

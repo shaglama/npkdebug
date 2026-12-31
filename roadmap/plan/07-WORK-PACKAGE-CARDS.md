@@ -417,6 +417,16 @@ Which characters of a text are shown is for the C library to say, for gdb asks i
 
 **Done when** `classes.talk` passes, but for the standard library's types.
 
+**As built.** Names come first: `name_store.npk` keeps the scopes of a unit, `cpp_names.npk` says what an entry is called with all of them, `cpp_scope.npk` finds what a name means where somebody stands, through `using`, other names for namespaces, `inline` ones and the bases of a class. `canonical.npk` has one way of writing for what compilers, the linker's names and people write differently, and `signatures.npk` finds functions by their parameters. Inside a class, `cpp_types.npk` writes the parameters of its template and its own typedefs instead of what they stand for, in the order that gdb was seen to go by.
+
+`cpp.npk` has the parts of an object: static members, bases, those that the object's table places, pointers to members. `cpp_casts.npk` finds the whole object behind a pointer, which `set print object`, `dynamic_cast`, `typeid` and `info vtbl` need. `overloads.npk` chooses among functions, methods and operators. What a function takes by value is copied and ended by its own class if that has a way of its own to do it, as the C++ ABI wants, and such objects lie below the stack (`run.reserved`) while others are called. An exception that nobody catches in a function called by hand stops at `std::terminate`, and everything is as before.
+
+Exceptions are caught at the probes of the C++ library, whose arguments are also `$_probe_arg0` and so on, and `$_exception` is what flies. A step, `finish`, `until` and `advance` also end where an exception that passes over them is caught: the goal is the place where the library begins to catch, and it counts if the handler's frame is far enough out. `language.npk` says which language counts, for `set language` too.
+
+`complete_names.npk` has what Tab offers of a program, in C too: variables that are seen here, members of what stands in front of a dot, types, values and whole signatures, also from the middle of a name, as `Item::co`.
+
+GCC says nothing about the place of a destructor in the table, so `ptype` writes `virtual` in front of one only for Clang's code, as gdb does. A name such as `numbers<int>` may as well be a comparison: it's a template only if there's one with that name.
+
 ### WP-33 — Rust
 
 **Read.** Doc 01 §6. `rustc`'s debug information, by looking at it with `llvm-dwarfdump`. `../npkld/src/resolve/rust_name.npk`.

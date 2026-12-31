@@ -170,6 +170,32 @@ func:is_named = bool(Files->:f, uint8[]:b, int64:at, string:name) never fails {
     pass b[at + name.len] == 0u8;
 };
 
+// Whether a text is somewhere in a symbol's name. The bytes are compared where they are.
+pub func:symbol_has = bool(Session->:s, Files->:f, ImageId:i, SymbolId:y, string:word) never fails {
+    int64:at = s.symbols[y.i].name_at;
+    if (at < 0i64 || word.len == 0i64) { pass false; }
+    uint8[]:b = raw image_bytes(s, f, i);
+    while (at < b.len) unbounded {                             // each round goes one byte on, up to the zero behind the name
+        uint8:c = b[at];
+        if (c == 0u8) { pass false; }
+        if (c == word.ptr[0i64] && word.len < (b.len - at)) {
+            bool:all = true;
+            for (int64:k in 1i64...word.len) { if (b[at + k] != word.ptr[k]) { all = false; break; } }
+            if (all) { pass true; }
+        }
+        at = at + 1i64;
+    }
+    pass false;
+};
+pub func:symbol_begins = bool(Session->:s, Files->:f, ImageId:i, SymbolId:y, string:front) never fails {
+    int64:at = s.symbols[y.i].name_at;
+    if (at < 0i64) { pass false; }
+    uint8[]:b = raw image_bytes(s, f, i);
+    if (front.len >= (b.len - at)) { pass false; }
+    for (int64:k in 0i64...front.len) { if (b[at + k] != front.ptr[k]) { pass false; } }
+    pass true;
+};
+
 // The symbol with a name in one image. A global one goes before a weak, and a weak before a local one.
 pub func:symbol_in = SymbolId(Session->:s, Files->:f, ImageId:i, string:name) never fails {
     Image:m = s.images[i.i];

@@ -44,8 +44,10 @@ GATES = {
     "strings": OURS + "tests/commands.py strings",
     "random": OURS + "tests/diff_gdb.py --count 0",
     "floats": "tests/units/run.py floats",
+    "names": "tests/units/run.py names",
     "insns": OURS + "tests/insns.py",
     "stress": OURS + "tests/stress.py",
+    "steps": OURS + "tests/cases/run.py a_step_ends a_function_may",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
 }
 FEW = True
@@ -338,6 +340,21 @@ PLANTED = [
     ("src/run/stops.npk", "    if ((raw function_start(@d.dw, @w, p.entry)) == address) { pass true; }\n", "", "random"),
     ("src/run/stops.npk", "    if (named.of.i != 0i64) { pass s; }\n", "", "cases"),
     ("src/run/going.npk", "    if (!(raw take_early(d, task))) {\n        News:n", "    if (true) {\n        News:n", "stress threads"),
+    # WP-32
+    ("src/lang/cpp.npk", "raw said_bytes(place), true, x.address)", "raw said_bytes(place), true, x.address +% 8u64)", "talks objects casts", FEW),
+    ("src/lang/cpp_casts.npk", "if ((only_open && !p.open) ||", "if ((only_open && p.open) ||", "talks objects casts"),
+    ("src/lang/overloads.npk", "better = nowhere_worse && somewhere;", "better = !nowhere_worse;", "talks objects calls"),
+    ("src/lang/overloads.npk", "                at = raw get64(b, 0i64);\n", "", "talks tables"),
+    ("src/lang/canonical.npk", 'if (constant) { drop put(o, " const"); }', "", "talks library types"),
+    ("src/lang/cpp_types.npk", "uint64:wanted = is (turn == 0i64)", "uint64:wanted = is (turn == 1i64)", "talks library types"),
+    ("src/lang/exceptions.npk", "raw argument_words(p.arguments, 1i64)", "raw argument_words(p.arguments, 0i64)", "talks thrown"),
+    ("src/expr/call.npk", "if (copy != 0u64) {", "if (copy == 1u64) {", "talks given"),
+    ("src/expr/call.npk", "if (last.symbol.i != 0i64 && d.s.symbols", "if (last.symbol.i < 0i64 && d.s.symbols", "talks thrown"),
+    ("src/lang/signatures.npk", "    if (name.len < asked.len) {", "    if (name.len < 0i64) {", "talks objects names", FEW),
+    ("src/dwarf/index.npk", "if (kind == NameKind.Tag && target >= 0i64) {", "if (kind == NameKind.Tag && target < 0i64) {", "talks shapes-types"),
+    ("src/cmd/framing.npk", "if (!data.said) { has_entry = false; }", "if (!data.said) { }", "talks references"),
+    ("src/run/going.npk", ".physical].cfa > g.above &&", ".physical].cfa < g.above &&", "steps"),
+    ("src/lang/mangled_name.npk", '"std::istream"', '"std::stream"', "names", FEW),
 ]
 
 

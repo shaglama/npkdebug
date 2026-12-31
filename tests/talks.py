@@ -618,6 +618,11 @@ TALKS = {
     **{f"casts {part}": ("casts", questions(f"casts-{part}")) for part in ("table", "arrays", "lists", "operators")}, "placeless": ("placeless", questions("placeless-values")),
     **alone("numbers", "scopes", "numbers"), "displays scopes": ("scopes", questions("displays")), **alone("stopped", "scopes", "stopped"),
     "signals": ("signals", questions("signals")), "system calls": ("watched", questions("system-calls")),
+    # C++
+    **{f"objects {w}": ("objects", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names", "demangled")}, "languages": ("objects", questions("languages")),
+    **{p: (p, questions(p.split("-")[0])) for p in ("shapes", "shapes-types", "members", "tables", "tables-clang", "thrown", "given", "overloads", "references-fast")},
+    "library types": ("library", questions("library-types")), **{f"{p} walk": (p, questions("library-walk")) for p in ("library", "library-fast")},
+    **{f"objects-clang {w}": ("objects-clang", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names")},
     "handlers": ("handled", handlers), "by signal": ("signals", by_signal), "no memory": ("calls", no_memory), "moved": ("calls-pie", moved), "tails": ("tails", tails), "doubles": ("doubles", doubles),
     "files": ("calls", files), "broken calls": ("signals", broken_calls),
     "names parts": ("parts", names), "libraries": ("loads", libraries), "red zone": ("calls", red_zone), "layouts": ("layouts", layouts), "texts": ("values", texts), "regions": ("values", regions), "files of memory": ("values", files_of_memory), "displays": ("calls", displays), "elsewhere": ("calls", elsewhere), "next folded": ("folded", by_lines("again", 14, "next")), "next folded-2": ("folded-2", by_lines("again", 14, "next")),
@@ -661,6 +666,9 @@ ALLOWED = [
     (r"print \(int \[2\]\)'x'|print \(int\(int\)\)fn", "neither can be done, and gdb says something else about it"),
     (r"whatis \(_Complex float\)cd", "gdb leaves out what it's a complex number of"),
     (r"print \(char \[8\]\)ld", "gdb leaves out the character in front of an incomplete one"),
+    # Of the talks about C++
+    (r"set auto-load off", "it's about Python, which gdb would show these types with"),
+    (r"print \(shop::(Left|Right) \*\)base", "a virtual base lies elsewhere, and gdb leaves the pointer where it was"),
 ]
 
 

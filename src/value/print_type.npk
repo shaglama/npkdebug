@@ -2,6 +2,7 @@
 
 mod:print_type;
 
+use "../lang/cpp_types.npk".*;
 use "../contracts/handles.npk".*;
 use "../contracts/rows.npk".*;
 use "../contracts/session.npk".*;
@@ -10,9 +11,12 @@ use "../io/text.npk".*;
 use "../cmd/table.npk".*;
 use "../dwarf/types.npk".*;
 use "../dwarf/type_store.npk".*;
+use "../dwarf/entries.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../lang/language.npk".*;
 
 // How a type is said: a name such as `int`, and around the thing that has it, stars, brackets and parameters.
-pub struct:Declared = { TypeId:base; string:front; string:around; };           // `front` has const and the like
+pub struct:Declared = { TypeId:base; string:front; string:around; string:nick; };           // `front` has const and the like; `nick` is another name for the base, or empty
 
 // The qualities that stand in front of a type, as a set of bits: const, volatile, restrict, _Atomic.
 func:quality_bits = int64(Desk->:d, TypeId:t) never fails {
@@ -48,22 +52,32 @@ pub func:declared = Declared(Desk->:d, TypeId:t, string:name, bool:opened) never
     TypeId:x = t;
     int64:carried = 0i64;                      // qualities in front of a name that has given way
     // Each round goes to a type that this one is made of. A damaged file may lead round in a circle
+    string:nick = "";
     for (int64:turn in 0i64...200i64) {
         TypeId:own = raw unqualified(d, x);
         Type:k = d.s.types[own.i];
-        bool:is_one = k.kind == TypeKind.Pointer || k.kind == TypeKind.Reference || k.kind == TypeKind.RvalueReference;
+        // A class may have a name for this very type
+        if ((raw has_nicks(d)) && k.kind != TypeKind.Void) {
+            // A constant pointer isn't what a name for the pointer stands for
+            TypeKind:whole = d.s.types[(raw plain_type(d, own)).i].kind;
+            if (!((raw quality_bits(d, x)) != 0i64 && (whole == TypeKind.Pointer || whole == TypeKind.Reference || whole == TypeKind.RvalueReference))) { nick = raw nick_of(d, raw nick_key(d, own, 0i64)); }
+            if (nick.len > 0i64) { break; }
+        }
+        bool:to_member = k.kind == TypeKind.MemberPointer;
+        bool:is_one = to_member || k.kind == TypeKind.Pointer || k.kind == TypeKind.Reference || k.kind == TypeKind.RvalueReference;
         if (is_one) {
             string:q = raw qualities(carried | (raw quality_bits(d, x)), true);
             carried = 0i64;
-            string:star = is (k.kind == TypeKind.Pointer) : "*" : is (k.kind == TypeKind.Reference) : "&" : "&&";
+            string:star = raw copy_of(is (k.kind == TypeKind.Pointer || to_member) : "*" : is (k.kind == TypeKind.Reference) : "&" : "&&");
+            if (to_member) { star = string_concat(raw type_name(d, d.types.more[own.i].owner), "::*"); }
             uint8:next = raw byte_at(inner, 0i64);
-            bool:apart = q.len > 0i64 && inner.len > 0i64 && next != 91u8 && next != 41u8;
+            bool:apart = q.len > 0i64 && inner.len > 0i64 && next != 91u8 && next != 41u8 && next != 38u8;
             string:with_star = string_concat(string_concat(star, q), string_concat(is (apart) : " " : "", inner));
             TypeId:to = raw unqualified(d, k.target);
             TypeKind:tk = d.s.types[to.i].kind;
             // What's opened may be an array or a function behind its name
             if (opened && tk == TypeKind.Named) { tk = d.s.types[(raw plain_type(d, to)).i].kind; }
-            bool:brackets = (tk == TypeKind.Array && !d.types.more[to.i].vector) || (tk == TypeKind.Function && !(raw is_bare_code(d, k.target)));
+            bool:brackets = (tk == TypeKind.Array && !to_member && !d.types.more[to.i].vector) || (tk == TypeKind.Function && !(raw is_bare_code(d, k.target)));
             inner = is (brackets) : string_concat(string_concat("(", with_star), ")") : string_concat(with_star, "");
             x = k.target;
             continue;
@@ -88,20 +102,26 @@ pub func:declared = Declared(Desk->:d, TypeId:t, string:name, bool:opened) never
         if (k.kind == TypeKind.Named && opened) { carried = carried | (raw quality_bits(d, x)); x = k.target; continue; }
         break;
     }
-    pass Declared{ base: raw unqualified(d, x), front: raw qualities(carried | (raw quality_bits(d, x)), false), around: move(inner) };
+    pass Declared{ base: raw unqualified(d, x), front: raw qualities(carried | (raw quality_bits(d, x)), false), around: move(inner), nick: move(nick) };
 };
-
-func:parameters = string(Desk->:d, TypeId:f) never fails {
+pub func:parameters_of = string(Desk->:d, TypeId:f) never fails { pass raw parameters_from(d, f, false); };
+func:parameters = string(Desk->:d, TypeId:f) never fails { pass raw parameters_from(d, f, true); };
+// Without `whole` those are left out that nobody wrote: the object, and what the compiler adds.
+pub func:parameters_from = string(Desk->:d, TypeId:f, bool:whole) never fails {
     int64:n = raw part_count(d, f);
     Buf:o = raw buf_new();
     drop put_byte(@o, 40u8);
+    int64:said_ = 0i64;
     for (int64:i in 0i64...n) {
-        if (i > 0i64) { drop put(@o, ", "); }
-        drop put(@o, raw type_text(d, (raw type_part(d, f, i)).type));
+        TypePart:p = raw type_part(d, f, i);
+        if (p.shared && !whole) { continue; }
+        if (said_ > 0i64) { drop put(@o, ", "); }
+        said_ = said_ + 1i64;
+        drop put(@o, raw type_text(d, is (p.shared && i == 0i64 && d.s.types[p.type.i].kind == TypeKind.Pointer) : raw with_quality(d, TypeKind.Const, p.type) : p.type));
     }
     TypeMore:m = d.types.more[f.i];
-    if (m.more_words) { drop put(@o, is (n > 0i64) : ", ..." : "..."); }
-    else if (n == 0i64 && !m.no_words) { drop put(@o, "void"); }
+    if (m.more_words) { drop put(@o, is (said_ > 0i64) : ", ..." : "..."); }
+    else if (said_ == 0i64 && !m.no_words) { drop put(@o, "void"); }
     drop put_byte(@o, 41u8);
     pass raw buf_take(@o);
 };
@@ -115,16 +135,16 @@ func:is_made = bool(TypeKind:k) pure never fails { pass k == TypeKind.Structure 
 pub func:base_name = string(Desk->:d, TypeId:t) never fails {
     Type:x = d.s.types[t.i];
     string:name = raw type_name(d, t);
-    if (!(raw is_made(x.kind))) { pass is (name.len > 0i64) : string_concat(name, "") : "void"; }
+    if (!(raw is_made(x.kind))) { pass is (name.len > 0i64) : raw args_with_nicks(d, name) : "void"; }
     if (name.len == 0i64) { pass string_concat(raw sort_of(x.kind), "{...}"); }
     // In C++ the name alone is enough, and the bits of a register have no other word
     if (x.kind == TypeKind.Flags) { pass name; }
-    if (!(raw names_need_words(d, t))) { pass name; }
+    if (!(raw names_need_words(d, t))) { pass raw with_nicks(d, name); }
     pass string_concat(raw sort_of(x.kind), name);
 };
-func:names_need_words = bool(Desk->:d, TypeId:t) never fails {
-    UnitId:u = d.s.types[t.i].entry.of;
-    pass u.i == 0i64 || (raw is_c_unit(d, u));
+pub func:names_need_words = bool(Desk->:d, TypeId:t) never fails {
+    if (t.i == d.types.info.i) { pass false; }
+    pass raw is_c_at(d, UnitId{ i: 0i64 });
 };
 pub func:is_c_unit = bool(Desk->:d, UnitId:u) never fails {
     uint64:l = d.s.units[u.i].language;
@@ -143,7 +163,7 @@ pub func:type_text = string(Desk->:d, TypeId:t) never fails { pass raw type_text
 pub func:type_text_of = string(Desk->:d, TypeId:t, string:name) never fails {
     Declared:x = raw declared(d, t, name, false);
     Buf:o = raw buf_new();
-    drop put_declared(@o, x.front, raw base_name(d, x.base), x.around);
+    drop put_declared(@o, x.front, raw either(x.nick.len > 0i64, x.nick, raw base_name(d, x.base)), x.around);
     pass raw buf_take(@o);
 };
 
@@ -175,18 +195,37 @@ pub func:put_opened = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:indent
     if (d.s.types[b.i].declared_only) { b = raw definition_of(d, b); }
     Type:k = d.s.types[b.i];
     bool:open_it = (raw is_made(k.kind)) && (depth >= 1i64 || (k.name.i == 0i64 && depth >= 0i64));
-    if (!open_it) { drop put_declared(o, x.front, raw base_name(d, b), x.around); pass NIL; }
+    if (!open_it || x.nick.len > 0i64) { drop put_declared(o, x.front, raw either(x.nick.len > 0i64, x.nick, raw base_name(d, b)), x.around); pass NIL; }
+    // What a class has in it doesn't depend on the language that counts now
+    bool:scoped = b.i != 0i64 && (!(raw names_need_words(d, b)) || (k.entry.of.i != 0i64 && !(raw is_c_unit(d, k.entry.of))));
     drop put(o, x.front);
     drop put(o, is (k.kind == TypeKind.Flags) : "flag " : raw sort_of(k.kind));
-    if (k.name.i != 0i64) { drop put(o, raw name_text(@d.s, k.name)); drop put_byte(o, 32u8); }
+    if (scoped && k.kind == TypeKind.Enumeration) { if (raw is_enum_class(d, b)) { drop put(o, "class "); } }
+    if (k.name.i != 0i64) { drop put(o, raw args_with_nicks(d, raw name_text(@d.s, k.name))); drop put_byte(o, 32u8); }
+    if (scoped && k.kind == TypeKind.Enumeration && k.target.i != 0i64 && k.target.i != (raw known_type(d, T_VOID)).i) { drop put(o, ": "); drop put(o, raw type_text(d, k.target)); drop put_byte(o, 32u8); }
+    bool:made_nicks = false;
+    int64:section = raw usual_access(k.kind);
+    bool:is_class = scoped && (k.kind == TypeKind.Structure || k.kind == TypeKind.Class || k.kind == TypeKind.Union);
+    if (is_class) {
+        made_nicks = raw begin_nicks(d, b);
+        if (made_nicks && !k.declared_only) { drop put_template_words(d, o); }
+        drop put_bases(d, o, b);
+    }
     if (k.kind == TypeKind.Enumeration) { drop put_values(d, o, b); }
     else {
         drop put(o, "{\n");
         int64:n = raw part_count(d, b);
         if (k.declared_only) { drop put_times(o, 32u8, indent + 4i64); drop put(o, "<incomplete type>\n"); }
-        else if (n == 0i64) { drop put_times(o, 32u8, indent + 4i64); drop put(o, "<no data fields>\n"); }
+        int64:fields = 0i64;
+        for (int64:i in 0i64...n) { if (!(is_class && (raw is_left_out(d, raw type_part(d, b, i))))) { fields = fields + 1i64; } }
+        int64:start = o.len;
+        if (n == 0i64 && !k.declared_only && !is_class) { drop put_times(o, 32u8, indent + 4i64); drop put(o, "<no data fields>\n"); }
         for (int64:i in 0i64...n) {
             TypePart:p = raw type_part(d, b, i);
+            if (is_class) {
+                if (raw is_left_out(d, p)) { continue; }
+                drop put_access(o, @section, p.access => int64, raw usual_access(k.kind), indent + 2i64);
+            }
             drop put_times(o, 32u8, indent + 4i64);
             if (k.kind == TypeKind.Flags) {
                 drop put(o, raw type_name(d, p.type));
@@ -201,9 +240,24 @@ pub func:put_opened = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:indent
             if (p.bit_len != 0i32) { drop put(o, " : "); drop put_signed(o, p.bit_len => int64); }
             drop put(o, ";\n");
         }
+        if (is_class && !k.declared_only) {
+            if (!d.types.no_methods) { drop put_methods(d, o, b, indent, @section); }
+            if (!d.types.no_typedefs) { drop put_typedefs(d, o, b, indent, @section); }
+            if (o.len == start) { drop put_times(o, 32u8, indent + 4i64); drop put(o, "<no data fields>\n"); }
+        }
+        if (made_nicks) { drop end_nicks(d); }
         drop put_times(o, 32u8, indent);
         drop put_byte(o, 125u8);
     }
     if (x.around.len > 0i64) { drop put_byte(o, 32u8); drop put(o, x.around); }
     pass NIL;
+};
+
+// What ptype doesn't show of a class: its bases stand in front of it, and the pointer to its table is the compiler's.
+pub func:is_left_out = bool(Desk->:d, TypePart:p) never fails { pass p.base || ((raw begins(raw name_text(@d.s, p.name), "_vptr")) && !(raw begins(raw name_text(@d.s, p.name), "_vptr.type_info"))); };
+pub func:is_enum_class = bool(Desk->:d, TypeId:t) never fails {
+    DieRef:e = d.s.types[t.i].entry;
+    if (e.of.i == 0i64) { pass false; }
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    pass raw is_so(@d.dw.abbrevs, @p.walk, p.entry, AT_ENUM_CLASS);
 };

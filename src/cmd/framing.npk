@@ -2,6 +2,7 @@
 
 mod:framing;
 
+use "../lang/cpp_names.npk".*;
 use "../contracts/handles.npk".*;
 use "../contracts/diag_catalog.npk".*;
 use "../contracts/dwarf_spec.npk".*;
@@ -42,6 +43,7 @@ use "./settings.npk".*;
 use "./running.npk".*;
 use "../run/prologue.npk".*;
 use "./disassemble.npk".*;
+use "../lang/language.npk".*;
 
 // --- where a frame is ------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -134,12 +136,19 @@ func:arguments_of_frame = NIL(Desk->:d, FrameId:f, List<DieRef>->:out) never fai
     if (e.of.i == 0i64) { pass NIL; }
     List<DieRef>:all = raw list_init::<DieRef>(8i64);
     drop names_of_block(d, e, @all);
-    for (int64:i in 0i64...all.count) { if (raw is_parameter(d, all[i])) { drop list_push(out, all[i]); } }
+    for (int64:i in 0i64...all.count) { if ((raw is_parameter(d, all[i])) && (raw name_at(d, all[i])).len > 0i64) { drop list_push(out, all[i]); } }
     pass NIL;
 };
 
+// Whether what a reference leads to is still the same number.
+func:is_still = bool(Desk->:d, ValueId:v, TypeId:to, uint64:bits) never fails {
+    ValueId:now = raw value_at(d, to, raw address_in(d, v));
+    if (!d.failed) { discard(raw fetched(d, now)); }
+    if (d.failed) { d.failed = false; pass false; }
+    pass raw same_bytes(d, now, raw value_of_bits(d, to, bits => uint128));
+};
 // `n=7, m=8`
-func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:entries) never fails {
+func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:asked) never fails {
     List<DieRef>:all = raw list_init::<DieRef>(8i64);
     drop arguments_of_frame(d, f, @all);
     if ((raw same(arguments, "presence")) && all.count > 0i64) { drop put(o, "..."); pass NIL; }
@@ -147,6 +156,7 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
     l.plain_only = raw same(arguments, "scalars");
     for (int64:i in 0i64...all.count) {
         if (i > 0i64) { drop put(o, ", "); }
+        string:entries = raw copy_of(asked);
         string:name = raw name_at(d, all[i]);
         if (raw same(arguments, "none")) { drop put(o, name); drop put(o, "=..."); continue; }
         Mark:m = raw values_mark(d);
@@ -158,9 +168,18 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
         string:said_ = raw buf_copy(@d.said);
         d.failed = false;
         ValueId:at_entry = NO_VALUE;
-        if (!(raw same(entries, "no"))) { at_entry = raw value_at_entry(d, all[i], f); d.failed = false; }
+        DataThen:data = DataThen{ said: false, known: false, bits: 0u64 };
+        if (!(raw same(entries, "no"))) { at_entry = raw both_at_entry(d, all[i], f, @data); d.failed = false; }
         bool:has_entry = at_entry.i != 0i64;
         bool:equal = has_entry && !gone && (raw same_bytes(d, v, at_entry));
+        // Of a reference it only counts if it's known what it led to
+        bool:refers = has_entry && (raw is_reference_kind(raw value_kind(d, at_entry)));
+        TypeId:to = is (refers) : d.s.types[(raw plain_type(d, raw value_type(d, at_entry))).i].target : NO_TYPE;
+        bool:by_default = (raw same(entries, "default")) || (raw same(entries, "compact"));
+        if (refers && by_default) {
+            if (!data.said) { has_entry = false; }
+            else if (equal) { equal = data.known && (raw is_still(d, at_entry, to, data.bits)); if (!equal) { entries = raw copy_of("both"); } }
+        }
         bool:shows = true;
         bool:shows_entry = false;
         bool:both_names = false;
@@ -185,7 +204,14 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
             if (shows) { drop put(o, ", "); }
             drop put(o, name);
             drop put(o, "@entry=");
-            if (!has_entry) { drop put(o, "<optimized out>"); } else { drop put_shown(d, o, at_entry, @l, ""); }
+            if (!has_entry) { drop put(o, "<optimized out>"); }
+            else if (refers && data.said) {
+                drop put_byte(o, 64u8);
+                drop put_hex(o, raw address_in(d, at_entry));
+                drop put(o, ": ");
+                if (!data.known) { drop put(o, "<optimized out>"); } else { drop put_shown(d, o, raw value_of_bits(d, to, data.bits => uint128), @l, ""); }
+            }
+            else { drop put_shown(d, o, at_entry, @l, ""); }
         }
         drop values_drop(d, m);
     }
@@ -500,13 +526,13 @@ func:up_by = NIL(Desk->:d, string:words, bool:down, bool:quiet) never fails {
     int64:here_ = d.s.frames[d.s.here_frame.i].level;
     int64:to = here_ + by;
     if (to < 0i64) {
-        if (here_ == 0i64 && down) { drop wrong(d, Code.RunNoProgram, "Bottom (innermost) frame selected; you cannot go down."); pass NIL; }
+        if (here_ == 0i64 && down && words.len == 0i64) { drop wrong(d, Code.RunNoProgram, "Bottom (innermost) frame selected; you cannot go down."); pass NIL; }
         to = 0i64;
     }
     int64:level = here_;
     if (to > here_) {
         while (level < to) decreases to - level { if (!(raw has_frame(d, level + 1i64))) { break; } level = level + 1i64; }
-        if (level == here_ ) { drop wrong(d, Code.RunNoProgram, "Initial frame selected; you cannot go up."); pass NIL; }
+        if (level == here_ && words.len == 0i64) { drop wrong(d, Code.RunNoProgram, "Initial frame selected; you cannot go up."); pass NIL; }
     }
     else { level = to; }
     drop choose(d, level, quiet);
@@ -591,7 +617,7 @@ func:info_frame = NIL(Desk->:d, int64:level) never fails {
     if (d.s.frames[f.i].entry.of.i == 0i64) {
         // By the very address here, also behind a call
         Named:n = raw symbol_at(@d.s, @d.f, d.s.frames[f.i].pc, false);
-        name = raw either(n.symbol.i == 0i64, "", raw symbol_name(@d.s, @d.f, n.image, n.symbol));
+        name = raw either(n.symbol.i == 0i64, "", raw known_as(d, n, false));
     }
     if (name.len > 0i64) { drop say(d, " in "); drop say(d, name); }
     FrameLine:at = raw frame_line(d, f);
@@ -675,13 +701,6 @@ func:info_frame = NIL(Desk->:d, int64:level) never fails {
         if (some) { drop say(d, "\n"); }
     }
     pass NIL;
-};
-func:language_word = string(uint64:n) pure never fails {
-    if (n == 4u64 || n == 26u64 || n == 33u64 || n == 43u64 || n == 58u64) { pass "c++"; }
-    if (n == 28u64) { pass "rust"; }
-    if (n == 32769u64) { pass "asm"; }
-    if (raw is_c(n)) { pass "c"; }
-    pass "minimal";
 };
 
 // --- the commands -------------------------------------------------------------------------------------------------------------------------------------------------------------

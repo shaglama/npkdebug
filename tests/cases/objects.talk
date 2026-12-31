@@ -1,0 +1,156 @@
+# Objects of C++ where gdb goes another way than the language (plan doc 01 §6).
+
+== a_base_class_answers_for_itself
+program: objects
+differs: A it calls the function of the derived class, and leaves the object with the table of the base class, so that the program goes on with another object
+>> break stop
+>> run
+>> up 2
+> print gift.cost(2)
+$1 = 6
+> print gift.shop::Item::cost(2)
+$2 = 5
+> print gift.cost(2)
+$3 = 6
+> print both.shop::Base::which()
+$4 = 1
+> print base->which()
+$5 = 4
+
+== an_object_is_called_like_a_function
+program: objects
+differs: B it can't call an object, and a lambda is the end of it: a segmentation fault
+>> break stop
+>> run
+>> up
+> print item(3)
+$1 = 24
+> print lambda(3)
+$2 = 22
+
+== a_function_is_found_by_what_it_is_given
+program: objects
+differs: C it doesn't find `twice` without its argument, takes `add(int, int)` for the last function called `add`, and doesn't look into an inline namespace
+>> break stop
+>> run
+>> up 2
+> print clerk.twice(4)
+$1 = 8
+> print clerk.twice(1.5)
+$2 = 3
+> print add(int, int)
+$3 = {int (int, int)} {addr} <add(int, int)>
+> print add(double, double)(1, 2)
+$4 = 3
+> print shop::newest(3)
+$5 = 2
+> whatis shop::Label
+type = shop::v2::Label
+
+== a_class_goes_by_its_last_name_in_an_object
+program: objects
+differs: D it wants all scopes of the class
+>> break stop
+>> run
+>> up 2
+> print gift.Gift::card
+$1 = {addr} "for you"
+> print gift.Item::id_
+$2 = 8
+> print both.Base::base
+$3 = 1
+> print both.Left::which()
+$4 = 2
+
+== a_dynamic_cast_finds_the_whole_object
+program: objects
+differs: A `void *` is given the address of the table, a base that there's only once is called ambiguous, and the way up over a base that isn't public is missed
+>> break stop
+>> run
+>> up 2
+> print dynamic_cast<void *>(base) == &both
+$1 = true
+> print dynamic_cast<shop::Base *>(&both) == base
+$2 = true
+> print dynamic_cast<shop::Right *>(base) == right
+$3 = true
+> print dynamic_cast<const shop::Gift &>(steady).id_
+$4 = 8
+
+== a_virtual_base_is_where_the_table_says
+program: objects
+differs: A it looks for it in the bytes of the part that it has, or right where the pointer leads
+>> break stop
+>> run
+>> up 2
+> print left
+$1 = (shop::Left &) @{addr}: {<shop::Base> = {_vptr.Base = {addr} <vtable for shop::Both+120>, base = 1}, _vptr.Left = {addr} <vtable for shop::Both+24>, left = 2}
+> print ((shop::Right)both).base
+$2 = 1
+> print (shop::Right *)base == right
+$3 = true
+
+== one_of_several_bases
+program: tables
+differs: A it takes the member of the class that was named for that of its base
+>> break stop
+>> run
+>> up
+> print deep.Virt::o
+$1 = 2
+> print deep.Virt::v
+$2 = 3
+
+== an_object_becomes_a_number_as_its_class_says
+program: given
+differs: A it takes the object's first bytes for the number
+>> break stop
+>> run
+>> up
+> print (long)with
+$1 = 20
+> print (bool)with
+$2 = true
+
+== a_number_stands_in_front_of_an_object
+program: given
+differs: D it only looks at what's on the left
+>> break stop
+>> run
+>> up
+> print 3 < with
+$1 = false
+> print with < 3
+$2 = true
+
+== an_argument_of_a_template_goes_by_another_name
+program: library
+differs: C it knows the class only by the names that the compiler writes, but in `break`
+> whatis Cache<std::string, Point>
+type = Cache<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, Point>
+> print sizeof(Cache<std::string, Point>)
+$1 = 88
+
+== a_step_ends_where_the_exception_is_caught
+program: thrown
+differs: A the function never comes back, so gdb goes on until another call of it comes to the next line, or to the end of the program
+>> break low if n == 1
+>> run
+> next
+{addr} in middle (n=1) at thrown.cc:17
+17	    } catch (int &e) { return e; } catch (const Own &e) {
+> print e
+$1 = (int &) @{addr}: 7
+> next
+21	}
+
+== a_function_may_be_left_by_an_exception
+program: thrown
+differs: A it runs on to the end of the program
+>> break low if n == 3
+>> run
+> finish
+{addr} in main () at thrown.cc:29
+29	        } catch (const std::exception &e) { got += e.what()[0]; } catch (const Own &e) {
+> bt
+#0  {addr} in main () at thrown.cc:29

@@ -30,10 +30,11 @@ use "./gdb_names.npk".*;
 use "./table.npk".*;
 use "./settings.npk".*;
 use "./running.npk".*;
+use "../lang/cpp_casts.npk".*;
 
 // --- options and formats ------------------------------------------------------------------------------------------------------------------------------------------
 
-fixed string[17]:OPTION_NAMES = ["address", "array", "array-indexes", "characters", "elements", "max-depth", "memory-tag-violations", "nibbles", "null-stop", "object", "pretty", "raw-values", "repeats",
+pub fixed string[17]:OPTION_NAMES = ["address", "array", "array-indexes", "characters", "elements", "max-depth", "memory-tag-violations", "nibbles", "null-stop", "object", "pretty", "raw-values", "repeats",
                                  "static-members", "symbol", "union", "vtbl"];
 
 func:is_number_option = bool(int64:n) pure never fails { pass n == 3i64 || n == 4i64 || n == 5i64 || n == 12i64; };
@@ -214,6 +215,9 @@ func:init_if_undefined = NIL(Desk->:d, string:words) never fails {
 
 func:show_type = NIL(Desk->:d, string:given, bool:opened) never fails {
     string:words = raw copy_of(given);
+    d.types.raw_ = false;
+    d.types.no_methods = !(raw is_on(d, S_PRINT_TYPE_METHODS));
+    d.types.no_typedefs = !(raw is_on(d, S_PRINT_TYPE_TYPEDEFS));
     bool:places = false;
     bool:hex = false;
     if ((raw byte_at(words, 0i64)) == 47u8) {
@@ -225,11 +229,18 @@ func:show_type = NIL(Desk->:d, string:given, bool:opened) never fails {
         }
         places = (raw find_byte(letters, 111u8, 0i64)) > 0i64;
         // The last one of these two counts
-        for (int64:i in 1i64...letters.len) { uint8:c = raw byte_at(letters, i); if (c == 120u8) { hex = true; } else if (c == 100u8) { hex = false; } }
+        for (int64:i in 1i64...letters.len) {
+            uint8:c = raw byte_at(letters, i);
+            if (c == 120u8) { hex = true; } else if (c == 100u8) { hex = false; }
+            if (c == 114u8) { d.types.raw_ = true; }
+            if (c == 109u8 || c == 77u8) { d.types.no_methods = c == 109u8; }
+            if (c == 116u8 || c == 84u8) { d.types.no_typedefs = c == 116u8; }
+        }
         words = raw copy_of(raw from(given, at));
     }
     TypeId:t = NO_TYPE;
     bool:named = false;
+    TypeId:real_ = NO_TYPE;
     if (words.len == 0i64) { ValueId:v = raw history_value(d, 0i64, true); if (d.failed) { pass NIL; } t = raw value_type(d, v); }
     else {
         Scene:s = raw scene_here(d);
@@ -243,6 +254,8 @@ func:show_type = NIL(Desk->:d, string:given, bool:opened) never fails {
             ValueId:v = raw worked(d, @tree, tree.root, true);
             if (d.failed) { pass NIL; }
             t = raw value_type(d, v);
+            NodeKind:sort = tree.nodes[tree.root].kind;
+            if ((raw is_on(d, S_PRINT_OBJECT)) && (sort == NodeKind.Name || sort == NodeKind.Convenience || sort == NodeKind.This)) { v = raw worked(d, @tree, tree.root, false); if (d.failed) { pass NIL; } RealOne:own = raw real_one(d, v); if (own.known) { real_ = raw value_type(d, own.value); } }
         }
     }
     if (opened && places && (raw has_layout(d, t))) {
@@ -253,6 +266,7 @@ func:show_type = NIL(Desk->:d, string:given, bool:opened) never fails {
         pass NIL;
     }
     drop say(d, "type = ");
+    if (real_.i != 0i64) { drop say(d, "/* real type = "); drop say(d, raw type_text(d, real_)); drop say_line(d, " */"); }
     if (opened) {
         // Code that nobody knows anything about is a function at least
         TypeId:to = is (d.s.types[t.i].kind == TypeKind.Pointer) : d.s.types[t.i].target : t;
@@ -320,6 +334,13 @@ pub func:show_convenience = NIL(Desk->:d) never fails {
     pass NIL;
 };
 
+func:info_vtbl = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (expression to compute)."); pass NIL; }
+    ValueId:v = raw value_of_words(d, words);
+    if (d.failed) { pass NIL; }
+    pass raw show_tables(d, v);
+};
+
 // --- the command -------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 pub func:value_command = bool(Desk->:d, int64:id, string:words) never fails {
@@ -329,6 +350,7 @@ pub func:value_command = bool(Desk->:d, int64:id, string:words) never fails {
         (C_OUTPUT) { drop output(d, words); },
         (C_PTYPE) { drop show_type(d, words, true); },
         (C_WHATIS) { drop show_type(d, words, false); },
+        (C_INFO_VTBL) { drop info_vtbl(d, words); },
         (C_INIT_IF_UNDEFINED) { drop init_if_undefined(d, words); },
         (*) { pass false; }
     }

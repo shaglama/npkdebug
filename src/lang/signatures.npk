@@ -1,0 +1,161 @@
+// Functions by the names that people write: with their parameters or without, with all their scopes or only the last ones, with a
+// template's arguments or without (plan doc 01 §6, WP-32).
+
+mod:signatures;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/index.npk".*;
+use "../cmd/table.npk".*;
+use "./cpp_names.npk".*;
+use "./canonical.npk".*;
+use "./cpp_scope.npk".*;
+use "../expr/scene.npk".*;
+use "../dwarf/types.npk".*;
+use "../value/print_type.npk".*;
+use "./cpp_types.npk".*;
+use "../dwarf/type_store.npk".*;
+
+// A name in front of its parameters: `add` of `add(int, int)`, and all of `operator()`.
+pub func:bare_name = string(string:n) never fails {
+    string:own = raw without_words(n);
+    if (own.len < n.len && (raw ends_in(own, "operator"))) { pass raw copy_of(n); }
+    pass own;
+};
+// Whether one part of a name is meant by another one, that may leave out a template's arguments and the marks of the compiler.
+func:is_part_meant = bool(string:own, string:asked) never fails {
+    if (raw is_written_like(own, asked)) { pass true; }
+    if ((raw find_byte(asked, 60u8, 0i64)) > 0i64 && !(raw begins(asked, "operator"))) { if (raw is_written_like(raw canonical_name(own), raw canonical_name(asked))) { pass true; } }
+    if (own.len <= asked.len || !(raw begins(own, asked))) { pass false; }
+    uint8:c = raw byte_at(own, asked.len);
+    pass (raw begins(raw from(own, asked.len), "[abi:")) || (c == 60u8 && (raw find_byte(asked, 60u8, 0i64)) < 0i64 && !(raw begins(asked, "operator")));
+};
+// Whether a function with this signature is meant by a name. With `exactly` no scope may be left out.
+pub func:is_meant = bool(string:signature, string:asked, bool:exactly) never fails {
+    string:name = raw bare_name(asked);
+    string:own = raw bare_name(signature);
+    if (name.len < asked.len) { if (!(raw is_written_like(raw canonical_words(raw from(signature, own.len)), raw canonical_words(raw from(asked, name.len))))) { pass false; } }
+    List<NamePart>:a = raw name_parts(own);
+    List<NamePart>:b = raw name_parts(name);
+    if (b.count == 0i64 || a.count < b.count || (a.count > b.count && (exactly || (raw begins(name, "::"))))) { pass false; }
+    for (int64:k in 0i64...b.count) {
+        NamePart:x = a[a.count - 1i64 - k];
+        NamePart:y = b[b.count - 1i64 - k];
+        if (!(raw is_part_meant(raw part(own, x.from_, x.to), raw part(name, y.from_, y.to)))) { pass false; }
+    }
+    pass true;
+};
+
+// --- symbols --------------------------------------------------------------------------------------------------------------------------------
+
+// The word of a name that any symbol with it has to have in it, or an empty text if there's none to be sure of.
+func:sure_word = string(string:name) never fails {
+    string:best = "";
+    int64:i = 0i64;
+    string:own = raw bare_name(name);
+    while (i < own.len) unbounded {                            // each round goes behind a word or a byte
+        if (!(raw starts_name(raw byte_at(own, i)))) { i = i + 1i64; continue; }
+        int64:at = i;
+        while (i < own.len) decreases own.len - i { if (!(raw is_word(raw byte_at(own, i)))) { break; } i = i + 1i64; }
+        string:w = raw part(own, at, i);
+        // What a template takes may be written otherwise, and `std` has a sign of its own
+        if ((raw byte_at(own, i)) == 60u8) { if (w.len > best.len) { best = raw copy_of(w); } break; }
+        if (raw same(w, "operator")) { break; }
+        if ((raw same(w, "std")) || (raw same(w, "string")) || (raw same(w, "allocator")) || (raw same(w, "anonymous")) || (raw same(w, "namespace"))) { continue; }
+        if (w.len > best.len) { best = raw copy_of(w); }
+    }
+    pass best;
+};
+// All symbols of C++ that a name means.
+pub func:symbols_meant = NIL(Desk->:d, string:name, bool:exactly, List<Named>->:out) never fails {
+    string:word_ = raw sure_word(name);
+    for (int64:i in 1i64...d.s.images.count) {
+        Image:m = d.s.images[i];
+        if (m.file < 0i64) { continue; }
+        ImageId:own = ImageId{ i: i };
+        for (int64:k in m.first_symbol...(m.first_symbol + m.symbol_count)) {
+            SymbolId:y = SymbolId{ i: k };
+            if (!(raw symbol_begins(@d.s, @d.f, own, y, "_Z"))) { continue; }
+            if (word_.len > 0i64 && !(raw symbol_has(@d.s, @d.f, own, y, word_))) { continue; }
+            string:said = raw readable(d, raw symbol_name(@d.s, @d.f, own, y), false);
+            if (said.len == 0i64 || !(raw is_meant(said, name, exactly))) { continue; }
+            // A part that the compiler has put elsewhere, or a copy for one use
+            if ((raw find(said, " [clone ", 0i64)) > 0i64 && (raw find(name, "[clone", 0i64)) < 0i64) { continue; }
+            uint64:at = d.s.symbols[k].address +% m.bias;
+            bool:had = false;
+            for (int64:j in 0i64...(<-out).count) { if ((<-out)[j].address == at) { had = true; } }
+            if (!had && d.s.symbols[k].address != 0u64) { drop list_push(out, Named{ image: own, symbol: y, address: at, offset: 0u64 }); }
+        }
+    }
+    pass NIL;
+};
+
+// The function with debug information that a name with parameters means: `add(int, int)`.
+pub func:function_meant = DieRef(Desk->:d, string:name) never fails {
+    string:bare = raw bare_name(name);
+    if (bare.len == name.len) { pass NO_DIE; }
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        List<Found>:found = raw list_init::<Found>(4i64);
+        drop find_names_in(@d.s, @d.dw, f, bare, true, @found);
+        for (int64:i in 0i64...found.count) {
+            Found:x = found[i];
+            if (x.kind != NameKind.Function || (x.flags & NAME_FOLDED) != 0u64) { continue; }
+            if (raw is_meant(raw signature_of(d, x.entry), name, true)) { pass x.entry; }
+        }
+    }
+    pass NO_DIE;
+};
+
+// --- a template's arguments by other names --------------------------------------------------------------------------------------------------
+
+func:gather_arguments = NIL(string:t, List<string>->:out, int64:depth) never fails {
+    if (depth > 20i64) { pass NIL; }
+    int64:i = 0i64;
+    while (i < t.len) unbounded {                              // each round goes on, over whole brackets
+        int64:ends = is ((raw byte_at(t, i)) == 60u8) : raw bracket_end(t, i) : 0i64 - 1i64;
+        if (ends < 0i64) { i = i + 1i64; continue; }
+        int64:from_ = i + 1i64;
+        int64:k = from_;
+        while (k <= ends) unbounded {                          // the same
+            uint8:x = raw byte_at(t, k);
+            if (k < ends && (x == 60u8 || x == 40u8 || x == 91u8)) { int64:behind = raw bracket_end(t, k); if (behind > k && behind < ends) { k = behind + 1i64; continue; } }
+            if (x == 44u8 || k == ends) {
+                string:one = raw copy_of(raw trim(raw part(t, from_, k)));
+                drop gather_arguments(one, out, depth + 1i64);
+                if (one.len > 0i64) { drop list_push(out, move(one)); }
+                from_ = k + 1i64;
+            }
+            k = k + 1i64;
+        }
+        i = ends + 1i64;
+    }
+    pass NIL;
+};
+// `Cache<std::string, Point>` with what `std::string` really is, or an empty text if none of the arguments has another name.
+pub func:with_real_arguments = string(Desk->:d, Scene->:s, string:name) never fails {
+    if ((raw find_byte(name, 60u8, 0i64)) < 0i64 || d.types.nicks.count > 0i64) { pass ""; }
+    List<string>:all = raw list_init::<string>(4i64);
+    drop gather_arguments(name, @all, 0i64);
+    List<Nick>:real_ = raw list_init::<Nick>(4i64);
+    for (int64:i in 0i64...all.count) {
+        string:one = raw copy_of(string_from_bytes(all[i].ptr, all[i].len));
+        if (!(raw starts_name(raw byte_at(one, 0i64))) || (raw find_byte(one, 60u8, 0i64)) >= 0i64) { continue; }
+        Meaning:m = raw look_up_scoped(d, s, one);
+        if (m.kind != MeaningKind.TypeName) { continue; }
+        TypeId:t = raw type_of(d, m.entry);
+        if (d.s.types[t.i].kind != TypeKind.Named) { continue; }
+        string:own = raw canonical_name(raw type_text(d, raw plain_type(d, t)));
+        if (raw same(own, one)) { continue; }
+        drop list_push(@real_, Nick{ text: raw copy_of(one), shown: "", name: move(own), typedef: false });
+    }
+    if (real_.count == 0i64) { pass ""; }
+    d.types.nicks = move(real_);
+    string:whole = raw args_with_nicks(d, name);
+    drop list_clear(@d.types.nicks);
+    pass whole;
+};

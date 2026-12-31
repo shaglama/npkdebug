@@ -1,0 +1,306 @@
+// What an object of C++ really is, its tables, and the casts and `typeid` that need them (plan doc 01 §6, WP-32).
+
+mod:cpp_casts;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/register_value.npk".*;
+use "../value/print_type.npk".*;
+use "../value/print_value.npk".*;
+use "../cmd/table.npk".*;
+use "./cpp_names.npk".*;
+use "./cpp_types.npk".*;
+use "./cpp.npk".*;
+use "../cmd/running.npk".*;
+
+func:cast_wrong = ValueId(Desk->:d, string:text) never fails { drop wrong(d, Code.ExprTypes, text); pass NO_VALUE; };
+
+// --- the parts of an object ------------------------------------------------------------------------------------------------------------------
+
+// An object, or a part of it that's of a base class. `open` is one that everybody may see as such.
+#[derive(Copy)]
+pub struct:ObjectPart = { TypeId:type; uint64:address; bool:open; };
+
+func:parts_below = NIL(Desk->:d, ValueId:v, bool:open, int64:depth, List<ObjectPart>->:out) never fails {
+    TypeId:own = raw plain_type(d, raw value_type(d, v));
+    drop list_push(out, ObjectPart{ type: own, address: d.s.values[v.i].address, open: open });
+    if (depth > 30i64 || (<-out).count > 1000i64) { pass NIL; }
+    int64:n = raw part_count(d, own);
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, own, i);
+        if (!p.base) { continue; }
+        ValueId:e = raw base_value(d, v, own, p);
+        if (d.failed) { break; }
+        bool:seen = p.access == 1u8 || (p.access == 0u8 && d.s.types[own.i].kind != TypeKind.Class);
+        drop parts_below(d, e, open && seen, depth + 1i64, out);
+    }
+    pass NIL;
+};
+// All parts of an object, itself in front.
+pub func:parts_of_object = List<ObjectPart>(Desk->:d, ValueId:v) never fails {
+    List<ObjectPart>:out = raw list_init::<ObjectPart>(8i64);
+    drop parts_below(d, v, true, 0i64, @out);
+    pass out;
+};
+func:is_same_class = bool(Desk->:d, TypeId:a, TypeId:b) never fails { pass a.i == b.i || (raw same(raw type_name(d, a), raw type_name(d, b))); };
+
+// How many parts of a class there are, those at one place counted once, and where the last one is.
+pub func:places_of = int64(Desk->:d, List<ObjectPart>->:all, TypeId:class_, bool:only_open, uint64->:at) never fails {
+    int64:n = 0i64;
+    for (int64:i in 0i64...(<-all).count) {
+        ObjectPart:p = (<-all)[i];
+        if ((only_open && !p.open) || !(raw is_same_class(d, p.type, class_))) { continue; }
+        if (n > 0i64 && p.address == (<-at)) { continue; }
+        n = n + 1i64;
+        (<-at) = p.address;
+    }
+    pass n;
+};
+func:has_part_at = bool(Desk->:d, List<ObjectPart>->:all, TypeId:class_, uint64:at) never fails {
+    for (int64:i in 0i64...(<-all).count) { ObjectPart:p = (<-all)[i]; if (p.open && p.address == at && (raw is_same_class(d, p.type, class_))) { pass true; } }
+    pass false;
+};
+
+// --- what a value really is ----------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:RealOne = { bool:known; ValueId:value; };           // `known`: its table says what it is
+
+// The type of a whole object, as constant as what was asked for.
+func:as_constant = TypeId(Desk->:d, TypeId:like, TypeId:whole) never fails {
+    pass is (d.s.types[like.i].kind == TypeKind.Const) : raw with_quality(d, TypeKind.Const, whole) : whole;
+};
+// An object, or a pointer or reference to one, as what it really is.
+pub func:real_one = RealOne(Desk->:d, ValueId:v) never fails {
+    RealOne:none = RealOne{ known: false, value: v };
+    if (d.failed) { pass none; }
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    TypeKind:k = d.s.types[p.i].kind;
+    bool:leads = k == TypeKind.Pointer || (raw is_reference_kind(k));
+    ValueId:object = v;
+    TypeId:to = raw value_type(d, v);
+    if (leads) {
+        to = d.s.types[p.i].target;
+        if (!(raw is_struct_kind(d.s.types[(raw plain_type(d, to)).i].kind))) { pass none; }
+        if (!(raw fetched(d, v))) { d.failed = false; pass none; }
+        uint64:at = raw address_in(d, v);
+        if (d.failed || at == 0u64) { d.failed = false; pass none; }
+        object = raw value_at(d, to, at);
+    }
+    else if (!(raw is_struct_kind(k))) { pass none; }
+    ValueId:whole = raw whole_object(d, object);
+    if (d.failed) { d.failed = false; pass none; }
+    if (whole.i == object.i) { pass none; }
+    TypeId:t = raw as_constant(d, to, raw value_type(d, whole));
+    if (!leads) { pass RealOne{ known: true, value: raw value_at(d, t, d.s.values[whole.i].address) }; }
+    if (k == TypeKind.Pointer) { pass RealOne{ known: true, value: raw value_of_address(d, raw pointer_to(d, t), d.s.values[whole.i].address) }; }
+    pass RealOne{ known: true, value: raw value_of_address(d, raw reference_to(d, t, k), d.s.values[whole.i].address) };
+};
+
+// --- dynamic_cast --------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:dynamic_cast_to = ValueId(Desk->:d, TypeId:to, ValueId:given, bool:quiet) never fails {
+    TypeId:t = raw plain_type(d, to);
+    TypeKind:k = d.s.types[t.i].kind;
+    bool:pointer = k == TypeKind.Pointer;
+    if (!pointer && !(raw is_reference_kind(k))) { pass raw cast_wrong(d, "Argument to dynamic_cast must be a pointer or reference type"); }
+    TypeId:class_ = raw plain_type(d, d.s.types[t.i].target);
+    bool:whole_wanted = d.s.types[class_.i].kind == TypeKind.Void;
+    if (!whole_wanted && !(raw is_struct_kind(d.s.types[class_.i].kind))) { pass raw cast_wrong(d, "Argument to dynamic_cast must be pointer to class or `void *'"); }
+    ValueId:v = raw followed_reference(d, given);
+    if (d.failed) { pass NO_VALUE; }
+    TypeId:vt = raw plain_type(d, raw value_type(d, v));
+    if (pointer) {
+        if (d.s.types[vt.i].kind != TypeKind.Pointer) { pass raw cast_wrong(d, "Argument to dynamic_cast does not have pointer type"); }
+        TypeId:from_ = raw plain_type(d, d.s.types[vt.i].target);
+        if (!(raw is_struct_kind(d.s.types[from_.i].kind))) { pass raw cast_wrong(d, "Argument to dynamic_cast does not have pointer to class type"); }
+        if (quiet) { pass raw zero_value(d, to); }
+        uint64:at = raw address_in(d, v);
+        if (d.failed) { pass NO_VALUE; }
+        if (at == 0u64) { pass raw value_of_address(d, to, 0u64); }
+        v = raw value_at(d, d.s.types[vt.i].target, at);
+        vt = from_;
+    }
+    else {
+        if (!(raw is_struct_kind(d.s.types[vt.i].kind))) { pass raw cast_wrong(d, "Argument to dynamic_cast does not have class type"); }
+        if (quiet) { pass raw zero_value(d, to); }
+        if (d.s.values[v.i].whereabouts != Whereabouts.Memory) { pass raw cast_wrong(d, "Attempt to take address of value not located in memory."); }
+    }
+    uint64:me = d.s.values[v.i].address;
+    if (!whole_wanted) {
+        if (raw is_same_class(d, vt, class_)) { pass raw value_of_address(d, to, me); }
+        if (raw is_derived(d, vt, class_, 0i64)) {
+            List<ObjectPart>:own = raw parts_of_object(d, v);
+            if (d.failed) { pass NO_VALUE; }
+            uint64:at = 0u64;
+            int64:n = raw places_of(d, @own, class_, false, @at);
+            if (n != 1i64) { pass raw cast_wrong(d, "Ambiguous dynamic_cast"); }
+            pass raw value_of_address(d, to, at);
+        }
+    }
+    ValueId:whole = raw whole_object(d, v);
+    if (d.failed) { pass NO_VALUE; }
+    if (whole.i == v.i) { pass raw cast_wrong(d, "Couldn't determine value's most derived type for dynamic_cast"); }
+    if (whole_wanted) { pass raw value_of_address(d, to, d.s.values[whole.i].address); }
+    List<ObjectPart>:all = raw parts_of_object(d, whole);
+    if (d.failed) { pass NO_VALUE; }
+    // Down to an object that this one is an open part of
+    int64:down = 0i64;
+    uint64:found = 0u64;
+    for (int64:i in 0i64...all.count) {
+        ObjectPart:p = all[i];
+        if (!(raw is_same_class(d, p.type, class_)) || (down > 0i64 && p.address == found)) { continue; }
+        List<ObjectPart>:inner = raw parts_of_object(d, raw value_at(d, p.type, p.address));
+        if (d.failed) { pass NO_VALUE; }
+        if (raw has_part_at(d, @inner, vt, me)) { down = down + 1i64; found = p.address; }
+    }
+    if (down == 1i64) { pass raw value_of_address(d, to, found); }
+    // Or across, from one open part of the whole to another
+    if (down == 0i64 && (raw has_part_at(d, @all, vt, me))) {
+        uint64:at = 0u64;
+        if ((raw places_of(d, @all, class_, true, @at)) == 1i64) { pass raw value_of_address(d, to, at); }
+    }
+    if (pointer) { pass raw value_of_address(d, to, 0u64); }
+    pass raw cast_wrong(d, "dynamic_cast failed");
+};
+
+// --- reinterpret_cast -------------------------------------------------------------------------------------------------------------------------------------
+
+// The same bits as something else, and nothing of it moves.
+pub func:reinterpret_cast_to = ValueId(Desk->:d, TypeId:to, ValueId:given) never fails {
+    TypeId:t = raw plain_type(d, to);
+    TypeKind:k = d.s.types[t.i].kind;
+    ValueId:v = raw followed_reference(d, given);
+    if (d.failed) { pass NO_VALUE; }
+    if (raw is_reference_kind(k)) {
+        if (d.s.values[v.i].whereabouts != Whereabouts.Memory) { pass raw cast_wrong(d, "Attempt to take address of value not located in memory."); }
+        pass raw value_of_address(d, to, d.s.values[v.i].address);
+    }
+    TypeKind:h = raw value_kind(d, v);
+    if (h == TypeKind.Array || h == TypeKind.Function) { v = raw decayed(d, v); if (d.failed) { pass NO_VALUE; } h = raw value_kind(d, v); }
+    bool:to_address = k == TypeKind.Pointer;
+    bool:address = h == TypeKind.Pointer;
+    bool:fits = (address && (to_address || (raw is_number_kind(k)))) || (to_address && (raw is_number_kind(h))) || (h == TypeKind.MemberPointer && k == TypeKind.MemberPointer);
+    if (!fits) { pass raw cast_wrong(d, "Invalid reinterpret_cast"); }
+    if (address && to_address) { uint64:at = raw address_in(d, v); if (d.failed) { pass NO_VALUE; } pass raw value_of_address(d, to, at); }
+    pass raw cast_to(d, to, v);
+};
+
+// --- typeid --------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:info_type = TypeId(Desk->:d) never fails {
+    if (d.types.info.i != 0i64) { pass d.types.info; }
+    List<TypePart>:l = raw list_init::<TypePart>(2i64);
+    drop add_part(d, @l, "_vptr.type_info", raw pointer_to(d, raw known_type(d, T_VOID)), 0i64, 0i64);
+    drop add_part(d, @l, "__name", raw pointer_to(d, raw with_quality(d, TypeKind.Const, raw known_type(d, T_CHAR))), 0i64, 0i64);
+    TypePart:second = l[1i64];
+    second.at = 8i64;
+    l[1i64] = second;
+    TypeId:t = raw finish_type(d, TypeKind.Structure, "gdb_gnu_v3_type_info", 16i64, @l);
+    d.types.info = t;
+    pass t;
+};
+// Where the program describes a type, if it does. A library's description of one counts as well.
+func:description_of = uint64(Desk->:d, string:name) never fails {
+    string:wanted = string_concat("typeinfo for ", name);
+    for (int64:i in 1i64...d.s.images.count) {
+        Image:m = d.s.images[i];
+        if (m.file < 0i64) { continue; }
+        ImageId:own = ImageId{ i: i };
+        for (int64:k in m.first_symbol...(m.first_symbol + m.symbol_count)) {
+            if (!(raw symbol_begins(@d.s, @d.f, own, SymbolId{ i: k }, "_ZTI"))) { continue; }
+            string:n = raw symbol_name(@d.s, @d.f, own, SymbolId{ i: k });
+            if (raw is_written_like(raw readable(d, n, false), wanted)) { pass d.s.symbols[k].address +% m.bias; }
+        }
+    }
+    pass 0u64;
+};
+pub func:type_info_of = ValueId(Desk->:d, TypeId:given, bool:quiet) never fails {
+    TypeId:t = raw plain_type(d, given);
+    if (raw is_reference_kind(d.s.types[t.i].kind)) { t = raw plain_type(d, d.s.types[t.i].target); }
+    TypeId:own = raw info_type(d);
+    if (quiet) { pass raw zero_value(d, own); }
+    string:name = raw type_text(d, t);
+    uint64:at = raw description_of(d, name);
+    if (at == 0u64) { drop wrong_name(d, Code.ExprTypes, "could not find typeinfo symbol for '", raw without_blanks(name), "'"); pass NO_VALUE; }
+    pass raw value_at(d, own, at);
+};
+pub func:type_info_of_value = ValueId(Desk->:d, ValueId:given, bool:quiet) never fails {
+    ValueId:v = raw followed_reference(d, given);
+    if (d.failed) { pass NO_VALUE; }
+    if (!quiet && (raw is_struct_kind(raw value_kind(d, v)))) { v = raw whole_object(d, v); if (d.failed) { pass NO_VALUE; } }
+    pass raw type_info_of(d, raw value_type(d, v), quiet);
+};
+
+// --- info vtbl ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+struct:TableRow = { TypeId:type; uint64:address; int64:last; };
+
+func:last_slot = int64(Desk->:d, TypeId:class_) never fails {
+    int64:most = 0i64 - 1i64;
+    List<Method>:all = raw methods_of(d, class_);
+    for (int64:i in 0i64...all.count) { if (all[i].is_virtual) { int64:n = raw virtual_slot(d, all[i].entry); if (n > most) { most = n; } } }
+    pass most;
+};
+// The tables of an object, each with its functions: one for each part that has a table of its own.
+pub func:show_tables = NIL(Desk->:d, ValueId:given) never fails {
+    ValueId:v = raw followed_reference(d, given);
+    if (d.failed) { pass NIL; }
+    if ((raw value_kind(d, v)) == TypeKind.Pointer) {
+        TypeKind:to = d.s.types[(raw plain_type(d, d.s.types[(raw plain_type(d, raw value_type(d, v))).i].target)).i].kind;
+        if (to == TypeKind.Void || (raw is_struct_kind(to))) { v = raw pointed_to(d, v); if (d.failed) { pass NIL; } }
+    }
+    if (!(raw has_table(d, raw value_type(d, v), 0i64)) || d.s.values[v.i].whereabouts != Whereabouts.Memory) { drop say_line(d, "This object does not have a virtual function table"); pass NIL; }
+    List<ObjectPart>:all = raw parts_of_object(d, v);
+    if (d.failed) { pass NIL; }
+    List<TableRow>:rows = raw list_init::<TableRow>(4i64);
+    for (int64:i in 0i64...all.count) {
+        int64:n = raw last_slot(d, all[i].type);
+        int64:k = 0i64;
+        while (k < rows.count) decreases rows.count - k { if (rows[k].address == all[i].address) { break; } k = k + 1i64; }
+        if (k < rows.count) { TableRow:own = rows[k]; if (n > own.last) { own.last = n; rows[k] = own; } continue; }
+        drop list_push(@rows, TableRow{ type: all[i].type, address: all[i].address, last: n });
+    }
+    // By where they are
+    for (int64:i in 1i64...rows.count) { TableRow:own = rows[i]; int64:k = i; while (k > 0i64) decreases k { if (rows[k - 1i64].address <= own.address) { break; } rows[k] = rows[k - 1i64]; k = k - 1i64; } rows[k] = own; }
+    Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+    int64:shown = 0i64;
+    for (int64:i in 0i64...rows.count) {
+        TableRow:own = rows[i];
+        if (own.last < 0i64) { continue; }
+        if ((raw memory(d, own.address, b, 0i64, 8i64)) != 8i64) { drop no_access(d, own.address); pass NIL; }
+        uint64:table = raw get64(b, 0i64);
+        if (shown > 0i64) { drop say_line(d, ""); }
+        shown = shown + 1i64;
+        drop say(d, "vtable for '");
+        drop say(d, raw type_name(d, own.type));
+        drop say(d, "' @ ");
+        drop say_hex(d, table);
+        drop say(d, " (subobject @ ");
+        drop say_hex(d, own.address);
+        drop say_line(d, "):");
+        for (int64:k in 0i64...(own.last + 1i64)) {
+            drop say(d, "[");
+            drop say_number(d, k);
+            drop say(d, "]: ");
+            uint64:at = table +% ((k * 8i64) =>! uint64);
+            if ((raw memory(d, at, b, 0i64, 8i64)) != 8i64) { d.failed = false; drop say(d, "<error: Cannot access memory at address "); drop say_hex(d, at); drop say_line(d, ">"); continue; }
+            uint64:to = raw get64(b, 0i64);
+            drop say_hex(d, to);
+            discard(raw put_symbol(d, @d.out, to, true, false));
+            drop say_line(d, "");
+        }
+    }
+    pass NIL;
+};

@@ -41,6 +41,7 @@ use "./spaces.npk".*;
 use "./forks.npk".*;
 use "./checkpoints.npk".*;
 use "../target/core.npk".*;
+use "./steps.npk".*;
 
 // Why the SIGTRAP came, if a step has led into the handler of a signal: the kernel puts the signal's own number there
 fixed int64:ENTERED = 5i64;
@@ -624,6 +625,14 @@ func:goal_reached = bool(Desk->:d, uint64:address) never fails {
         if (g.address != address) { continue; }
         if (g.any_frame) { d.run.goal_function = g.function; pass true; }
         if (d.s.here_thread.i != d.run.goal_thread.i) { continue; }
+        if (g.above != 0u64) {
+            // Only a handler whose source is known, for the library has some too
+            if (raw has_frame(d, 1i64)) {
+                int64:row = d.frames[1i64].physical + 1i64;
+                if (d.frames[d.frames[row].physical].cfa > g.above && (raw has_line(d, d.s.frames[row].pc))) { d.run.caught = true; pass true; }
+            }
+            continue;
+        }
         if (g.sp != 0u64) { if ((raw register_of(d, d.s.here_thread, RSP)) == g.sp) { d.run.goal_was_return = true; pass true; } continue; }
         if (raw has_frame(d, 0i64)) { if (d.frames[d.frames[1i64].physical].cfa == g.cfa) { d.run.goal_function = g.function; pass true; } }
     }

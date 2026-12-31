@@ -1,0 +1,249 @@
+// What things are called in languages with scopes, C++ above all: `zoo::Animal::walk(int)` (plan doc 01 §6, WP-32).
+//
+// The debug information says each name alone, and what it's in by where it stands. A unit's scopes are gone over once, when somebody
+// asks for the first time. A function's parameters are written as in the name of its symbol, for that's what gdb shows.
+
+mod:cpp_names;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../value/print_type.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../image/symbols.npk".*;
+use "./name_store.npk".*;
+use "./mangled_name.npk".*;
+use "./demangle.npk".*;
+use "../cmd/settings.npk".*;
+use "./signatures.npk".*;
+use "./cpp_scope.npk".*;
+use "./canonical.npk".*;
+
+func:is_scope = bool(uint64:tag) pure never fails {
+    pass tag == TAG_NAMESPACE || tag == TAG_MODULE || tag == TAG_STRUCTURE_TYPE || tag == TAG_CLASS_TYPE || tag == TAG_UNION_TYPE || tag == TAG_INTERFACE_TYPE || tag == TAG_ENUMERATION_TYPE || tag == TAG_SUBPROGRAM;
+};
+// The scopes below an entry, from outside to inside. What a block has belongs to its function.
+func:scopes_below = NIL(Desk->:d, Walk->:w, Entry:e, int64:parent, int64:depth) never fails {
+    if (depth > 60i64) { pass NIL; }
+    Entry:c = raw first_child(@d.dw.abbrevs, w, e);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        int64:next = raw sibling(@d.dw.abbrevs, w, c);
+        if (c.tag == TAG_IMPORTED_MODULE || c.tag == TAG_IMPORTED_DECLARATION) {
+            DieRef:what = raw led_to(@d.s, @d.dw, w, raw said_by(@d.dw.abbrevs, w, c, AT_IMPORT));
+            if (what.of.i != 0i64) {
+                string:own = raw copy_of(raw said_text(raw said_by(@d.dw.abbrevs, w, c, AT_NAME)));
+                if (own.len == 0i64) { own = raw copy_of(raw said_text(raw entry_name(@d.s, @d.dw, what))); }
+                drop list_push(@d.scopes.usings, UsingRow{ scope: parent, what: what, name: raw name_id(@d.s, @d.names, own), all: c.tag == TAG_IMPORTED_MODULE });
+            }
+        }
+        if (c.children) {
+            if (raw is_scope(c.tag)) {
+                int64:row = d.scopes.rows.count;
+                drop list_push(@d.scopes.rows, ScopeRow{ at: c.at, ends: next, parent: parent, tag: c.tag });
+                drop scopes_below(d, w, c, row, depth + 1i64);
+            }
+            else if (c.tag == TAG_LEXICAL_BLOCK) { drop scopes_below(d, w, c, parent, depth + 1i64); }
+        }
+        if (next <= c.at) { break; }
+        c = raw entry_at(@d.dw.abbrevs, w, next);
+    }
+    pass NIL;
+};
+pub func:scopes_of = UnitScopes(Desk->:d, UnitId:u) never fails {
+    while (d.scopes.units.count <= u.i) decreases (u.i - d.scopes.units.count) + 1i64 { drop list_push(@d.scopes.units, UnitScopes{ ready: false, first: 0i64, count: 0i64, first_using: 0i64, using_count: 0i64 }); }
+    if (d.scopes.units[u.i].ready) { pass d.scopes.units[u.i]; }
+    UnitScopes:x = UnitScopes{ ready: true, first: d.scopes.rows.count, count: 0i64, first_using: d.scopes.usings.count, using_count: 0i64 };
+    Walk:w = raw walk_of(@d.s, @d.dw, u);
+    drop scopes_below(d, @w, raw first_entry(@d.dw.abbrevs, @w), 0i64 - 1i64, 0i64);
+    x.count = d.scopes.rows.count - x.first;
+    x.using_count = d.scopes.usings.count - x.first_using;
+    d.scopes.units[u.i] = x;
+    pass x;
+};
+// The row of the innermost scope that an entry lies in, or -1.
+pub func:scope_around = int64(Desk->:d, DieRef:e) never fails {
+    UnitScopes:x = raw scopes_of(d, e.of);
+    int64:lo = x.first;
+    int64:hi = x.first + x.count;
+    while (lo < hi) decreases hi - lo {
+        int64:mid = lo + ((hi - lo) / 2i64);
+        if (d.scopes.rows[mid].at < e.at) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    int64:i = lo - 1i64;
+    if (i < x.first) { pass 0i64 - 1i64; }
+    while (i >= 0i64) decreases i + 1i64 {
+        if (e.at < d.scopes.rows[i].ends) { pass i; }
+        int64:up = d.scopes.rows[i].parent;
+        if (up >= i) { break; }                                // it can't be
+        i = up;
+    }
+    pass 0i64 - 1i64;
+};
+
+// The entry that declares what another one defines or repeats, for it stands where its name belongs.
+pub func:declared_by = DieRef(Desk->:d, DieRef:e) never fails {
+    DieRef:at = e;
+    for (int64:turn in 0i64...8i64) {
+        if (at.of.i == 0i64) { break; }
+        Place:p = raw place_of(@d.s, @d.dw, at);
+        Saying:v = raw said_by(@d.dw.abbrevs, @p.walk, p.entry, AT_SPECIFICATION);
+        if (v.what == Said.Nothing) { v = raw said_by(@d.dw.abbrevs, @p.walk, p.entry, AT_ABSTRACT_ORIGIN); }
+        if (v.what == Said.Nothing) { break; }
+        DieRef:to = raw led_to(@d.s, @d.dw, @p.walk, v);
+        if (to.of.i == 0i64) { break; }
+        at = to;
+    }
+    pass at;
+};
+
+// Writes what an entry lies in, each with `::` behind it.
+func:put_scopes = NIL(Desk->:d, Buf->:o, DieRef:e) never fails {
+    int64:i = raw scope_around(d, e);
+    List<int64>:chain = raw list_init::<int64>(4i64);
+    while (i >= 0i64 && chain.count < 64i64) decreases 64i64 - chain.count {
+        // The names in a function stand alone
+        if (d.scopes.rows[i].tag == TAG_SUBPROGRAM) { break; }
+        drop list_push(@chain, i);
+        i = d.scopes.rows[i].parent;
+    }
+    // The outermost one may only stand here, and be declared somewhere else: `struct Outer::Inner { ... };`
+    if (chain.count > 0i64 && chain.count < 64i64) {
+        DieRef:last = DieRef{ of: e.of, at: d.scopes.rows[chain[chain.count - 1i64]].at };
+        DieRef:declared = raw declared_by(d, last);
+        if (declared.at != last.at || declared.of.i != last.of.i) { drop put_scopes(d, o, declared); }
+    }
+    int64:k = chain.count;
+    while (k > 0i64) decreases k {
+        k = k - 1i64;
+        ScopeRow:x = d.scopes.rows[chain[k]];
+        DieRef:own = DieRef{ of: e.of, at: x.at };
+        string:n = raw copy_of(raw said_text(raw entry_name(@d.s, @d.dw, own)));
+        if (x.tag == TAG_ENUMERATION_TYPE) {
+            // Only an `enum class` has names of its own
+            Place:p = raw place_of(@d.s, @d.dw, own);
+            if (!(raw is_so(@d.dw.abbrevs, @p.walk, p.entry, AT_ENUM_CLASS))) { continue; }
+        }
+        if (n.len == 0i64) {
+            if (x.tag != TAG_NAMESPACE) { continue; }
+            drop put(o, "(anonymous namespace)");
+        }
+        else { drop put(o, n); }
+        drop put(o, "::");
+    }
+    pass NIL;
+};
+// The name of an entry with all that it's in, or an empty text if it has none. In C it's the name alone.
+pub func:scoped_name = string(Desk->:d, DieRef:e) never fails {
+    if (e.of.i == 0i64) { pass ""; }
+    string:own = raw copy_of(raw said_text(raw entry_name(@d.s, @d.dw, e)));
+    if (own.len == 0i64 || (raw is_c_unit(d, e.of))) { pass own; }
+    Buf:o = raw buf_new();
+    drop put_scopes(d, @o, raw declared_by(d, e));
+    drop put(@o, own);
+    if ((raw find_byte(raw buf_view(@o), 60u8, 0i64)) >= 0i64) { string:whole = raw buf_take(@o); pass raw canonical_name(whole); }
+    pass raw buf_take(@o);
+};
+
+// What a symbol of C++ or Rust stands for, or an empty text. `whole`: with what it returns.
+pub func:readable = string(Desk->:d, string:symbol, bool:whole) never fails {
+    if (!(raw is_mangled(symbol))) { pass ""; }
+    d.demangler.no_result = !whole;
+    // `_ZdlPvm@plt`: what's behind the sign stays
+    int64:sign = raw find_byte(symbol, 64u8, 0i64);
+    if (sign > 0i64) {
+        string:own = raw demangle(@d.demangler, raw copy_of(raw part(symbol, 0i64, sign)));
+        pass raw either(own.len > 0i64, string_concat(own, raw copy_of(raw from(symbol, sign))), "");
+    }
+    pass raw demangle(@d.demangler, symbol);
+};
+pub func:linkage_name = string(Desk->:d, DieRef:e) never fails {
+    DieRef:at = e;
+    for (int64:turn in 0i64...8i64) {
+        if (at.of.i == 0i64) { break; }
+        Place:p = raw place_of(@d.s, @d.dw, at);
+        Saying:n = raw said_by(@d.dw.abbrevs, @p.walk, p.entry, AT_LINKAGE_NAME);
+        if (n.what == Said.Text && n.len > 0i64) { pass raw copy_of(raw said_text(n)); }
+        Saying:v = raw said_by(@d.dw.abbrevs, @p.walk, p.entry, AT_SPECIFICATION);
+        if (v.what == Said.Nothing) { v = raw said_by(@d.dw.abbrevs, @p.walk, p.entry, AT_ABSTRACT_ORIGIN); }
+        if (v.what == Said.Nothing) { break; }
+        at = raw led_to(@d.s, @d.dw, @p.walk, v);
+    }
+    pass "";
+};
+// A function with the types that it takes: `zoo::Animal::walk(int)`.
+pub func:signature_of = string(Desk->:d, DieRef:e) never fails {
+    if (e.of.i == 0i64) { pass ""; }
+    if (raw is_c_unit(d, e.of)) { pass raw scoped_name(d, e); }
+    string:said = raw readable(d, raw linkage_name(d, e), false);
+    if (said.len > 0i64) { pass said; }
+    Buf:o = raw buf_new();
+    drop put(@o, raw scoped_name(d, e));
+    // As the linker's names have it: `char const*`
+    if (o.len > 0i64) { drop put(@o, raw canonical_words(raw parameters_of(d, raw type_of(d, e)))); }
+    pass raw buf_take(@o);
+};
+
+// What a symbol is shown as. `in_code` is for instructions and other bare addresses: there the names stay as the linker has them,
+// unless `print asm-demangle` is on.
+pub func:is_made_readable = bool(Desk->:d, bool:in_code) never fails { pass (raw is_on(d, S_PRINT_DEMANGLE)) && (!in_code || (raw is_on(d, S_PRINT_ASM_DEMANGLE))); };
+pub func:known_as = string(Desk->:d, Named:n, bool:in_code) never fails {
+    string:own = raw symbol_name(@d.s, @d.f, n.image, n.symbol);
+    if (!(raw is_made_readable(d, in_code))) { pass own; }
+    string:said = raw readable(d, own, true);
+    pass raw either(said.len > 0i64, said, own);
+};
+// The same for a function with debug information.
+pub func:function_known_as = string(Desk->:d, DieRef:e, bool:in_code) never fails {
+    if (!(raw is_made_readable(d, in_code))) { string:own = raw linkage_name(d, e); if (own.len > 0i64) { pass own; } }
+    pass raw signature_of(d, e);
+};
+// Whether two texts are the same but for blanks that say nothing: `add(char const *)` and `add(char const*)`.
+pub func:is_written_like = bool(string:a, string:b) never fails {
+    int64:i = 0i64;
+    int64:k = 0i64;
+    while (i < a.len || k < b.len) unbounded {                 // each round goes on in one of them
+        bool:blank_a = (raw byte_at(a, i)) == 32u8;
+        bool:blank_b = (raw byte_at(b, k)) == 32u8;
+        if (blank_a && !blank_b) { if ((raw is_word(raw byte_at(a, i + 1i64))) && i > 0i64 && (raw is_word(raw byte_at(a, i - 1i64)))) { pass false; } i = i + 1i64; continue; }
+        if (blank_b && !blank_a) { if ((raw is_word(raw byte_at(b, k + 1i64))) && k > 0i64 && (raw is_word(raw byte_at(b, k - 1i64)))) { pass false; } k = k + 1i64; continue; }
+        if (i >= a.len || k >= b.len || (raw byte_at(a, i)) != (raw byte_at(b, k))) { pass false; }
+        i = i + 1i64;
+        k = k + 1i64;
+    }
+    pass true;
+};
+// The way in which names of functions have their types: `char const*`, with nothing in front of the star.
+pub func:without_blanks = string(string:n) never fails {
+    Buf:o = raw buf_new();
+    for (int64:i in 0i64...n.len) {
+        uint8:c = raw byte_at(n, i);
+        uint8:next = raw byte_at(n, i + 1i64);
+        if (c == 32u8 && (next == 42u8 || next == 38u8)) { continue; }
+        drop put_byte(@o, c);
+    }
+    pass raw buf_take(@o);
+};
+// A signature without what's taken: `zoo::Animal::walk`.
+pub func:without_words = string(string:n) never fails {
+    int64:depth = 0i64;
+    int64:i = n.len;
+    // The last bracket that's closed at the outermost level, behind which only `const` and the like may stand
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        uint8:c = raw byte_at(n, i);
+        if (c == 41u8) { depth = depth + 1i64; }
+        if (c == 40u8) { depth = depth - 1i64; if (depth == 0i64) { pass raw copy_of(raw part(n, 0i64, is (i > 0i64) : i : n.len)); } }
+        if (depth == 0i64 && c == 58u8) { break; }
+    }
+    pass raw copy_of(n);
+};

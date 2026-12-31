@@ -2,6 +2,7 @@
 
 mod:list;
 
+use "../lang/cpp_names.npk".*;
 use "../contracts/handles.npk".*;
 use "../contracts/dwarf_spec.npk".*;
 use "../contracts/diag_catalog.npk".*;
@@ -27,6 +28,7 @@ use "./spots.npk".*;
 use "../value/value.npk".*;
 use "../dwarf/types.npk".*;
 use "../value/print_value.npk".*;
+use "../expr/scene.npk".*;
 
 // --- list ----------------------------------------------------------------------------------------------------------------------------------
 
@@ -129,7 +131,7 @@ func:list_ = NIL(Desk->:d, string:words) never fails {
             drop say(d, " is in ");
             Here:h = raw here_at(d, first.address);
             FunctionRow:f = raw function_here(d, h);
-            if (f.entry.of.i != 0i64) { drop say(d, raw function_name(d, f)); drop say(d, " "); }
+            if (f.entry.of.i != 0i64) { drop say(d, raw function_known_as(d, f.entry, false)); drop say(d, " "); }
             drop say(d, "(");
             drop say(d, raw shown_name(d, first.file));
             drop say(d, ":");
@@ -182,7 +184,8 @@ func:say_spot = NIL(Desk->:d, Spot:x, string:name) never fails {
     drop say(d, "\", line number: ");
     drop say_number(d, x.line);
     drop say(d, ", symbol: \"");
-    drop say(d, raw either(name.len > 0i64, name, "???"));
+    string:own = is (x.entry.of.i != 0i64) : raw function_known_as(d, x.entry, false) : "";
+    drop say(d, raw either(own.len > 0i64, own, raw either(name.len > 0i64, name, "???")));
     drop say(d, "\"\n");
     pass NIL;
 };
@@ -217,12 +220,37 @@ func:ends_well = bool(Desk->:d, string:words, int64:at, int64:ends) never fails 
 };
 
 // An address with the name that's there.
-func:say_place = NIL(Desk->:d, uint64:at) never fails { drop put_hex(@d.out, at); discard(raw put_symbol(d, @d.out, at, true)); pass NIL; };
+func:say_place = NIL(Desk->:d, uint64:at) never fails { drop put_hex(@d.out, at); discard(raw put_symbol(d, @d.out, at, true, true)); pass NIL; };
 func:say_address = NIL(Desk->:d, uint64:at) never fails { drop put_hex(@d.out, at); pass NIL; };
 
 // --- info line --------------------------------------------------------------------------------------------------------------------------------
 
-func:line_told = NIL(Desk->:d, Spot:x) never fails {
+func:line_told = NIL(Desk->:d, Spot:given) never fails {
+    Spot:x = given;
+    // Behind a line without code comes the next one that has some
+    if (x.by_line && x.address == 0u64) {
+        List<int64>:files = raw list_init::<int64>(1i64);
+        drop list_push(@files, x.file);
+        List<Spot>:l = raw list_init::<Spot>(2i64);
+        drop places_of_line(d, @files, x.line, @l);
+        if (l.count > 0i64) { int64:line = x.line; x = l[0i64]; x.line = line; }
+    }
+    if (x.entry.of.i != 0i64 && x.address == 0u64) {
+        if ((raw tag_at(d, x.entry)) == TAG_VARIABLE) {
+            ValueId:v = raw value_of_entry(d, x.entry, NO_FRAME);
+            if (d.failed) { d.failed = false; }
+            else if (d.s.values[v.i].whereabouts == Whereabouts.Memory) {
+                drop say(d, "Line ");
+                drop say_number(d, x.line);
+                drop say(d, " of \"");
+                drop say(d, raw shown_name(d, x.file));
+                drop say(d, "\" is at address ");
+                drop say_place(d, d.s.values[v.i].address);
+                drop say_line(d, " but contains no code.");
+                pass NIL;
+            }
+        }
+    }
     if (x.by_address && x.file == 0i64) {
         drop say(d, "No line number information available for address ");
         drop say_place(d, x.address);
@@ -278,7 +306,7 @@ func:info_line = NIL(Desk->:d, string:words) never fails {
         drop line_told(d, x);
         pass NIL;
     }
-    Where:w = raw read_where_shown(d, words);
+    Where:w = raw read_where_shown(d, words, true);
     if (!w.good) { pass NIL; }
     if (!(raw ends_well(d, words, w.next, 0i64 - 1i64))) { pass NIL; }
     Number:asked = raw digits(raw from(words, (raw find_byte(words, 58u8, 0i64)) + 1i64), 0i64, 10u64);
