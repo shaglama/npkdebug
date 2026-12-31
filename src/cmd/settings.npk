@@ -104,6 +104,8 @@ func:set_number = NIL(Desk->:d, int64:id, string:v, bool:has_limit, string:which
     defer { drop buf_free(@b); }
     drop put_signed(@b, value);
     string:shown = raw buf_copy(@b);
+    // With less than 16 bytes some numbers couldn't be read either. gdb says so as an error, and takes 16
+    if (id == S_MAX_VALUE_SIZE && value >= 0i64 && value < 16i64) { drop keep(d, id, "16", 16i64); drop wrong(d, Code.CliWords, "max-value-size set too low, increasing to 16 bytes"); pass NIL; }
     // 0 and the numbers below it mean something else for each setting. All below -1 are like -5
     if (value <= 0i64) {
         int64:how = raw is_taken(which, raw either(value < 0i64 - 1i64, "-5", shown));

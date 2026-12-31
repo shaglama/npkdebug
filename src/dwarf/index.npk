@@ -226,6 +226,19 @@ func:what_is = What(int64:tag) pure never fails {
     pass What.Other;
 };
 
+// Where a function is said to be that the linker has left out, because nobody needed it: at 0, or at the highest address of all.
+pub func:is_dropped = bool(uint64:address) pure never fails { pass address == 0u64 || address >= ~1u64; };
+// The same for a variable, whose place is an expression with nothing but an address.
+func:is_nowhere_at_all = bool(Dwarf->:d, Unit->:u, Saying:place) never fails {
+    if (place.what != Said.Bytes || place.len < 2i64 || place.len > 9i64) { pass false; }
+    uint8[]:x = raw bytes_in(raw said_bytes(place));
+    Cur:r = raw cur_of(x, 0i64, x.len);
+    uint64:op = raw r_sized(x, @r, 1i64);
+    if (op == OP_ADDR && place.len == 9i64) { pass raw is_dropped(raw r_sized(x, @r, 8i64)); }
+    if (op != OP_ADDRX) { pass false; }
+    uint64:i = raw r_uleb(x, @r);
+    pass r.at == x.len && !r.bad && (raw is_dropped(raw indexed_address(d, u, i)));
+};
 pub func:is_c = bool(uint64:language) pure never fails {
     pass language == LANG_C || language == LANG_C89 || language == LANG_C99 || language == LANG_C11 || language == LANG_C17
         || language == LANG_MIPS_ASSEMBLER || language == LANG_ASSEMBLY || language == 0u64;
@@ -278,6 +291,7 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
             bool:declared = false;
             bool:has_code = false;
             bool:has_place = false;
+            bool:dropped = false;
             bool:is_global = false;
             bool:folded_only = false;
             bool:enum_class = false;
@@ -293,9 +307,11 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
                 else if (x == AT_EXTERNAL) { is_global = (raw read_said(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
                 else if (x == AT_SPECIFICATION || x == AT_ABSTRACT_ORIGIN) { Saying:v = raw read_said(d, @u, b, section, @r, form, p.constant); if (v.what == Said.Entry && v.number < (section.len =>! uint64)) { target = v.number =>! int64; } }
                 else if (x == AT_SIBLING) { Saying:v = raw read_said(d, @u, b, section, @r, form, p.constant); if (v.what == Said.Entry && v.number <= (u.ends =>! uint64)) { next = v.number =>! int64; } }
+                else if (x == AT_LOW_PC) { if (!(raw is_dropped((raw read_said(d, @u, b, section, @r, form, p.constant)).number))) { has_code = true; } }
+                else if (x == AT_LOCATION) { if (raw is_nowhere_at_all(d, @u, raw read_said(d, @u, b, section, @r, form, p.constant))) { dropped = true; } else { has_place = true; } }
                 else {
-                    if (x == AT_LOW_PC || x == AT_RANGES) { has_code = true; }
-                    else if (x == AT_LOCATION || x == AT_CONST_VALUE) { has_place = true; }
+                    if (x == AT_RANGES) { has_code = true; }
+                    else if (x == AT_CONST_VALUE) { has_place = true; }
                     else if (x == AT_INLINE) { folded_only = true; }
                     else if (x == AT_ENUM_CLASS) { enum_class = true; }
                     if (p.len >= 0i32) { drop skip(@r, p.len => int64); } else { drop skip_form(b, @r, form, o, version); }
@@ -306,7 +322,7 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
             bool:counts = false;
             bool:goes_in = false;
             if (what == What.Function) { counts = has_code || folded_only; }
-            else if (what == What.Variable || what == What.Member) { kind = NameKind.Variable; counts = has_place || (what == What.Variable && !declared); if (what == What.Member) { counts = is_global && has_place; } }
+            else if (what == What.Variable || what == What.Member) { kind = NameKind.Variable; counts = has_place || (what == What.Variable && !declared && !dropped); if (what == What.Member) { counts = is_global && has_place; } }
             else if (what == What.Type) { kind = NameKind.Type; counts = !declared; }
             else if (what == What.Tag) { kind = NameKind.Tag; counts = !declared; goes_in = !plain; }
             else if (what == What.Enum) { kind = NameKind.Tag; counts = !declared; goes_in = true; }

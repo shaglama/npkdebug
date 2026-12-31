@@ -126,6 +126,9 @@ pub func:undefined_format = NIL(Desk->:d, uint8:c) never fails {
 func:read_letters = int64(Desk->:d, string:words, int64:at, string:command, Look->:l) never fails {
     if ((raw byte_at(words, at)) != 47u8) { pass at; }
     Asked:a = raw read_format(d, words, at + 1i64);
+    // `print/r` goes on with the letter of the one before, and `x` with that of `print`
+    bool:goes_on = !(raw same(command, "output"));
+    if (goes_on && a.format == 0u8) { a.format = d.vals.last_format; }
     if (a.format == 105u8 || a.format == 109u8) {
         drop wrong(d, Code.CliWords, "Format letter \"");
         drop put_byte(@d.said, a.format);
@@ -137,6 +140,7 @@ func:read_letters = int64(Desk->:d, string:words, int64:at, string:command, Look
     if (a.size != 0u8) { drop wrong_name(d, Code.CliWords, "Size letters are meaningless in \"", command, "\" command."); pass at; }
     if (a.count != 1i64) { drop wrong_name(d, Code.CliWords, "Item count other than 1 is meaningless in \"", command, "\" command."); pass at; }
     if (a.format != 0u8 && !(raw is_format(a.format))) { drop undefined_format(d, a.format); pass at; }
+    if (goes_on) { d.vals.last_format = a.format; }
     l.format = a.format;
     if (a.raw_) { l.raw_values = true; }
     int64:i = a.next;
