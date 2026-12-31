@@ -150,7 +150,7 @@ pub func:scoped_name = string(Desk->:d, DieRef:e) never fails {
     Buf:o = raw buf_new();
     drop put_scopes(d, @o, raw declared_by(d, e));
     drop put(@o, own);
-    if ((raw find_byte(raw buf_view(@o), 60u8, 0i64)) >= 0i64) { string:whole = raw buf_take(@o); pass raw canonical_name(whole); }
+    if (d.s.units[e.of.i].language != LANG_RUST && (raw find_byte(raw buf_view(@o), 60u8, 0i64)) >= 0i64) { string:whole = raw buf_take(@o); pass raw canonical_name(whole); }
     pass raw buf_take(@o);
 };
 
@@ -183,7 +183,8 @@ pub func:linkage_name = string(Desk->:d, DieRef:e) never fails {
 // A function with the types that it takes: `zoo::Animal::walk(int)`.
 pub func:signature_of = string(Desk->:d, DieRef:e) never fails {
     if (e.of.i == 0i64) { pass ""; }
-    if (raw is_c_unit(d, e.of)) { pass raw scoped_name(d, e); }
+    // Of a function of Rust the symbol doesn't say what it was made for
+    if ((raw is_c_unit(d, e.of)) || d.s.units[e.of.i].language == LANG_RUST) { pass raw scoped_name(d, e); }
     string:said = raw readable(d, raw linkage_name(d, e), false);
     if (said.len > 0i64) { pass said; }
     Buf:o = raw buf_new();

@@ -1,0 +1,791 @@
+// Works out expressions of Rust (plan doc 02 §3, WP-33): fields of variants, slices, literals of structures, methods, and arithmetic with
+// the names that Rust has for its numbers. What's as in C, eval.npk does.
+
+mod:rust_work;
+
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../value/value.npk".*;
+use "../value/value_store.npk".*;
+use "../value/arith.npk".*;
+use "../value/floats.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/eval.npk".*;
+use "../expr/call.npk".*;
+use "./cpp_names.npk".*;
+use "./rust.npk".*;
+use "./rust_call.npk".*;
+use "./rust_expr.npk".*;
+use "../cmd/running.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../image/symbols.npk".*;
+
+pub func:refuse_rust = ValueId(Desk->:d, string:what) never fails { drop wrong(d, Code.ExprTypes, what); pass NO_VALUE; };
+func:refuse_named = ValueId(Desk->:d, string:front, string:name, string:behind_) never fails { drop wrong_name(d, Code.ExprTypes, front, name, behind_); pass NO_VALUE; };
+
+// --- values made for others --------------------------------------------------------------------------------------------------------------------
+
+func:pair_value = ValueId(Desk->:d, TypeId:t, uint64:first, uint64:second) never fails {
+    ValueId:v = raw zero_value(d, t);
+    drop put64(d.vals.room, d.s.values[v.i].bytes_at, first);
+    drop put64(d.vals.room, d.s.values[v.i].bytes_at + 8i64, second);
+    pass v;
+};
+// A text of ours, once it's needed in the program.
+pub func:placed_text = ValueId(Desk->:d, ValueId:v) never fails {
+    int64:n = d.s.values[v.i].len - 16i64;
+    if (!(raw can_go(d))) { pass raw refuse_rust(d, "evaluation of this expression requires the target program to be active"); }
+    uint64:at = raw room_in_program(d, is (n < 1i64) : 1i64 : n);
+    if (d.failed) { pass NO_VALUE; }
+    if (n > 0i64) { if (!(raw change_memory(d, at, d.vals.room, d.s.values[v.i].bytes_at + 16i64, n))) { pass NO_VALUE; } }
+    pass raw pair_value(d, d.s.values[v.i].type, at, n =>! uint64);
+};
+func:same_type = bool(Desk->:d, TypeId:a, TypeId:b) never fails {
+    TypeId:x = raw plain_type(d, a);
+    TypeId:y = raw plain_type(d, b);
+    pass x.i == y.i || (raw same(raw rust_type_text(d, x), raw rust_type_text(d, y)));
+};
+// A value as something of type `goal` has it: a number of its size, an array element by element, a tuple by its fields, and &[T; n] where
+// &[T] is wanted.
+pub func:fitted = ValueId(Desk->:d, TypeId:goal, ValueId:v, int64:depth) never fails {
+    if (d.failed) { pass NO_VALUE; }
+    if (d.vals.more[v.i].text && (raw is_struct_kind(raw value_kind(d, v)))) {
+        if ((raw rust_form(d, goal)) != RustForm.Text) { pass raw refuse_rust(d, "Invalid cast."); }
+        pass raw retyped(d, raw placed_text(d, v), goal);
+    }
+    TypeId:to = raw plain_type(d, goal);
+    TypeId:from_ = raw plain_type(d, raw value_type(d, v));
+    Type:t = d.s.types[to.i];
+    Type:s = d.s.types[from_.i];
+    if (to.i == from_.i) { pass v; }
+    // () is nothing, whatever the debug information makes of it
+    if ((s.kind == TypeKind.Void || s.size == 0i64) && (t.kind == TypeKind.Void || t.size == 0i64) && !(raw is_struct_kind(t.kind)) && t.kind != TypeKind.Array) { ValueId:z = raw zero_value(d, goal); pass z; }
+    if (depth > 30i64) { pass raw refuse_rust(d, "Invalid cast."); }
+    if (t.kind == TypeKind.Array && s.kind == TypeKind.Array) {
+        int64:n = raw array_len(d, to);
+        if (n != (raw array_len(d, from_))) { pass raw refuse_rust(d, "Invalid cast."); }
+        if ((raw same_type(d, t.target, s.target)) || n > 65536i64) { pass raw retyped(d, v, goal); }
+        ValueId:all = raw zero_value(d, goal);
+        int64:each = raw type_size(d, t.target);
+        for (int64:i in 0i64...n) {
+            ValueId:one = raw fitted(d, t.target, raw element_value(d, v, i => int128), depth + 1i64);
+            if (d.failed || !(raw fetched(d, one))) { pass NO_VALUE; }
+            drop block_copy(d.vals.room, d.s.values[all.i].bytes_at + (i * each), d.vals.room, d.s.values[one.i].bytes_at, each);
+        }
+        pass all;
+    }
+    bool:slice = (raw is_struct_kind(t.kind)) && (raw rust_form(d, to)) == RustForm.Slice;
+    if (slice && s.kind == TypeKind.Pointer) {
+        TypeId:many = raw plain_type(d, s.target);
+        if (d.s.types[many.i].kind == TypeKind.Array) {
+            uint64:at = raw address_in(d, v);
+            if (d.failed) { pass NO_VALUE; }
+            pass raw pair_value(d, goal, at, (raw array_len(d, many)) =>! uint64);
+        }
+    }
+    if ((raw is_struct_kind(t.kind)) || (raw is_struct_kind(s.kind))) {
+        if (!(raw is_struct_kind(t.kind)) || !(raw is_struct_kind(s.kind))) { pass raw refuse_rust(d, "Invalid cast."); }
+        bool:known = raw same_type(d, to, from_);
+        if (known && s.entry.of.i != 0i64) { pass raw retyped(d, v, goal); }
+        if (slice && (raw rust_form(d, from_)) == RustForm.Slice) { pass raw retyped(d, v, goal); }
+        // One of ours has its fields in the order of their numbers, and the compiler's need not
+        int64:n = raw part_count(d, to);
+        if ((!known && !((raw rust_form(d, to)) == RustForm.Tuple && (raw rust_form(d, from_)) == RustForm.Tuple)) || n != (raw part_count(d, from_))) { pass raw refuse_rust(d, "Invalid cast."); }
+        ValueId:all = raw zero_value(d, goal);
+        for (int64:i in 0i64...n) {
+            TypePart:p = raw type_part(d, to, i);
+            string:name = raw copy_of(raw name_text(@d.s, p.name));
+            for (int64:k in 0i64...n) {
+                TypePart:q = raw type_part(d, from_, k);
+                if (!(raw same(raw name_text(@d.s, q.name), name))) { continue; }
+                ValueId:one = raw fitted(d, p.type, raw field_value(d, v, q), depth + 1i64);
+                if (d.failed) { pass NO_VALUE; }
+                drop put_part(d, all, p, one);
+                if (d.failed) { pass NO_VALUE; }
+            }
+        }
+        pass all;
+    }
+    if (t.kind == TypeKind.Array || s.kind == TypeKind.Array) { pass raw refuse_rust(d, "Invalid cast."); }
+    pass raw cast_to(d, goal, v);
+};
+
+// --- variants --------------------------------------------------------------------------------------------------------------------------------------
+
+// The enum that a structure is a variant of, and which one, or NO_TYPE.
+#[derive(Copy)]
+struct:VariantAt = { TypeId:of; int64:part; };
+func:variant_at = VariantAt(Desk->:d, TypeId:t) never fails {
+    VariantAt:none = VariantAt{ of: NO_TYPE, part: 0i64 };
+    TypeId:p = raw plain_type(d, t);
+    DieRef:e = d.s.types[p.i].entry;
+    if (e.of.i == 0i64 || !(raw is_rust_unit(d, e.of))) { pass none; }
+    DieRef:around = raw parent_of(d, e);
+    if (around.of.i == 0i64) { pass none; }
+    if ((raw tag_at(d, around)) != TAG_STRUCTURE_TYPE) { pass none; }
+    TypeId:whole = raw type_of(d, around);
+    if (d.s.types[whole.i].kind != TypeKind.Variant) { pass none; }
+    int64:n = raw part_count(d, whole);
+    for (int64:i in 0i64...n) { if ((raw plain_type(d, (raw type_part(d, whole, i)).type)).i == p.i) { pass VariantAt{ of: whole, part: i }; } }
+    pass none;
+};
+// An enum with this variant, and with the number that says so.
+func:as_enum = ValueId(Desk->:d, VariantAt:at, ValueId:inner) never fails {
+    if (!(raw fetched(d, inner))) { pass NO_VALUE; }
+    ValueId:v = raw zero_value(d, at.of);
+    drop put_part(d, v, raw type_part(d, at.of, at.part), inner);
+    TypeMore:m = d.types.more[at.of.i];
+    if (m.told_by < 0i64) { pass v; }
+    int64:i = m.first_choice;
+    while (i < d.types.choices.count) decreases d.types.choices.count - i {
+        ChoiceRow:c = d.types.choices[i];
+        if (c.part < 0i64) { break; }
+        if (c.part == at.part && !c.otherwise) { TypePart:told = d.s.type_parts[m.told_by]; drop put_part(d, v, told, raw value_of_bits(d, told.type, c.low => uint128)); break; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+// A structure without fields stands for its only value.
+func:value_of_type = ValueId(Desk->:d, TypeId:t) never fails {
+    TypeId:p = raw plain_type(d, t);
+    if (!(raw is_struct_kind(d.s.types[p.i].kind)) || (raw rust_form(d, p)) != RustForm.Unit || d.s.types[p.i].declared_only) { pass raw refuse_rust(d, "Attempt to use a type name as an expression"); }
+    VariantAt:at = raw variant_at(d, p);
+    ValueId:v = raw zero_value(d, t);
+    pass is (at.of.i == 0i64) : v : raw as_enum(d, at, v);
+};
+
+// --- fields ----------------------------------------------------------------------------------------------------------------------------------------------
+
+// What `.` begins with: references lead on by themselves.
+func:led_to_object = ValueId(Desk->:d, ValueId:given) never fails {
+    ValueId:v = given;
+    for (int64:turn in 0i64...8i64) { if (d.failed || (raw value_kind(d, v)) != TypeKind.Pointer) { break; } v = raw pointed_to(d, v); }
+    pass is (d.failed) : NO_VALUE : v;
+};
+func:part_called = int64(Desk->:d, TypeId:p, string:name) never fails {
+    int64:n = raw part_count(d, p);
+    for (int64:i in 0i64...n) { if (raw same(raw name_text(@d.s, (raw type_part(d, p, i)).name), name)) { pass i; } }
+    pass 0i64 - 1i64;
+};
+func:numbered_of = bool(Desk->:d, TypeId:p) never fails { pass (raw part_called(d, p, "__0")) >= 0i64; };
+// "Cannot access field 2 of WHAT, there are only 1 fields"
+func:too_few = ValueId(Desk->:d, string:number, string:what, int64:n) never fails {
+    Buf:o = raw buf_new();
+    drop put(@o, "Cannot access field "); drop put(@o, number); drop put(@o, " of "); drop put(@o, what); drop put(@o, ", there are only "); drop put_signed(@o, n); drop put(@o, " fields");
+    pass raw refuse_rust(d, raw buf_take(@o));
+};
+pub func:rust_field = ValueId(Desk->:d, ValueId:given, string:name, bool:number) never fails {
+    ValueId:v = raw led_to_object(d, given);
+    if (d.failed) { pass NO_VALUE; }
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    string:not_anonymous = "Anonymous field access is only allowed on tuples, tuple structs, and tuple-like enum variants";
+    if (!(raw is_struct_kind(d.s.types[p.i].kind))) { if (number) { pass raw refuse_rust(d, not_anonymous); } pass raw refuse_rust(d, "Attempt to extract a component of a value that is not a structure."); }
+    string:field = is (number) : string_concat("__", name) : string_concat("", name);
+    string:whole = raw type_name(d, p);
+    RustForm:form = raw rust_form(d, p);
+    if (form == RustForm.Enum) {
+        int64:which = raw variant_of(d, v);
+        if (d.failed) { pass NO_VALUE; }
+        if (which < 0i64) { pass raw refuse_rust(d, "Could not find active enum variant"); }
+        TypePart:x = raw type_part(d, p, which);
+        string:variant = string_concat(string_concat(whole, "::"), raw copy_of(raw name_text(@d.s, x.name)));
+        ValueId:inner = raw field_value(d, v, x);
+        if (d.failed) { pass NO_VALUE; }
+        TypeId:ip = raw plain_type(d, x.type);
+        int64:n = raw part_count(d, ip);
+        bool:numbered = raw numbered_of(d, ip);
+        int64:at = raw part_called(d, ip, field);
+        if (at >= 0i64) { pass raw field_value(d, inner, raw type_part(d, ip, at)); }
+        if (number) {
+            if (n > 0i64 && !numbered) { pass raw refuse_named(d, "Variant ", variant, " is not a tuple variant"); }
+            pass raw too_few(d, name, string_concat("variant ", variant), n);
+        }
+        if (numbered) {
+            Buf:o = raw buf_new();
+            drop put(@o, "Attempting to access named field "); drop put(@o, name); drop put(@o, " of tuple variant "); drop put(@o, variant); drop put(@o, ", which has only anonymous fields");
+            pass raw refuse_rust(d, raw buf_take(@o));
+        }
+        pass raw refuse_named(d, "Could not find field ", string_concat(string_concat(name, " of struct variant "), variant), "");
+    }
+    if (number && form == RustForm.Union) { pass raw refuse_rust(d, not_anonymous); }
+    int64:at = raw part_called(d, p, field);
+    if (at >= 0i64) { pass raw field_value(d, v, raw type_part(d, p, at)); }
+    if (number) {
+        int64:n = raw part_count(d, p);
+        if (n > 0i64 && !(raw numbered_of(d, p))) { pass raw refuse_named(d, "Attempting to access anonymous field ", string_concat(string_concat(name, " of "), whole), ", which is not a tuple, tuple struct, or tuple-like variant"); }
+        pass raw too_few(d, name, whole, n);
+    }
+    if (form == RustForm.Text || form == RustForm.Slice) { pass raw refuse_rust(d, "Attempt to extract a component of a value that is not a structure."); }
+    drop wrong_name(d, Code.NameUnknown, "There is no member named ", name, ".");
+    pass NO_VALUE;
+};
+
+// --- elements and slices ----------------------------------------------------------------------------------------------------------------------------------
+
+// What can be asked for its elements: where they are, how many, and of which type. A text of ours is nowhere.
+#[derive(Copy)]
+struct:Row = { bool:good; TypeId:element; uint64:at; int64:len; bool:open; bool:text; TypeId:slice; ValueId:own; };       // `open`: nobody knows how long
+func:row_in = Row(Desk->:d, ValueId:given) never fails {
+    Row:x = Row{ good: false, element: NO_TYPE, at: 0u64, len: 0i64, open: false, text: false, slice: NO_TYPE, own: NO_VALUE };
+    ValueId:v = given;
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    if (d.s.types[p.i].kind == TypeKind.Pointer) {
+        TypeId:to = raw plain_type(d, d.s.types[p.i].target);
+        TypeKind:k = d.s.types[to.i].kind;
+        bool:leads = k == TypeKind.Array;
+        if (raw is_struct_kind(k)) { RustForm:f = raw rust_form(d, to); leads = f == RustForm.Slice || f == RustForm.Text; }
+        if (!leads) {
+            if (k == TypeKind.Void || k == TypeKind.Function) { pass x; }
+            x = Row{ good: true, element: d.s.types[p.i].target, at: raw address_in(d, v), len: 0i64, open: true, text: false, slice: NO_TYPE, own: NO_VALUE };
+            pass x;
+        }
+        v = raw pointed_to(d, v);
+        if (d.failed) { pass x; }
+        p = to;
+    }
+    Type:t = d.s.types[p.i];
+    if (t.kind == TypeKind.Array) {
+        x = Row{ good: true, element: t.target, at: d.s.values[v.i].address, len: raw array_len(d, p), open: false, text: false, slice: NO_TYPE, own: v };
+        pass x;
+    }
+    if (!(raw is_struct_kind(t.kind))) { pass x; }
+    RustForm:form = raw rust_form(d, p);
+    if (form != RustForm.Slice && form != RustForm.Text) { pass x; }
+    if (d.vals.more[v.i].text) { x = Row{ good: true, element: raw known_type(d, T_U8), at: 0u64, len: d.s.values[v.i].len - 16i64, open: false, text: true, slice: p, own: v }; pass x; }
+    ValueId:to = raw field_value(d, v, raw type_part(d, p, 0i64));
+    TypeId:element = d.s.types[(raw plain_type(d, raw value_type(d, to))).i].target;
+    uint64:at = raw address_in(d, to);
+    int64:n = (raw number_in(d, raw field_value(d, v, raw type_part(d, p, 1i64)))) =>! int64;
+    x = Row{ good: !d.failed, element: element, at: at, len: n, open: false, text: false, slice: raw value_type(d, v), own: NO_VALUE };
+    pass x;
+};
+func:rust_element = ValueId(Desk->:d, ValueId:a, ValueId:b) never fails {
+    Row:x = raw row_in(d, a);
+    if (d.failed) { pass NO_VALUE; }
+    if (!x.good) { pass raw refuse_rust(d, "Cannot subscript non-array type"); }
+    if (raw is_struct_kind(raw value_kind(d, b))) { pass raw refuse_rust(d, "Value can't be converted to integer."); }
+    int128:i = raw number_in(d, b);
+    if (d.failed) { pass NO_VALUE; }
+    if (!x.open) {
+        if (i < 0i128) { pass raw refuse_rust(d, "Index less than zero"); }
+        if (i >= (x.len => int128)) { pass raw refuse_rust(d, "Index greater than length"); }
+    }
+    if (x.own.i != 0i64 && !x.text) { pass raw element_value(d, x.own, i); }
+    if (x.text) { pass raw value_of_bits(d, x.element, (raw get8(d.vals.room, d.s.values[x.own.i].bytes_at + 16i64 + (i =>! int64))) => uint128); }
+    pass raw value_at(d, x.element, x.at +% (((i =>! uint128) =>! uint64) *% ((raw type_size(d, x.element)) =>! uint64)));
+};
+// &a[low..high]
+func:rust_slice = ValueId(Desk->:d, Tree->:t, int64:n) never fails {
+    Node:x = t.nodes[n];
+    Node:g = t.nodes[x.b];
+    Row:w = raw row_in(d, raw worked(d, t, x.a, false));
+    if (d.failed) { pass NO_VALUE; }
+    if (!w.good) { pass raw refuse_rust(d, "Cannot subscript non-array type"); }
+    int128:low = 0i128;
+    int128:high = w.len => int128;
+    if (g.a != 0i64) { low = raw number_in(d, raw worked(d, t, g.a, false)); }
+    if (g.b != 0i64) { high = raw number_in(d, raw worked(d, t, g.b, false)); if (g.flag) { high = high +% 1i128; } }
+    if (d.failed) { pass NO_VALUE; }
+    if (w.open && g.b == 0i64) { pass raw refuse_rust(d, "Can't take slice of a pointer without the end of the range"); }
+    if (!w.open) {
+        if (low < 0i128) { pass raw refuse_rust(d, "Index less than zero"); }
+        if (low > (w.len => int128)) { pass raw refuse_rust(d, "Index greater than length"); }
+        if (high > (w.len => int128)) { pass raw refuse_rust(d, "High index greater than length"); }
+    }
+    if (low > high) { pass raw refuse_rust(d, "Low index greater than high index"); }
+    if (w.text) {
+        string:own = (raw room_text(d, d.s.values[w.own.i].bytes_at + 16i64 + (low =>! int64), (high - low) =>! int64));
+        pass raw text_of_rust(d, own);
+    }
+    if (w.own.i != 0i64 && d.s.values[w.own.i].whereabouts != Whereabouts.Memory) { pass raw refuse_rust(d, "Attempt to take address of value not located in memory."); }
+    TypeId:own_type = is (w.slice.i == 0i64) : raw slice_type(d, w.element) : w.slice;
+    pass raw pair_value(d, own_type, w.at +% (((low =>! uint128) =>! uint64) *% ((raw type_size(d, w.element)) =>! uint64)), ((high - low) =>! uint128) =>! uint64);
+};
+func:rust_range_value = ValueId(Desk->:d, Tree->:t, int64:n) never fails {
+    Node:x = t.nodes[n];
+    ValueId:a = is (x.a == 0i64) : NO_VALUE : raw worked(d, t, x.a, false);
+    ValueId:b = is (x.b == 0i64 || d.failed) : NO_VALUE : raw worked(d, t, x.b, false);
+    if (d.failed) { pass NO_VALUE; }
+    string:name = is (x.a != 0i64 && x.b != 0i64) : (is (x.flag) : "std::ops::RangeInclusive" : "std::ops::Range") : is (x.a != 0i64) : "std::ops::RangeFrom" : is (x.b != 0i64) : (is (x.flag) : "std::ops::RangeToInclusive" : "std::ops::RangeTo") : "std::ops::RangeFull";
+    TypeId:ta = is (a.i == 0i64) : NO_TYPE : raw value_type(d, a);
+    TypeId:tb = is (b.i == 0i64) : NO_TYPE : raw value_type(d, b);
+    TypeId:whole = raw made_struct(d, name, is (a.i == 0i64) : "" : "start", ta, is (b.i == 0i64) : "" : "end", tb);
+    ValueId:v = raw zero_value(d, whole);
+    int64:k = 0i64;
+    if (a.i != 0i64) { drop put_part(d, v, raw type_part(d, whole, k), a); k = k + 1i64; }
+    if (b.i != 0i64) { drop put_part(d, v, raw type_part(d, whole, k), b); }
+    pass is (d.failed) : NO_VALUE : v;
+};
+
+// --- what's written out -------------------------------------------------------------------------------------------------------------------------------------
+
+func:made_value = ValueId(Desk->:d, Tree->:t, Node:x) never fails {
+    TypeId:p = raw plain_type(d, x.type);
+    bool:good = raw is_struct_kind(d.s.types[p.i].kind);
+    if (good) { RustForm:f = raw rust_form(d, p); good = f == RustForm.Plain || f == RustForm.Unit || f == RustForm.Union; }
+    if (!good) { pass raw refuse_rust(d, "Struct expression applied to non-struct type"); }
+    ValueId:v = raw zero_value(d, x.type);
+    if (x.c != 0i64) {
+        ValueId:other = raw worked(d, t, x.c, false);
+        if (d.failed) { pass NO_VALUE; }
+        if (!(raw same_type(d, raw value_type(d, other), x.type))) { pass raw refuse_rust(d, "Invalid cast."); }
+        if (!(raw fetched(d, other))) { pass NO_VALUE; }
+        drop block_copy(d.vals.room, d.s.values[v.i].bytes_at, d.vals.room, d.s.values[other.i].bytes_at, d.s.values[v.i].len);
+    }
+    int64:at = x.b;
+    while (at != 0i64) unbounded {                             // each field was read behind the one before
+        string:name = raw copy_of(raw name_text(@d.s, t.nodes[at].name));
+        int64:k = raw part_called(d, p, name);
+        if (k < 0i64) { drop wrong_name(d, Code.NameUnknown, "There is no member named ", name, "."); pass NO_VALUE; }
+        TypePart:part = raw type_part(d, p, k);
+        ValueId:one = raw fitted(d, part.type, raw worked(d, t, t.nodes[at].a, false), 0i64);
+        if (d.failed) { pass NO_VALUE; }
+        drop put_part(d, v, part, one);
+        if (d.failed) { pass NO_VALUE; }
+        at = t.nodes[at].next;
+    }
+    VariantAt:of = raw variant_at(d, p);
+    pass is (of.of.i == 0i64) : v : raw as_enum(d, of, v);
+};
+// Pair(3, 'x')
+func:made_of_tuple = ValueId(Desk->:d, TypeId:t, List<ValueId>->:given) never fails {
+    TypeId:p = raw plain_type(d, t);
+    bool:good = raw is_struct_kind(d.s.types[p.i].kind);
+    if (good) { good = (raw rust_form(d, p)) == RustForm.TupleStruct; }
+    if (!good) { pass raw refuse_named(d, "Type ", raw rust_type_text(d, t), " is not a tuple struct"); }
+    ValueId:v = raw zero_value(d, t);
+    for (int64:i in 0i64...(<-given).count) {
+        Buf:o = raw buf_new();
+        drop put(@o, "__");
+        drop put_signed(@o, i);
+        string:name = raw buf_take(@o);
+        int64:k = raw part_called(d, p, name);
+        if (k < 0i64) { drop wrong_name(d, Code.NameUnknown, "There is no member named ", name, "."); pass NO_VALUE; }
+        TypePart:part = raw type_part(d, p, k);
+        ValueId:one = raw fitted(d, part.type, (<-given)[i], 0i64);
+        if (d.failed) { pass NO_VALUE; }
+        drop put_part(d, v, part, one);
+        if (d.failed) { pass NO_VALUE; }
+    }
+    VariantAt:of = raw variant_at(d, p);
+    pass is (of.of.i == 0i64) : v : raw as_enum(d, of, v);
+};
+func:given_to = List<ValueId>(Desk->:d, Tree->:t, int64:n) never fails {
+    List<ValueId>:out = raw list_init::<ValueId>(4i64);
+    int64:at = t.nodes[n].b;
+    while (at != 0i64 && !d.failed) unbounded {                // each was read behind the one before
+        ValueId:v = raw worked(d, t, t.nodes[at].a, false);
+        if (d.failed) { break; }
+        drop list_push(@out, v);
+        at = t.nodes[at].next;
+    }
+    pass out;
+};
+func:tuple_value = ValueId(Desk->:d, Tree->:t, int64:n) never fails {
+    // (i32, u8) where a type may stand
+    List<ValueId>:parts = raw given_to(d, t, n);
+    if (d.failed) { pass NO_VALUE; }
+    List<TypeId>:types = raw list_init::<TypeId>(4i64);
+    Buf:o = raw buf_new();
+    drop put_byte(@o, 40u8);
+    for (int64:i in 0i64...parts.count) {
+        TypeId:own = raw value_type(d, parts[i]);
+        if (i > 0i64) { drop put(@o, ", "); }
+        drop put_rust_type(d, @o, own, 0i64);
+        drop list_push(@types, own);
+    }
+    drop put_byte(@o, 41u8);
+    TypeId:whole = raw made_tuple(d, raw buf_take(@o), @types);
+    ValueId:v = raw zero_value(d, whole);
+    for (int64:i in 0i64...parts.count) {
+        // A text goes into the program before anything can hold it
+        ValueId:one = is (d.vals.more[parts[i].i].text && (raw is_struct_kind(raw value_kind(d, parts[i])))) : raw placed_text(d, parts[i]) : parts[i];
+        if (d.failed) { pass NO_VALUE; }
+        drop put_part(d, v, raw type_part(d, whole, i), one);
+        if (d.failed) { pass NO_VALUE; }
+    }
+    pass v;
+};
+func:repeated = ValueId(Desk->:d, Tree->:t, Node:x) never fails {
+    int128:n = raw number_in(d, raw worked(d, t, x.b, false));
+    if (d.failed) { pass NO_VALUE; }
+    ValueId:one = raw worked(d, t, x.a, false);
+    if (d.failed || !(raw fetched(d, one))) { pass NO_VALUE; }
+    int64:each = raw type_size(d, raw value_type(d, one));
+    if (n < 0i128) { pass raw refuse_rust(d, "Array with negative number of elements"); }
+    if (n * ((each + 1i64) => int128) > 16777216i128) { pass raw refuse_rust(d, "This array is too large"); }
+    int64:count = n =>! int64;
+    ValueId:v = raw zero_value(d, raw array_of(d, raw value_type(d, one), count));
+    for (int64:i in 0i64...count) { drop block_copy(d.vals.room, d.s.values[v.i].bytes_at + (i * each), d.vals.room, d.s.values[one.i].bytes_at, each); }
+    pass v;
+};
+func:rust_array = ValueId(Desk->:d, Tree->:t, int64:n) never fails {
+    List<ValueId>:parts = raw given_to(d, t, n);
+    if (d.failed || parts.count == 0i64) { pass NO_VALUE; }
+    // A number without a type of its own takes that of its neighbours
+    TypeId:one = raw value_type(d, parts[0i64]);
+    int64:each = raw type_size(d, one);
+    ValueId:v = raw zero_value(d, raw array_of(d, one, parts.count));
+    for (int64:i in 0i64...parts.count) {
+        if ((raw type_size(d, raw value_type(d, parts[i]))) != each) { pass raw refuse_rust(d, "array elements must all be the same size"); }
+        ValueId:p = is (d.vals.more[parts[i].i].text && (raw is_struct_kind(raw value_kind(d, parts[i])))) : raw placed_text(d, parts[i]) : parts[i];
+        if (d.failed || !(raw fetched(d, p))) { pass NO_VALUE; }
+        drop block_copy(d.vals.room, d.s.values[v.i].bytes_at + (i * each), d.vals.room, d.s.values[p.i].bytes_at, each);
+    }
+    pass v;
+};
+
+// --- arithmetic ------------------------------------------------------------------------------------------------------------------------------------------------
+
+// The bytes of a text, from wherever they are. False if it isn't one.
+func:text_of_block = string(Block:b, int64:at, int64:n) never fails { Buf:o = raw buf_new(); for (int64:i in 0i64...n) { drop put_byte(@o, raw get8(b, at + i)); } pass raw buf_take(@o); };
+// Bytes of a value.
+func:room_text = string(Desk->:d, int64:at, int64:n) never fails { pass raw text_of_block(d.vals.room, at, n); };
+pub struct:TextBytes = { bool:is_text; string:bytes; };
+pub func:text_bytes = TextBytes(Desk->:d, ValueId:v) never fails {
+    TextBytes:none = TextBytes{ is_text: false, bytes: "" };
+    if (!(raw is_struct_kind(raw value_kind(d, v)))) { pass none; }
+    if ((raw rust_form(d, raw value_type(d, v))) != RustForm.Text) { pass none; }
+    Row:x = raw row_in(d, v);
+    if (d.failed || !x.good) { pass none; }
+    if (x.text) { pass TextBytes{ is_text: true, bytes: raw room_text(d, d.s.values[x.own.i].bytes_at + 16i64, x.len) }; }
+    if (x.len < 0i64 || x.len > 16777216i64) { drop no_access(d, x.at); pass none; }
+    Block:b = raw block_new(x.len + 16i64);
+    int64:got = is (x.len == 0i64) : 0i64 : raw memory(d, x.at, b, 0i64, x.len);
+    string:s = raw text_of_block(b, 0i64, got);
+    drop block_free(@b);
+    if (got < x.len) { drop no_access(d, x.at +% (got =>! uint64)); pass none; }
+    pass TextBytes{ is_text: true, bytes: move(s) };
+};
+
+// Rust's name for a type that arithmetic of C gave.
+func:renamed = ValueId(Desk->:d, ValueId:v, ValueId:a, ValueId:b) never fails {
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    Type:t = d.s.types[p.i];
+    if (t.kind == TypeKind.Float) {
+        bool:fa = (raw value_kind(d, a)) == TypeKind.Float;
+        bool:fb = (raw value_kind(d, b)) == TypeKind.Float;
+        TypeId:own = is (fa && !fb) : raw value_type(d, a) : is (fb && !fa) : raw value_type(d, b) : is (fa && (raw type_size(d, raw value_type(d, a))) >= (raw type_size(d, raw value_type(d, b)))) : raw value_type(d, a) : is (fb) : raw value_type(d, b) : raw known_type(d, T_F64);
+        pass raw cast_to(d, own, v);
+    }
+    if (t.kind != TypeKind.Integer) { pass v; }
+    for (int64:turn in 0i64...2i64) {
+        ValueId:one = is (turn == 0i64) : a : b;
+        Type:x = d.s.types[(raw plain_type(d, raw value_type(d, one))).i];
+        if (x.kind == TypeKind.Integer && x.size == t.size && x.has_sign == t.has_sign) { pass raw retyped(d, v, raw value_type(d, one)); }
+    }
+    int64:known = is (t.size == 4i64) : T_I32 : is (t.size == 8i64) : T_I64 : is (t.size == 16i64) : T_I128 : 0i64 - 1i64;
+    if (known < 0i64) { pass v; }
+    pass raw retyped(d, v, raw known_type(d, is (t.has_sign) : known : known + 1i64));
+};
+pub func:rust_binary = ValueId(Desk->:d, Op:op, ValueId:a, ValueId:b) never fails {
+    TypeKind:ka = raw value_kind(d, a);
+    TypeKind:kb = raw value_kind(d, b);
+    if (raw is_comparison(op)) {
+        TextBytes:x = raw text_bytes(d, a);
+        TextBytes:y = raw text_bytes(d, b);
+        if (d.failed) { pass NO_VALUE; }
+        if (x.is_text && y.is_text) {
+            int64:o = raw compared(x.bytes, y.bytes);
+            bool:yes = is (op == Op.Same) : o == 0i64 : is (op == Op.Other) : o != 0i64 : is (op == Op.Less) : o < 0i64 : is (op == Op.More) : o > 0i64 : is (op == Op.LessOrSame) : o <= 0i64 : o >= 0i64;
+            pass raw value_of_int(d, T_BOOL, is (yes) : 1i64 : 0i64);
+        }
+    }
+    if ((raw is_struct_kind(ka)) || (raw is_struct_kind(kb))) { pass raw user_operator(d, op, false); }
+    bool:nothing_a = (raw type_size(d, raw value_type(d, a))) == 0i64 || ka == TypeKind.Void;
+    bool:nothing_b = (raw type_size(d, raw value_type(d, b))) == 0i64 || kb == TypeKind.Void;
+    if (nothing_a && nothing_b && (raw is_comparison(op))) { pass raw value_of_int(d, T_BOOL, is (op == Op.Same || op == Op.LessOrSame || op == Op.MoreOrSame) : 1i64 : 0i64); }
+    if (ka == TypeKind.Boolean && kb == TypeKind.Boolean && !(raw is_comparison(op)) && op != Op.And && op != Op.Or && op != Op.Exclusive && op != Op.Both && op != Op.Either) { pass raw refuse_rust(d, "Invalid operation on booleans."); }
+    ValueId:v = raw binary(d, op, a, b, true);
+    if (d.failed) { pass NO_VALUE; }
+    if (ka == TypeKind.Boolean && kb == TypeKind.Boolean) { pass raw cast_to(d, raw known_type(d, T_BOOL), v); }
+    if (ka == TypeKind.Pointer || kb == TypeKind.Pointer || ka == TypeKind.Array || kb == TypeKind.Array) { pass v; }
+    pass raw renamed(d, v, a, b);
+};
+// `as`: a number of floating point stays within the range of the whole one, and only numbers and pointers can be anything else.
+func:rust_cast = ValueId(Desk->:d, TypeId:to, ValueId:v) never fails {
+    TypeId:p = raw plain_type(d, to);
+    Type:t = d.s.types[p.i];
+    TypeKind:k = raw value_kind(d, v);
+    if (raw same_type(d, to, raw value_type(d, v))) { pass v; }
+    if ((raw is_struct_kind(k)) || (raw is_struct_kind(t.kind)) || k == TypeKind.Array || t.kind == TypeKind.Array) { pass raw fitted(d, to, v, 0i64); }
+    if (k == TypeKind.Float && t.kind == TypeKind.Integer) {
+        Real:r = raw real_in(d, v);
+        if (d.failed) { pass NO_VALUE; }
+        pass raw value_of(d, to, raw cut_to_range(r, t.size, t.has_sign));
+    }
+    pass raw cast_to(d, to, v);
+};
+func:cut_to_range = int128(Real:r, int64:size, bool:has_sign) never fails {
+    int64:bits = size * 8i64;
+    int128:most = is (bits >= 128i64) : (~0u128 >> 1u128) =>! int128 : (1i128 << ((is (has_sign) : bits - 1i64 : bits) =>! int128)) - 1i128;
+    int128:least = is (has_sign) : 0i128 - most - 1i128 : 0i128;
+    if (r.kind == RealKind.NoNumber || r.kind == RealKind.Broken || r.kind == RealKind.Zero) { pass 0i128; }
+    if (r.kind == RealKind.Infinite || r.exponent > 125i64) { pass is (r.minus) : least : most; }
+    int128:n = raw whole_of(r);
+    pass is (n > most) : most : is (n < least) : least : n;
+};
+// Which of two texts comes first: -1, 0 or 1.
+func:compared = int64(string:a, string:b) never fails {
+    int64:n = is (a.len < b.len) : a.len : b.len;
+    for (int64:i in 0i64...n) { uint8:x = raw byte_at(a, i); uint8:y = raw byte_at(b, i); if (x != y) { pass is (x < y) : 0i64 - 1i64 : 1i64; } }
+    pass is (a.len == b.len) : 0i64 : is (a.len < b.len) : 0i64 - 1i64 : 1i64;
+};
+
+// --- the tree ------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// Works out what isn't as in C. `done` says whether it was one of those. Nothing in the program changes with `quiet`, but it's read.
+pub func:rust_worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet, bool->:done) never fails {
+    Node:x = t.nodes[n];
+    (<-done) = true;
+    if (x.kind == NodeKind.TypeName) { pass raw value_of_type(d, x.type); }
+    if (x.kind == NodeKind.Name) {
+        // Which variant is there, only the program knows, also if nothing but the type is asked for
+        ValueId:v = raw name_value(d, x, quiet && x.meaning.kind != MeaningKind.Data);
+        if (d.failed && quiet) { d.failed = false; v = raw name_value(d, x, true); }
+        pass v;
+    }
+    if (x.kind == NodeKind.Contents) {
+        ValueId:a = raw worked(d, t, x.a, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        TypeKind:k = raw value_kind(d, a);
+        if (raw is_struct_kind(k)) {
+            ValueId:object = raw object_behind(d, a);
+            if (object.i != 0i64 || d.failed) { pass object; }
+            pass raw refuse_rust(d, "Attempt to take contents of a non-pointer value.");
+        }
+        if (d.vals.more[a.i].to.of.i != 0i64) { (<-done) = false; pass NO_VALUE; }
+        if (k != TypeKind.Pointer && k != TypeKind.Array && k != TypeKind.Function) { pass raw refuse_rust(d, "Attempt to take contents of a non-pointer value."); }
+        pass raw pointed_to(d, a);
+    }
+    if (x.kind == NodeKind.AddressOf) {
+        Node:o = t.nodes[x.a];
+        if (o.kind == NodeKind.Rust && o.rust == RustNode.Index) { if (t.nodes[o.b].kind == NodeKind.Rust && t.nodes[o.b].rust == RustNode.Range) { pass raw rust_slice(d, t, x.a); } }
+        ValueId:a = raw worked(d, t, x.a, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        TypeKind:k = raw value_kind(d, a);
+        if (d.s.values[a.i].whereabouts != Whereabouts.Memory && k != TypeKind.Function && o.kind != NodeKind.Name) { pass raw refuse_rust(d, "Attempt to take address of value not located in memory."); }
+        (<-done) = false;
+        pass NO_VALUE;
+    }
+    if (x.kind == NodeKind.Unary) {
+        ValueId:a = raw worked(d, t, x.a, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        TypeKind:k = raw value_kind(d, a);
+        if (raw is_struct_kind(k)) { pass raw user_operator(d, x.op, false); }
+        ValueId:v = raw unary(d, x.op, a, true);
+        if (d.failed) { pass NO_VALUE; }
+        pass is (k == TypeKind.Integer || k == TypeKind.Float) : raw cast_to(d, raw value_type(d, a), v) : raw renamed(d, v, v, v);
+    }
+    if (x.kind == NodeKind.Binary) {
+        ValueId:a = raw worked(d, t, x.a, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        if (x.op == Op.Both || x.op == Op.Either) {
+            if (raw is_struct_kind(raw value_kind(d, a))) { pass raw user_operator(d, x.op, false); }
+            bool:yes = raw is_true(d, a);
+            if (d.failed) { pass NO_VALUE; }
+            if (yes == (x.op == Op.Either)) { pass raw value_of_int(d, T_BOOL, is (yes) : 1i64 : 0i64); }
+        }
+        ValueId:b = raw worked(d, t, x.b, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        if (quiet && (x.op == Op.Divide || x.op == Op.Remainder) && (raw is_number_kind(raw value_kind(d, b)))) { if (!(raw is_true(d, b))) { b = raw value_of(d, raw value_type(d, b), 1i128); } }
+        pass raw rust_binary(d, x.op, a, b);
+    }
+    if (x.kind == NodeKind.Cast) {
+        ValueId:v = raw worked(d, t, x.a, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        pass raw rust_cast(d, x.type, v);
+    }
+    if (x.kind == NodeKind.Listed) { pass raw rust_array(d, t, n); }
+    if (x.kind == NodeKind.SizeOf) {
+        TypeId:own = raw type_of_node(d, t, x.a);
+        if (own.i == 0i64) { ValueId:v = raw worked(d, t, x.a, true); if (d.failed) { pass NO_VALUE; } own = raw value_type(d, v); }
+        pass raw value_of(d, raw known_type(d, T_USIZE), (raw type_size(d, own)) => int128);
+    }
+    if (x.kind == NodeKind.Call) {
+        if (t.nodes[x.a].kind == NodeKind.TypeName) {
+            List<ValueId>:given = raw given_to(d, t, n);
+            pass is (d.failed) : NO_VALUE : raw made_of_tuple(d, t.nodes[x.a].type, @given);
+        }
+        ValueId:f = raw worked(d, t, x.a, quiet);
+        if (d.failed) { pass NO_VALUE; }
+        pass raw rust_call_value(d, t, n, f, quiet);
+    }
+    if (x.kind != NodeKind.Rust) { (<-done) = false; pass NO_VALUE; }
+    pick (x.rust) {
+        (RustNode.Nothing) { },
+        (RustNode.Field) {
+            ValueId:a = raw worked(d, t, x.a, quiet);
+            if (d.failed) { pass NO_VALUE; }
+            pass raw rust_field(d, a, raw copy_of(raw name_text(@d.s, x.name)), x.flag);
+        },
+        (RustNode.Index) {
+            if (t.nodes[x.b].kind == NodeKind.Rust && t.nodes[x.b].rust == RustNode.Range) { pass raw refuse_rust(d, "Can't take slice of array without '&'"); }
+            ValueId:a = raw worked(d, t, x.a, quiet);
+            if (d.failed) { pass NO_VALUE; }
+            ValueId:b = raw worked(d, t, x.b, quiet);
+            if (d.failed) { pass NO_VALUE; }
+            pass raw rust_element(d, a, b);
+        },
+        (RustNode.Range) { pass raw rust_range_value(d, t, n); },
+        (RustNode.Made) { pass raw made_value(d, t, x); },
+        (RustNode.Tuple) { pass raw tuple_value(d, t, n); },
+        (RustNode.Repeat) { pass raw repeated(d, t, x); },
+        (RustNode.Method) {
+            ValueId:a = raw worked(d, t, x.a, quiet);
+            if (d.failed) { pass NO_VALUE; }
+            pass raw rust_method(d, t, n, a, quiet);
+        },
+        (RustNode.Assign) {
+            if (quiet) { pass raw nothing_value(d); }
+            ValueId:b = raw worked(d, t, x.b, false);
+            if (d.failed) { pass NO_VALUE; }
+            drop rust_put(d, t, x.a, b);
+            pass is (d.failed) : NO_VALUE : raw nothing_value(d);
+        },
+        (RustNode.AssignWith) {
+            if (quiet) { pass raw nothing_value(d); }
+            ValueId:a = raw worked(d, t, x.a, false);
+            if (d.failed) { pass NO_VALUE; }
+            ValueId:b = raw worked(d, t, x.b, false);
+            if (d.failed) { pass NO_VALUE; }
+            ValueId:v = is ((raw value_kind(d, a)) == TypeKind.Void) : b : raw rust_binary(d, x.op, a, b);
+            if (d.failed) { pass NO_VALUE; }
+            drop rust_put(d, t, x.a, v);
+            pass is (d.failed) : NO_VALUE : raw nothing_value(d);
+        },
+        (RustNode.Not) {
+            ValueId:a = raw worked(d, t, x.a, quiet);
+            if (d.failed) { pass NO_VALUE; }
+            TypeKind:k = raw value_kind(d, a);
+            if (k == TypeKind.Boolean) { bool:yes = raw is_true(d, a); pass is (d.failed) : NO_VALUE : raw value_of_int(d, T_BOOL, is (yes) : 0i64 : 1i64); }
+            if (k != TypeKind.Integer) { pass raw refuse_rust(d, "Argument to complement operation not an integer, boolean."); }
+            pass raw value_of(d, raw value_type(d, a), ~(raw number_in(d, a)));
+        }
+    }
+    pass NO_VALUE;
+};
+// Puts a value where another one is, or into a variable of the debugger's.
+func:rust_put = NIL(Desk->:d, Tree->:t, int64:to, ValueId:given) never fails {
+    if (t.nodes[to].kind == NodeKind.Convenience) {
+        ValueId:v = is (d.vals.more[given.i].text && (raw is_struct_kind(raw value_kind(d, given))) && (raw can_go(d))) : raw placed_text(d, given) : given;
+        if (d.failed) { pass NIL; }
+        drop set_variable(d, raw copy_of(raw name_text(@d.s, t.nodes[to].name)), v);
+        pass NIL;
+    }
+    ValueId:a = raw worked(d, t, to, false);
+    if (d.failed) { pass NIL; }
+    if (d.s.values[a.i].whereabouts == Whereabouts.Nowhere && d.vals.more[a.i].variable < 0i64) { drop wrong(d, Code.ExprNoPlace, "Left operand of assignment is not an lvalue."); pass NIL; }
+    ValueId:v = raw fitted(d, raw value_type(d, a), given, 0i64);
+    if (d.failed) { pass NIL; }
+    discard(raw assigned(d, a, v));
+    pass NIL;
+};
+
+// Finds a function by the type that it belongs to: one of its own, or one of a trait that it has.
+pub func:method_of = Meaning(Desk->:d, Scene->:s, TypeId:t, string:name) never fails {
+    TypeId:p = raw plain_type(d, t);
+    string:whole = string_concat(string_concat(raw type_name(d, p), "::"), name);
+    Meaning:m = raw look_up_exactly(d, s, whole);
+    if (m.kind == MeaningKind.Function) { pass m; }
+    string:text = raw rust_type_text(d, p);
+    for (int64:turn in 0i64...2i64) {
+        for (int64:f in 1i64...d.dw.files.count) {
+            if (d.dw.files[f].unit_count == 0i64) { continue; }
+            List<Found>:found = raw list_init::<Found>(4i64);
+            drop find_names(@d.s, @d.dw, f, raw either(turn == 0i64, whole, name), @found);
+            for (int64:i in 0i64...found.count) {
+                Found:x = found[i];
+                if (x.kind != NameKind.Function || (x.flags & NAME_FOLDED) != 0u64 || !(raw is_rust_unit(d, x.entry.of))) { continue; }
+                if (turn == 0i64) { pass raw meaning_of_found(x); }
+                TypeId:ft = raw type_of(d, x.entry);
+                if ((raw part_count(d, ft)) == 0i64) { continue; }
+                TypePart:first = raw type_part(d, ft, 0i64);
+                if (!(raw same(raw name_text(@d.s, first.name), "self"))) { continue; }
+                TypeId:own = raw plain_type(d, first.type);
+                if (d.s.types[own.i].kind == TypeKind.Pointer && d.s.types[p.i].kind != TypeKind.Pointer) { own = raw plain_type(d, d.s.types[own.i].target); }
+                if (own.i == p.i || (raw same(raw rust_type_text(d, own), text))) { pass raw meaning_of_found(x); }
+            }
+        }
+    }
+    pass NO_MEANING;
+};
+// object.name(...)
+func:rust_method = ValueId(Desk->:d, Tree->:t, int64:n, ValueId:given, bool:quiet) never fails {
+    string:name = raw copy_of(raw name_text(@d.s, t.nodes[n].name));
+    ValueId:v = raw led_to_object(d, given);
+    if (d.failed) { pass NO_VALUE; }
+    if (raw is_struct_kind(raw value_kind(d, v))) { ValueId:object = raw object_behind(d, v); if (d.failed) { pass NO_VALUE; } if (object.i != 0i64) { v = object; } }
+    Scene:s = raw scene_of(d, t.nodes[n].frame);
+    Meaning:m = raw method_of(d, @s, raw value_type(d, v), name);
+    if (m.kind == MeaningKind.Nothing) {
+        // A field may hold a function
+        TypeId:p = raw plain_type(d, raw value_type(d, v));
+        pass raw refuse_named(d, "Could not find function named '", string_concat(string_concat(raw rust_type_text(d, p), "::"), name), "'");
+    }
+    ValueId:f = raw value_of_entry(d, m.entry, NO_FRAME);
+    if (d.failed) { pass NO_VALUE; }
+    TypeId:ft = raw plain_type(d, raw value_type(d, f));
+    TypeId:back_ = d.s.types[ft.i].target;
+    if (quiet) { if (d.s.types[(raw plain_type(d, back_)).i].kind == TypeKind.Void) { pass raw nothing_value(d); } ValueId:z = raw zero_value(d, back_); pass z; }
+    List<ValueId>:all = raw list_init::<ValueId>(4i64);
+    bool:by_place = (raw part_count(d, ft)) > 0i64;
+    if (by_place) { by_place = d.s.types[(raw plain_type(d, (raw type_part(d, ft, 0i64)).type)).i].kind == TypeKind.Pointer && (raw value_kind(d, v)) != TypeKind.Pointer; }
+    if (by_place) {
+        if (d.s.values[v.i].whereabouts != Whereabouts.Memory) { pass raw refuse_rust(d, "Attempt to take address of value not located in memory."); }
+        v = raw address_of(d, v);
+        if (d.failed) { pass NO_VALUE; }
+    }
+    drop list_push(@all, v);
+    List<ValueId>:more = raw given_to(d, t, n);
+    if (d.failed) { pass NO_VALUE; }
+    for (int64:i in 0i64...more.count) { drop list_push(@all, more[i]); }
+    pass raw rust_called(d, f, @all, NO_TYPE);
+};
+// f(...), where f is a function, a pointer to one, or a closure.
+func:rust_call_value = ValueId(Desk->:d, Tree->:t, int64:n, ValueId:given, bool:quiet) never fails {
+    ValueId:f = given;
+    TypeId:env = NO_TYPE;
+    ValueId:closure = NO_VALUE;
+    TypeId:p = raw plain_type(d, raw value_type(d, f));
+    if (d.s.types[p.i].kind == TypeKind.Pointer) { f = raw pointed_to(d, f); if (d.failed) { pass NO_VALUE; } p = raw plain_type(d, raw value_type(d, f)); }
+    if (raw is_struct_kind(d.s.types[p.i].kind)) {
+        // `{closure_env#0}` holds what `{closure#0}` works with
+        string:own = raw type_name(d, p);
+        int64:at = raw find(own, "{closure_env#", 0i64);
+        if (at >= 0i64) {
+            string:name = string_concat(string_concat(raw copy_of(raw part(own, 0i64, at + 8i64)), ""), raw copy_of(raw from(own, at + 12i64)));
+            Scene:s = NO_SCENE;
+            Meaning:m = raw look_up_exactly(d, @s, name);
+            if (m.kind == MeaningKind.Function) { closure = f; env = raw pointer_to(d, raw value_type(d, f)); f = raw value_of_entry(d, m.entry, NO_FRAME); if (d.failed) { pass NO_VALUE; } p = raw plain_type(d, raw value_type(d, f)); }
+        }
+    }
+    if (d.s.types[p.i].kind != TypeKind.Function) { pass raw refuse_rust(d, is (raw can_go(d)) : "Invalid data type for function to be called." : "You can't do that without a process to debug."); }
+    TypeId:back_ = d.s.types[p.i].target;
+    if (raw is_bare_code(d, p)) {
+        Named:y = raw symbol_at(@d.s, @d.f, d.s.values[f.i].address, true);
+        string:who = "function";
+        if (y.symbol.i != 0i64) { who = raw symbol_name(@d.s, @d.f, y.image, y.symbol); }
+        pass raw refuse_named(d, "'", who, "' has unknown return type; cast the call to its declared return type");
+    }
+    if (quiet) { if (d.s.types[(raw plain_type(d, back_)).i].kind == TypeKind.Void) { pass raw nothing_value(d); } ValueId:z = raw zero_value(d, back_); pass z; }
+    List<ValueId>:all = raw list_init::<ValueId>(4i64);
+    if (closure.i != 0i64) {
+        if (d.s.values[closure.i].whereabouts != Whereabouts.Memory) { pass raw refuse_rust(d, "Attempt to take address of value not located in memory."); }
+        drop list_push(@all, raw address_of(d, closure));
+    }
+    List<ValueId>:more = raw given_to(d, t, n);
+    if (d.failed) { pass NO_VALUE; }
+    for (int64:i in 0i64...more.count) { drop list_push(@all, more[i]); }
+    pass raw rust_called(d, f, @all, env);
+};

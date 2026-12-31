@@ -163,7 +163,7 @@ func:list_ = NIL(Desk->:d, string:words) never fails {
     if (w.spots.count > 1i64) { string:name = raw copy_of(w.name); drop say_spots(d, @w.spots, "last", name); pass NIL; }
     Spot:last = w.spots[0i64];
     if (from_nothing) { drop show_lines(d, last.file, (last.line - n) + 1i64, last.line); pass NIL; }
-    if (last.file != first.file) { drop wrong(d, Code.NamePlace, "Specified first and last lines are in different files."); pass NIL; }
+    if (!(raw same_file(d, last.file, first.file))) { drop wrong(d, Code.NamePlace, "Specified first and last lines are in different files."); pass NIL; }
     drop show_lines(d, first.file, first.line, last.line);
     pass NIL;
 };
@@ -230,7 +230,7 @@ func:line_told = NIL(Desk->:d, Spot:given) never fails {
     // Behind a line without code comes the next one that has some
     if (x.by_line && x.address == 0u64) {
         List<int64>:files = raw list_init::<int64>(1i64);
-        drop list_push(@files, x.file);
+        drop add_rows_of_file(d, @files, x.file);
         List<Spot>:l = raw list_init::<Spot>(2i64);
         drop places_of_line(d, @files, x.line, @l);
         if (l.count > 0i64) { int64:line = x.line; x = l[0i64]; x.line = line; }
@@ -295,7 +295,7 @@ func:info_line = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) {
         if (d.shown.file == 0i64 || d.shown.told == 0i64) { drop say(d, "No line number information available.\n"); pass NIL; }
         List<int64>:files = raw list_init::<int64>(1i64);
-        drop list_push(@files, d.shown.file);
+        drop add_rows_of_file(d, @files, d.shown.file);
         List<Spot>:l = raw list_init::<Spot>(2i64);
         int64:line = d.shown.told;
         drop places_of_line(d, @files, line, @l);
@@ -392,8 +392,8 @@ func:info_sources = NIL(Desk->:d, string:words) never fails {
             for (int64:i in 0i64...l.file_count) {
                 int64:f = raw file_number(@d.src, l, i);
                 if (f == 0i64) { continue; }
-                if (told[f]) { continue; }
-                told[f] = true;
+                if (told[d.src.files[f].first]) { continue; }
+                told[d.src.files[f].first] = true;
                 string:full = raw full_name(d, f);
                 string:part_ = raw either(which == 2i64, raw last_part(full), full);
                 if (which == 1i64) { part_ = raw copy_of(raw folder_of(full)); }

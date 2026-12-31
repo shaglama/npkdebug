@@ -36,6 +36,9 @@ pub struct:SourceFile = {
     NameId:folder;               // where the compiler ran
     UnitId:unit_;                // the first unit with it
     bool:has_code;               // some row names it
+    int64:first;                 // the first row with this full name: one unit may call a file `alloc.rs`, and another one by its whole path
+    int64:other;                 // the next one of them, or 0
+    UnitId:last;                 // the unit that named it last
 };
 
 #[derive(Copy)]
@@ -51,7 +54,7 @@ pub struct:Sources = {
 pub func:sources_new = Sources() never fails {
     Sources:r = Sources{ files: raw list_init::<SourceFile>(64i64), of_name: raw list_init::<int64>(256i64), units: raw list_init::<UnitLines>(64i64),
                          rows: raw list_init::<LineRow>(1024i64), numbers: raw list_init::<int32>(256i64) };
-    drop list_push(@r.files, SourceFile{ shown: NO_NAME, full: NO_NAME, folder: NO_NAME, unit_: NO_UNIT, has_code: false });
+    drop list_push(@r.files, SourceFile{ shown: NO_NAME, full: NO_NAME, folder: NO_NAME, unit_: NO_UNIT, has_code: false, first: 0i64, other: 0i64, last: NO_UNIT });
     drop list_push(@r.rows, LineRow{ address: 0u64, file: 0i32, line: 0i32, column: 0i32, statement: false, behind_prologue: false, ends: true, joined: false });
     pass r;
 };
@@ -61,10 +64,21 @@ pub func:source_file = int64(Session->:s, NameTable->:t, Sources->:r, string:sho
     string:at = raw either(raw is_absolute(shown), shown, raw joined(folder, shown));
     NameId:full = raw name_id(s, t, raw tidy(at));
     while (r.of_name.count <= full.i) decreases (full.i - r.of_name.count) + 1i64 { drop list_push(@r.of_name, 0i64); }
-    if (r.of_name[full.i] != 0i64) { pass r.of_name[full.i]; }
-    drop list_push(@r.files, SourceFile{ shown: raw name_id(s, t, shown), full: full, folder: raw name_id(s, t, folder), unit_: u, has_code: false });
-    r.of_name[full.i] = r.files.count - 1i64;
-    pass r.files.count - 1i64;
+    NameId:own = raw name_id(s, t, shown);
+    int64:first = r.of_name[full.i];
+    int64:i = first;
+    int64:before = 0i64;
+    while (i != 0i64) unbounded {                              // the chain has an end
+        SourceFile:f = r.files[i];
+        // A unit has one name for a file, whatever its table says
+        if (f.shown.i == own.i || f.last.i == u.i) { f.last = u; r.files[i] = f; pass i; }
+        before = i;
+        i = f.other;
+    }
+    int64:row = r.files.count;
+    drop list_push(@r.files, SourceFile{ shown: own, full: full, folder: raw name_id(s, t, folder), unit_: u, has_code: false, first: is (first == 0i64) : row : first, other: 0i64, last: u });
+    if (first == 0i64) { r.of_name[full.i] = row; } else { SourceFile:f = r.files[before]; f.other = row; r.files[before] = f; }
+    pass row;
 };
 
 // --- the head of a table ------------------------------------------------------------------------------------------------------------

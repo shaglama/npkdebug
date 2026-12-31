@@ -16,6 +16,9 @@ use "../cmd/table.npk".*;
 use "../cmd/running.npk".*;
 use "../cmd/settings.npk".*;
 use "../cmd/gdb_names.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../dwarf/entries.npk".*;
+use "./cpp_names.npk".*;
 
 // What gdb calls a language of DWARF.
 pub func:language_word = string(uint64:n) pure never fails {
@@ -30,11 +33,30 @@ pub func:language_word = string(uint64:n) pure never fails {
 pub func:main_unit = UnitId(Desk->:d) never fails {
     if (d.main_files == d.dw.files.count) { pass d.main_unit; }
     d.main_files = d.dw.files.count;
+    d.main_name = "main";
+    d.main_unit = UnitId{ i: 0i64 };
+    // The `main` of a program in Rust only begins the one that somebody wrote, and that one has a mark
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        List<Found>:found = raw list_init::<Found>(2i64);
+        drop find_names(@d.s, @d.dw, f, "main", @found);
+        for (int64:i in 0i64...found.count) {
+            Found:x = found[i];
+            if (x.kind != NameKind.Function || d.s.units[x.entry.of.i].language != LANG_RUST) { continue; }
+            Place:p = raw place_of(@d.s, @d.dw, x.entry);
+            if (!(raw is_so(@d.dw.abbrevs, @p.walk, p.entry, AT_MAIN_SUBPROGRAM))) { continue; }
+            d.main_unit = x.entry.of;
+            d.main_name = raw scoped_name(d, x.entry);
+            pass d.main_unit;
+        }
+    }
     Scene:s = NO_SCENE;
     Meaning:m = raw look_up_exactly(d, @s, "main");
     d.main_unit = m.entry.of;
     pass d.main_unit;
 };
+// What the function is called that the program begins with, as its author sees it.
+pub func:main_name = string(Desk->:d) never fails { discard(raw main_unit(d)); pass raw copy_of(d.main_name); };
 // The unit of the function where the chosen frame stands, or none.
 pub func:unit_of_frame = UnitId(Desk->:d) never fails {
     UnitId:none = UnitId{ i: 0i64 };

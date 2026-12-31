@@ -1,0 +1,257 @@
+// How functions of Rust take their arguments and give back their results (plan doc 03 §12, WP-33). The compiler promises nothing here;
+// this is what it does: one number goes into a register, two numbers into two, whatever structure is around them. Of the rest, what has no
+// more than 8 bytes goes as a number, and a larger object by its address. Results come back the same way.
+//
+// A call is turned into one of C that puts the same into the same registers.
+
+mod:rust_call;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../value/value.npk".*;
+use "../value/abi.npk".*;
+use "../source/spots.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/call.npk".*;
+use "./cpp_names.npk".*;
+use "./rust.npk".*;
+use "./rust_work.npk".*;
+use "../cmd/running.npk".*;
+
+#[derive(Copy)]
+enum:Shape = { Nothing; One; Two; Many; };
+// One number inside of a type: where, and what it is.
+#[derive(Copy)]
+struct:Number_ = { int64:at; TypeId:type; };
+#[derive(Copy)]
+struct:Parts = { Shape:shape; Number_:a; Number_:b; };
+
+fixed Number_:NO_NUMBER = Number_{ at: 0i64, type: TypeId{ i: 0i64 } };
+func:shaped = Parts(Shape:s) pure never fails { pass Parts{ shape: s, a: NO_NUMBER, b: NO_NUMBER }; };
+func:moved_by = Parts(Parts:p, int64:n) pure never fails {
+    pass Parts{ shape: p.shape, a: Number_{ at: p.a.at + n, type: p.a.type }, b: Number_{ at: p.b.at + n, type: p.b.type } };
+};
+func:is_real = bool(Desk->:d, TypeId:t) never fails { pass d.s.types[(raw plain_type(d, t)).i].kind == TypeKind.Float; };
+func:up_to = int64(int64:n, int64:step) pure never fails { pass is (step < 1i64) : n : ((n + step - 1i64) / step) * step; };
+
+// Two numbers make a pair if they lie as a pair does: the first at 0, the second as soon as it may.
+func:paired = Parts(Desk->:d, Number_:x, Number_:y, int64:size) never fails {
+    Number_:a = is (x.at <= y.at) : x : y;
+    Number_:b = is (x.at <= y.at) : y : x;
+    int64:first = raw type_size(d, a.type);
+    int64:second = raw type_size(d, b.type);
+    int64:step = is (first > second) : first : second;
+    if (a.at != 0i64 || b.at != (raw up_to(first, second)) || size != (raw up_to(b.at + second, step))) { pass raw shaped(Shape.Many); }
+    pass Parts{ shape: Shape.Two, a: a, b: b };
+};
+// That of a structure's fields together.
+func:parts_of_fields = Parts(Desk->:d, TypeId:p, int64:size, int64:depth) never fails {
+    int64:n = raw part_count(d, p);
+    Parts:one = raw shaped(Shape.Nothing);
+    int64:some = 0i64;
+    Parts:other = raw shaped(Shape.Nothing);
+    for (int64:i in 0i64...n) {
+        TypePart:q = raw type_part(d, p, i);
+        if ((raw type_size(d, q.type)) == 0i64) { continue; }
+        Parts:own = raw moved_by(raw parts_of(d, q.type, depth + 1i64), q.at);
+        if (some == 0i64) { one = own; } else { other = own; }
+        some = some + 1i64;
+        if (some == 1i64 && own.shape != Shape.One && (raw type_size(d, q.type)) != size) { one.shape = Shape.Many; }
+    }
+    if (some == 0i64) { pass raw shaped(Shape.Nothing); }
+    if (some == 1i64) {
+        if (one.shape == Shape.One && (raw type_size(d, one.a.type)) != size) { pass raw shaped(Shape.Many); }
+        pass one;
+    }
+    if (some == 2i64 && one.shape == Shape.One && other.shape == Shape.One) { pass raw paired(d, one.a, other.a, size); }
+    pass raw shaped(Shape.Many);
+};
+func:parts_of = Parts(Desk->:d, TypeId:t, int64:depth) never fails {
+    TypeId:p = raw plain_type(d, t);
+    Type:x = d.s.types[p.i];
+    int64:size = raw type_size(d, p);
+    if (size == 0i64 || x.kind == TypeKind.Void) { pass raw shaped(Shape.Nothing); }
+    if (depth > 40i64 || x.kind == TypeKind.Array) { pass raw shaped(Shape.Many); }
+    if (!(raw is_struct_kind(x.kind))) { pass Parts{ shape: Shape.One, a: Number_{ at: 0i64, type: t }, b: NO_NUMBER }; }
+    int64:n = raw part_count(d, p);
+    if (x.kind == TypeKind.Union) {
+        // Only if all of them are the same
+        Parts:same_ = raw shaped(Shape.Nothing);
+        for (int64:i in 0i64...n) {
+            TypePart:q = raw type_part(d, p, i);
+            if ((raw type_size(d, q.type)) == 0i64) { continue; }
+            Parts:own = raw parts_of(d, q.type, depth + 1i64);
+            if (own.shape != Shape.One || (raw type_size(d, own.a.type)) != size) { pass raw shaped(Shape.Many); }
+            if (same_.shape != Shape.Nothing && (raw is_real(d, own.a.type)) != (raw is_real(d, same_.a.type))) { pass raw shaped(Shape.Many); }
+            same_ = own;
+        }
+        pass same_;
+    }
+    if (x.kind != TypeKind.Variant) { pass raw parts_of_fields(d, p, size, depth); }
+    TypeMore:m = d.types.more[p.i];
+    if (m.told_by < 0i64) {
+        if (n != 1i64) { pass raw shaped(Shape.Many); }
+        pass raw parts_of_fields(d, raw plain_type(d, (raw type_part(d, p, 0i64)).type), size, depth);
+    }
+    TypePart:told = d.s.type_parts[m.told_by];
+    // With a variant that no number tells, the number is part of what that one holds
+    int64:holder = 0i64 - 1i64;
+    int64:i = m.first_choice;
+    while (i < d.types.choices.count) decreases d.types.choices.count - i { ChoiceRow:c = d.types.choices[i]; if (c.part < 0i64) { break; } if (c.otherwise) { holder = c.part; } i = i + 1i64; }
+    Number_:data = NO_NUMBER;
+    for (int64:k in 0i64...n) {
+        TypeId:own = raw plain_type(d, (raw type_part(d, p, k)).type);
+        int64:fields = raw part_count(d, own);
+        for (int64:j in 0i64...fields) {
+            TypePart:q = raw type_part(d, own, j);
+            if ((raw type_size(d, q.type)) == 0i64) { continue; }
+            if (holder >= 0i64) { if (k != holder) { pass raw shaped(Shape.Many); } continue; }
+            Parts:one = raw parts_of(d, q.type, depth + 1i64);
+            if (one.shape != Shape.One) { pass raw shaped(Shape.Many); }
+            int64:at = q.at + one.a.at;
+            if (data.type.i != 0i64) {
+                if (data.at != at || (raw type_size(d, data.type)) != (raw type_size(d, one.a.type)) || (raw is_real(d, data.type)) != (raw is_real(d, one.a.type)) || j > 0i64) { pass raw shaped(Shape.Many); }
+            }
+            data = Number_{ at: at, type: one.a.type };
+        }
+    }
+    if (holder >= 0i64) { pass raw parts_of_fields(d, raw plain_type(d, (raw type_part(d, p, holder)).type), size, depth); }
+    Number_:number = Number_{ at: told.at, type: told.type };
+    if (data.type.i == 0i64) { pass is ((raw type_size(d, told.type)) == size) : Parts{ shape: Shape.One, a: number, b: NO_NUMBER } : raw shaped(Shape.Many); }
+    pass raw paired(d, number, data, size);
+};
+
+// What a result comes back as, for the rules of C: the same registers, or memory.
+func:brought_as = TypeId(Desk->:d, TypeId:t) never fails {
+    Parts:p = raw parts_of(d, t, 0i64);
+    int64:size = raw type_size(d, t);
+    if (p.shape == Shape.Nothing) { pass raw known_type(d, T_VOID); }
+    if (p.shape == Shape.One || size > 16i64) { pass is (p.shape == Shape.One) : p.a.type : t; }
+    if (p.shape == Shape.Two) { pass raw in_two(d, p.a.type, p.b.type); }
+    // More than 16 bytes come back in memory by the rules of C, so that's what stands for it
+    pass is (size > 8i64) : raw array_of(d, raw known_type(d, T_U8), 24i64) : raw known_type(d, T_U64);
+};
+// Two registers with one number each.
+func:in_two = TypeId(Desk->:d, TypeId:a, TypeId:b) never fails {
+    // Each at a multiple of 8, however small it is
+    TypeId:whole = raw made_struct(d, "", "first", raw known_type(d, is (raw is_real(d, a)) : T_F64 : T_U64), "second", raw known_type(d, is (raw is_real(d, b)) : T_F64 : T_U64));
+    pass whole;
+};
+// Puts together what came back.
+func:put_together = ValueId(Desk->:d, TypeId:t, ValueId:came) never fails {
+    Parts:p = raw parts_of(d, t, 0i64);
+    int64:size = raw type_size(d, t);
+    if (d.failed) { pass NO_VALUE; }
+    if (p.shape == Shape.Nothing) {
+        if (d.s.types[(raw plain_type(d, t)).i].kind == TypeKind.Void) { pass raw nothing_value(d); }
+        ValueId:z = raw zero_value(d, t);
+        pass z;
+    }
+    if (size > 16i64) { pass came; }
+    if (!(raw fetched(d, came))) { pass NO_VALUE; }
+    ValueId:v = raw zero_value(d, t);
+    int64:to = d.s.values[v.i].bytes_at;
+    int64:from_ = d.s.values[came.i].bytes_at;
+    if (p.shape == Shape.Two) {
+        drop block_copy(d.vals.room, to + p.a.at, d.vals.room, from_, raw type_size(d, p.a.type));
+        drop block_copy(d.vals.room, to + p.b.at, d.vals.room, from_ + 8i64, raw type_size(d, p.b.type));
+        pass v;
+    }
+    int64:n = d.s.values[came.i].len;
+    drop block_copy(d.vals.room, to, d.vals.room, from_, is (n < size) : n : size);
+    pass v;
+};
+// The other way round, for `return`: what the registers have to hold.
+pub func:as_brought = ValueId(Desk->:d, ValueId:v) never fails {
+    TypeId:t = raw value_type(d, v);
+    Parts:p = raw parts_of(d, t, 0i64);
+    int64:size = raw type_size(d, t);
+    if (p.shape == Shape.Nothing || size > 16i64 || (p.shape == Shape.Many && size > 8i64) || !(raw fetched(d, v))) { pass v; }
+    ValueId:out = raw zero_value(d, raw brought_as(d, t));
+    int64:to = d.s.values[out.i].bytes_at;
+    int64:from_ = d.s.values[v.i].bytes_at;
+    if (p.shape == Shape.Two) {
+        drop block_copy(d.vals.room, to, d.vals.room, from_ + p.a.at, raw type_size(d, p.a.type));
+        drop block_copy(d.vals.room, to + 8i64, d.vals.room, from_ + p.b.at, raw type_size(d, p.b.type));
+        pass out;
+    }
+    drop block_copy(d.vals.room, to, d.vals.room, from_, size);
+    pass out;
+};
+// The result of a function that has just returned, for `finish`.
+pub func:returned_by = ValueId(Desk->:d, DieRef:function, TypeId:t, uint64:memory_at) never fails {
+    if (!(raw is_rust_entry(d, function))) { pass raw returned_value(d, t, memory_at); }
+    ValueId:came = raw returned_value(d, raw brought_as(d, t), memory_at);
+    pass is (d.failed) : NO_VALUE : raw put_together(d, t, came);
+};
+// Whether a function goes by these rules, and not by those of C.
+pub func:is_rust_function = bool(Desk->:d, uint64:address) never fails {
+    FunctionRow:f = raw function_here(d, raw here_at(d, address));
+    pass raw is_rust_entry(d, f.entry);
+};
+pub func:is_rust_entry = bool(Desk->:d, DieRef:e) never fails {
+    if (e.of.i == 0i64 || !(raw is_rust_unit(d, e.of))) { pass false; }
+    string:symbol = raw linkage_name(d, e);
+    pass (raw begins(symbol, "_ZN")) || (raw begins(symbol, "_R"));
+};
+
+pub func:rust_called = ValueId(Desk->:d, ValueId:f, List<ValueId>->:given, TypeId:env) never fails {
+    if (!(raw can_go(d))) { pass raw refuse_rust(d, "You can't do that without a process to debug."); }
+    TypeId:ft = raw plain_type(d, raw value_type(d, f));
+    TypeId:back_ = d.s.types[ft.i].target;
+    int64:extra = is (env.i == 0i64) : 0i64 : 1i64;
+    int64:count = raw part_count(d, ft);
+    if ((<-given).count < count + extra) { pass raw refuse_rust(d, "Too few arguments in function call."); }
+    if ((<-given).count > count + extra && !d.types.more[ft.i].more_words) { pass raw refuse_rust(d, "Too many arguments in function call."); }
+    List<ValueId>:fits = raw list_init::<ValueId>(4i64);
+    for (int64:i in 0i64...(<-given).count) {
+        ValueId:v = is (i < extra || i - extra >= count) : (<-given)[i] : raw fitted(d, (raw type_part(d, ft, i - extra)).type, (<-given)[i], 0i64);
+        if (d.failed || !(raw fetched(d, v))) { pass NO_VALUE; }
+        drop list_push(@fits, v);
+    }
+    if (!(raw is_rust_function(d, d.s.values[f.i].address))) { pass raw called(d, f, back_, @fits); }
+    int64:was = d.run.reserved;
+    List<ValueId>:ready_ = raw list_init::<ValueId>(4i64);
+    List<TypeId>:takes = raw list_init::<TypeId>(4i64);
+    for (int64:i in 0i64...fits.count) {
+        ValueId:v = fits[i];
+        TypeId:t = raw value_type(d, v);
+        Parts:p = raw parts_of(d, t, 0i64);
+        int64:size = raw type_size(d, t);
+        if (p.shape == Shape.Nothing) { continue; }
+        if (p.shape == Shape.One || p.shape == Shape.Two) {
+            ValueId:a = raw part_of_value(d, v, p.a.type, p.a.at, raw type_size(d, p.a.type));
+            drop list_push(@ready_, a);
+            drop list_push(@takes, p.a.type);
+            if (p.shape == Shape.Two) { ValueId:b = raw part_of_value(d, v, p.b.type, p.b.at, raw type_size(d, p.b.type)); drop list_push(@ready_, b); drop list_push(@takes, p.b.type); }
+        }
+        else if (size <= 8i64) {
+            ValueId:z = raw zero_value(d, raw known_type(d, T_U64));
+            drop block_copy(d.vals.room, d.s.values[z.i].bytes_at, d.vals.room, d.s.values[v.i].bytes_at, size);
+            drop list_push(@ready_, z);
+            drop list_push(@takes, raw known_type(d, T_U64));
+        }
+        else {
+            uint64:at = raw keep_room(d, size);
+            if (!(raw change_memory(d, at, d.vals.room, d.s.values[v.i].bytes_at, size))) { d.run.reserved = was; pass NO_VALUE; }
+            TypeId:pointer = raw pointer_to(d, t);
+            drop list_push(@ready_, raw value_of_address(d, pointer, at));
+            drop list_push(@takes, pointer);
+        }
+        if (d.failed) { d.run.reserved = was; pass NO_VALUE; }
+    }
+    TypeId:brought = raw brought_as(d, back_);
+    ValueId:own = raw value_at(d, raw function_type(d, brought, @takes, false, false), d.s.values[f.i].address);
+    ValueId:came = raw called(d, own, brought, @ready_);
+    if (!d.failed && came.i != 0i64) { discard(raw fetched(d, came)); }
+    d.run.reserved = was;
+    pass is (d.failed) : NO_VALUE : raw put_together(d, back_, came);
+};

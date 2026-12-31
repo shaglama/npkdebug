@@ -21,6 +21,7 @@ use "../expr/helpers.npk".*;
 use "./table.npk".*;
 use "./running.npk".*;
 use "./plain.npk".*;
+use "../lang/rust_work.npk".*;
 
 // One `%…` of a format.
 #[derive(Copy)]
@@ -102,9 +103,11 @@ func:put_one = NIL(Desk->:d, Buf->:o, Item->:x, ValueId:v) never fails {
     }
     if (c == 115u8) {
         TypeKind:k = raw value_kind(d, v);
-        if (k == TypeKind.Array && d.s.values[v.i].whereabouts != Whereabouts.Memory) { }
+        bool:of_rust = (raw text_bytes(d, v)).is_text;         // it has a length, and no zero at its end
+        if (d.failed) { drop buf_free(@t); pass NIL; }
+        if (of_rust || (k == TypeKind.Array && d.s.values[v.i].whereabouts != Whereabouts.Memory)) { }
         else if (k != TypeKind.Array && k != TypeKind.Pointer && !(raw is_number_kind(k))) { drop wrong(d, Code.ExprTypes, "Value can't be converted to integer."); drop buf_free(@t); pass NIL; }
-        if (k != TypeKind.Array) {
+        if (k != TypeKind.Array && !of_rust) {
             uint64:a = raw address_in(d, v);
             if (d.failed) { drop buf_free(@t); pass NIL; }
             if (a == 0u64) { drop put_padded(o, "(null)", x, false); drop buf_free(@t); pass NIL; }

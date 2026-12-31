@@ -68,7 +68,6 @@ pub struct:OpenSource = {
     FileBytes:bytes;
     List<int64>:starts;          // where each line begins, and one more behind the last
     string:path;                 // where it was found
-    bool:told;                   // that it isn't there
 };
 // Where `list` goes on. `file` is 0 as long as nothing was shown.
 #[derive(Copy)]
@@ -85,6 +84,9 @@ pub struct:Desk = {
     Demangler:demangler;
     int64:main_files;            // how many files there were when `main` was looked up last, and its unit
     UnitId:main_unit;
+    string:main_name;
+    int64:missing;               // the source file, counted from 1, that was asked for last and isn't there
+    UnitId:missing_unit;         // and the unit that it was asked for
     string:place_front;          // the words in front of a place: `-function `
     bool:whole_names;            // `-qualified`: no scope may be left out
     bool:language_warned;
@@ -94,6 +96,7 @@ pub struct:Desk = {
     RunStore:run;
     List<PieceAt>:pieces;        // of values that lie here and there
     RulesStore:rules;            // how the stack is gone up, for each image
+    bool:beyond_main;            // the stack goes on past `main` for a moment
     bool:stack_done;             // no frame is further out than those that are there
     string:stack_ends;           // why it ends where it shouldn't
     List<FrameMore>:frames;      // row n + 1 is frame n; row 0 is nobody's
@@ -408,8 +411,8 @@ pub func:refuse_command = NIL(Desk->:d, int64:id) never fails {
 // --- lines to be done ------------------------------------------------------------------------------------------------------------
 
 pub func:desk_new = Desk() never fails {
-    pass Desk{ s: raw session_init(), f: raw files_new(), dw: raw debug_new(), src: raw sources_new(), functions: raw functions_new(), scopes: raw scopes_new(), main_files: 0i64 - 1i64, main_unit: UnitId{ i: 0i64 }, place_front: "", whole_names: false, language_warned: false, cpp_now: false, demangler: raw demangler_new(), types: raw types_new(), vals: raw value_store_new(), run: raw run_store_new(), pieces: raw list_init::<PieceAt>(8i64), rules: raw rules_new(),
-               stack_done: false, stack_ends: "",
+    pass Desk{ s: raw session_init(), f: raw files_new(), dw: raw debug_new(), src: raw sources_new(), functions: raw functions_new(), scopes: raw scopes_new(), main_files: 0i64 - 1i64, main_name: "main", missing: 0i64, missing_unit: UnitId{ i: 0i64 }, main_unit: UnitId{ i: 0i64 }, place_front: "", whole_names: false, language_warned: false, cpp_now: false, demangler: raw demangler_new(), types: raw types_new(), vals: raw value_store_new(), run: raw run_store_new(), pieces: raw list_init::<PieceAt>(8i64), rules: raw rules_new(),
+               beyond_main: false, stack_done: false, stack_ends: "",
                frames: raw list_init::<FrameMore>(16i64), opened: raw list_init::<OpenSource>(8i64), substitutes: raw list_init::<string>(4i64),
                searched: "", shown: NOTHING_SHOWN, g: raw target_new(), names: raw name_table(), b: raw block_new(65536i64), out: raw buf_new(),
                said: raw buf_new(), failed: false, code: Code.CliCommand, values: raw list_init::<string>(SETTING_COUNT),

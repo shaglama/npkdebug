@@ -20,6 +20,14 @@ use "../cmd/gdb_names.npk".*;
 use "../cmd/table.npk".*;
 use "../cmd/settings.npk".*;
 
+// A file may have several rows, one for each name that units have for it.
+pub func:same_file = bool(Desk->:d, int64:a, int64:b) never fails { pass d.src.files[a].first == d.src.files[b].first; };
+pub func:add_rows_of_file = NIL(Desk->:d, List<int64>->:out, int64:file) never fails {
+    int64:i = d.src.files[file].first;
+    if (i == 0i64) { drop list_push(out, file); }
+    while (i != 0i64) unbounded { drop list_push(out, i); i = d.src.files[i].other; }        // the chain has an end
+    pass NIL;
+};
 pub func:shown_name = string(Desk->:d, int64:file) never fails { pass raw copy_of(raw name_text(@d.s, d.src.files[file].shown)); };
 pub func:full_name = string(Desk->:d, int64:file) never fails { pass raw copy_of(raw name_text(@d.s, d.src.files[file].full)); };
 
@@ -72,7 +80,7 @@ func:whereabouts = string(Desk->:d, int64:file) never fails {
 pub func:open_source = int64(Desk->:d, int64:file) never fails {
     for (int64:i in 0i64...d.opened.count) { if (d.opened[i].file == file) { pass i; } }
     OpenSource:o = OpenSource{ file: file, bytes: FileBytes{ fault: 0i64 - 2i64, held: NO_BLOCK, len: 0i64, mapped: false, changed: 0i64 }, starts: raw list_init::<int64>(256i64),
-                               path: "", told: false };
+                               path: "" };
     string:path = raw whereabouts(d, file);
     if (path.len > 0i64) {
         o.bytes = raw file_bytes(path);
@@ -105,17 +113,21 @@ pub func:source_line = string(Desk->:d, int64:o, int64:line) never fails {
     pass raw copy_of(raw text_at(d.opened[o].bytes.held, from_, len));
 };
 
-// Says one line with its number. If the file isn't there, that's said once, and then only its name.
-pub func:say_source_line = NIL(Desk->:d, int64:file, int64:line) never fails {
+// Says one line with its number. If the file isn't there, that's said once, and then only its name until another file is shown, or the
+// same one for another unit. Without a unit it's the one of before.
+pub func:say_source_line = NIL(Desk->:d, int64:file, int64:line) never fails { drop say_line_of_unit(d, file, line, UnitId{ i: 0i64 }); pass NIL; };
+pub func:say_line_of_unit = NIL(Desk->:d, int64:file, int64:line, UnitId:u) never fails {
     int64:o = raw open_source(d, file);
     if (raw is_open(d, o)) {
+        d.missing = 0i64;
         drop say_number(d, line);
         drop say(d, "\t");
         drop say_line(d, raw source_line(d, o, line));
         pass NIL;
     }
-    if (!d.opened[o].told) {
-        d.opened[o].told = true;
+    if (d.missing != o + 1i64 || (u.i != 0i64 && d.missing_unit.i != u.i)) {
+        d.missing = o + 1i64;
+        d.missing_unit = u;
         Buf:w = raw buf_new();
         drop put_signed(@w, line);
         drop put_byte(@w, 9u8);

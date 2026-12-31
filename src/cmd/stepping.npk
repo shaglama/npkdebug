@@ -38,6 +38,9 @@ use "./going_commands.npk".*;
 use "./running.npk".*;
 use "./breaks.npk".*;
 use "../run/watched.npk".*;
+use "../lang/rust_call.npk".*;
+use "../lang/rust.npk".*;
+use "../lang/rust_work.npk".*;
 
 func:how_often = int64(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { pass 1i64; }
@@ -197,7 +200,7 @@ func:finish = NIL(Desk->:d) never fails {
     TypeId:t = NO_TYPE;
     if (function.of.i != 0i64) { t = d.s.types[(raw plain_type(d, raw type_of(d, function))).i].target; }
     if (d.s.frames[up.i].kind == FrameKind.Called) {
-        drop finish_call(d, t, before);
+        drop finish_call(d, function, t, before);
         pass NIL;
     }
     uint64:back = d.s.frames[up.i].pc;
@@ -210,7 +213,7 @@ func:finish = NIL(Desk->:d) never fails {
     drop report_stop(d, before, false);
     if (!there || !(raw runs(d))) { pass NIL; }
     if (t.i != 0i64 && d.s.types[(raw plain_type(d, t)).i].kind != TypeKind.Void) {
-        ValueId:v = raw returned_value(d, t, (raw t_register(@d.s, @d.g, d.s.here_thread, RAX)).first);
+        ValueId:v = raw returned_by(d, function, t, (raw t_register(@d.s, @d.g, d.s.here_thread, RAX)).first);
         if (!d.failed) { drop show_returned(d, v); }
     }
     pass NIL;
@@ -219,7 +222,7 @@ func:finish = NIL(Desk->:d) never fails {
 // Whether the goal was reached, and something else was there as well: a breakpoint, or the end of a watched variable.
 func:is_back = bool(Desk->:d, uint64:back) never fails { pass d.run.why == Why.Place && d.run.goal_too && (raw runs(d)) && (raw register_of(d, d.s.here_thread, RIP)) == back; };
 // Back from a function that we called and that had stopped: everything is as it was in front of the call then.
-func:finish_call = NIL(Desk->:d, TypeId:t, ThreadId:before) never fails {
+func:finish_call = NIL(Desk->:d, DieRef:function, TypeId:t, ThreadId:before) never fails {
     int64:k = d.run.calls.count - 1i64;
     uint64:home = d.run.calls[k].home;
     uint64:memory_at = d.run.calls[k].memory_at;
@@ -227,7 +230,7 @@ func:finish_call = NIL(Desk->:d, TypeId:t, ThreadId:before) never fails {
     ValueId:v = NO_VALUE;
     bool:has_value = t.i != 0i64;
     if (has_value) { has_value = d.s.types[(raw plain_type(d, t)).i].kind != TypeKind.Void; }
-    if (has_value) { v = raw returned_value(d, t, is (memory_at != 0u64) : memory_at : (raw t_register(@d.s, @d.g, d.s.here_thread, RAX)).first); if (d.failed) { pass NIL; } }
+    if (has_value) { v = raw returned_by(d, function, t, is (memory_at != 0u64) : memory_at : (raw t_register(@d.s, @d.g, d.s.here_thread, RAX)).first); if (d.failed) { pass NIL; } }
     // Its variables are gone with it
     int64:i = 0i64;
     while (i < d.run.watches.count) unbounded {                // each round takes one away, or goes on to the next
@@ -342,7 +345,17 @@ func:jump = NIL(Desk->:d, string:words) never fails {
 
 // Takes the chosen frame off the stack: its caller goes on as if the function had returned.
 func:return_ = NIL(Desk->:d, string:words) never fails {
+    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "No selected frame."); pass NIL; }
     if (!(raw needs_process(d))) { pass NIL; }
+    // `main` has a caller too, though the stack ends with it for everybody else
+    d.beyond_main = true;
+    d.stack_done = false;
+    drop return_from(d, words);
+    d.beyond_main = false;
+    drop forget_frames(d);
+    pass NIL;
+};
+func:return_from = NIL(Desk->:d, string:words) never fails {
     FrameId:f = raw chosen_frame(d);
     int64:level = d.s.frames[f.i].level;
     if (d.frames[f.i].physical != f.i) { drop wrong(d, Code.RunCall, "Can not force return from an inlined function."); pass NIL; }
@@ -355,14 +368,15 @@ func:return_ = NIL(Desk->:d, string:words) never fails {
         v = raw value_of_words(d, words);
         if (d.failed) { pass NIL; }
         if (t.i == 0i64) { t = raw value_type(d, v); if (function.of.i == 0i64) { drop wrong(d, Code.ExprTypes, "Return value type not available for selected stack frame.\nPlease use an explicit cast of the value to return."); pass NIL; } }
-        if (d.s.types[(raw plain_type(d, t)).i].kind == TypeKind.Void) { v = NO_VALUE; } else { v = raw cast_to(d, t, v); }
+        if (d.s.types[(raw plain_type(d, t)).i].kind == TypeKind.Void) { v = NO_VALUE; } else if (raw speaks_rust(d)) { v = raw fitted(d, t, v, 0i64); } else { v = raw cast_to(d, t, v); }
         if (d.failed) { pass NIL; }
         if (v.i != 0i64) { if (!(raw fetched(d, v))) { pass NIL; } }
     }
     string:name = raw frame_function(d, f);
     Buf:q = raw buf_new();
     if (name.len > 0i64 && function.of.i != 0i64) { drop put(@q, "Make "); drop put(@q, name); drop put(@q, " return now? "); } else { drop put(@q, "Make selected stack frame return now? "); }
-    if (!(raw yes_to(d, raw buf_take(@q)))) { pass NIL; }
+    if (!(raw yes_if_typed(d, raw buf_take(@q)))) { pass NIL; }
+    if (v.i != 0i64 && (raw is_rust_entry(d, function))) { v = raw as_brought(d, v); t = raw value_type(d, v); }
     // The registers that the caller had
     int64:row = f.i + 1i64;
     while (row < d.frames.count) decreases d.frames.count - row { if (d.frames[row].physical == row) { break; } row = row + 1i64; }
@@ -374,6 +388,7 @@ func:return_ = NIL(Desk->:d, string:words) never fails {
     for (int64:i in 0i64...17i64) { if (known[i] || (i == RAX && v.i != 0i64)) { discard(raw t_set_register(@d.s, @d.g, d.s.here_thread, i, RegBytes{ len: 8i64, first: to[i], second: 0u64, third: 0u64, fourth: 0u64 })); } }
     drop forget_frames(d);
     d.s.here_frame = NO_FRAME;
+    d.beyond_main = false;
     if (!d.s.options.batch) { drop show_frame(d, raw chosen_frame(d), SAY_PLACE | SAY_LINE); }
     pass NIL;
 };

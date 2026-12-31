@@ -48,6 +48,7 @@ GATES = {
     "insns": OURS + "tests/insns.py",
     "stress": OURS + "tests/stress.py",
     "steps": OURS + "tests/cases/run.py a_step_ends a_function_may",
+    "rust": OURS + "tests/cases/run.py rust.talk",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
 }
 FEW = True
@@ -355,6 +356,20 @@ PLANTED = [
     ("src/cmd/framing.npk", "if (!data.said) { has_entry = false; }", "if (!data.said) { }", "talks references"),
     ("src/run/going.npk", ".physical].cfa > g.above &&", ".physical].cfa < g.above &&", "steps"),
     ("src/lang/mangled_name.npk", '"std::istream"', '"std::stream"', "names", FEW),
+    # WP-33
+    ("src/lang/rust.npk", "else if (told >= c.low && told <= c.high)", "else if (told > c.low && told <= c.high)", "rust", FEW),
+    ("src/lang/rust_call.npk", "to + p.b.at, d.vals.room, from_ + 8i64,", "to + p.b.at, d.vals.room, from_,", "rust"),
+    ("src/lang/rust_call.npk", "if (holder >= 0i64) { if (k != holder)", "if (holder >= 0i64) { if (k == holder)", "rust"),
+    ("src/lang/rust_work.npk", "if (high > (w.len => int128))", "if (high < (w.len => int128))", "talks rusty expressions"),
+    ("src/lang/rust_expr.npk", "v = (v << 4u32) | (one =>! uint32);", "v = (v << 3u32) | (one =>! uint32);", "talks rusty expressions"),
+    ("src/lang/language.npk", "d.main_name = raw scoped_name(d, x.entry);", "", "rust"),
+    ("src/dwarf/index.npk", "{ pass address == 0u64 || address >= ~1u64; }", "{ pass address >= ~1u64; }", "talks left out", FEW),
+    ("src/dwarf/lines.npk", "if (f.shown.i == own.i || f.last.i == u.i)", "if (true)", "talks step rusty-fast"),
+    ("src/run/prologue.npk", '"clang "))', '"clank "))', "talks step rusty"),
+    ("src/value/value.npk", "elements > most / each ||", "elements < most / each ||", "talks large 8,large 9"),
+    ("src/cmd/values.npk", "    if (goes_on) { d.vals.last_format = a.format; }\n", "", "talks letters"),
+    ("src/cmd/stepping.npk", "    d.beyond_main = true;\n", "", "talks letters"),
+    ("src/source/files.npk", "(u.i != 0i64 && d.missing_unit.i != u.i)", "false", "talks step rusty"),
 ]
 
 

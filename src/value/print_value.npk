@@ -33,6 +33,7 @@ use "./print_type.npk".*;
 use "../dwarf/scopes.npk".*;
 use "./printable.npk".*;
 use "../lang/cpp_casts.npk".*;
+use "../lang/rust.npk".*;
 
 // How something is to look: the settings of `set print`, and what the command said otherwise.
 #[derive(Copy)]
@@ -47,6 +48,7 @@ pub struct:Look = {
     uint8:size;                  // b h w g, or 0
     bool:plain_only;             // structures and arrays are shown as ...
     bool:quiet_address;          // no type in front
+    bool:rust;                   // written as in Rust
 };
 pub func:look_now = Look(Desk->:d) never fails {
     Look:l = Look{
@@ -54,7 +56,7 @@ pub func:look_now = Look(Desk->:d) never fails {
         null_stop: raw is_on(d, S_PRINT_NULL_STOP), object: raw is_on(d, S_PRINT_OBJECT), pretty: raw is_on(d, S_PRINT_PRETTY), raw_values: raw is_on(d, S_PRINT_RAW_VALUES),
         static_members: raw is_on(d, S_PRINT_STATIC_MEMBERS), symbol: raw is_on(d, S_PRINT_SYMBOL), union_: raw is_on(d, S_PRINT_UNION), vtbl: raw is_on(d, S_PRINT_VTBL),
         characters: raw number_of(d, S_PRINT_CHARACTERS), elements: raw number_of(d, S_PRINT_ELEMENTS), max_depth: raw number_of(d, S_PRINT_MAX_DEPTH), repeats: raw number_of(d, S_PRINT_REPEATS),
-        format: 0u8, size: 0u8, plain_only: false, quiet_address: false
+        format: 0u8, size: 0u8, plain_only: false, quiet_address: false, rust: raw speaks_rust(d)
     };
     if (raw same(raw text_value(d, S_PRINT_CHARACTERS), "elements")) { l.characters = l.elements; }
     pass l;
@@ -330,7 +332,7 @@ pub func:put_text_at = NIL(Desk->:d, Buf->:o, uint64:address, TypeId:element, in
     }
     pass NIL;
 };
-func:put_whole_text = NIL(Desk->:d, Buf->:o, Block:b, int64:have, int64:width, string:prefix, bool:more, Look->:l) never fails {
+pub func:put_whole_text = NIL(Desk->:d, Buf->:o, Block:b, int64:have, int64:width, string:prefix, bool:more, Look->:l) never fails {
     // Without a zero at its end, nothing is taken off
     if (more) { drop put_text_of(d, o, b, 0i64, have, width, prefix, true, l); pass NIL; }
     drop block_clear(b, have * width, width);
@@ -505,7 +507,7 @@ func:put_register_flags = NIL(Desk->:d, Buf->:o, TypeId:t, uint128:n) never fail
 
 // --- values -------------------------------------------------------------------------------------------------------------------------------------------------------
 
-func:indent = NIL(Buf->:o, int64:n) never fails { drop put_byte(o, 10u8); drop put_times(o, 32u8, n); pass NIL; };
+pub func:indent = NIL(Buf->:o, int64:n) never fails { drop put_byte(o, 10u8); drop put_times(o, 32u8, n); pass NIL; };
 
 // Says what stands in the way of a part, and goes on with the next one.
 pub func:put_trouble = NIL(Desk->:d, Buf->:o) never fails {
@@ -562,14 +564,38 @@ func:array_text = NIL(Desk->:d, Buf->:o, ValueId:v, TypeId:element, int64:count,
     pass NIL;
 };
 
-func:put_array = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never fails {
+// Whether an array is larger than what may be read of it at once.
+func:needs_cut = bool(Desk->:d, ValueId:v, int64:whole) never fails {
+    if (d.s.values[v.i].bytes_at >= 0i64) { pass d.s.values[v.i].len < whole; }
+    int64:most = raw number_of(d, S_MAX_VALUE_SIZE);
+    pass most >= 0i64 && whole > most;
+};
+// An element that wasn't read. Of a structure each member says so.
+func:put_unread = NIL(Desk->:d, Buf->:o, TypeId:t, Look->:l, int64:depth) never fails {
+    TypeId:p = raw plain_type(d, t);
+    int64:n = is (raw is_struct_kind(d.s.types[p.i].kind)) : raw part_count(d, p) : 0i64;
+    if (n == 0i64 || depth > 20i64) { drop put(o, "<unavailable>"); pass NIL; }
+    drop put_byte(o, 123u8);
+    for (int64:i in 0i64...n) {
+        TypePart:x = raw type_part(d, p, i);
+        if (i > 0i64) { drop put_byte(o, 44u8); if (!l.pretty) { drop put_byte(o, 32u8); } }
+        if (l.pretty) { drop indent(o, 2i64 + (2i64 * depth)); }
+        string:name = raw copy_of(raw name_text(@d.s, x.name));
+        if (name.len > 0i64) { drop put(o, name); drop put(o, is (l.rust) : ": " : " = "); }
+        drop put_unread(d, o, x.type, l, depth + 1i64);
+    }
+    if (l.pretty) { drop indent(o, 2i64 * depth); }
+    drop put_byte(o, 125u8);
+    pass NIL;
+};
+pub func:put_array = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never fails {
     TypeId:p = raw plain_type(d, raw value_type(d, v));
     TypeId:element = d.s.types[p.i].target;
     int64:count = raw array_len(d, p);
     int64:each = raw type_size(d, element);
     if (count <= 0i64 || each == 0i64) {
         // Nobody knows how long it is, so all there is to say is where
-        if (count == 0i64 && each > 0i64 && d.s.values[v.i].whereabouts != Whereabouts.Memory) { drop put(o, "{}"); pass NIL; }
+        if (count == 0i64 && each > 0i64 && d.s.values[v.i].whereabouts != Whereabouts.Memory) { drop put(o, is (l.rust) : "[]" : "{}"); pass NIL; }
         if (each == 0i64 && count > 0i64) { drop put(o, "{"); for (int64:i in 0i64...(is (count > 10i64) : 10i64 : count)) { if (i > 0i64) { drop put(o, ", "); } drop put_inner(d, o, raw element_value(d, v, i => int128), l, depth + 1i64); } drop put(o, "}"); pass NIL; }
         if (l.symbol) { drop put_place_to(d, o, d.s.values[v.i].address, l); } else if (l.address) { drop put_hex(o, d.s.values[v.i].address); }
         pass NIL;
@@ -578,33 +604,41 @@ func:put_array = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never 
     // Of characters that weren't all kept each one is said by itself
     bool:broken = d.s.values[v.i].whereabouts == Whereabouts.Pieces;
     if (broken) { broken = raw piece_gone(d, v, d.vals.more[v.i].inside, d.s.values[v.i].len); }
-    if (!vector && !broken && (raw is_text_type(d, element, l.format))) { drop array_text(d, o, v, element, count, l); pass NIL; }
+    // Nor of one that's too large to be read as a whole
+    bool:too_large = count > 0i64 && d.s.values[v.i].whereabouts == Whereabouts.Memory && (raw needs_cut(d, v, count * each));
+    if (!vector && !broken && !too_large && !l.rust && (raw is_text_type(d, element, l.format))) { drop array_text(d, o, v, element, count, l); pass NIL; }
     int64:most = is (l.elements < 0i64) : count : l.elements;
     int64:turn = is (l.repeats < 0i64) : 9223372036854775807i64 : l.repeats;
-    if (!(raw fetched(d, v))) { pass NIL; }
+    if (!(raw fetched_for(d, v, l.elements))) { pass NIL; }
+    int64:there = is (too_large) : d.s.values[v.i].len / each : count;
     int64:first_byte = d.s.values[v.i].bytes_at;
     int64:lower = (raw type_part(d, p, 0i64)).at;
     TypeKind:ek = d.s.types[(raw plain_type(d, element)).i].kind;
     bool:deep = l.array_lines && (ek == TypeKind.Array || (raw is_struct_kind(ek)));
     bool:in_lines = l.array_lines;
-    drop put_byte(o, 123u8);
+    drop put_byte(o, is (l.rust) : 91u8 : 123u8);
     int64:i = 0i64;
     int64:shown = 0i64;
     while (i < count && shown < most) decreases count - i {
         if (i > 0i64) { drop put_byte(o, 44u8); if (!in_lines) { drop put_byte(o, 32u8); } }
         if (in_lines) { drop indent(o, 2i64 + (2i64 * depth)); }
         int64:same_ = 1i64;
-        while (i + same_ < count) decreases count - (i + same_) {
+        bool:unread = i >= there;
+        if (unread) { same_ = count - i; }
+        while (!unread && i + same_ < there) decreases there - (i + same_) {
             if (!(raw same_sign(d.vals.room, first_byte + (i * each), first_byte + ((i + same_) * each), each))) { break; }
             same_ = same_ + 1i64;
         }
         if (l.array_indexes) { drop put_byte(o, 91u8); drop put_signed(o, i + lower); drop put(o, "] = "); }
         Mark:m = raw values_mark(d);
-        ValueId:e = raw element_value(d, v, i => int128);
-        if (!d.failed) { drop put_inner(d, o, e, l, depth + 1i64); }
-        if (d.failed) { drop put_trouble(d, o); }
+        if (unread) { drop put_unread(d, o, element, l, depth + 1i64); }
+        else {
+            ValueId:e = raw element_value(d, v, i => int128);
+            if (!d.failed) { drop put_inner(d, o, e, l, depth + 1i64); }
+            if (d.failed) { drop put_trouble(d, o); }
+        }
         drop values_drop(d, m);
-        if (same_ > turn) {
+        if (same_ > turn || (unread && same_ > 1i64)) {
             drop put(o, " <repeats ");
             drop put_signed(o, same_);
             drop put(o, " times>");
@@ -614,7 +648,7 @@ func:put_array = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never 
     }
     if (i < count) { drop put(o, "..."); }
     if (in_lines) { drop indent(o, 2i64 * depth); }
-    drop put_byte(o, 125u8);
+    drop put_byte(o, is (l.rust) : 93u8 : 125u8);
     pass NIL;
 };
 
@@ -630,7 +664,17 @@ func:put_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never
     int64:own = 0i64;
     for (int64:i in 0i64...n) { TypePart:x = raw type_part(d, p, i); if (x.base) { bases = bases + 1i64; } else { own = own + 1i64; } }
     bool:headed = false;
+    // Of the variants of an enum of Rust only one is there, and behind the number that tells which
+    int64:only = 0i64 - 1i64;
+    if (d.s.types[p.i].kind == TypeKind.Variant) {
+        only = raw variant_of(d, v);
+        if (d.failed) { drop put_trouble(d, o); }
+        int64:told_by = d.types.more[p.i].told_by;
+        if (told_by >= 0i64) { drop put_inner(d, o, raw field_value(d, v, d.s.type_parts[told_by]), l, depth + 1i64); shown = 1i64; }
+        if (d.failed) { drop put_trouble(d, o); }
+    }
     for (int64:i in 0i64...n) {
+        if (d.s.types[p.i].kind == TypeKind.Variant && i != only) { continue; }
         TypePart:x = raw type_part(d, p, i);
         string:name = raw copy_of(raw name_text(@d.s, x.name));
         if (x.shared && !l.static_members) { continue; }
@@ -680,10 +724,11 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
     TypeId:t = raw value_type(d, v);
     TypeId:p = raw plain_type(d, t);
     TypeKind:k = d.s.types[p.i].kind;
+    if (l.rust) { if (raw put_rust_inner(d, o, v, l, depth)) { pass NIL; } }
     if (d.s.values[v.i].whereabouts == Whereabouts.Gone) { drop put(o, is (d.vals.more[v.i].missing) : "<unavailable>" : "<optimized out>"); pass NIL; }
     if (k == TypeKind.Void) { drop put(o, "void"); pass NIL; }
     if ((raw is_struct_kind(k)) || k == TypeKind.Array) {
-        if (l.max_depth >= 0i64 && depth >= l.max_depth && (k != TypeKind.Array || !(raw is_text_type(d, d.s.types[p.i].target, l.format)))) { drop put(o, "{...}"); pass NIL; }
+        if (l.max_depth >= 0i64 && depth >= l.max_depth && (k != TypeKind.Array || l.rust || !(raw is_text_type(d, d.s.types[p.i].target, l.format)))) { drop put(o, "{...}"); pass NIL; }
         if (l.plain_only) { drop put(o, "..."); pass NIL; }
         if (k == TypeKind.Union && depth > 0i64 && !l.union_) { drop put(o, "{...}"); pass NIL; }
         if (d.s.types[p.i].declared_only) { drop put(o, "<incomplete type>"); pass NIL; }
@@ -766,7 +811,7 @@ pub func:put_value = NIL(Desk->:d, Buf->:o, ValueId:given, Look->:l) never fails
     bool:text = false;
     if (k == TypeKind.Pointer) {
         TypeId:to = d.s.types[p.i].target;
-        text = (raw prefix_of(d, to)).len > 0i64 || (raw same(raw type_name(d, raw unqualified(d, to)), "char"));
+        text = !l.rust && ((raw prefix_of(d, to)).len > 0i64 || (raw same(raw type_name(d, raw unqualified(d, to)), "char")));
     }
     // A name for a pointer to characters is worth saying
     if (text) { TypeId:own = raw unqualified(d, t); if (d.s.types[own.i].kind == TypeKind.Named) { text = false; } }

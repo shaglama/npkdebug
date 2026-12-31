@@ -1,0 +1,971 @@
+# Programs in Rust: values and types as Rust writes them, its expressions, and functions with their names (WP-33).
+
+== rust_values_are_written_as_in_rust
+program: rusty
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> print small
+$1 = -5
+> print huge
+$2 = 1267650600228229401496703205376
+> print single
+$3 = 1.5
+> print yes
+$4 = true
+> print letter
+$5 = 99 'c'
+> print wide
+$6 = 228 '\xe4'
+> print unit
+$7 = ()
+> print p
+$8 = rusty::Point {x: 1, y: -2}
+> print pair
+$9 = rusty::Pair (3, 120 'x')
+> print nothing
+$10 = rusty::Unit
+> print tuple
+$11 = (7, 99 'c', true)
+> print nested
+$12 = ((1, 2), [3, 4])
+> print one
+$13 = (5)
+> print text
+$14 = "a text"
+> print umlauts
+$15 = "wiä\n"
+> print bytes
+$16 = (*mut [u8; 6]) {addr} b"by\001tes"
+> print numbers
+$17 = [1, 2, 3]
+> print matrix
+$18 = [[1, 2], [3, 4]]
+> print slice
+$19 = &[u8] [2, 3]
+> print b
+$20 = rusty::Borrowed {text: "a text", points: &[rusty::Point] [rusty::Point {x: 1, y: -2}, rusty::Point {x: 3, y: 4}], one: {addr}}
+> print r
+$21 = (*mut rusty::Point) {addr}
+> print function
+$22 = (*mut fn (i32) -> i32) {addr} <rusty::add_one>
+> print either
+$23 = rusty::Either {number: 1069547520, real: 1.5}
+> print closure
+$24 = rusty::main::{closure_env#0} {_ref__p__x: {addr}}
+> print shelf
+$25 = rusty::shop::deep::Shelf {height: 180, wide: true}
+> print/x tuple
+$26 = (0x7, 0x63, 0x1)
+> print/c 97
+$27 = 97 'a'
+
+== an_enum_shows_the_variant_that_is_there
+program: rusty
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> print shapes[0]
+$1 = rusty::Shape::Dot
+> print shapes[1]
+$2 = rusty::Shape::Circle(1.5)
+> print shapes[2]
+$3 = rusty::Shape::Rect{w: 3, h: 4}
+> print shapes[3].1
+$4 = rusty::Point {x: 1, y: -2}
+> print tree
+$5 = rusty::Tree::Node({addr}, {addr})
+> print *tree.0
+$6 = rusty::Tree::Leaf(1)
+> print some
+$7 = core::option::Option<u32>::Some(5)
+> print none
+$8 = core::option::Option<u32>::None
+> print some_box
+$9 = core::option::Option<alloc::boxed::Box<i32, alloc::alloc::Global>>::Some({addr})
+> print no_text
+$10 = core::option::Option<&str>::None
+> print good
+$11 = core::result::Result<i32, alloc::string::String>::Ok(3)
+> print colour
+$12 = rusty::shop::Colour::Green
+> print little
+$13 = rusty::Small::Two
+> print only
+$14 = rusty::OnlyOne::It(8)
+> print shapes[1].0
+$15 = 1.5
+> print shapes[2].h
+$16 = 4
+> print/x some
+$17 = core::option::Option<u32>::Some(0x5)
+> print colour as i32
+$18 = 4
+
+== types_of_rust_are_opened
+program: rusty
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> whatis p
+type = rusty::Point
+> ptype p
+type = struct rusty::Point {
+  x: i32,
+  y: i32,
+}
+> ptype pair
+type = struct rusty::Pair (
+  i8,
+  char,
+)
+> ptype nothing
+type = struct rusty::Unit
+> ptype tuple
+type = (i64, char, bool)
+> ptype shapes[1]
+type = enum rusty::Shape {
+  Dot,
+  Circle(f64),
+  Rect{w: u32, h: u32},
+  Named(alloc::string::String, rusty::Point),
+}
+> ptype some_box
+type = enum core::option::Option<alloc::boxed::Box<i32, alloc::alloc::Global>> {
+  None,
+  Some(*mut i32),
+}
+> ptype colour
+type = enum rusty::shop::Colour {
+  Red,
+  Green,
+  Blue,
+}
+> ptype either
+type = union rusty::Either {
+  number: u32,
+  real: f32,
+}
+> ptype holder
+type = struct rusty::Holder<f32> {
+  inner: f32,
+  list: alloc::vec::Vec<f32, alloc::alloc::Global>,
+}
+> ptype text
+type = struct &str {
+  data_ptr: *mut u8,
+  length: usize,
+}
+> ptype r
+type = *mut rusty::Point
+> ptype function
+type = *mut fn (i32) -> i32
+> whatis numbers
+type = [u8; 3]
+> whatis slice
+type = &[u8]
+> whatis &p
+type = *mut rusty::Point
+> ptype rusty::Shape::Rect
+type = struct rusty::Shape::Rect {
+  w: u32,
+  h: u32,
+}
+> ptype/o rusty::Pair
+/* offset      |    size */  type = struct rusty::Pair (
+/*      0      |       4 */    char,
+/*      4      |       1 */    i8,
+/* XXX  3-byte padding   */
+
+                               /* total size (bytes):    8 */
+                             )
+> ptype/o rusty::Borrowed
+/* offset      |    size */  type = struct rusty::Borrowed {
+/*      0      |      16 */    text: &str,
+/*     16      |      16 */    points: &[rusty::Point],
+/*     32      |       8 */    one: *mut i32,
+
+                               /* total size (bytes):   40 */
+                             }
+> ptype/o rusty::Either
+/* offset      |    size */  type = union rusty::Either {
+/*                     4 */    number: u32,
+/*                     4 */    real: f32,
+
+                               /* total size (bytes):    4 */
+                             }
+
+== expressions_of_rust
+program: rusty
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> print p.x + 1
+$1 = 2
+> print rr.y
+$2 = -2
+> print nested.0.1 * 2
+$3 = 4
+> print matrix[1][0]
+$4 = 3
+> print text[0]
+$5 = 97
+> print &text[2..]
+$6 = "text"
+> print &slice[1..]
+$7 = &[u8] [3]
+> print 0xff_u8
+$8 = 255
+> print 1_000
+$9 = 1000
+> print 0b101
+$10 = 5
+> print 0o17
+$11 = 15
+> print 1.5e3
+$12 = 1500
+> print 'ä'
+$13 = 228 '\xe4'
+> print '\u{1F600}'
+$14 = 128512 '\u{01f600}'
+> print b'a'
+$15 = 97
+> print "a\tb"
+$16 = "a\tb"
+> print r#"a"b"#
+$17 = "a\"b"
+> print b"abc"
+$18 = b"abc"
+> print !5
+$19 = -6
+> print !yes
+$20 = false
+> print 7 / 2
+$21 = 3
+> print 1 < 2 && 2 < 3
+$22 = true
+> print 97 as char
+$23 = 97 'a'
+> print r as usize == &p as usize
+$24 = true
+> print [1, 2, 3]
+$25 = [1, 2, 3]
+> print [0u8; 4]
+$26 = [0, 0, 0, 0]
+> print 1..2
+$27 = std::ops::Range {start: 1, end: 2}
+> print 1..=2
+$28 = std::ops::RangeInclusive {start: 1, end: 2}
+> print ..
+$29 = std::ops::RangeFull
+> print rusty::Point {x: 1, ..p}
+$30 = rusty::Point {x: 1, y: -2}
+> print rusty::Pair(1, 'a')
+$31 = rusty::Pair (1, 97 'a')
+> print rusty::shop::COUNT
+$32 = 3
+> print self::shop::Colour::Blue
+$33 = rusty::shop::Colour::Blue
+> print rusty::shop::deep::rate(2.0)
+$34 = 3
+> print add_one(4)
+$35 = 5
+> print function(4)
+$36 = 5
+> print sizeof(rusty::Shape)
+$37 = 32
+> whatis 5
+type = i32
+> whatis 1.5f32
+type = f32
+> whatis "abc"
+type = &str
+> whatis [1, 2]
+type = [i32; 2]
+
+== rust_says_what_is_wrong
+program: rusty
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> print nosuch
+! No symbol 'nosuch' in current context
+> print rusty::nosuch
+! No symbol 'rusty::nosuch' in current context
+> print p.nosuch
+! There is no member named nosuch.
+> print p.0
+! Attempting to access anonymous field 0 of rusty::Point, which is not a tuple, tuple struct, or tuple-like variant
+> print pair.2
+! Cannot access field 2 of rusty::Pair, there are only 2 fields
+> print shapes[1].w
+! Attempting to access named field w of tuple variant rusty::Shape::Circle, which has only anonymous fields
+> print shapes[2].0
+! Variant rusty::Shape::Rect is not a tuple variant
+> print shapes[2].q
+! Could not find field q of struct variant rusty::Shape::Rect
+> print none.0
+! Cannot access field 0 of variant core::option::Option<u32>::None, there are only 0 fields
+> print colour.0
+! Anonymous field access is only allowed on tuples, tuple structs, and tuple-like enum variants
+> print numbers[-1]
+! Index less than zero
+> print slice[5]
+! Index greater than length
+> print numbers[1..2]
+! Can't take slice of array without '&'
+> print &slice[2..1]
+! Low index greater than high index
+> print p[0]
+! Cannot subscript non-array type
+> print p()
+! Invalid data type for function to be called.
+> print p + 1
+! Structure has no component named operator+.
+> print true + true
+! Invalid operation on booleans.
+> print *5
+! Attempt to take contents of a non-pointer value.
+> print &5
+! Attempt to take address of value not located in memory.
+> print 5 +
+! unexpected token
+> print (5
+! ',' or ')' expected
+> print [1
+! ',', ';', or ']' expected
+> print [1, 2u8]
+! array elements must all be the same size
+> print "abc
+! Unexpected EOF in string
+> print 'ab'
+! overlong character literal
+> print ''
+! empty character literal
+> print "\q"
+! Invalid escape \q in literal
+> print 5foo
+! Syntax error near 'foo'
+> print 5 as nosuch
+! No type name 'nosuch' in current context
+> print rusty::Point{x: 1, z: 2}
+! There is no member named z.
+> print rusty::Unit()
+! Type rusty::Unit is not a tuple struct
+> print nosuch{x: 1}
+! Could not find type 'nosuch'
+> print rusty::Point
+! Attempt to use a type name as an expression
+> print super::main
+! Too many super:: uses from 'rusty'
+
+== values_of_rust_change
+program: rusty
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> print n = 7
+$1 = ()
+> print n
+$2 = 7
+> print n += 2
+$3 = ()
+> print n
+$4 = 9
+> print p.y = 5 + 1
+$5 = ()
+> print p = rusty::Point{x: 7, ..p}
+$6 = ()
+> print p
+$7 = rusty::Point {x: 7, y: 6}
+> print numbers = [4, 5, 6]
+$8 = ()
+> print numbers[1] = 9
+$9 = ()
+> print numbers
+$10 = [4, 9, 6]
+> print tuple.0 = 8
+$11 = ()
+> print tuple
+$12 = (8, 99 'c', true)
+> print some.0 = 6
+$13 = ()
+> print some
+$14 = core::option::Option<u32>::Some(6)
+> print colour = rusty::shop::Colour::Blue
+$15 = ()
+> print colour
+$16 = rusty::shop::Colour::Blue
+> set var letter = 'z'
+> print letter
+$17 = 122 'z'
+> print $x = 5
+$18 = ()
+> print $x + 1
+$19 = 6
+> set $x = p
+> print $x.x
+$20 = 7
+> print text = "x"
+$21 = ()
+> print text
+$22 = "x"
+
+== what_stands_behind_a_trait
+program: rusty
+>> break rusty::borrowed
+>> run
+> print *area
+$1 = rusty::Shape::Rect{w: 3, h: 4}
+> whatis area
+type = &dyn rusty::Area
+> ptype area
+type = struct &dyn rusty::Area {
+  pointer: *mut dyn rusty::Area,
+  vtable: *mut [usize; 5],
+}
+> print *b
+$2 = rusty::Borrowed {text: "a text", points: &[rusty::Point] [rusty::Point {x: 1, y: -2}, rusty::Point {x: 3, y: 4}], one: {addr}}
+>> up
+> print *boxed_area
+$3 = rusty::Point {x: 1, y: -2}
+
+== rust_in_many_lines
+program: rusty
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> set print pretty on
+> print p
+$1 = rusty::Point {
+  x: 1,
+  y: -2
+}
+> print shapes[2]
+$2 = rusty::Shape::Rect{w: 3, h: 4}
+> print shapes[3].1
+$3 = rusty::Point {
+  x: 1,
+  y: -2
+}
+> print nested
+$4 = (
+  (
+    1,
+    2
+  ),
+  [3, 4]
+)
+> print b
+$5 = rusty::Borrowed {
+  text: "a text",
+  points: &[rusty::Point] [rusty::Point {
+      x: 1,
+      y: -2
+    }, rusty::Point {
+      x: 3,
+      y: 4
+    }],
+  one: {addr}
+}
+> set print array on
+> print slice
+$6 = &[u8] [
+  2,
+  3
+]
+> print matrix
+$7 = [
+  [
+    1,
+    2
+  ],
+  [
+    3,
+    4
+  ]
+]
+> set print pretty off
+> set print array off
+> set print elements 2
+> print numbers
+$8 = [1, 2...]
+> print text
+$9 = "a "...
+> print bytes
+$10 = (*mut [u8; 6]) {addr} b"by"...
+> set print max-depth 1
+> print nested
+$11 = ({...}, {...})
+> print b
+$12 = rusty::Borrowed {text: "a "..., points: {...}, one: {addr}}
+> print shapes
+$13 = [{...}, {...}...]
+> set print address off
+> print r
+$14 = (*mut rusty::Point)
+
+== walking_through_a_program_in_rust
+program: rusty
+> start
+Temporary breakpoint 1 at {addr}: file rusty.rs, line 71.
+
+Temporary breakpoint 1, rusty::main () at rusty.rs:71
+71	    let text = "a text"; let empty = ""; let umlauts = "wiä\n"; let owned = String::from("owned"); let bytes = b"by\x01tes"; let raw = "say \"hi\"";
+> next
+66	    let small = -5i8; let byte = 200u8; let short = -300i16; let word = 65000u16; let int = -70000i32; let uint = 4000000000u32;
+> step
+67	    let long = -5000000000i64; let ulong = 1u64 << 63; let huge = 1i128 << 100; let size = 7usize; let signed = -7isize;
+> tbreak rusty::total
+Temporary breakpoint 2 at {addr}: file rusty.rs, line 57.
+> continue
+Temporary breakpoint 2, rusty::total (tree={addr}) at rusty.rs:57
+57	    match tree { Tree::Leaf(n) => *n, Tree::Node(a, b) => total(a) + total(b) }
+> bt
+#0  rusty::total (tree={addr}) at rusty.rs:57
+#1  {addr} in rusty::main () at rusty.rs:83
+> info frame
+Stack level 0, frame at {addr}:
+ rip = {addr} in rusty::total (rusty.rs:57); saved rip = {addr}
+ called by frame at {addr}
+ source language rust.
+ Arglist at {addr}, args: tree={addr}
+ Locals at {addr}, Previous frame's sp is {addr}
+ Saved registers:
+  rip at {addr}
+> finish
+{addr} in rusty::main () at rusty.rs:83
+83	    let sum = largest(&[1.5, 2.5]) + largest(&numbers) as f64 + total(&tree) as f64 + closure(1) as f64 + area.twice() + boxed_area.area() + deep::rate(2.0);
+Value returned is $1 = 6
+> step
+rusty::main::{closure#0} (a=1) at rusty.rs:80
+80	    let closure = |a: i32| a + p.x; let shelf = shop::shelf(); let mut moving = p.moved(3); moving.reset();
+> step
+rusty::Area::twice<rusty::Shape> (self={addr}) at rusty.rs:32
+32	trait Area { fn area(&self) -> f64; fn twice(&self) -> f64 { self.area() * 2.0 } }
+> step
+rusty::{impl#0}::area (self={addr}) at rusty.rs:35
+35	        match self {
+> bt
+#0  rusty::{impl#0}::area (self={addr}) at rusty.rs:35
+#1  {addr} in rusty::Area::twice<rusty::Shape> (self={addr}) at rusty.rs:32
+#2  {addr} in rusty::main () at rusty.rs:83
+> until
+38	            Shape::Rect { w, h } => (*w * *h) as f64,
+> finish
+{addr} in rusty::Area::twice<rusty::Shape> (self={addr}) at rusty.rs:32
+32	trait Area { fn area(&self) -> f64; fn twice(&self) -> f64 { self.area() * 2.0 } }
+Value returned is $2 = 12
+> tbreak rusty::Point::reset
+Temporary breakpoint 3 at {addr}: file rusty.rs, line 47.
+> run
+Temporary breakpoint 3, rusty::Point::reset (self={addr}) at rusty.rs:47
+47	    fn reset(&mut self) { self.x = 0; }
+> next
+rusty::main () at rusty.rs:81
+81	    let b = Borrowed { text, points: &points, one: &mut n };
+> bt
+#0  rusty::main () at rusty.rs:81
+
+== functions_of_rust_by_their_names
+program: rusty
+> info functions rusty::Point::
+All functions matching regular expression "rusty::Point::":
+
+File rusty.rs:
+46:	static fn rusty::Point::moved(*mut rusty::Point, i32) -> rusty::Point;
+45:	static fn rusty::Point::new(i32, i32) -> rusty::Point;
+47:	static fn rusty::Point::reset(*mut rusty::Point);
+> info functions rusty::largest
+All functions matching regular expression "rusty::largest":
+
+File rusty.rs:
+51:	static fn rusty::largest<f64>(&[f64]) -> f64;
+51:	static fn rusty::largest<u8>(&[u8]) -> u8;
+> info line rusty::add_one
+Line 63 of "rusty.rs" starts at address {addr} <_ZN5rusty7add_one17h{*}E> and ends at {addr} <_ZN5rusty7add_one17h{*}E+5>.
+> info address rusty::add_one
+Symbol "rusty::add_one" is a function at address {addr}.
+> info scope rusty::total
+Scope for rusty::total:
+Symbol tree is a variable at frame base reg $rsp offset 0+56, length 8.
+> break rusty::largest
+Breakpoint 1 at {addr}: rusty::largest. (2 locations)
+> break rusty::largest<u8>
+Breakpoint 2 at {addr}: file rusty.rs, line 52.
+> break <rusty::Shape as rusty::Area>::area
+Breakpoint 3 at {addr}: file rusty.rs, line 35.
+> break rusty::{impl#1}::area
+Breakpoint 4 at {addr}: file rusty.rs, line 43.
+> tbreak rusty::main::{closure#0}
+Temporary breakpoint 5 at {addr}: file rusty.rs, line 80.
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   <MULTIPLE>
+1.1                         y   {addr} in rusty::largest<u8> at rusty.rs:52
+1.2                         y   {addr} in rusty::largest<f64> at rusty.rs:52
+2       breakpoint     keep y   {addr} in rusty::largest<u8> at rusty.rs:52
+3       breakpoint     keep y   {addr} in rusty::{impl#0}::area at rusty.rs:35
+4       breakpoint     keep y   {addr} in rusty::{impl#1}::area at rusty.rs:43
+5       breakpoint     del  y   {addr} in rusty::main::{closure#0} at rusty.rs:80
+> complete print rusty::shop::
+print rusty::shop::CHANGING
+print rusty::shop::COUNT
+print rusty::shop::Colour
+print rusty::shop::Colour::Blue
+print rusty::shop::Colour::Green
+print rusty::shop::Colour::Red
+print rusty::shop::deep
+print rusty::shop::deep::Shelf
+print rusty::shop::deep::rate
+print rusty::shop::shelf
+> complete info scope rusty::fa
+info scope rusty::fails
+> list rusty::total
+51	fn largest<T: PartialOrd + Copy>(list: &[T]) -> T {
+52	    let mut best = list[0];
+53	    for &item in list { if item > best { best = item; } }
+54	    best
+55	}
+56	fn total(tree: &Tree) -> i32 {
+57	    match tree { Tree::Leaf(n) => *n, Tree::Node(a, b) => total(a) + total(b) }
+58	}
+59	fn borrowed<'a>(b: &Borrowed<'a>, shapes: &[Shape], area: &dyn Area, by: fn(i32) -> i32) -> usize {
+60	    let sum = b.text.len() + b.points.len() + shapes.len() + area.area() as usize + by(*b.one) as usize;
+
+== rust_with_newer_names_in_its_symbols
+program: rusty-v0
+> break rusty::Point::moved
+Breakpoint 1 at {addr}: file rusty.rs, line 46.
+> run
+Breakpoint 1, rusty::Point::moved (self={addr}, by=3) at rusty.rs:46
+46	    fn moved(&self, by: i32) -> Point { Point { x: self.x + by, y: self.y } }
+> bt
+#0  rusty::Point::moved (self={addr}, by=3) at rusty.rs:46
+#1  {addr} in rusty::main () at rusty.rs:80
+> info symbol $pc
+<rusty::Point>::moved + 18 in section .text of {built}/rusty-v0
+> x/i $pc
+=> {addr} <_RNvMs0_Cs{*}_5rustyNtB5_5Point5moved+18>:	add    (%rdi),%esi
+> print rusty::largest::<f64>
+$1 = {fn (&[f64]) -> f64} {addr} <rusty::largest<f64>>
+> info line rusty::stop
+Line 50 of "rusty.rs" starts at address {addr} <_RNvCs{*}_5rusty4stop> and ends at {addr} <_RNvCs{*}_5rusty4stop+8>.
+
+== functions_of_rust_give_back_two_numbers
+program: rusty
+differs: A gdb reads only one of the two registers that a small structure of Rust comes back in
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> print p.moved(3)
+$1 = rusty::Point {x: 4, y: -2}
+> print rusty::Point::new(5, 6)
+$2 = rusty::Point {x: 5, y: 6}
+> print rusty::shop::shelf()
+$3 = rusty::shop::deep::Shelf {height: 180, wide: true}
+>> tbreak rusty::Point::moved
+>> tbreak rusty::shop::shelf
+>> run
+> finish
+{addr} in rusty::main () at rusty.rs:80
+80	    let closure = |a: i32| a + p.x; let shelf = shop::shelf(); let mut moving = p.moved(3); moving.reset();
+Value returned is $4 = rusty::shop::deep::Shelf {height: 180, wide: true}
+> continue
+Temporary breakpoint 2, rusty::Point::moved (self={addr}, by=3) at rusty.rs:46
+46	    fn moved(&self, by: i32) -> Point { Point { x: self.x + by, y: self.y } }
+> return rusty::Point {x: 70, y: 80}
+>> next
+> print moving
+$5 = rusty::Point {x: 0, y: 80}
+
+== arguments_of_rust_in_all_shapes
+program: rusty
+differs: A gdb passes them as C does, so that some functions get junk, and one crashes
+>> break rusty::stop
+>> run
+> print rusty::called::half(8)
+$1 = core::option::Option<u32>::Some(4)
+> print rusty::called::half(9)
+$2 = core::option::Option<u32>::None
+> print rusty::called::find(&rusty::called::LIST, 6)
+$3 = core::option::Option<&i64>::Some({addr} <rusty::called::LIST+8>)
+> print *rusty::called::find(&rusty::called::LIST, 6).0
+$4 = 6
+> print rusty::called::find(&rusty::called::LIST, 9)
+$5 = core::option::Option<&i64>::None
+> print rusty::called::between(rusty::Point {x: 1, y: 2}, (7, 8))
+$6 = rusty::Point {x: 4, y: 5}
+> print rusty::called::mixed(1.5, core::option::Option<f64>::None, [1u8, 2u8, 3u8], rusty::Unit, rusty::Small::Two)
+$7 = (2, 105)
+> print rusty::called::mixed(1.5, core::option::Option<f64>::Some(4.0), [1u8, 2u8, 3u8], rusty::Unit, rusty::Small::One)
+$8 = (5.5, 104)
+> print rusty::called::large([1, 2, 3, 4], rusty::shop::Colour::Blue, -2)
+$9 = [-8, 5, 1]
+> print rusty::called::small([1u8, 2u8, 3u8])
+$10 = [3, 2, 1]
+> print rusty::called::halves([1, 2, 3])
+$11 = [3, 2, 1]
+> print rusty::called::text(10, "few")
+$12 = "many"
+> print rusty::called::text(1, "few")
+$13 = "few"
+> print rusty::called::name(1, core::option::Option<&str>::None)
+$14 = core::option::Option<&str>::Some("one")
+> print rusty::called::name(2, core::option::Option<&str>::None)
+$15 = core::option::Option<&str>::None
+> print rusty::called::name(2, core::option::Option<&str>::Some("two"))
+$16 = core::option::Option<&str>::Some("two")
+> print rusty::called::either(rusty::Either {real: 2.5})
+$17 = 2.5
+> print rusty::called::ordered(3, 0.5)
+$18 = core::result::Result<i32, f32>::Ok(3)
+> print rusty::called::ordered(3, 1.5)
+$19 = core::result::Result<i32, f32>::Err(1.5)
+> print rusty::called::wide(7, true, 'x')
+$20 = (120 'x', false)
+> print rusty::called::wide(3, false, 'x')
+$21 = (110 'n', true)
+> print rusty::called::nothing(())
+$22 = ()
+
+== elements_of_rust_lie_where_they_are
+program: rusty
+differs: A gdb takes a slice of an array of enums with the size of a variant, and shows what's behind an array
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> print &shapes[1..3]
+$1 = &[rusty::Shape] [rusty::Shape::Circle(1.5), rusty::Shape::Rect{w: 3, h: 4}]
+> print &numbers[1..]
+$2 = &[u8] [2, 3]
+> print numbers[3]
+! Index greater than length
+> print bytes[0]
+$3 = 98
+> print bytes[6]
+! Index greater than length
+
+== numbers_of_rust_stay_what_they_are
+program: rusty
+differs: A gdb wraps what `as` keeps within the type's range, and gives numbers types of C that Rust doesn't have
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> print 300.0 as u8
+$1 = 255
+> print -1.9 as u8
+$2 = 0
+> print -128i8
+$3 = -128
+> print/x -1i8
+$4 = 0xff
+> whatis byte + 100
+type = i32
+> whatis size - 1
+type = usize
+> whatis single * single
+type = f32
+
+== a_type_goes_by_the_variant_that_is_there
+program: rusty
+differs: A gdb asks for the type of a field without looking at the enum, and takes the last variant
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> whatis shapes[1].0
+type = f64
+> whatis shapes[3].1
+type = rusty::Point
+> whatis *area
+type = rusty::Shape
+> print shapes[0] = rusty::Shape::Circle(2.0)
+$1 = ()
+> print shapes[0]
+$2 = rusty::Shape::Circle(2)
+> print none = core::option::Option<u32>::Some(8)
+$3 = ()
+> print none
+$4 = core::option::Option<u32>::Some(8)
+> set language c
+Warning: the current language does not match this frame.
+> print shapes[0]
+$5 = {9223372036854775809, Circle = {__0 = 2}}
+> print colour
+$6 = rusty::shop::Colour::Green
+
+== names_of_rust_without_their_modules
+program: rusty
+differs: C gdb wants the whole path, also where Rust itself doesn't, and `main` is not the one of the program
+> break main
+Breakpoint 1 at {addr}: file rusty.rs, line 71.
+> run
+Breakpoint 1, rusty::main () at rusty.rs:71
+71	    let text = "a text"; let empty = ""; let umlauts = "wiä\n"; let owned = String::from("owned"); let bytes = b"by\x01tes"; let raw = "say \"hi\"";
+> list main,+1
+65	fn main() {
+66	    let small = -5i8; let byte = 200u8; let short = -300i16; let word = 65000u16; let int = -70000i32; let uint = 4000000000u32;
+> print shop::COUNT
+$1 = 3
+> print crate::add_one(1)
+$2 = 2
+> whatis Colour
+type = rusty::shop::Colour
+> print Colour::Red
+$3 = rusty::shop::Colour::Red
+> whatis Holder<f32>
+type = rusty::Holder<f32>
+> whatis Option<u32>
+type = core::option::Option<u32>
+> whatis &str
+type = &str
+> whatis (i32, u8)
+type = (i32, u8)
+> break add_one
+Breakpoint 2 at {addr}: file rusty.rs, line 63.
+> break largest
+Breakpoint 3 at {addr}: largest. (2 locations)
+> break new
+Breakpoint 4 at {addr}: file rusty.rs, line 45.
+> break crate::shop::shelf
+Breakpoint 5 at {addr}: file rusty.rs, line 15.
+> tbreak stop
+Temporary breakpoint 6 at {addr}: file rusty.rs, line 50.
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in rusty::main at rusty.rs:71
+	breakpoint already hit 1 time
+2       breakpoint     keep y   {addr} in rusty::add_one at rusty.rs:63
+3       breakpoint     keep y   <MULTIPLE>
+3.1                         y   {addr} in rusty::largest<u8> at rusty.rs:52
+3.2                         y   {addr} in rusty::largest<f64> at rusty.rs:52
+4       breakpoint     keep y   {addr} in rusty::Point::new at rusty.rs:45
+5       breakpoint     keep y   {addr} in rusty::shop::shelf at rusty.rs:15
+6       breakpoint     del  y   {addr} in rusty::stop at rusty.rs:50
+
+== methods_and_closures_of_rust_are_called
+program: rusty
+differs: D gdb finds no function of a trait by its object, and calls no closure
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> print shapes[1].area()
+$1 = 6.75
+> print p.area()
+$2 = -1
+> print area.area()
+$3 = 12
+> print area.twice()
+$4 = 24
+> print <rusty::Point as rusty::Area>::area(&p)
+$5 = -1
+> print closure(4)
+$6 = 5
+> print rusty::largest::<u8>(&numbers)
+$7 = 3
+> print p.nosuch()
+! Could not find function named 'rusty::Point::nosuch'
+
+== rust_is_worked_out_without_a_program
+program: rusty
+differs: D gdb needs a program that runs for a text or a structure, and has no tuples or unions in expressions
+> print "abc"
+$1 = "abc"
+> print &"abc"[1..]
+$2 = "bc"
+> print rusty::Point {x: 1, y: 2}
+$3 = rusty::Point {x: 1, y: 2}
+> print rusty::Shape::Rect {w: 1, h: 2}
+$4 = rusty::Shape::Rect{w: 1, h: 2}
+> print rusty::Either {real: 1.5}
+$5 = rusty::Either {number: 1069547520, real: 1.5}
+> print (1, 'a', true)
+$6 = (1, 97 'a', true)
+> print (1, (2.5, 'b')).1.0
+$7 = 2.5
+
+== texts_of_rust_can_be_compared
+program: rusty
+differs: D gdb doesn't compare texts of Rust, and its functions and `printf` don't take them
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> print text == "a text"
+$1 = true
+> print text < "b"
+$2 = true
+> print text.length
+$3 = 6
+> print $_strlen(text)
+$4 = 6
+> print $_streq(text, "a text")
+$5 = 1
+> printf "%s has %d\n", text, text.length
+a text has 6
+> break rusty.rs:86 if raw == "say \"hi\""
+Breakpoint 2 at {addr}: file rusty.rs, line 86.
+> continue
+Breakpoint 2, rusty::main () at rusty.rs:86
+86	    println!("{} {} {} {} {} {} {} {} {}", done, small, byte, short, word, int, uint, long, ulong);
+
+== bytes_of_rust_with_numbers_in_them
+program: rusty
+differs: B gdb has an internal error over `b"\x00"`
+> print b"\x00\x01a"
+$1 = b"\000\001a"
+> print b"\xff"
+$2 = b"\377"
+
+== rust_as_c_writes_it
+program: rusty
+differs: B gdb crashes over the characters of Rust when they're shown as C has them
+>> break rusty::stop
+>> run
+>> continue
+>> up
+> set language c
+Warning: the current language does not match this frame.
+> print p
+$1 = {x = 1, y = -2}
+> print shapes[1]
+$2 = {9223372036854775809, Circle = {__0 = 1.5}}
+> print shapes[2]
+$3 = {9223372036854775810, Rect = {w = 3, h = 4}}
+> print tuple.__0
+$4 = 7
+> ptype p
+type = struct rusty::Point {
+  private:
+    i32 x;
+    i32 y;
+}
+> whatis r
+type = struct rusty::Point *
+> print letter
+$5 = 99 'c'
+>> info locals
+> whatis colour
+type = enum rusty::shop::Colour
+
+== variables_of_rust_have_names
+program: rusty
+differs: C gdb lists their types alone, as `static u32;`
+> info variables rusty::shop
+All variables matching regular expression "rusty::shop":
+
+File rusty.rs:
+7:	static rusty::shop::CHANGING: i64;
+6:	static rusty::shop::COUNT: u32;

@@ -77,3 +77,6 @@ echo "the compiler is as pinned"
 
 # 4. Z3, which the script fetches and checks unless the cache had it
 scripts/z3.sh
+
+# 5. The Rust compiler for a program that the cases debug, the same way
+scripts/rustc.sh --version

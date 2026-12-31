@@ -20,12 +20,27 @@ pub enum:NodeKind = {
     Member;                      // CLASS::NAME, without an object: `type` is the class
     ToMember;                    // a.*b, or a->*b if `op` is Subtract
     Listed;                      // {1, 2}: its parts hang on `b` like the arguments of a call
+    Rust;                        // what only Rust has, see `rust`
+};
+// Where parts have names, those that hang on `b` say them.
+#[derive(Copy)]
+pub enum:RustNode = {
+    Nothing;
+    Field;                       // a.name, or a.0 with `flag`
+    Index;                       // a[b]
+    Range;                       // a..b, without the end that is 0. With `flag` it's a..=b
+    Made;                        // Type { x: 1, ..c }
+    Tuple;                       // (1, 'a')
+    Repeat;                      // [a; b]
+    Method;                      // a.name(...)
+    Assign; AssignWith;          // these give ()
+    Not;                         // !a
 };
 // `a`, `b` and `c` are nodes. The arguments of a call hang on `b`, each on the one before by `next`.
 #[derive(Copy)]
 pub struct:Node = {
     NodeKind:kind; Op:op; int64:a; int64:b; int64:c; int64:next;
-    TypeId:type; ValueId:value; Meaning:meaning; FrameId:frame; NameId:name; Face:face; int64:number; bool:flag;
+    TypeId:type; ValueId:value; Meaning:meaning; FrameId:frame; NameId:name; Face:face; int64:number; bool:flag; RustNode:rust;
 };
-pub struct:Tree = { List<Node>:nodes; int64:root; int64:taken; bool:good; bool:scoped; };      // `taken`: where in the text it ends
-pub func:tree_new = Tree() never fails { pass Tree{ nodes: raw list_init::<Node>(16i64), root: 0i64, taken: 0i64, good: false, scoped: false }; };
+pub struct:Tree = { List<Node>:nodes; int64:root; int64:taken; bool:good; bool:scoped; bool:rust; };      // `taken`: where in the text it ends
+pub func:tree_new = Tree() never fails { pass Tree{ nodes: raw list_init::<Node>(16i64), root: 0i64, taken: 0i64, good: false, scoped: false, rust: false }; };

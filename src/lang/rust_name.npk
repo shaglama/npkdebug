@@ -47,6 +47,22 @@ func:read_base62 = int64(string:src, Demangler->:p) never fails {
     pass v + 1i64;
 };
 
+// The number behind an `s`, which tells names of one kind apart, or 0 if there's none. That of a crate takes all of 64 bits, and what's
+// more than that wraps around, as in GNU's reader.
+func:read_apart = uint64(string:src, Demangler->:p) never fails {
+    if (!(raw takes(src, p, "s"))) { pass 0u64; }
+    if (raw takes(src, p, "_")) { pass 1u64; }
+    uint64:v = 0u64;
+    while (!(raw takes(src, p, "_"))) decreases src.len - p.pos {
+        uint8:c = raw peek(src, p, 0i64);
+        uint8:less = is (raw is_digit(c)) : 48u8 : is (raw is_lower(c)) : 87u8 : is (c >= 65u8 && c <= 90u8) : 29u8 : 0u8;
+        if (less == 0u8) { drop give_up(p); pass 0u64; }
+        v = (v *% 62u64) +% ((c - less) => uint64);
+        p.pos = p.pos + 1i64;
+    }
+    pass v +% 2u64;
+};
+
 // The number behind the letter `mark`, from 1 on, or 0 if the letter isn't there.
 func:read_marked = int64(string:src, Demangler->:p, string:mark) never fails {
     pass is (raw takes(src, p, mark)) : ((raw read_base62(src, p)) + 1i64) : 0i64;
@@ -58,11 +74,11 @@ struct:Identifier = {
     int64:at;
     int64:length;
     bool:is_coded;       // it's Punycode, as not all of its letters are ASCII
-    int64:number;        // tells it from others of the same name
+    uint64:number;       // tells it from others of the same name
 };
 
 func:read_identifier = Identifier(string:src, Demangler->:p) never fails {
-    int64:number = raw read_marked(src, p, "s");
+    uint64:number = raw read_apart(src, p);
     bool:is_coded = raw takes(src, p, "u");
     int64:n = 0i64;
     if (!(raw is_digit(raw peek(src, p, 0i64)))) { drop give_up(p); }
@@ -261,7 +277,7 @@ func:put_open_path = bool(string:src, Demangler->:p, bool:is_value, int64:depth)
 // Where an `impl` stands isn't shown.
 func:pass_impl = NIL(string:src, Demangler->:p, int64:depth) decreases depth never fails {
     if (depth <= 0i64) { drop give_up(p); pass NIL; }
-    discard(raw read_marked(src, p, "s"));
+    discard(raw read_apart(src, p));
     drop pass_path(src, p, depth - 1i64);
     pass NIL;
 };
@@ -307,7 +323,7 @@ func:put_nested = NIL(string:src, Demangler->:p, bool:is_value, int64:depth) dec
     }
     if (name.length > 0i64) { drop tell(p, ":"); drop put_identifier(src, p, name); }
     drop tell(p, "#");
-    drop tell_number(p, name.number);
+    drop tell_number(p, name.number =>! int64);
     drop tell(p, "}");
     pass NIL;
 };

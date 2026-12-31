@@ -623,6 +623,12 @@ TALKS = {
     **{p: (p, questions(p.split("-")[0])) for p in ("shapes", "shapes-types", "members", "tables", "tables-clang", "thrown", "given", "overloads", "references-fast")},
     "library types": ("library", questions("library-types")), **{f"{p} walk": (p, questions("library-walk")) for p in ("library", "library-fast")},
     **{f"objects-clang {w}": ("objects-clang", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names")},
+    **alone("letters", "values", "letters"), **alone("large", "large", "large"), "left out": ("left-out", questions("left-out")),
+    # Rust
+    **{f"rusty {w}": ("rusty", questions(f"rust-{w}")) for w in ("values", "expressions", "more", "functions")},
+    **{f"step {p}": (p, by_lines("rusty::main", n, "step")) for p, n in (("rusty", 110), ("rusty-fast", 100))}, "next rusty-v0": ("rusty-v0", by_lines("rusty::borrowed", 30, "next", "step", "next")),
+    "insns rusty": ("rusty", by_instructions("rusty::borrowed", 150, only_stack=True)), "insns rusty-fast": ("rusty-fast", by_instructions("rusty::main", 150, only_stack=True)),
+    "finish rusty": ("rusty", by_lines("rusty::Area::twice", 12, "step", "finish", "up")),
     "handlers": ("handled", handlers), "by signal": ("signals", by_signal), "no memory": ("calls", no_memory), "moved": ("calls-pie", moved), "tails": ("tails", tails), "doubles": ("doubles", doubles),
     "files": ("calls", files), "broken calls": ("signals", broken_calls),
     "names parts": ("parts", names), "libraries": ("loads", libraries), "red zone": ("calls", red_zone), "layouts": ("layouts", layouts), "texts": ("values", texts), "regions": ("values", regions), "files of memory": ("values", files_of_memory), "displays": ("calls", displays), "elsewhere": ("calls", elsewhere), "next folded": ("folded", by_lines("again", 14, "next")), "next folded-2": ("folded-2", by_lines("again", 14, "next")),
@@ -677,6 +683,8 @@ def plain(text):
     text = re.sub(r"(?m)^\$\d+ = ", "$ = ", text)
     # What gdb says of itself, npkdebug says of itself
     text = re.sub(r"\b(process|LWP) \d+", r"\1 N", text).replace("GDB", "npkdebug")
+    # It wonders about the tables of functions that Rust has
+    text = re.sub(r"warning: \((Internal error|Error): pc [^\n]*\n", "", text)
     # A table is as wide as those numbers are long
     if re.search(r"(?m)^  (Id +Target Id|Num +Description) ", text):
         text = re.sub(r" {2,}", "  ", text)
@@ -709,6 +717,14 @@ def even(name, text):
     if name.endswith(("scopes-fast", "scopes-clang")):
         # It takes a variable of an inner block, whose code is gone, for the parameter
         text = re.sub(r"level ?= ?(level@entry=)?(<optimized out>|-?\d+)", "level=?", text)
+    if name.endswith("rusty-fast"):
+        # A parameter that's known gives way to a variable of the same name that isn't. And a text is there or not, as a number is
+        text = re.sub(r"\b(count|self|n|len|index)( ?= ?)(\d+|0x\w+( <[^>]*>)?|<optimized out>)", r"\1\2?", text).replace("<error reading variable: value has been optimized out>", "<optimized out>")
+    if name.endswith("rusty-v0") or name.startswith("insns rusty"):
+        # gdb takes the number behind a name for one of Ada (doc 02 §9)
+        text = re.sub(r"(\.llvm)\.\d+>", r"\1>", text)
+        # Before a pointer to an enum is in its place, gdb wants to see the enum, and says what stands in the way
+        text = re.sub(r"\bself=(<error reading variable[^>]*>|0x\w+( <[^>]*>)?)", "self=?", text)
     if name.endswith("pieces"):
         # The value at the entry, when it's asked for from a call further in
         text = re.sub(r"\bvalue ?= ?(\d+|<optimized out>)", "value=?", text)

@@ -1,0 +1,503 @@
+// Rust's way of writing types and values (plan doc 01 §6, WP-33). An enum may have data, and which of its variants is there is told
+// by a number inside of it. A tuple, a text and a slice are structures to the debug information, and only their names tell them from
+// others.
+
+mod:rust;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../value/value.npk".*;
+use "../value/value_store.npk".*;
+use "../value/print_type.npk".*;
+use "../value/print_value.npk".*;
+use "./language.npk".*;
+use "../dwarf/forms.npk".*;
+use "../expr/scene.npk".*;
+use "../cmd/running.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../dwarf/units.npk".*;
+use "../value/abi.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/gdb_names.npk".*;
+
+// Whether types and values are written as Rust has it.
+pub func:speaks_rust = bool(Desk->:d) never fails { pass raw same(raw language_at(d, UnitId{ i: 0i64 }), "rust"); };
+pub func:is_rust_unit = bool(Desk->:d, UnitId:u) never fails { pass u.i != 0i64 && d.s.units[u.i].language == LANG_RUST; };
+
+// --- what a structure stands for ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:RustForm = { Plain; Tuple; TupleStruct; Unit; Text; Slice; Enum; Union; };
+
+// `__0`, `__1` and so on are the fields that have no names.
+pub func:is_numbered = bool(string:name) never fails { pass name.len > 2i64 && (raw begins(name, "__")) && (raw is_digit(raw byte_at(name, 2i64))); };
+func:only_numbered = bool(Desk->:d, TypeId:p) never fails {
+    int64:n = raw part_count(d, p);
+    for (int64:i in 0i64...n) { if (!(raw is_numbered(raw copy_of(raw name_text(@d.s, (raw type_part(d, p, i)).name))))) { pass false; } }
+    pass n > 0i64;
+};
+// Whether it's a pointer with a length beside it: &str, &[T] and the like.
+func:has_length = bool(Desk->:d, TypeId:p) never fails {
+    if ((raw part_count(d, p)) != 2i64) { pass false; }
+    string:first = raw copy_of(raw name_text(@d.s, (raw type_part(d, p, 0i64)).name));
+    string:second = raw copy_of(raw name_text(@d.s, (raw type_part(d, p, 1i64)).name));
+    pass (raw same(first, "data_ptr")) && (raw same(second, "length"));
+};
+pub func:rust_form = RustForm(Desk->:d, TypeId:t) never fails {
+    TypeId:p = raw plain_type(d, t);
+    TypeKind:k = d.s.types[p.i].kind;
+    if (k == TypeKind.Variant) { pass RustForm.Enum; }
+    if (k == TypeKind.Union) { pass RustForm.Union; }
+    string:name = raw type_name(d, p);
+    if ((raw byte_at(name, 0i64)) == 40u8) { pass RustForm.Tuple; }
+    if (raw has_length(d, p)) {
+        if ((raw same(name, "&str")) || (raw same(name, "&mut str"))) { pass RustForm.Text; }
+        if ((raw begins(name, "&[")) || (raw begins(name, "&mut ["))) { pass RustForm.Slice; }
+    }
+    if ((raw part_count(d, p)) == 0i64) { pass RustForm.Unit; }
+    pass is (raw only_numbered(d, p)) : RustForm.TupleStruct : RustForm.Plain;
+};
+
+// --- types ---------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:put_rust_type = NIL(Desk->:d, Buf->:o, TypeId:t, int64:depth) never fails {
+    TypeId:x = raw unqualified(d, t);
+    Type:k = d.s.types[x.i];
+    if (depth > 60i64) { drop put(o, "..."); pass NIL; }                      // a damaged file may lead round in a circle
+    if (k.kind == TypeKind.Pointer) {
+        drop put(o, is (d.s.types[k.target.i].kind == TypeKind.Const) : "*const " : "*mut ");
+        drop put_rust_type(d, o, k.target, depth + 1i64);
+        pass NIL;
+    }
+    if ((raw is_reference_kind(k.kind))) { drop put_byte(o, 38u8); drop put_rust_type(d, o, k.target, depth + 1i64); pass NIL; }
+    if (k.kind == TypeKind.Array && !(d.types.more[x.i].vector && k.name.i != 0i64)) {
+        int64:n = raw array_len(d, x);
+        drop put_byte(o, 91u8);
+        drop put_rust_type(d, o, k.target, depth + 1i64);
+        if (n >= 0i64) { drop put(o, "; "); drop put_signed(o, n); }
+        drop put_byte(o, 93u8);
+        pass NIL;
+    }
+    if (k.kind == TypeKind.Function && k.name.i == 0i64) { drop put(o, "fn "); drop put_rust_signature(d, o, x, depth); pass NIL; }
+    if (k.kind == TypeKind.Void) { drop put(o, "()"); pass NIL; }
+    if (k.name.i == 0i64) { drop put(o, raw sort_of(k.kind)); drop put(o, "{...}"); pass NIL; }
+    drop put(o, raw type_name(d, x));
+    pass NIL;
+};
+// (i32, bool) -> u8
+pub func:put_rust_signature = NIL(Desk->:d, Buf->:o, TypeId:f, int64:depth) never fails {
+    int64:n = raw part_count(d, f);
+    drop put_byte(o, 40u8);
+    for (int64:i in 0i64...n) { if (i > 0i64) { drop put(o, ", "); } drop put_rust_type(d, o, (raw type_part(d, f, i)).type, depth + 1i64); }
+    drop put_byte(o, 41u8);
+    TypeId:back_ = d.s.types[f.i].target;
+    if (d.s.types[(raw plain_type(d, back_)).i].kind == TypeKind.Void) { pass NIL; }
+    drop put(o, " -> ");
+    drop put_rust_type(d, o, back_, depth + 1i64);
+    pass NIL;
+};
+pub func:rust_type_text = string(Desk->:d, TypeId:t) never fails { Buf:o = raw buf_new(); drop put_rust_type(d, @o, t, 0i64); pass raw buf_take(@o); };
+
+// What stands in the brackets of a structure: `(i8, char)` or `{w: u32, h: u32}`, for the variants of an enum.
+func:put_variant_parts = NIL(Desk->:d, Buf->:o, TypeId:t) never fails {
+    TypeId:p = raw plain_type(d, t);
+    int64:n = raw part_count(d, p);
+    if (n == 0i64) { pass NIL; }
+    bool:numbered = raw only_numbered(d, p);
+    drop put_byte(o, is (numbered) : 40u8 : 123u8);
+    for (int64:i in 0i64...n) {
+        TypePart:x = raw type_part(d, p, i);
+        if (i > 0i64) { drop put(o, ", "); }
+        if (!numbered) { drop put(o, raw name_text(@d.s, x.name)); drop put(o, ": "); }
+        drop put_rust_type(d, o, x.type, 0i64);
+    }
+    drop put_byte(o, is (numbered) : 41u8 : 125u8);
+    pass NIL;
+};
+// The values of a plain enum have the names of all that's around them.
+func:last_part = string(string:n) never fails { List<NamePart>:parts = raw name_parts(n); pass is (parts.count == 0i64) : raw copy_of(n) : raw copy_of(raw from(n, parts[parts.count - 1i64].from_)); };
+// `ptype`: a type with what it's made of.
+pub func:put_rust_opened = NIL(Desk->:d, Buf->:o, TypeId:t, int64:indent) never fails {
+    TypeId:b = raw plain_type(d, t);
+    Type:k = d.s.types[b.i];
+    bool:made = (raw is_struct_kind(k.kind)) || k.kind == TypeKind.Enumeration;
+    if (!made) { drop put_rust_type(d, o, is (d.s.types[(raw unqualified(d, t)).i].kind == TypeKind.Named) : b : t, 0i64); pass NIL; }
+    RustForm:form = is (k.kind == TypeKind.Enumeration) : RustForm.Enum : raw rust_form(d, b);
+    string:name = raw type_name(d, b);
+    if (form == RustForm.Tuple) { drop put(o, name); pass NIL; }
+    // Nothing can ever be of an enum without variants
+    if (k.kind == TypeKind.Variant && !k.declared_only) { if ((raw part_count(d, b)) == 0i64) { form = RustForm.Unit; } }
+    drop put(o, is (form == RustForm.Enum) : "enum " : is (form == RustForm.Union) : "union " : "struct ");
+    drop put(o, name);
+    if (k.declared_only) { if (name.len > 0i64) { drop put_byte(o, 32u8); } drop put(o, "{\n"); drop put_times(o, 32u8, indent + 2i64); drop put(o, "<incomplete type>\n"); drop put_times(o, 32u8, indent); drop put_byte(o, 125u8); pass NIL; }
+    if (form == RustForm.Unit) { pass NIL; }
+    if (name.len > 0i64) { drop put_byte(o, 32u8); }
+    bool:round = form == RustForm.TupleStruct;
+    drop put(o, is (round) : "(\n" : "{\n");
+    int64:n = raw part_count(d, b);
+    for (int64:i in 0i64...n) {
+        TypePart:x = raw type_part(d, b, i);
+        drop put_times(o, 32u8, indent + 2i64);
+        if (form == RustForm.Enum) { drop put(o, raw last_part(raw name_text(@d.s, x.name))); if (k.kind != TypeKind.Enumeration) { drop put_variant_parts(d, o, x.type); } }
+        else {
+            if (!round) { drop put(o, raw name_text(@d.s, x.name)); drop put(o, ": "); }
+            if ((raw type_name(d, raw plain_type(d, x.type))).len == 0i64 && (raw is_struct_kind(d.s.types[(raw plain_type(d, x.type)).i].kind))) { drop put_rust_opened(d, o, x.type, indent + 2i64); }
+            else { drop put_rust_type(d, o, x.type, 0i64); }
+        }
+        drop put(o, ",\n");
+    }
+    drop put_times(o, 32u8, indent);
+    drop put_byte(o, is (round) : 41u8 : 125u8);
+    pass NIL;
+};
+
+// --- enums ---------------------------------------------------------------------------------------------------------------------------------------
+
+// Which part of an enum is there: its number, or -1 if none fits. An error is said.
+pub func:variant_of = int64(Desk->:d, ValueId:v) never fails {
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    drop read_parts(d, p);
+    TypeMore:m = d.types.more[p.i];
+    uint64:told = 0u64;
+    if (m.told_by >= 0i64) {
+        told = (raw bits_of(d, raw field_value(d, v, d.s.type_parts[m.told_by]))) =>! uint64;
+        if (d.failed) { pass 0i64 - 1i64; }
+    }
+    int64:other = 0i64 - 1i64;
+    int64:i = m.first_choice;
+    while (i < d.types.choices.count) decreases d.types.choices.count - i {
+        ChoiceRow:c = d.types.choices[i];
+        if (c.part < 0i64) { break; }
+        if (c.otherwise) { other = c.part; } else if (told >= c.low && told <= c.high) { pass c.part; }
+        i = i + 1i64;
+    }
+    // The only one needs no number
+    if (m.told_by < 0i64 && other < 0i64 && d.s.types[p.i].part_count == 1i64) { pass 0i64; }
+    pass other;
+};
+
+// --- objects behind a trait ----------------------------------------------------------------------------------------------------------------------
+
+// Where the tables of functions stand: a variable `<TYPE as TRAIT>::{vtable}` for each, and its type names TYPE.
+func:find_tables = NIL(Desk->:d) never fails {
+    if (d.types.tables_of == d.dw.files.count) { pass NIL; }
+    d.types.tables_of = d.dw.files.count;
+    drop list_clear(@d.types.tables);
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        NameIndex:x = raw index_of(@d.s, @d.dw, f);
+        for (int64:i in 0i64...x.count) {
+            NameRow:row = raw name_row(x, i);
+            if (row.kind != NameKind.Variable || !(raw is_rust_unit(d, row.entry.of))) { continue; }
+            string:name = raw copy_of(raw said_text(raw entry_name(@d.s, @d.dw, row.entry)));
+            if (!(raw begins(name, "<")) || !(raw ends_in(name, "::{vtable}"))) { continue; }
+            drop list_push(@d.types.tables, row.entry);
+        }
+    }
+    pass NIL;
+};
+func:type_of_table = TypeId(Desk->:d, uint64:table) never fails {
+    drop find_tables(d);
+    for (int64:i in 0i64...d.types.tables.count) {
+        Mark:m = raw values_mark(d);
+        ValueId:v = raw value_of_entry(d, d.types.tables[i], NO_FRAME);
+        bool:is_it = !d.failed && d.s.values[v.i].whereabouts == Whereabouts.Memory && d.s.values[v.i].address == table;
+        TypeId:t = is (d.failed) : NO_TYPE : raw value_type(d, v);
+        d.failed = false;
+        drop values_drop(d, m);
+        if (!is_it) { continue; }
+        Place:p = raw place_of(@d.s, @d.dw, d.s.types[t.i].entry);
+        DieRef:of = raw led_to(@d.s, @d.dw, @p.walk, raw said_by(@d.dw.abbrevs, @p.walk, p.entry, AT_CONTAINING_TYPE));
+        if (of.of.i != 0i64) { pass raw type_of(d, of); }
+    }
+    pass NO_TYPE;
+};
+// The object that a pointer with a table leads to, as &dyn Trait and Box<dyn Trait> are ones, or NO_VALUE.
+pub func:object_behind = ValueId(Desk->:d, ValueId:v) never fails {
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    if (d.s.types[p.i].kind != TypeKind.Structure || (raw part_count(d, p)) != 2i64) { pass NO_VALUE; }
+    TypePart:to = raw type_part(d, p, 0i64);
+    TypePart:table = raw type_part(d, p, 1i64);
+    if (!(raw same(raw name_text(@d.s, to.name), "pointer")) || !(raw same(raw name_text(@d.s, table.name), "vtable"))) { pass NO_VALUE; }
+    uint64:at = raw address_in(d, raw field_value(d, v, table));
+    if (d.failed) { pass NO_VALUE; }
+    TypeId:t = raw type_of_table(d, at);
+    if (t.i == 0i64) { pass NO_VALUE; }
+    uint64:object = raw address_in(d, raw field_value(d, v, to));
+    if (d.failed) { pass NO_VALUE; }
+    pass raw value_at(d, t, object);
+};
+
+// --- values ------------------------------------------------------------------------------------------------------------------------------------------
+
+// Text of `n` bytes that lies in memory.
+func:put_text_there = NIL(Desk->:d, Buf->:o, uint64:address, int64:n, string:prefix, Look->:l) never fails {
+    int64:most = is (l.characters < 0i64) : 1048576i64 : l.characters;
+    int64:have = is (n < 0i64 || n > most) : most : n;
+    int64:may = raw number_of(d, S_MAX_VALUE_SIZE);
+    if (may >= 0i64 && (have > may || n > 2147483647i64)) { drop wrong(d, Code.ExprTypes, "value requires "); drop put_signed(@d.said, n); drop put(@d.said, " bytes, which is more than max-value-size"); pass NIL; }
+    Block:b = raw block_new(have + 16i64);
+    defer { drop block_free(@b); }
+    int64:got = is (have == 0i64) : 0i64 : raw memory(d, address, b, 0i64, have);
+    if (got < have) { drop no_access(d, address +% (got =>! uint64)); pass NIL; }
+    drop put_whole_text(d, o, b, have, 1i64, prefix, n != have, l);
+    pass NIL;
+};
+func:part_named = ValueId(Desk->:d, ValueId:v, int64:part) never fails { pass raw field_value(d, v, raw type_part(d, raw plain_type(d, raw value_type(d, v)), part)); };
+// Whether a type is that of a byte, as in b"text".
+func:is_byte = bool(Desk->:d, TypeId:t) never fails { TypeId:p = raw plain_type(d, t); pass d.s.types[p.i].kind == TypeKind.Integer && d.s.types[p.i].size == 1i64 && !d.s.types[p.i].has_sign; };
+
+// The fields of a structure, in brackets if they've no names. `tight`: those of a variant, which stay in one line.
+func:put_fields = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth, bool:round, bool:tight) never fails {
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    int64:n = raw part_count(d, p);
+    if (!(raw fetched(d, v))) { pass NIL; }
+    bool:in_lines = l.pretty && !tight && n > 0i64;
+    drop put_byte(o, is (round) : 40u8 : 123u8);
+    for (int64:i in 0i64...n) {
+        TypePart:x = raw type_part(d, p, i);
+        if (i > 0i64) { drop put_byte(o, 44u8); if (!in_lines) { drop put_byte(o, 32u8); } }
+        if (in_lines) { drop indent(o, 2i64 + (2i64 * depth)); }
+        string:name = raw copy_of(raw name_text(@d.s, x.name));
+        if (!round && name.len > 0i64) { drop put(o, name); drop put(o, ": "); }
+        Mark:m = raw values_mark(d);
+        ValueId:e = raw field_value(d, v, x);
+        if (!d.failed) { drop put_inner(d, o, e, l, depth + 1i64); }
+        if (d.failed) { drop put_trouble(d, o); }
+        drop values_drop(d, m);
+    }
+    if (in_lines) { drop indent(o, 2i64 * depth); }
+    drop put_byte(o, is (round) : 41u8 : 125u8);
+    pass NIL;
+};
+// Trouble with a text, a slice or an enum stands in its place, and what's around it is shown all the same.
+func:put_rust_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never fails {
+    int64:from_ = o.len;
+    drop put_rust_parts(d, o, v, l, depth);
+    if (!d.failed) { pass NIL; }
+    RustForm:form = raw rust_form(d, raw value_type(d, v));
+    if (form != RustForm.Text && form != RustForm.Slice && form != RustForm.Enum) { pass NIL; }
+    d.failed = false;
+    string:why = raw buf_copy(@d.said);
+    o.len = from_;
+    if (raw same(why, "value has been optimized out")) { drop put(o, "<optimized out>"); pass NIL; }
+    drop put(o, "<error reading variable: ");
+    drop put(o, why);
+    drop put_byte(o, 62u8);
+    pass NIL;
+};
+func:put_rust_parts = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never fails {
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    RustForm:form = raw rust_form(d, p);
+    string:name = raw type_name(d, p);
+    if (form == RustForm.Text) {
+        // One that nobody has put into the program yet lies behind the value itself
+        if (d.vals.more[v.i].text) { drop put_own_text(d, o, v, l); pass NIL; }
+        uint64:at = raw address_in(d, raw part_named(d, v, 0i64));
+        int64:n = (raw number_in(d, raw part_named(d, v, 1i64))) =>! int64;
+        if (!d.failed) { drop put_text_there(d, o, at, n, "", l); }
+        pass NIL;
+    }
+    if (l.max_depth >= 0i64 && depth >= l.max_depth) { drop put(o, "{...}"); pass NIL; }
+    if (l.plain_only) { drop put(o, "..."); pass NIL; }
+    if (form == RustForm.Tuple) { drop put_fields(d, o, v, l, depth, true, false); pass NIL; }
+    drop put(o, name);
+    if (d.s.types[p.i].declared_only) { drop put(o, " <incomplete type>"); pass NIL; }
+    if (form == RustForm.Unit) { pass NIL; }
+    if (form == RustForm.Slice) {
+        ValueId:first = raw part_named(d, v, 0i64);
+        uint64:at = raw address_in(d, first);
+        int64:n = (raw number_in(d, raw part_named(d, v, 1i64))) =>! int64;
+        if (d.failed) { pass NIL; }
+        TypeId:element = d.s.types[(raw plain_type(d, raw value_type(d, first))).i].target;
+        drop put_byte(o, 32u8);
+        if (n == 0i64) { drop put(o, "[]"); pass NIL; }
+        drop put_array(d, o, raw value_at(d, raw array_of(d, element, n), at), l, depth);
+        pass NIL;
+    }
+    if (form == RustForm.Enum) {
+        if (!(raw fetched(d, v))) { pass NIL; }
+        int64:which = raw variant_of(d, v);
+        if (d.failed) { pass NIL; }
+        if (which < 0i64) { drop wrong(d, Code.ExprTypes, "Could not find active enum variant"); pass NIL; }
+        TypePart:x = raw type_part(d, p, which);
+        drop put(o, "::");
+        drop put(o, raw name_text(@d.s, x.name));
+        ValueId:inner = raw field_value(d, v, x);
+        TypeId:ip = raw plain_type(d, x.type);
+        if (!d.failed && (raw part_count(d, ip)) > 0i64) { drop put_fields(d, o, inner, l, depth, raw only_numbered(d, ip), true); }
+        pass NIL;
+    }
+    if (name.len > 0i64) { drop put_byte(o, 32u8); }
+    drop put_fields(d, o, v, l, depth, form == RustForm.TupleStruct, false);
+    pass NIL;
+};
+// '\u{01f600}' behind its number.
+func:put_rust_char = NIL(Buf->:o, uint32:c) never fails {
+    drop put_byte(o, 39u8);
+    uint8:letter = is (c == 0u32) : 48u8 : is (c == 9u32) : 116u8 : is (c == 10u32) : 110u8 : is (c == 13u32) : 114u8 : is (c == 39u32) : 39u8 : is (c == 92u32) : 92u8 : 0u8;
+    if (letter != 0u8) { drop put_byte(o, 92u8); drop put_byte(o, letter); }
+    else if (c >= 32u32 && c < 127u32) { drop put_byte(o, c =>! uint8); }
+    else if (c < 256u32) { drop put(o, "\\x"); drop put_base(o, c => uint64, 16u64, 2i64); }
+    else { drop put(o, "\\u{"); drop put_base(o, c => uint64, 16u64, 6i64); drop put_byte(o, 125u8); }
+    drop put_byte(o, 39u8);
+    pass NIL;
+};
+
+// A value inside of another one, or the whole one without its type in front. False if it's written as in C.
+pub func:put_rust_inner = bool(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never fails {
+    if (d.s.values[v.i].whereabouts == Whereabouts.Gone) { pass false; }
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    Type:t = d.s.types[p.i];
+    bool:lettered = l.format != 0u8 && l.format != 115u8;
+    if (t.kind == TypeKind.Void) { drop put(o, "()"); pass true; }
+    if (t.size == 0i64 && !lettered && t.kind == TypeKind.Integer) { drop put(o, "()"); pass true; }
+    if (raw is_struct_kind(t.kind)) { drop put_rust_struct(d, o, v, l, depth); pass true; }
+    if (t.kind == TypeKind.Array && d.vals.more[v.i].text && !lettered) {
+        if (!(raw fetched(d, v))) { pass true; }
+        int64:n = d.s.values[v.i].len;
+        Block:b = raw block_new(n + 16i64);
+        drop block_copy(b, 0i64, d.vals.room, d.s.values[v.i].bytes_at, n);
+        drop put_whole_text(d, o, b, n, 1i64, "b", false, l);
+        drop block_free(@b);
+        pass true;
+    }
+    if (t.kind == TypeKind.Pointer && !lettered) {
+        TypeId:to = raw plain_type(d, t.target);
+        if (d.vals.more[v.i].to.of.i != 0i64 || d.s.types[to.i].kind == TypeKind.Function) { pass false; }
+        uint64:a = raw address_in(d, v);
+        if (d.failed) { pass true; }
+        bool:said_ = false;
+        if (l.address) { drop put_hex(o, a); said_ = true; }
+        if (l.symbol) { if (raw put_symbol(d, o, a, said_, false)) { said_ = true; } }
+        // The text behind b"text" is an array of known length
+        if (d.s.types[to.i].kind == TypeKind.Array && a != 0u64 && (raw is_byte(d, d.s.types[to.i].target)) && (raw array_len(d, to)) >= 0i64) {
+            if (said_) { drop put_byte(o, 32u8); }
+            drop put_text_there(d, o, a, raw array_len(d, to), "b", l);
+            if (d.failed) { drop put_byte(o, 98u8); drop put_trouble(d, o); }
+        }
+        pass true;
+    }
+    if (t.kind == TypeKind.Enumeration && !lettered) {
+        int64:n = (raw number_in(d, v)) =>! int64;
+        if (d.failed) { pass true; }
+        int64:count = raw part_count(d, p);
+        for (int64:i in 0i64...count) { TypePart:x = raw type_part(d, p, i); if (x.at == n) { drop put(o, raw name_text(@d.s, x.name)); pass true; } }
+        drop put_signed(o, n);
+        pass true;
+    }
+    if (t.kind == TypeKind.Character && t.size == 4i64 && !lettered) {
+        uint32:c = ((raw bits_of(d, v)) & 4294967295u128) =>! uint32;
+        if (d.failed) { pass true; }
+        drop put_unsigned(o, c => uint64);
+        drop put_byte(o, 32u8);
+        drop put_rust_char(o, c);
+        pass true;
+    }
+    pass false;
+};
+
+// --- text of ours -------------------------------------------------------------------------------------------------------------------------------------
+
+// "text" in an expression: the program doesn't have it until it's needed there. The value is a structure with no address in it, and
+// the bytes stand behind that.
+pub func:text_of_rust = ValueId(Desk->:d, string:s) never fails {
+    TypeId:t = raw text_type(d);
+    Block:b = raw block_new(s.len + 32i64);
+    drop put64(b, 0i64, 0u64);
+    drop put64(b, 8i64, s.len =>! uint64);
+    for (int64:i in 0i64...s.len) { drop put8(b, 16i64 + i, raw byte_at(s, i)); }
+    ValueId:v = raw value_of_bytes(d, t, b, 0i64, 16i64 + s.len);
+    drop block_free(@b);
+    ValueMore:m = d.vals.more[v.i];
+    m.text = true;
+    d.vals.more[v.i] = m;
+    pass v;
+};
+func:put_own_text = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
+    if (!(raw fetched(d, v))) { pass NIL; }
+    int64:n = d.s.values[v.i].len - 16i64;
+    int64:most = is (l.characters < 0i64) : n : l.characters;
+    int64:have = is (n > most) : most : n;
+    Block:b = raw block_new(have + 16i64);
+    drop block_copy(b, 0i64, d.vals.room, d.s.values[v.i].bytes_at + 16i64, have);
+    drop put_whole_text(d, o, b, have, 1i64, "", n != have, l);
+    drop block_free(@b);
+    pass NIL;
+};
+// b"text": an array that's shown as text.
+pub func:bytes_of_rust = ValueId(Desk->:d, string:s) never fails {
+    ValueId:v = raw zero_value(d, raw array_of(d, raw known_type(d, T_U8), s.len));
+    for (int64:i in 0i64...s.len) { drop put8(d.vals.room, d.s.values[v.i].bytes_at + i, raw byte_at(s, i)); }
+    ValueMore:m = d.vals.more[v.i];
+    m.text = true;
+    d.vals.more[v.i] = m;
+    pass v;
+};
+
+// A structure of the debugger's own with two fields.
+pub func:made_struct = TypeId(Desk->:d, string:name, string:first, TypeId:a, string:second, TypeId:b) never fails {
+    Type:t = Type{ kind: TypeKind.Structure, has_sign: false, declared_only: false, name: raw name_id(@d.s, @d.names, name), size: 0i64, target: NO_TYPE, first_part: d.s.type_parts.count, part_count: 0i64, entry: NO_DIE };
+    if (first.len > 0i64) { drop list_push(@d.s.type_parts, raw plain_part(raw name_id(@d.s, @d.names, first), a, 0i64)); t.part_count = 1i64; t.size = raw type_size(d, a); }
+    if (second.len > 0i64) {
+        int64:each = raw type_size(d, b);
+        int64:at = is (t.size == 0i64) : 0i64 : is (each > t.size) : each : t.size;
+        drop list_push(@d.s.type_parts, raw plain_part(raw name_id(@d.s, @d.names, second), b, at));
+        t.part_count = t.part_count + 1i64;
+        t.size = at + each;
+    }
+    TypeId:id = raw new_type(d, t);
+    TypeMore:m = NO_MORE;
+    m.parts_ready = true;
+    d.types.more[id.i] = m;
+    pass id;
+};
+func:plain_part = TypePart(NameId:name, TypeId:t, int64:at) pure never fails {
+    pass TypePart{ name: name, type: t, at: at, len: 0i64, bit_at: 0i32, bit_len: 0i32, access: 0u8, base: false, shared: false, virtual_base: false };
+};
+// A tuple of ours: its fields lie one behind the other.
+pub func:made_tuple = TypeId(Desk->:d, string:name, List<TypeId>->:parts) never fails {
+    List<int64>:places = raw list_init::<int64>(4i64);
+    int64:at = 0i64;
+    int64:most = 1i64;
+    for (int64:i in 0i64...(<-parts).count) {
+        int64:step = raw step_of(d, (<-parts)[i], 0i64);
+        if (step > most) { most = step; }
+        at = ((at + step - 1i64) / step) * step;
+        drop list_push(@places, at);
+        at = at + (raw type_size(d, (<-parts)[i]));
+    }
+    Type:t = Type{ kind: TypeKind.Structure, has_sign: false, declared_only: false, name: raw name_id(@d.s, @d.names, name), size: ((at + most - 1i64) / most) * most, target: NO_TYPE, first_part: d.s.type_parts.count, part_count: (<-parts).count, entry: NO_DIE };
+    for (int64:i in 0i64...(<-parts).count) {
+        Buf:o = raw buf_new();
+        drop put(@o, "__");
+        drop put_signed(@o, i);
+        NameId:own = raw name_id(@d.s, @d.names, raw buf_take(@o));
+        drop list_push(@d.s.type_parts, raw plain_part(own, (<-parts)[i], places[i]));
+    }
+    TypeId:id = raw new_type(d, t);
+    TypeMore:m = NO_MORE;
+    m.parts_ready = true;
+    d.types.more[id.i] = m;
+    pass id;
+};
+// &str, as the program has it or made by us.
+pub func:text_type = TypeId(Desk->:d) never fails {
+    if (d.types.text_type.i != 0i64) { pass d.types.text_type; }
+    d.types.text_type = raw made_struct(d, "&str", "data_ptr", raw pointer_to(d, raw known_type(d, T_U8)), "length", raw known_type(d, T_USIZE));
+    pass d.types.text_type;
+};
+pub func:slice_type = TypeId(Desk->:d, TypeId:element) never fails {
+    string:name = string_concat(string_concat("&[", raw rust_type_text(d, element)), "]");
+    pass raw made_struct(d, name, "data_ptr", raw pointer_to(d, element), "length", raw known_type(d, T_USIZE));
+};
