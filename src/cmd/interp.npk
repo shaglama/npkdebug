@@ -49,12 +49,14 @@ use "../run/checkpoints.npk".*;
 use "../run/going.npk".*;
 use "./cores.npk".*;
 use "../lang/npk.npk".*;
+use "./viewing.npk".*;
+use "./exploring.npk".*;
 
 // Commands that have parts, but mean something with other words behind them too.
 func:takes_words = bool(int64:id) pure never fails {
     pass id == C_THREAD || id == C_FRAME || id == C_DELETE || id == C_ENABLE || id == C_ENABLE_BREAKPOINTS || id == C_DISABLE || id == C_SKIP || id == C_RECORD
         || id == C_SET || id == C_SHOW || id == C_INFO_FRAME || id == C_INFO_PROC || id == C_SELECT_FRAME || id == C_RECORD_FULL
-        || id == C_THREAD_APPLY || id == C_FRAME_APPLY || id == C_MAINTENANCE_WITH;
+        || id == C_EXPLORE || id == C_THREAD_APPLY || id == C_FRAME_APPLY || id == C_MAINTENANCE_WITH;
 };
 
 pub struct:Meant = { int64:id; int64:at; };                    // the command, and where the words behind it begin
@@ -324,6 +326,8 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
     if (m.id == C_CATCH_TRAP || m.id == C_TCATCH_TRAP) { drop catch_exception(d, words, StopKind.CatchTrap, m.id == C_TCATCH_TRAP); pass NIL; }
     if (m.id == C_CATCH_FAILSAFE || m.id == C_TCATCH_FAILSAFE) { drop catch_exception(d, words, StopKind.CatchFailsafe, m.id == C_TCATCH_FAILSAFE); pass NIL; }
     if (m.id == C_INFO_ERROR_CHAIN) { drop info_error_chain(d); pass NIL; }
+    if (raw view_command(d, m.id, words)) { pass NIL; }
+    if (raw explore_command(d, m.id, words)) { pass NIL; }
     if (m.id == C_CATCH_CATCH || m.id == C_TCATCH_CATCH) { drop catch_exception(d, words, StopKind.CatchCatch, m.id == C_TCATCH_CATCH); pass NIL; }
     if (m.id == C_CATCH_RETHROW || m.id == C_TCATCH_RETHROW) { drop catch_exception(d, words, StopKind.CatchRethrow, m.id == C_TCATCH_RETHROW); pass NIL; }
     if (m.id == C_CATCH_FORK || m.id == C_TCATCH_FORK) { drop catch_event(d, words, StopKind.CatchFork, m.id == C_TCATCH_FORK); pass NIL; }

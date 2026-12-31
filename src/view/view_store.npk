@@ -1,0 +1,56 @@
+// What's known of views: files that say how values of a type are shown (plan doc 04 §7, WP-36). parse.npk reads them, and show.npk goes by them.
+
+mod:view_store;
+
+use "../contracts/handles.npk".*;
+
+#[derive(Copy)]
+pub enum:ViewKind = {
+    Let;                         // NAME = EXPRESSION
+    TypeIs;                      // the same for a type
+    Label;                       // what's said in front of the parts
+    Text;                        // characters at an address, and how many
+    Instead;                     // another value is shown in its place
+    Array; Listed; Map;          // parts: without names, with numbers, or with keys
+    Child;                       // one part with a name
+    Method;                      // what a function of the class gives, without calling it
+};
+pub struct:ViewLine = {
+    ViewKind:kind;
+    string:condition;            // the line counts only if this is so
+    string:name;                 // of what's made, of a part, or of a method
+    string:words;                // the expression, the type or the text
+    string:second;               // the value that goes with a key, or the length of a text
+    string:count;                // so many parts
+    string:first;                // or: where the parts begin,
+    string:next;                 // how to get from one to the next,
+    string:until;                // and when they end
+    string:only;                 // a part is left out unless this is so
+    string:named;                // what a part is called, if that isn't its number
+    int64:number;                // in its file
+};
+pub struct:View = {
+    string:pattern;              // `std::vector<T, *>`
+    string:base;                 // the name in front of the arguments
+    string:file;                 // where it's from, or empty for a built-in one
+    int64:first_line; int64:line_count;
+    bool:off;
+    bool:shows;                  // it has more than methods
+};
+// A name in the expressions of a view that's at work.
+pub struct:BoundName = { string:name; ValueId:value; TypeId:type; };        // a value, or a type
+pub struct:ViewStore = {
+    List<View>:views;
+    List<ViewLine>:lines;
+    bool:ready;                  // the built-in ones were read
+    List<int32>:of_type;         // by the number of a type: 0 if nobody has looked yet, -1 for none, or the row of its view and 1
+    int64:known_for;             // and what they were looked up for
+    List<BoundName>:slots;
+    int64:base;                  // the first slot of the innermost view, which is the value itself
+    int64:deep;                  // so many views are at work
+    bool:reading;                // the expression that's read now is one of a view
+};
+pub func:view_store_new = ViewStore() never fails {
+    pass ViewStore{ views: raw list_init::<View>(64i64), lines: raw list_init::<ViewLine>(256i64), ready: false, of_type: raw list_init::<int32>(256i64), known_for: 0i64,
+                    slots: raw list_init::<BoundName>(16i64), base: 0i64, deep: 0i64, reading: false };
+};

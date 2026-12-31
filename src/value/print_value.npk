@@ -34,6 +34,7 @@ use "../dwarf/scopes.npk".*;
 use "./printable.npk".*;
 use "../lang/cpp_casts.npk".*;
 use "../lang/rust.npk".*;
+use "../view/show.npk".*;
 
 // How something is to look: the settings of `set print`, and what the command said otherwise.
 #[derive(Copy)]
@@ -606,7 +607,7 @@ pub func:put_array = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
     if (broken) { broken = raw piece_gone(d, v, d.vals.more[v.i].inside, d.s.values[v.i].len); }
     // Nor of one that's too large to be read as a whole
     bool:too_large = count > 0i64 && d.s.values[v.i].whereabouts == Whereabouts.Memory && (raw needs_cut(d, v, count * each));
-    if (!vector && !broken && !too_large && !l.rust && (raw is_text_type(d, element, l.format))) { drop array_text(d, o, v, element, count, l); pass NIL; }
+    if (!vector && !broken && !too_large && (!l.rust || element.i == (raw known_type(d, T_CHAR)).i) && (raw is_text_type(d, element, l.format))) { drop array_text(d, o, v, element, count, l); pass NIL; }
     int64:most = is (l.elements < 0i64) : count : l.elements;
     int64:turn = is (l.repeats < 0i64) : 9223372036854775807i64 : l.repeats;
     if (!(raw fetched_for(d, v, l.elements))) { pass NIL; }
@@ -724,6 +725,7 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
     TypeId:t = raw value_type(d, v);
     TypeId:p = raw plain_type(d, t);
     TypeKind:k = d.s.types[p.i].kind;
+    if (raw is_struct_kind(k)) { if (raw put_view(d, o, v, l, depth)) { pass NIL; } }
     if (l.rust) { if (raw put_rust_inner(d, o, v, l, depth)) { pass NIL; } }
     if (d.s.values[v.i].whereabouts == Whereabouts.Gone) { drop put(o, is (d.vals.more[v.i].missing) : "<unavailable>" : "<optimized out>"); pass NIL; }
     if (k == TypeKind.Void) { drop put(o, "void"); pass NIL; }
@@ -755,6 +757,8 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
     if (raw is_reference_kind(k)) {
         uint64:a = raw address_in(d, v);
         if (d.failed) { pass NIL; }
+        // What a view shows is worth more than where it is
+        if (k == TypeKind.Reference && raw has_view(d, d.s.types[p.i].target, l)) { drop put_inner(d, o, raw value_at(d, d.s.types[p.i].target, a), l, depth); pass NIL; }
         if (l.address) { drop put_byte(o, 64u8); drop put_hex(o, a); }
         // In a structure the address is enough
         if (depth > 0i64) { pass NIL; }
@@ -815,7 +819,7 @@ pub func:put_value = NIL(Desk->:d, Buf->:o, ValueId:given, Look->:l) never fails
     }
     // A name for a pointer to characters is worth saying
     if (text) { TypeId:own = raw unqualified(d, t); if (d.s.types[own.i].kind == TypeKind.Named) { text = false; } }
-    bool:wants = (k == TypeKind.Pointer && !text) || (raw is_reference_kind(k));
+    bool:wants = (k == TypeKind.Pointer && !text) || ((raw is_reference_kind(k)) && !(k == TypeKind.Reference && raw has_view(d, d.s.types[p.i].target, l)));
     bool:lettered = l.format != 0u8 && l.format != 115u8;
     if (lettered && (raw is_reference_kind(k))) { lettered = !(raw is_struct_kind(d.s.types[(raw plain_type(d, d.s.types[p.i].target)).i].kind)); }
     if (wants && !lettered && !l.quiet_address && d.s.values[v.i].whereabouts != Whereabouts.Gone) {

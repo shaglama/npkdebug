@@ -1,0 +1,190 @@
+// Reads views (plan doc 04 §7, WP-36). A file has one statement in each line, and `#` begins a comment:
+//
+//     view std::vector<T, *>
+//       let n = _M_impl._M_finish - _M_impl._M_start
+//       label "std::vector of length {n}"
+//       array n: _M_impl._M_start[i]
+//
+// A view goes up to the next one. In front of a statement `if CONDITION:` may stand. docs/VIEWS.md describes them all.
+
+mod:parse;
+
+use "../contracts/diag_catalog.npk".*;
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+use "./view_store.npk".*;
+
+func:no_line = ViewLine(ViewKind:k, int64:number) never fails {
+    pass ViewLine{ kind: k, condition: "", name: "", words: "", second: "", count: "", first: "", next: "", until: "", only: "", named: "", number: number };
+};
+// Where a sign stands that's in no quotes and no brackets, or -1.
+func:lone_sign = int64(string:t, uint8:sign, int64:from_) never fails {
+    int64:deep = 0i64;
+    uint8:quote = 0u8;
+    int64:i = from_;
+    while (i < t.len) decreases t.len - i {
+        uint8:c = raw byte_at(t, i);
+        if (quote != 0u8) { if (c == 92u8) { i = i + 1i64; } else if (c == quote) { quote = 0u8; } }
+        else if (c == 34u8 || c == 39u8) { quote = c; }
+        else if (c == sign && deep == 0i64 && !(sign == 58u8 && ((raw byte_at(t, i + 1i64)) == 58u8 || (raw byte_at(t, i - 1i64)) == 58u8))) { pass i; }
+        else if (c == 40u8 || c == 91u8 || c == 123u8) { deep = deep + 1i64; }
+        else if (c == 41u8 || c == 93u8 || c == 125u8) { deep = deep - 1i64; }
+        i = i + 1i64;
+    }
+    pass 0i64 - 1i64;
+};
+// The words between a word and the next one of those that may follow, all of which stand outside of brackets.
+func:words_behind = string(string:t, string:word) never fails {
+    string[6]:others = [" from ", " next ", " until ", " count ", " named ", " only "];
+    int64:at = raw find_word(t, word);
+    if (at < 0i64) { pass ""; }
+    int64:begins_ = at + word.len;
+    int64:ends = t.len;
+    for (int64:i in 0i64...6i64) {
+        int64:k = raw find_word(raw from(t, begins_ - 1i64), string_from_bytes(others[i].ptr, others[i].len));
+        if (k >= 0i64 && begins_ - 1i64 + k < ends) { ends = begins_ - 1i64 + k; }
+    }
+    pass raw copy_of(raw trim(raw part(t, begins_, ends)));
+};
+func:find_word = int64(string:t, string:word) never fails {
+    int64:deep = 0i64;
+    for (int64:i in 0i64...t.len) {
+        uint8:c = raw byte_at(t, i);
+        if (c == 40u8 || c == 91u8) { deep = deep + 1i64; } else if (c == 41u8 || c == 93u8) { deep = deep - 1i64; }
+        if (deep == 0i64 && (raw begins(raw from(t, i), word))) { pass i; }
+    }
+    pass 0i64 - 1i64;
+};
+func:bad = bool(Desk->:d, string:file, int64:number, string:why) never fails {
+    Buf:o = raw buf_new();
+    drop put(@o, file);
+    drop put_byte(@o, 58u8);
+    drop put_signed(@o, number);
+    drop put(@o, ": ");
+    drop put(@o, why);
+    drop wrong(d, Code.CliWords, raw buf_view(@o));
+    drop buf_free(@o);
+    pass false;
+};
+// `NAME = WORDS`, into both of them.
+func:cut_at_equals = bool(ViewLine->:l, string:t) never fails {
+    int64:at = raw find(t, " = ", 0i64);
+    if (at < 1i64) { pass false; }
+    l.name = raw copy_of(raw trim(raw part(t, 0i64, at)));
+    l.words = raw copy_of(raw trim(raw from(t, at + 3i64)));
+    pass l.words.len > 0i64;
+};
+func:unquoted_text = string(string:t) never fails {
+    if (t.len < 2i64 || (raw byte_at(t, 0i64)) != 34u8 || (raw byte_at(t, t.len - 1i64)) != 34u8) { pass raw copy_of(t); }
+    pass raw copy_of(raw part(t, 1i64, t.len - 1i64));
+};
+
+// Whether what's put into a label is in brackets that belong together. Two of a kind stand for one that's shown.
+func:is_whole_label = bool(string:t) never fails {
+    bool:inside = false;
+    int64:i = 0i64;
+    while (i < t.len) unbounded {                              // each round goes on
+        uint8:c = raw byte_at(t, i);
+        if (!inside && (c == 123u8 || c == 125u8) && (raw byte_at(t, i + 1i64)) == c) { i = i + 2i64; continue; }
+        if (c == 123u8 || c == 125u8) { if (inside == (c == 123u8)) { pass false; } inside = !inside; }
+        i = i + 1i64;
+    }
+    pass !inside;
+};
+
+// One statement. False with an error if it isn't one.
+func:read_statement = bool(Desk->:d, string:given, string:file, int64:number) never fails {
+    string:t = raw copy_of(given);
+    string:condition = "";
+    if (raw begins(t, "if ")) {
+        int64:colon = raw lone_sign(t, 58u8, 3i64);
+        // A choice has a colon of its own, and the one behind it is ours
+        if (colon >= 0i64 && (raw lone_sign(raw part(t, 0i64, colon), 63u8, 3i64)) >= 0i64) { colon = raw lone_sign(t, 58u8, colon + 1i64); }
+        if (colon < 0i64) { pass raw bad(d, file, number, "a colon is missing behind the condition"); }
+        condition = raw copy_of(raw trim(raw part(t, 3i64, colon)));
+        t = raw copy_of(raw trim(raw from(t, colon + 1i64)));
+    }
+    int64:at = 0i64;
+    string:word = raw copy_of(raw next_word(t, @at));
+    string:rest = raw copy_of(raw trim(raw from(t, at)));
+    ViewLine:l = raw no_line(ViewKind.Let, number);
+    l.condition = move(condition);
+    bool:good = rest.len > 0i64;
+    if (raw same(word, "let")) { good = raw cut_at_equals(@l, rest); }
+    else if (raw same(word, "type")) { l.kind = ViewKind.TypeIs; good = raw cut_at_equals(@l, rest); }
+    else if (raw same(word, "label")) { l.kind = ViewKind.Label; l.words = raw unquoted_text(rest); if (!(raw is_whole_label(l.words))) { pass raw bad(d, file, number, "the brackets of the label don't belong together"); } }
+    else if (raw same(word, "value")) { l.kind = ViewKind.Instead; l.words = move(rest); }
+    else if (raw same(word, "text")) {
+        l.kind = ViewKind.Text;
+        int64:comma = raw lone_sign(rest, 44u8, 0i64);
+        l.words = raw copy_of(raw trim(raw part(rest, 0i64, is (comma < 0i64) : rest.len : comma)));
+        if (comma >= 0i64) { l.second = raw copy_of(raw trim(raw from(rest, comma + 1i64))); }
+    }
+    else if (raw same(word, "child")) { l.kind = ViewKind.Child; good = raw cut_at_equals(@l, rest); if (good) { string:own = raw unquoted_text(l.name); l.name = move(own); } }
+    else if (raw same(word, "method")) { l.kind = ViewKind.Method; good = raw cut_at_equals(@l, rest); }
+    else if ((raw same(word, "array")) || (raw same(word, "list")) || (raw same(word, "map"))) {
+        l.kind = is (raw same(word, "array")) : ViewKind.Array : is (raw same(word, "list")) : ViewKind.Listed : ViewKind.Map;
+        // The last colon that isn't a part of a choice
+        int64:colon = raw lone_sign(rest, 58u8, 0i64);
+        int64:marks = 0i64;
+        int64:mark = raw lone_sign(rest, 63u8, 0i64);
+        while (mark >= 0i64 && marks < 20i64) decreases 20i64 - marks { if (raw find_word(rest, " named ") < 0i64) { break; } marks = marks + 1i64; mark = raw lone_sign(rest, 63u8, mark + 1i64); }
+        while (marks > 0i64 && colon >= 0i64) decreases marks { colon = raw lone_sign(rest, 58u8, colon + 1i64); marks = marks - 1i64; }
+        good = colon > 0i64;
+        if (good) {
+            string:how = string_concat(" ", string_concat(raw trim(raw part(rest, 0i64, colon)), " "));
+            l.first = raw words_behind(how, " from ");
+            l.next = raw words_behind(how, " next ");
+            l.until = raw words_behind(how, " until ");
+            l.only = raw words_behind(how, " only ");
+            l.named = raw words_behind(how, " named ");
+            if (l.first.len == 0i64) {
+                string:n = string_concat(" count", how);
+                l.count = raw words_behind(n, " count ");
+            } else { l.count = raw words_behind(how, " count "); }
+            l.words = raw copy_of(raw trim(raw from(rest, colon + 1i64)));
+            if (l.kind == ViewKind.Map) {
+                int64:comma = raw lone_sign(l.words, 44u8, 0i64);
+                good = comma > 0i64;
+                if (good) { l.second = raw copy_of(raw trim(raw from(l.words, comma + 1i64))); string:key = raw copy_of(raw trim(raw part(l.words, 0i64, comma))); l.words = move(key); }
+            }
+            good = good && l.words.len > 0i64 && (l.count.len > 0i64 || (l.first.len > 0i64 && l.next.len > 0i64 && l.until.len > 0i64)) && (l.first.len == 0i64) == (l.next.len == 0i64);
+        }
+    }
+    else { pass raw bad(d, file, number, string_concat("there's no statement ", word)); }
+    if (!good) { pass raw bad(d, file, number, string_concat(word, " needs more words")); }
+    drop list_push(@d.views.lines, move(l));
+    pass true;
+};
+
+// Reads all views of a text. Of two for one type the one that was read last counts. If something is wrong, none of the text is taken.
+pub func:read_views = bool(Desk->:d, string:text, string:file) never fails {
+    int64:views = d.views.views.count;
+    int64:lines = d.views.lines.count;
+    int64:at = 0i64;
+    int64:number = 0i64;
+    bool:good = true;
+    while (at < text.len && good) decreases text.len - at {
+        int64:ends = raw find_byte(text, 10u8, at);
+        if (ends < 0i64) { ends = text.len; }
+        string:t = raw copy_of(raw trim(raw part(text, at, ends)));
+        at = ends + 1i64;
+        number = number + 1i64;
+        if (t.len == 0i64 || (raw byte_at(t, 0i64)) == 35u8) { continue; }
+        if (raw same(t, "view")) { good = raw bad(d, file, number, "view needs a pattern"); break; }
+        if (raw begins(t, "view ")) {
+            string:pattern = raw copy_of(raw trim(raw from(t, 5i64)));
+            int64:open = raw find_byte(pattern, 60u8, 0i64);
+            if (open >= 0i64 && (raw byte_at(pattern, pattern.len - 1i64)) != 62u8) { good = raw bad(d, file, number, "the pattern has no end"); break; }
+            string:base = raw copy_of(raw part(pattern, 0i64, is (open < 0i64) : pattern.len : open));
+            drop list_push(@d.views.views, View{ pattern: move(pattern), base: move(base), file: raw copy_of(file), first_line: d.views.lines.count, line_count: 0i64, off: false, shows: false });
+            continue;
+        }
+        if (d.views.views.count == views) { good = raw bad(d, file, number, "a statement stands in front of the first view"); break; }
+        good = raw read_statement(d, t, file, number);
+        if (good) { int64:k = d.views.views.count - 1i64; if (d.views.lines[d.views.lines.count - 1i64].kind != ViewKind.Method) { d.views.views[k].shows = true; } d.views.views[k].line_count = d.views.lines.count - d.views.views[k].first_line; }
+    }
+    if (!good) { drop list_truncate(@d.views.views, views); drop list_truncate(@d.views.lines, lines); }
+    drop list_clear(@d.views.of_type);
+    pass good;
+};

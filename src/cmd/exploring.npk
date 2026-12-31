@@ -1,0 +1,448 @@
+// `explore`: goes into a value or a type by its parts, one question after the other (plan doc 04 §7, WP-36). The questions and
+// answers are gdb's. What gdb does with a member without a name, or with the rest of its input, isn't.
+
+mod:exploring;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/print_type.npk".*;
+use "../value/print_value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "../lang/cpp.npk".*;
+use "../lang/rust.npk".*;
+use "./input.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "../run/forks.npk".*;
+use "../value/arith.npk".*;
+
+// --- questions ---------------------------------------------------------------------------------------------------------------------------
+
+struct:Answer = { bool:some; string:text; };
+
+func:asked = Answer(Desk->:d, string:question) never fails {
+    drop say(d, question);
+    drop write_out(d);
+    Buf:line = raw buf_new();
+    bool:some = raw read_line(@d.input, @line);
+    // Nobody typed a line's end, so the cursor still stands behind the question
+    if (!some) { drop say_line(d, ""); }
+    string:text = raw buf_take(@line);
+    pass Answer{ some: some, text: move(text) };
+};
+func:says_yes = bool(Answer->:a) never fails { pass a.text.len == 1i64 && (raw byte_at(a.text, 0i64)) == 121u8; };
+// Waits until somebody has read it. False if the input is over.
+func:waited = bool(Desk->:d, string:parent, bool:says_so) never fails {
+    drop say(d, "\nPress enter to return to ");
+    drop say(d, parent);
+    Answer:a = raw asked(d, ": ");
+    if (a.some && says_so) { drop returning(d, parent); }
+    pass a.some;
+};
+func:returning = NIL(Desk->:d, string:parent) never fails {
+    drop say(d, "\nReturning to ");
+    drop say(d, parent);
+    drop say(d, "...\n\n");
+    pass NIL;
+};
+
+struct:Choice = { bool:good; int64:number; };
+func:number_said = Choice(string:given) never fails {
+    string:t = raw copy_of(raw trim(given));
+    uint8:sign = raw byte_at(t, 0i64);
+    int64:at = is (sign == 45u8 || sign == 43u8) : 1i64 : 0i64;
+    Number:n = raw digits(t, at, 10u64);
+    if (!n.good || at + n.len != t.len || n.value > 9223372036854775807u64) { pass Choice{ good: false, number: 0i64 }; }
+    int64:x = n.value =>! int64;
+    pass Choice{ good: true, number: is (sign == 45u8) : 0i64 - x : x };
+};
+// Which of `count` was chosen, or -1.
+func:field_chosen = int64(string:text, int64:count) never fails {
+    Number:n = raw digits(text, 0i64, 10u64);
+    if (!n.good || n.len != text.len || n.value >= (count =>! uint64)) { pass 0i64 - 1i64; }
+    // One number has one spelling
+    if (text.len > 1i64 && (raw byte_at(text, 0i64)) == 48u8) { pass 0i64 - 1i64; }
+    pass n.value =>! int64;
+};
+
+// --- words -------------------------------------------------------------------------------------------------------------------------------
+
+func:quoted = NIL(Desk->:d, string:s) never fails { drop say(d, "'"); drop say(d, s); drop say(d, "'"); pass NIL; };
+func:quoted_type = NIL(Desk->:d, TypeId:t) never fails { drop quoted(d, raw type_text(d, t)); pass NIL; };
+
+// An expression as it has to be written in front of `.x` or `[0]`.
+func:in_brackets = string(string:e) never fails {
+    bool:word = true;
+    for (int64:i in 0i64...e.len) { if (!(raw is_word(raw byte_at(e, i)))) { word = false; } }
+    if (word) { pass raw copy_of(e); }
+    if ((raw byte_at(e, 0i64)) == 40u8) {
+        // Brackets around all of it are enough
+        int64:deep = 0i64;
+        int64:closed = 0i64;
+        for (int64:i in 0i64...e.len) {
+            uint8:c = raw byte_at(e, i);
+            if (c == 40u8) { deep = deep + 1i64; }
+            if (c == 41u8) { deep = deep - 1i64; if (deep == 0i64 && closed == 0i64) { closed = i; } }
+        }
+        if (closed == e.len - 1i64) { pass raw copy_of(e); }
+    }
+    pass string_concat(string_concat("(", e), ")");
+};
+func:in_word = string(string:e) never fails { for (int64:i in 0i64...e.len) { if (!(raw is_word(raw byte_at(e, i)))) { pass string_concat(string_concat("(", e), ")"); } } pass raw copy_of(e); };
+
+func:has_name = bool(Desk->:d, TypeId:t) never fails { pass d.s.types[(raw unqualified(d, t)).i].kind == TypeKind.Named; };
+func:is_scalar = bool(TypeKind:k) pure never fails {
+    pass k == TypeKind.Void || k == TypeKind.Integer || k == TypeKind.Character || k == TypeKind.Boolean || k == TypeKind.Float || k == TypeKind.Decimal
+        || k == TypeKind.Complex || k == TypeKind.Enumeration || k == TypeKind.Flags;
+};
+func:is_reference = bool(TypeKind:k) pure never fails { pass k == TypeKind.Reference || k == TypeKind.RvalueReference; };
+
+func:no_way = NIL(Desk->:d, TypeId:t) never fails { drop say(d, "Explorer for type "); drop quoted_type(d, t); drop say(d, " not yet available.\n\n"); pass NIL; };
+
+// The numbers of the parts that can be shown. Bits without a name only take up room.
+func:parts_of = List<int64>(Desk->:d, TypeId:p) never fails {
+    List<int64>:those = raw list_init::<int64>(16i64);
+    for (int64:i in 0i64...(raw part_count(d, p))) {
+        TypePart:x = raw type_part(d, p, i);
+        if (x.bit_len > 0i32 && (raw name_text(@d.s, x.name)).len == 0i64) { continue; }
+        drop list_push(@those, i);
+    }
+    pass those;
+};
+func:part_name = string(Desk->:d, TypePart:x) never fails {
+    if (x.base) { pass raw type_name(d, raw plain_type(d, x.type)); }
+    pass raw copy_of(raw name_text(@d.s, x.name));
+};
+func:shown_name = string(Desk->:d, TypePart:x) never fails { string:n = raw part_name(d, x); if (n.len == 0i64) { pass "<no name>"; } pass n; };
+func:width_of_names = int64(Desk->:d, TypeId:p, List<int64>->:those) never fails {
+    int64:most = 0i64;
+    for (int64:i in 0i64...those.count) { int64:n = (raw shown_name(d, raw type_part(d, p, (<-those)[i]))).len; if (n > most) { most = n; } }
+    pass most;
+};
+// `  name = <Enter 3 to explore this field of type 'int'>`
+func:say_name = NIL(Desk->:d, string:name, int64:width) never fails { drop put_times(@d.out, 32u8, 2i64 + width - name.len); drop say(d, name); drop say(d, " = "); pass NIL; };
+func:say_choice = NIL(Desk->:d, TypePart:x, int64:number) never fails {
+    drop say(d, "<Enter ");
+    drop say_number(d, number);
+    drop say(d, is (x.base) : " to explore this base class of type " : " to explore this field of type ");
+    drop quoted_type(d, x.type);
+    drop say_line(d, ">");
+    pass NIL;
+};
+func:say_sort = NIL(Desk->:d, TypeKind:k) never fails { drop say(d, is (k == TypeKind.Union) : "a union" : "a struct/class"); pass NIL; };
+
+// --- values ------------------------------------------------------------------------------------------------------------------------------
+// Each of these gives false when it's all over: something couldn't be read, or nobody answers any more.
+
+func:text_of_value = string(Desk->:d, ValueId:v) never fails {
+    Look:l = raw look_now(d);
+    l.quiet_address = true;
+    Buf:o = raw buf_new();
+    drop put_value(d, @o, v, @l);
+    pass raw buf_take(@o);
+};
+func:can_be_read = bool(Desk->:d, ValueId:v) never fails {
+    Value:x = d.s.values[v.i];
+    if (x.whereabouts != Whereabouts.Memory || (x.len == 0i64 && (raw value_kind(d, v)) != TypeKind.Function)) { pass true; }
+    Mark:m = raw values_mark(d);
+    bool:good = raw fetched(d, raw value_at(d, raw known_type(d, T_CHAR), x.address));
+    d.failed = false;
+    drop values_drop(d, m);
+    pass good;
+};
+
+func:explore_scalar = bool(Desk->:d, string:name, ValueId:v, bool:inside) never fails {
+    drop quoted(d, name);
+    drop say(d, " is a scalar value of type ");
+    drop quoted_type(d, raw value_type(d, v));
+    drop say_line(d, ".");
+    string:text = raw text_of_value(d, v);
+    if (d.failed) { pass false; }
+    drop say(d, name);
+    drop say(d, " = ");
+    drop say_line(d, text);
+    pass is (inside) : (raw waited(d, "parent value", true)) : true;
+};
+
+// One element after the other, until something else than a number is said. An array says each time what it is.
+func:explore_elements = bool(Desk->:d, string:name, ValueId:v, bool:inside, bool:whole) never fails {
+    // ends with the input, or with an answer that's no number
+    while (true) unbounded {
+        if (whole) {
+            drop quoted(d, name);
+            drop say(d, " is an array of ");
+            drop quoted_type(d, d.s.types[(raw plain_type(d, raw value_type(d, v))).i].target);
+            drop say_line(d, ".");
+        }
+        drop say(d, "Enter the index of the element you want to explore in ");
+        drop quoted(d, name);
+        Answer:a = raw asked(d, ": ");
+        if (!a.some) { pass false; }
+        Choice:c = raw number_said(a.text);
+        if (!c.good) { break; }
+        string:number = raw numbered("", c.number);
+        Mark:m = raw values_mark(d);
+        ValueId:e = is (whole) : raw element_value(d, v, c.number => int128) : raw value_moved(d, v, c.number);
+        if (d.failed) { pass false; }
+        if (!(raw can_be_read(d, e))) {
+            drop say(d, "Cannot read value at index ");
+            drop say(d, number);
+            drop say_line(d, ".");
+        } else {
+            string:own = string_concat(string_concat(raw in_word(name), "["), string_concat(number, "]"));
+            if (!(raw explore_value(d, own, e, true))) { pass false; }
+        }
+        drop values_drop(d, m);
+    }
+    if (inside && whole) { drop returning(d, "parent value"); }
+    pass true;
+};
+// What lies `n` elements behind the one that a pointer points to.
+func:value_moved = ValueId(Desk->:d, ValueId:v, int64:n) never fails {
+    ValueId:first = raw pointed_to(d, v);
+    if (d.failed) { pass NO_VALUE; }
+    TypeId:t = raw value_type(d, first);
+    int64:each = raw type_size(d, t);
+    pass raw value_at(d, t, d.s.values[first.i].address +% ((n =>! uint64) *% (each =>! uint64)));
+};
+
+func:explore_pointer = bool(Desk->:d, string:name, ValueId:v, bool:inside) never fails {
+    drop quoted(d, name);
+    drop say(d, " is a pointer to a value of type ");
+    TypeId:to = d.s.types[(raw plain_type(d, raw value_type(d, v))).i].target;
+    drop quoted_type(d, to);
+    drop say_line(d, "");
+    Answer:one = raw asked(d, "Continue exploring it as a pointer to a single value [y/n]: ");
+    if (!one.some) { pass false; }
+    if (raw says_yes(@one)) {
+        ValueId:e = raw pointed_to(d, v);
+        if (d.failed) { pass false; }
+        if (raw can_be_read(d, e)) { pass raw explore_value(d, string_concat("*", raw in_word(name)), e, inside); }
+        drop quoted(d, name);
+        drop say_line(d, " a pointer pointing to an invalid memory location.");
+        pass is (inside) : (raw waited(d, "parent value", false)) : true;
+    }
+    Answer:many = raw asked(d, "Continue exploring it as a pointer to an array [y/n]: ");
+    if (!many.some) { pass false; }
+    if (raw says_yes(@many)) { pass raw explore_elements(d, name, v, inside, false); }
+    if (inside) { drop returning(d, "parent value"); }
+    pass true;
+};
+
+func:part_value = ValueId(Desk->:d, ValueId:v, TypeId:p, TypePart:x) never fails {
+    if (x.shared) { pass raw shared_member(d, p, x); }
+    if (x.base) { pass raw base_value(d, v, p, x); }
+    pass raw field_value(d, v, x);
+};
+func:explore_struct = bool(Desk->:d, string:name, ValueId:v, bool:inside) never fails {
+    TypeId:t = raw value_type(d, v);
+    TypeId:p = raw plain_type(d, t);
+    TypeKind:kind = d.s.types[p.i].kind;
+    List<int64>:those = raw parts_of(d, p);
+    if (kind == TypeKind.Variant) {
+        // Of the variants of an enum of Rust only one is there
+        int64:only = raw variant_of(d, v);
+        if (d.failed) { pass false; }
+        drop list_clear(@those);
+        if (only >= 0i64) { drop list_push(@those, only); }
+    }
+    int64:width = raw width_of_names(d, p, @those);
+    // ends with the input, or with an answer that's none of the numbers
+    while (true) unbounded {
+        drop say(d, "The value of ");
+        drop quoted(d, name);
+        drop say(d, " is ");
+        drop say_sort(d, kind);
+        drop say(d, " of type ");
+        drop quoted_type(d, t);
+        if (those.count == 0i64) {
+            drop say_line(d, " with no fields.");
+            pass is (inside) : (raw waited(d, "parent value", false)) : true;
+        }
+        drop say_line(d, " with the following fields:");
+        drop say_line(d, "");
+        int64:before = d.out.len;
+        bool:choices = false;
+        for (int64:i in 0i64...those.count) {
+            TypePart:x = raw type_part(d, p, those[i]);
+            drop say_name(d, raw shown_name(d, x), width);
+            if (x.base || kind == TypeKind.Union || (raw has_name(d, x.type)) || !(raw is_scalar(d.s.types[(raw plain_type(d, x.type)).i].kind))) { choices = true; drop say_choice(d, x, i); continue; }
+            Mark:m = raw values_mark(d);
+            ValueId:e = raw part_value(d, v, p, x);
+            string:text = "";
+            if (!d.failed) { text = raw text_of_value(d, e); }
+            if (d.failed) { drop buf_truncate(@d.out, before); pass false; }
+            drop values_drop(d, m);
+            drop say(d, text);
+            drop say(d, " .. (Value of type ");
+            drop quoted_type(d, x.type);
+            drop say_line(d, ")");
+        }
+        drop say_line(d, "");
+        if (!choices) { pass is (inside) : (raw waited(d, "parent value", false)) : true; }
+        Answer:a = raw asked(d, "Enter the field number of choice: ");
+        if (!a.some) { pass false; }
+        int64:n = raw field_chosen(a.text, those.count);
+        if (n < 0i64) { break; }
+        TypePart:x = raw type_part(d, p, those[n]);
+        string:part = raw part_name(d, x);
+        string:own = raw copy_of(name);
+        // The members of one without a name are reached as if they were here
+        if (part.len > 0i64) { own = string_concat(string_concat(raw in_brackets(name), "."), part); }
+        Mark:m = raw values_mark(d);
+        ValueId:e = raw part_value(d, v, p, x);
+        if (d.failed || !(raw explore_value(d, own, e, true))) { pass false; }
+        drop values_drop(d, m);
+    }
+    if (inside) { drop returning(d, "parent value"); }
+    pass true;
+};
+
+func:explore_value = bool(Desk->:d, string:name, ValueId:given, bool:inside) never fails {
+    ValueId:v = raw followed_reference(d, given);
+    if (d.failed) { pass false; }
+    TypeId:t = raw value_type(d, v);
+    if (raw has_name(d, t)) {
+        TypeId:to = raw without_names(d, t);
+        drop say(d, "The value of ");
+        drop quoted(d, name);
+        drop say(d, " is of type ");
+        drop quoted_type(d, t);
+        drop say(d, " which is a typedef of type ");
+        drop quoted_type(d, to);
+        drop say_line(d, "");
+        v = raw retyped(d, v, to);
+    }
+    TypeKind:k = raw value_kind(d, v);
+    if (raw is_struct_kind(k)) { pass raw explore_struct(d, name, v, inside); }
+    if (k == TypeKind.Array) { pass raw explore_elements(d, name, v, inside, true); }
+    if (raw is_scalar(k)) { pass raw explore_scalar(d, name, v, inside); }
+    if (k == TypeKind.Pointer) {
+        // Its bytes are kept, for the questions come and go
+        if (!(raw fetched(d, v))) { pass false; }
+        pass raw explore_pointer(d, name, v, inside);
+    }
+    drop no_way(d, raw value_type(d, v));
+    pass true;
+};
+
+// --- types -------------------------------------------------------------------------------------------------------------------------------
+
+// The outermost type is called by its name, those inside by the way to them: `field 'a' of 'struct s'`.
+func:say_way = NIL(Desk->:d, string:name, bool:inside) never fails { if (inside) { drop say(d, name); } else { drop quoted(d, name); } pass NIL; };
+
+func:explore_struct_type = bool(Desk->:d, string:name, TypeId:t, bool:inside) never fails {
+    TypeId:p = raw plain_type(d, t);
+    TypeKind:kind = d.s.types[p.i].kind;
+    List<int64>:those = raw parts_of(d, p);
+    int64:width = raw width_of_names(d, p, @those);
+    // ends with the input, or with an answer that's none of the numbers
+    while (true) unbounded {
+        drop say_way(d, name, inside);
+        drop say(d, " is ");
+        drop say_sort(d, kind);
+        if (inside) { drop say(d, " of type "); drop quoted_type(d, t); }
+        if (those.count == 0i64) {
+            drop say_line(d, " with no fields.");
+            pass is (inside) : (raw waited(d, "enclosing type", false)) : true;
+        }
+        drop say(d, " with the following fields:\n\n");
+        for (int64:i in 0i64...those.count) {
+            TypePart:x = raw type_part(d, p, those[i]);
+            drop say_name(d, raw shown_name(d, x), width);
+            drop say_choice(d, x, i);
+        }
+        Answer:a = raw asked(d, "\nEnter the field number of choice: ");
+        if (!a.some) { pass false; }
+        int64:n = raw field_chosen(a.text, those.count);
+        if (n < 0i64) { break; }
+        TypePart:x = raw type_part(d, p, those[n]);
+        string:part = raw part_name(d, x);
+        string:way = is (x.base) : "base class '" : "field '";
+        if (part.len == 0i64) { way = "a field without a name"; } else { way = string_concat(string_concat(way, part), "'"); }
+        way = string_concat(way, " of ");
+        if (!inside) { way = string_concat(way, "'"); }
+        way = string_concat(way, name);
+        if (!inside) { way = string_concat(way, "'"); }
+        if (!(raw explore_type(d, way, x.type, true))) { pass false; }
+    }
+    if (inside) { drop returning(d, "enclosing type"); }
+    pass true;
+};
+
+func:explore_type = bool(Desk->:d, string:name, TypeId:given, bool:inside) never fails {
+    TypeId:t = given;
+    TypeId:p = raw unqualified(d, t);
+    if (raw is_reference(d.s.types[p.i].kind)) { t = d.s.types[p.i].target; }
+    if (raw has_name(d, t)) {
+        t = raw without_names(d, t);
+        drop say(d, is (inside) : "The type of " : "The type ");
+        drop say_way(d, name, inside);
+        drop say(d, " is a typedef of type ");
+        drop quoted_type(d, t);
+        drop say_line(d, ".");
+    }
+    p = raw plain_type(d, t);
+    TypeKind:k = d.s.types[p.i].kind;
+    if (raw is_struct_kind(k)) { pass raw explore_struct_type(d, name, t, inside); }
+    if (k == TypeKind.Pointer || k == TypeKind.Array) {
+        TypeId:to = d.s.types[p.i].target;
+        if (k == TypeKind.Pointer) { drop say_line(d, ""); }
+        drop say(d, name);
+        drop say(d, is (k == TypeKind.Pointer) : " is a pointer to a value of type " : " is an array of ");
+        drop quoted_type(d, to);
+        drop say_line(d, ".");
+        pass raw explore_type(d, string_concat(is (k == TypeKind.Pointer) : "the pointee type of " : "the array element of ", name), to, inside);
+    }
+    if (!(raw is_scalar(k))) { drop no_way(d, t); pass true; }
+    bool:listed = k == TypeKind.Enumeration || k == TypeKind.Flags;
+    drop say_way(d, name, inside);
+    if (inside) { drop say(d, is (listed) : " is of an enumerated type " : " is of a scalar type "); drop quoted_type(d, t); drop say_line(d, "."); }
+    else { drop say_line(d, is (listed) : " is an enumerated type." : " is a scalar type."); }
+    pass is (inside) : (raw waited(d, "enclosing type", true)) : true;
+};
+
+// --- the command -----------------------------------------------------------------------------------------------------------------------
+
+pub func:explore_command = bool(Desk->:d, int64:id, string:given) never fails {
+    if (id != C_EXPLORE && id != C_EXPLORE_TYPE && id != C_EXPLORE_VALUE) { pass false; }
+    string:words = raw copy_of(raw trim(given));
+    if (words.len == 0i64) {
+        drop wrong(d, Code.CliWords, is (id == C_EXPLORE) : "ERROR: 'explore' requires an argument." : is (id == C_EXPLORE_TYPE) : "ERROR: 'explore type' requires an argument." : "ERROR: 'explore value' requires an argument.");
+        pass true;
+    }
+    TypeId:t = NO_TYPE;
+    ValueId:v = NO_VALUE;
+    Scene:s = raw scene_here(d);
+    if (!d.failed) {
+        Tree:tree = raw read_expression(d, words, 0i64, s, true);
+        if (!d.failed) { t = raw type_of_node(d, @tree, tree.root); }
+        if (!d.failed && t.i == 0i64) { v = raw worked(d, @tree, tree.root, false); }
+    }
+    if (d.failed || (id == C_EXPLORE_VALUE && t.i != 0i64)) {
+        d.failed = false;
+        drop wrong_name(d, Code.CliWords, is (id == C_EXPLORE_VALUE) : " '" : "'", words, is (id == C_EXPLORE_VALUE) : "' does not evaluate to a value in the current context." :
+            is (id == C_EXPLORE_TYPE) : "' is not a type or value in the current context." : "' neither evaluates to a value nor is a type in the current context.");
+        pass true;
+    }
+    if (t.i != 0i64) { discard(raw explore_type(d, words, t, false)); pass true; }
+    if (id != C_EXPLORE_TYPE) { discard(raw explore_value(d, words, v, false)); pass true; }
+    t = raw value_type(d, v);
+    drop quoted(d, words);
+    drop say(d, " is of type ");
+    drop quoted_type(d, t);
+    drop say_line(d, ".");
+    discard(raw explore_type(d, raw type_text(d, t), t, false));
+    pass true;
+};

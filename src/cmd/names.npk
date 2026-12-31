@@ -43,6 +43,7 @@ use "../lang/language.npk".*;
 use "../lang/rust.npk".*;
 use "../lang/demangle.npk".*;
 use "../lang/npk.npk".*;
+use "../lang/canonical.npk".*;
 
 // --- lists --------------------------------------------------------------------------------------------------------------------------------
 
@@ -143,6 +144,7 @@ func:gather_names = NIL(Desk->:d, Wanted->:w, Pattern->:p, Pattern->:q, Listing-
             drop put_whole_name(@d.s, @d.dw, x, i, @whole);
             string:name = raw buf_take(@whole);
             if (name.len == 0i64) { continue; }
+            if (!(raw is_c_unit(d, r.entry.of)) && d.s.units[r.entry.of.i].language != LANG_RUST) { name = raw canonical_name(name); }
             bool:scoped = r.kind == NameKind.Function && !(raw is_c_unit(d, r.entry.of));
             if (scoped) { name = raw function_known_as(d, r.entry, false); }
             // `long unsigned int` goes by gdb's shorter name
@@ -156,12 +158,15 @@ func:gather_names = NIL(Desk->:d, Wanted->:w, Pattern->:p, Pattern->:q, Listing-
             if (file == 0i64 && rust) { UnitName:u = d.dw.names[r.entry.of.i]; file = raw source_file(@d.s, @d.names, @d.src, raw copy_of(raw said_text(u.name)), raw copy_of(raw said_text(u.folder)), r.entry.of); }
             else if (file == 0i64) { UnitLines:l = raw files_of(@d.s, @d.names, @d.dw, @d.src, r.entry.of); file = raw file_number(@d.src, l, is (d.s.units[r.entry.of.i].version >= 5u8) : 0i64 : 1i64); }
             bool:global_ = (r.flags & NAME_GLOBAL) != 0u64 || (raw is_external(d, r.entry));
+            // Each is written in the language of its own file
+            d.types.words_of = r.entry.of;
             string:text = "";
             if (r.kind == NameKind.Space) { text = raw copy_of(name); }
             else if (rust && w.kind != NameKind.Type) { text = raw rust_line(d, r.entry, w.kind, global_, name); }
             else if (rust) { text = raw type_text(d, raw type_of(d, r.entry)); }
             else if (scoped) { text = string_concat(string_concat(is (global_) : "" : "static ", raw type_text_of(d, d.s.types[(raw plain_type(d, raw type_of_entry(d, r.entry))).i].target, name)), ";"); }
             else { text = raw text_of_row(d, r.entry, w.kind, global_, name); }
+            d.types.words_of = UnitId{ i: 0i64 };
             // In C++ classes are known everywhere, and other names for types only in their file
             drop list_push(@out.last, is (rust) : r.kind != NameKind.Space && w.kind == NameKind.Type : r.kind == NameKind.Type && !(raw is_c_unit(d, r.entry.of)));
             drop list_push(@out.files, file);

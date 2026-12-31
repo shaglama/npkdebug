@@ -494,6 +494,21 @@ Ten answers are gdb's own mistakes or have junk from the stack in them, and are 
 
 **Done when** all views of doc 04 §7 have a case, and a list that comes back to itself ends.
 
+**As built.** `parse.npk` reads the statements into rows, `show.npk` finds the view of a type and writes what it says, and `bound.npk` gives an expression the names of the view. The expressions are read once for each value and worked out for each part. `gen_views.py` puts `libcxx.view` and `built_in.view` into the program as one text.
+
+Every variable of a program with a hundred containers was shown to gdb with GCC's printers, with all settings of `print`, and with damage done to the containers. Then the same program was compiled with LLVM's library, where npkdebug has to say the same as before (`tests/commands.py libraries`). That program brought a fault to light that no other had: `std::numeric_limits<long>::min()` is written in ten bytes, and npkdebug took it for damage and read nothing more of the whole file.
+
+Around it these came right as well:
+
+- Names of templates are written as gdb does, whoever compiled them: `Fn<int(char)>`, `UL<int, 3ul>`, `Ch<(char)97>`, `Many<int const* const*>`.
+- What an operator gives has the type itself and not another name for it: `whatis -k` is `int`. `whatis x ? f : d` looks at `x`.
+- `info types`, `info functions` and `info variables` write each name in the language of its own file.
+- `restrict` is `__restrict__` in C++. Members with one name in two bases are told apart also if they lie at one address.
+- Of a constant and another method with one name, the object decides.
+- `Box<[T]>` and `Box<str>` of Rust are a slice and a text.
+
+`explore` is `exploring.npk`. Its questions are answered by the lines of the input, in order, and what's left of them are commands again.
+
 **Checkpoint CP-6.** Follow doc 06 §5.5.
 
 ---

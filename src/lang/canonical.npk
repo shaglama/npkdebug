@@ -40,6 +40,7 @@ func:put_list = NIL(Buf->:o, string:t, int64:depth) never fails {
 // One type, or a name with what stands behind it.
 func:put_type = NIL(Buf->:o, string:given, int64:depth) never fails {
     if (depth > 60i64) { drop put(o, given); pass NIL; }
+    if (depth > 0i64) { if (raw put_literal(o, given)) { pass NIL; } }
     string:t = raw copy_of(given);
     bool:constant = false;
     bool:changing = false;
@@ -80,18 +81,31 @@ func:put_type = NIL(Buf->:o, string:given, int64:depth) never fails {
     drop put(o, raw number_name(name));
     if (constant) { drop put(o, " const"); }
     if (changing) { drop put(o, " volatile"); }
-    if ((raw byte_at(t, i)) == 40u8 && i > 0i64 && (raw byte_at(t, i - 1i64)) == 32u8) { drop put_byte(o, 32u8); }
+    if ((raw byte_at(t, i)) == 40u8 && i > 0i64) {
+        // `int (*)(char)` has a blank there, and `int(char)` has none
+        int64:ends = raw bracket_end(t, i);
+        if (ends > i) { if (raw leads_to(raw copy_of(raw trim(raw part(t, i + 1i64, ends))))) { drop put_byte(o, 32u8); } }
+    }
     if ((raw byte_at(t, i)) == 91u8 && i > 0i64) { drop put_byte(o, 32u8); }
-    // What's around it
-    while (i < t.len) unbounded {                              // the same
+    drop put_around(o, t, i, depth);
+    pass NIL;
+};
+func:is_star = bool(uint8:c) pure never fails { pass c == 42u8 || c == 38u8; };
+// Whether what stands in brackets is around a name, as in `(*)(int)`, and no list of parameters.
+func:leads_to = bool(string:inner) never fails { pass (raw is_star(raw byte_at(inner, 0i64))) || (raw find(inner, "::*", 0i64)) >= 0i64; };
+// What stands around a type's name, from `at` on: stars, brackets, `const`.
+func:put_around = NIL(Buf->:o, string:t, int64:at, int64:depth) never fails {
+    int64:i = at;
+    while (i < t.len) unbounded {                              // each round goes on, over whole brackets
         uint8:c = raw byte_at(t, i);
+        uint8:before = raw last_byte(o);
+        uint8:behind = raw byte_at(t, i + 1i64);
         if (c == 40u8) {
             int64:ends = raw bracket_end(t, i);
             if (ends < 0i64) { drop put(o, raw from(t, i)); break; }
             string:inner = raw copy_of(raw trim(raw part(t, i + 1i64, ends)));
-            uint8:first = raw byte_at(inner, 0i64);
             drop put_byte(o, 40u8);
-            if (first == 42u8 || first == 38u8 || (raw find(inner, "::*", 0i64)) >= 0i64) { drop put(o, inner); }
+            if (raw leads_to(inner)) { if (depth < 60i64) { drop put_around(o, inner, 0i64, depth + 1i64); } }
             else if (!(raw same(inner, "void"))) { if (inner.len > 0i64) { drop put_list(o, inner, depth); } }
             drop put_byte(o, 41u8);
             i = ends + 1i64;
@@ -99,20 +113,113 @@ func:put_type = NIL(Buf->:o, string:given, int64:depth) never fails {
             if ((raw byte_at(t, i)) == 91u8) { drop put_byte(o, 32u8); }
             continue;
         }
-        // Nothing stands in front of a star
-        if (c == 32u8 && ((raw byte_at(t, i + 1i64)) == 42u8 || (raw byte_at(t, i + 1i64)) == 38u8)) { i = i + 1i64; continue; }
-        drop put_byte(o, c);
         i = i + 1i64;
+        if (c == 32u8) {
+            // Nothing stands in front of a star, but the `&` of a function that has an object
+            if ((raw is_star(behind)) && before != 41u8) { continue; }
+            if (behind == 40u8 && (raw is_star(before))) { continue; }
+        }
+        else if ((raw is_star(before)) && (c == 91u8 || (raw is_letter(c)) || c == 95u8)) { drop put_byte(o, 32u8); }
+        drop put_byte(o, c);
     }
     pass NIL;
 };
-// Whether there's anything about a name that could be written otherwise.
+// The number that a character is, in quotes from `at` on, or -1. What's written with an x gdb doesn't read either.
+func:quoted_number = int64(string:t, int64:at) never fails {
+    int64:n = (raw byte_at(t, at + 1i64)) => int64;
+    int64:ends = at + 2i64;
+    if (n == 92i64) {
+        uint8:c = raw byte_at(t, at + 2i64);
+        ends = at + 3i64;
+        int64:known = raw find_byte("abtnvfre", c, 0i64);
+        if (c >= 48u8 && c <= 55u8) {
+            n = 0i64;
+            ends = at + 2i64;
+            for (int64:k in 0i64...3i64) { uint8:x = raw byte_at(t, ends); if (x < 48u8 || x > 55u8) { break; } n = (n * 8i64) + ((x - 48u8) => int64); ends = ends + 1i64; }
+        }
+        else if (c == 101u8) { n = 27i64; }
+        else if (known >= 0i64) { n = known + 7i64; }
+        else if (c == 120u8 || c == 117u8 || c == 85u8) { pass 0i64 - 1i64; }
+        else { n = c => int64; }
+    }
+    pass is (ends == t.len - 1i64 && (raw byte_at(t, ends)) == 39u8) : n : 0i64 - 1i64;
+};
+// An argument of a template that's no type: `3UL` is `3ul`, `'a'` is `(char)97`, and `(& name)` is `&name`. False if it's something else.
+func:put_literal = bool(Buf->:o, string:given) never fails {
+    string:t = raw copy_of(given);
+    uint8:first = raw byte_at(t, 0i64);
+    if (first == 40u8 && (raw byte_at(t, 1i64)) == 38u8) {
+        int64:ends = raw bracket_end(t, 0i64);
+        if (ends != t.len - 1i64) { pass false; }
+        t = string_concat("&", raw trim(raw part(t, 2i64, ends)));
+        first = 38u8;
+    }
+    if (first == 38u8) {
+        int64:open = raw find_byte(t, 91u8, 0i64);
+        if (open < 0i64 || (raw byte_at(t, t.len - 1i64)) != 93u8) { drop put(o, t); pass true; }
+        drop put(o, "&(");
+        drop put(o, raw trim(raw part(t, 1i64, open)));
+        drop put_byte(o, 32u8);
+        drop put(o, raw from(t, open));
+        drop put_byte(o, 41u8);
+        pass true;
+    }
+    int64:at = 0i64;
+    if (first == 40u8) {
+        // `(unsigned char)'\a'`, `(Color)1`
+        int64:ends = raw bracket_end(t, 0i64);
+        uint8:value = raw byte_at(t, ends + 1i64);
+        if (ends < 0i64 || !(value == 39u8 || value == 45u8 || (raw is_digit(value)))) { pass false; }
+        at = ends + 1i64;
+    }
+    if ((raw byte_at(t, at)) == 39u8) {
+        int64:n = raw quoted_number(t, at);
+        if (n < 0i64) { pass false; }
+        if (at == 0i64) { drop put(o, "(char)"); } else { drop put(o, raw part(t, 0i64, at)); }
+        drop put_signed(o, n);
+        pass true;
+    }
+    bool:minus = (raw byte_at(t, at)) == 45u8;
+    int64:from_ = at + (is (minus) : 1i64 : 0i64);
+    Number:n = raw digits(t, from_, 10u64);
+    if (!n.good) { pass false; }
+    int64:ends = from_ + n.len;
+    uint8:sort = raw byte_at(t, ends);
+    if (at == 0i64 && (sort == 46u8 || sort == 101u8)) {
+        // gdb has a way of its own to write these
+        uint8:last = raw byte_at(t, t.len - 1i64);
+        int64:to = is (raw is_digit(last)) : t.len : t.len - 1i64;
+        drop put(o, is (last == 102u8) : "(float)" : is (last == 108u8) : "(long double)" : "(double)");
+        if (minus) { drop put_byte(o, 45u8); }
+        drop put_byte(o, 91u8);
+        drop put(o, raw part(t, from_, to));
+        drop put_byte(o, 93u8);
+        pass true;
+    }
+    for (int64:i in ends...t.len) { uint8:c = (raw byte_at(t, i)) | 32u8; if (c != 117u8 && c != 108u8) { pass false; } }
+    drop put(o, raw part(t, 0i64, ends));
+    for (int64:i in ends...t.len) { drop put_byte(o, (raw byte_at(t, i)) | 32u8); }
+    pass true;
+};
+// Whether there's anything about a name that could be written otherwise. Most have nothing.
 func:is_plain = bool(string:t) never fails {
-    if ((raw find(t, "const ", 0i64)) >= 0i64 || (raw find(t, "volatile ", 0i64)) >= 0i64 || (raw find(t, " int", 0i64)) >= 0i64 || (raw find(t, ")[", 0i64)) >= 0i64) { pass false; }
-    pass (raw find(t, " *", 0i64)) < 0i64 && (raw find(t, " &", 0i64)) < 0i64 && (raw find(t, "(void)", 0i64)) < 0i64;
+    uint8:before = 0u8;
+    for (int64:i in 0i64...t.len) {
+        uint8:c = raw byte_at(t, i);
+        // A star, a bracket or `int` behind a blank, a character, a real number
+        if (before == 32u8 && (c == 42u8 || c == 38u8 || c == 40u8)) { pass false; }
+        if (c == 39u8 || (c == 91u8 && before != 32u8)) { pass false; }
+        if ((raw is_digit(before)) && (c == 85u8 || c == 76u8 || c == 46u8)) { pass false; }
+        if (before == 42u8 && (raw is_letter(c))) { pass false; }
+        if (before == 40u8 && c == 38u8) { pass false; }
+        before = c;
+    }
+    pass (raw find(t, "const ", 0i64)) < 0i64 && (raw find(t, "volatile ", 0i64)) < 0i64 && (raw find(t, " int", 0i64)) < 0i64 && (raw find(t, "(void)", 0i64)) < 0i64;
 };
 pub func:canonical_name = string(string:t) never fails {
-    if ((raw is_plain(t)) || (raw find(t, "operator", 0i64)) >= 0i64) { pass raw copy_of(t); }
+    // A name with something in it that gdb can't read stays as it is
+    if ((raw is_plain(t)) || (raw find(t, "operator", 0i64)) >= 0i64 || (raw find(t, "'\\x", 0i64)) >= 0i64 || (raw find(t, ") noexcept", 0i64)) >= 0i64) { pass raw copy_of(t); }
+    if ((raw find(t, " (...)", 0i64)) >= 0i64 || (raw find(t, " () &", 0i64)) >= 0i64) { pass raw copy_of(t); }
     Buf:o = raw buf_new();
     drop put_type(@o, t, 0i64);
     pass raw buf_take(@o);

@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 294 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 308 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -76,7 +76,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-33` | 6 | `open` | `src/lang/rust.npk`, `src/lang/rust_expr.npk`, `src/lang/rust_work.npk`, `src/lang/rust_call.npk`, `scripts/rustc.sh` | `PORT-08, PORT-09 -> NONE` | `WP-32` | `AT-08` |
 | `WP-34` | 6 | `open` | `src/lang/npk.npk`, `src/lang/npk_store.npk`, `src/lang/npk_errors.npk`, `scripts/gen_npk_errors.py` | `PORT-05, PORT-08, PORT-12 -> NONE` | `WP-31` | `AT-08` |
 | `WP-35` | 6 | `open` | `tests/suite.py`, `scripts/suite.sh` | `PORT-06 -> NONE` | `WP-31` | `AT-15` |
-| `WP-36` | 6 | `open` | `src/view/parse.npk`, `src/view/show.npk`, `src/view/built_in.view` | `PORT-08, PORT-09 -> NONE` | `WP-33`, `WP-34` | `AT-08` |
+| `WP-36` | 6 | `open` | `src/view/*`, `scripts/gen_views.py`, `scripts/clangxx.sh`, `src/cmd/viewing.npk`, `src/cmd/exploring.npk`, `src/lang/short_names.npk`, `docs/VIEWS.md` | `PORT-08, PORT-09 -> NONE` | `WP-33`, `WP-34` | `AT-08` |
 | `WP-37` | 7 | `open` | `src/cmd/script.npk`, `src/cmd/logging.npk`, `tests/scripts/` | `PORT-09, PORT-13 -> NONE` | `WP-31` | `AT-08` |
 | `WP-38` | 7 | `open` | `src/front/mi.npk`, `src/front/mi_variables.npk`, `tests/mi/` | `PORT-13 -> NONE` | `WP-37` | `AT-17` |
 | `WP-39` | 7 | `open` | `src/front/json.npk`, `src/front/dap.npk`, `tests/dap/` | `PORT-13 -> NONE` | `WP-37` | `AT-18` |
@@ -94,7 +94,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-51` | 8 | `open` | `src/live/wide_watch.npk` | `PORT-12 -> NONE` | `WP-36`, `WP-38`, `WP-40`, `WP-42`, `WP-45`, `WP-50` | `AT-08`, `AT-20` |
 | `WP-52` | 9 | `open` | `tests/speed.py`, `docs/PERFORMANCE.md` | `PORT-06, PORT-14 -> NONE` | `WP-35`, `WP-51` | `AT-22` |
 | `WP-53` | 9 | `open` | `tests/real.py` | `PORT-11 -> NONE` | `WP-52` | `AT-11`, `AT-14` |
-| `WP-54` | 9 | `open` | `docs/MANUAL.md`, `docs/COMMANDS.md`, `docs/DIFFERENCES.md`, `docs/DIAGNOSTICS.md`, `docs/VIEWS.md`, `docs/ARCHITECTURE.md`, `tests/check_docs.py` | `NONE -> NONE` | `WP-53` | `AT-04` |
+| `WP-54` | 9 | `open` | `docs/MANUAL.md`, `docs/COMMANDS.md`, `docs/DIFFERENCES.md`, `docs/DIAGNOSTICS.md`, `docs/ARCHITECTURE.md`, `tests/check_docs.py` | `NONE -> NONE` | `WP-53` | `AT-04` |
 | `WP-55` | 10 | `open` | `tests/trophies/tools.py`, `tests/trophies/pins.toml`, `tests/trophies/rung1_itself.py`, `tests/trophies/rung2_suite.py`, `tests/trophies/rung3_programs.py` | `NONE -> NONE` | `WP-54` | `AT-24` |
 | `WP-56` | 10 | `open` | `tests/trophies/rung4_large.py`, `tests/trophies/rung5_kernel.py`, `tests/trophies/rung6_back.py` | `NONE -> NONE` | `WP-55` | `AT-24` |
 | `WP-57` | 10 | `open` | `CHANGELOG.md` | `NONE -> NONE` | `WP-56` | all |

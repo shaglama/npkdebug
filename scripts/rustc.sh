@@ -11,29 +11,7 @@ cd "$(dirname "$0")/.."
 . scripts/pins.sh
 
 version=$(pin rust version)
-root=$PWD/.tools/rust-$version
-if [ ! -d "$root" ]; then
-    mkdir -p .tools
-    # Several gates may want it at once
-    exec 9>.tools/rust.lock
-    flock 9
-    if [ ! -d "$root" ]; then
-        new=$(mktemp -d .tools/new-XXXXXX)
-        trap 'rm -rf "$new"' EXIT
-        for part in rustc library library_dev llvm; do
-            path=$(pin rust "$part") want=$(pin rust "${part}_sha256") got=
-            for mirror in $(pin rust mirrors | tr , ' '); do
-                curl -fsSL --retry 3 --connect-timeout 15 -o "$new/$part.deb" "$mirror/$(printf %s "$path" | sed 's/+/%2b/g')" && got=$(sha256_of "$new/$part.deb") && break
-            done
-            [ "$got" = "$want" ] || die "${path##*/} has digest ${got:-of nothing}, and $want is pinned"
-            dpkg-deb -x "$new/$part.deb" "$new/root"
-        done
-        mv "$new/root" "$root"
-        rm -rf "$new"
-        trap - EXIT
-    fi
-    exec 9>&-
-fi
+ubuntu_packages rust rustc library library_dev llvm
 home=$root/usr/lib/rust-${version%.*}
 LD_LIBRARY_PATH=$root/usr/lib/x86_64-linux-gnu:$home/lib
 export LD_LIBRARY_PATH

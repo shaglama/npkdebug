@@ -1,0 +1,195 @@
+// Names of the C++ library's types without what goes without saying: `std::vector<int>` for `std::vector<int, std::allocator<int> >`, and
+// `std::string`. gdb does that with the library's Python (plan doc 04 §7, WP-36). It's done to the text, whatever wrote it.
+
+mod:short_names;
+
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+
+func:is_name_byte = bool(uint8:c) never fails { pass (raw is_word(c)) || c == 58u8; };
+// The words of an argument list, and whether a blank stood in front of its end.
+struct:Args = { List<string>:all; bool:spaced; int64:ends; };
+func:read_args = Args(string:t, int64:open, int64:depth) never fails {
+    Args:r = raw read_plain_args(t, open);
+    for (int64:i in 0i64...r.all.count) { string:one = raw short_text(raw arg(@r, i), depth + 1i64); r.all[i] = move(one); }
+    pass r;
+};
+func:read_plain_args = Args(string:t, int64:open) never fails {
+    Args:r = Args{ all: raw list_init::<string>(4i64), spaced: false, ends: 0i64 - 1i64 };
+    int64:deep = 0i64;
+    int64:from_ = open + 1i64;
+    int64:i = from_;
+    while (i < t.len) decreases t.len - i {
+        uint8:c = raw byte_at(t, i);
+        if (c == 40u8 || c == 60u8 || c == 91u8) { deep = deep + 1i64; }
+        else if (c == 41u8 || c == 93u8 || (c == 62u8 && deep > 0i64)) { deep = deep - 1i64; }
+        else if ((c == 44u8 && deep == 0i64) || c == 62u8) {
+            string:one = raw copy_of(raw trim(raw part(t, from_, i)));
+            if (one.len > 0i64) { drop list_push(@r.all, move(one)); }
+            from_ = i + 1i64;
+            if (c == 62u8) { r.spaced = (raw byte_at(t, i - 1i64)) == 32u8; r.ends = i + 1i64; pass r; }
+        }
+        i = i + 1i64;
+    }
+    pass r;
+};
+func:is_arg = bool(Args->:a, int64:i, string:want) never fails { if (i >= a.all.count) { pass false; } pass raw same(string_from_bytes(a.all[i].ptr, a.all[i].len), want); };
+func:arg = string(Args->:a, int64:i) never fails { if (i >= a.all.count) { pass ""; } pass raw copy_of(string_from_bytes(a.all[i].ptr, a.all[i].len)); };
+func:around = string(string:front, string:inner) never fails {
+    // As the compiler writes it: a blank keeps two brackets apart
+    pass string_concat(string_concat(front, inner), is ((raw byte_at(inner, inner.len - 1i64)) == 62u8) : " >" : ">");
+};
+// How many of the arguments have to be said, or -1 for all.
+func:needed_args = int64(string:base, Args->:a) never fails {
+    int64:all = 0i64 - 1i64;
+    string:first = raw arg(a, 0i64);
+    string:second = raw arg(a, 1i64);
+    if ((raw same(base, "std::vector")) || (raw same(base, "std::deque")) || (raw same(base, "std::list")) || (raw same(base, "std::forward_list"))) {
+        pass is (a.all.count == 2i64 && (raw is_arg(a, 1i64, raw around("std::allocator<", first)))) : 1i64 : all;
+    }
+    if ((raw same(base, "std::set")) || (raw same(base, "std::multiset"))) {
+        pass is (a.all.count == 3i64 && (raw is_arg(a, 1i64, raw around("std::less<", first))) && (raw is_arg(a, 2i64, raw around("std::allocator<", first)))) : 1i64 : all;
+    }
+    if ((raw same(base, "std::unordered_set")) || (raw same(base, "std::unordered_multiset"))) {
+        pass is (a.all.count == 4i64 && (raw is_arg(a, 1i64, raw around("std::hash<", first))) && (raw is_arg(a, 2i64, raw around("std::equal_to<", first))) && (raw is_arg(a, 3i64, raw around("std::allocator<", first)))) : 1i64 : all;
+    }
+    if (raw same(base, "std::unique_ptr")) { pass is (a.all.count == 2i64 && (raw is_arg(a, 1i64, raw around("std::default_delete<", first)))) : 1i64 : all; }
+    bool:map_ = (raw same(base, "std::map")) || (raw same(base, "std::multimap"));
+    bool:hashed = (raw same(base, "std::unordered_map")) || (raw same(base, "std::unordered_multimap"));
+    if (!map_ && !hashed) { pass all; }
+    string:pair_ = raw around("std::allocator<", raw around("std::pair<", string_concat(string_concat(first, " const, "), second)));
+    if (map_) { pass is (a.all.count == 4i64 && (raw is_arg(a, 2i64, raw around("std::less<", first))) && (raw is_arg(a, 3i64, pair_))) : 2i64 : all; }
+    pass is (a.all.count == 5i64 && (raw is_arg(a, 2i64, raw around("std::hash<", first))) && (raw is_arg(a, 3i64, raw around("std::equal_to<", first))) && (raw is_arg(a, 4i64, pair_))) : 2i64 : all;
+};
+// A text's name of its own: `std::string` and the like.
+func:text_name = string(string:base, Args->:a) never fails {
+    bool:view_ = raw same(base, "std::basic_string_view");
+    if (!view_ && !(raw same(base, "std::basic_string"))) { pass ""; }
+    string:c = raw arg(a, 0i64);
+    if (!(raw is_arg(a, 1i64, raw around("std::char_traits<", c))) || (!view_ && !(raw is_arg(a, 2i64, raw around("std::allocator<", c))))) { pass ""; }
+    string:front = is (raw same(c, "char")) : "std::" : is (raw same(c, "wchar_t")) : "std::w" : is (raw same(c, "char8_t")) : "std::u8" : is (raw same(c, "char16_t")) : "std::u16" : is (raw same(c, "char32_t")) : "std::u32" : "";
+    if (front.len == 0i64) { pass ""; }
+    pass string_concat(front, is (view_) : "string_view" : "string");
+};
+// The same text with all names in it as short as they can be.
+pub func:short_text = string(string:t, int64:depth) never fails {
+    if (depth > 40i64 || (raw find(t, "std::", 0i64)) < 0i64) { pass raw copy_of(t); }
+    Buf:o = raw buf_new();
+    int64:i = 0i64;
+    while (i < t.len) unbounded {                              // each round goes on
+        if (!(raw is_name_byte(raw byte_at(t, i))) || (i > 0i64 && (raw is_name_byte(raw byte_at(t, i - 1i64))))) { drop put_byte(@o, raw byte_at(t, i)); i = i + 1i64; continue; }
+        int64:from_ = i;
+        while (raw is_name_byte(raw byte_at(t, i))) decreases t.len - i { i = i + 1i64; }
+        string:name = raw copy_of(raw part(t, from_, i));
+        if ((raw byte_at(t, i)) != 60u8) { if (raw begins(name, "std::__1::")) { drop put(@o, "std::"); drop put(@o, raw from(name, 10i64)); } else { drop put(@o, name); } continue; }
+        Args:a = raw read_args(t, i, depth);
+        if (a.ends < 0i64) { drop put(@o, name); continue; }
+        i = a.ends;
+        string:base = raw copy_of(name);
+        int64:mark = raw find(base, "__cxx11::", 0i64);
+        if (mark > 0i64) { base = string_concat(raw part(name, 0i64, mark), raw from(name, mark + 9i64)); }
+        // LLVM's library has all that it has in a namespace that nobody writes
+        if (raw begins(base, "std::__1::")) { base = string_concat("std::", raw from(name, 10i64)); name = raw copy_of(base); }
+        string:own = raw text_name(base, @a);
+        if (own.len > 0i64) { drop put(@o, own); continue; }
+        int64:needed = raw needed_args(base, @a);
+        drop put(@o, is (needed > 0i64) : raw either(true, base, "") : raw either(true, name, ""));
+        drop put_byte(@o, 60u8);
+        uint8:last = 0u8;
+        for (int64:k in 0i64...a.all.count) {
+            if (needed > 0i64 && k >= needed) { break; }
+            if (k > 0i64) { drop put(@o, ", "); }
+            string:one = raw arg(@a, k);
+            if (needed > 0i64 && (raw same(base, "std::unique_ptr")) && (raw ends_in(one, " []"))) { one = string_concat(raw part(one, 0i64, one.len - 3i64), "[]"); }
+            last = raw byte_at(one, one.len - 1i64);
+            drop put(@o, one);
+        }
+        if (needed < 0i64 && a.spaced && last == 62u8) { drop put_byte(@o, 32u8); }
+        drop put_byte(@o, 62u8);
+    }
+    pass raw buf_take(@o);
+};
+
+// --- the other way ---------------------------------------------------------------------------------------------------------------
+
+// What a template of the library has for arguments that aren't given, in order: `A` and `B` stand for the first two, `P` for a pair of them.
+fixed string[17]:LEFT_OUT = ["std::vector 1 allocator<A", "std::deque 1 allocator<A", "std::list 1 allocator<A", "std::forward_list 1 allocator<A", "std::set 1 less<A allocator<A",
+    "std::multiset 1 less<A allocator<A", "std::unordered_set 1 hash<A equal_to<A allocator<A", "std::unordered_multiset 1 hash<A equal_to<A allocator<A", "std::unique_ptr 1 default_delete<A",
+    "std::map 2 less<A allocator<P", "std::multimap 2 less<A allocator<P", "std::unordered_map 2 hash<A equal_to<A allocator<P", "std::unordered_multimap 2 hash<A equal_to<A allocator<P",
+    "std::stack 1 deque<A", "std::queue 1 deque<A", "std::priority_queue 1 vector<A less<A", "std::basic_string 1 char_traits<A allocator<A"];
+
+func:put_name = NIL(Buf->:o, string:name, List<string>->:args) never fails {
+    drop put(o, name);
+    drop put_byte(o, 60u8);
+    uint8:last = 0u8;
+    for (int64:i in 0i64...args.count) {
+        if (i > 0i64) { drop put(o, ", "); }
+        string:one = raw copy_of(string_from_bytes((<-args)[i].ptr, (<-args)[i].len));
+        drop put(o, one);
+        last = raw byte_at(one, one.len - 1i64);
+    }
+    if (last == 62u8) { drop put_byte(o, 32u8); }
+    drop put_byte(o, 62u8);
+    pass NIL;
+};
+// The same text with everything in it that goes without saying, as compilers write it: `std::vector<int, std::allocator<int> >`.
+pub func:full_text = string(string:t, int64:depth) never fails {
+    if (depth > 40i64 || (raw find_byte(t, 60u8, 0i64)) < 0i64) { pass raw copy_of(t); }
+    Buf:o = raw buf_new();
+    int64:i = 0i64;
+    while (i < t.len) unbounded {                              // each round goes on
+        if (!(raw is_name_byte(raw byte_at(t, i)))) { drop put_byte(@o, raw byte_at(t, i)); i = i + 1i64; continue; }
+        int64:from_ = i;
+        while (raw is_name_byte(raw byte_at(t, i))) decreases t.len - i { i = i + 1i64; }
+        string:name = raw copy_of(raw part(t, from_, i));
+        if ((raw byte_at(t, i)) != 60u8) { drop put(@o, name); continue; }
+        Args:a = raw read_full_args(t, i, depth);
+        if (a.ends < 0i64) { drop put(@o, name); continue; }
+        i = a.ends;
+        for (int64:k in 0i64...17i64) {
+            string:row = string_from_bytes(LEFT_OUT[k].ptr, LEFT_OUT[k].len);
+            int64:at = 0i64;
+            if (!(raw same(raw next_word(row, @at), name))) { continue; }
+            int64:given = is ((raw byte_at(raw next_word(row, @at), 0i64)) == 50u8) : 2i64 : 1i64;
+            if (a.all.count != given) { break; }
+            string:first = raw arg(@a, 0i64);
+            string:pair_ = "";
+            if (given == 2i64) { pair_ = raw around("std::pair<", string_concat(string_concat(first, " const, "), raw arg(@a, 1i64))); }
+            while (at < row.len) unbounded {                   // each round takes a word
+                string:word = raw copy_of(raw next_word(row, @at));
+                string:inner = raw either((raw byte_at(word, word.len - 1i64)) == 80u8, pair_, first);
+                string:more = raw full_text(raw around(string_concat("std::", raw part(word, 0i64, word.len - 1i64)), inner), depth + 1i64);
+                drop list_push(@a.all, move(more));
+            }
+            break;
+        }
+        // These two live in a namespace that nobody writes
+        if ((raw same(name, "std::list")) || (raw same(name, "std::basic_string"))) { name = string_concat("std::__cxx11::", raw from(name, 5i64)); }
+        drop put_name(@o, name, @a.all);
+    }
+    pass raw buf_take(@o);
+};
+// The same as LLVM's library calls it.
+pub func:llvm_text = string(string:full) never fails {
+    string:t = raw copy_of(full);
+    string[2]:others = ["std::__cxx11::", "std::"];
+    Buf:o = raw buf_new();
+    int64:i = 0i64;
+    while (i < t.len) unbounded {                              // each round goes on
+        bool:begins_here = i == 0i64;
+        if (i > 0i64) { begins_here = !(raw is_name_byte(raw byte_at(t, i - 1i64))); }
+        if (begins_here && (raw begins(raw from(t, i), others[1i64])) && !(raw begins(raw from(t, i), "std::__1::")) && !(raw begins(raw from(t, i), "std::initializer_list"))) {
+            drop put(@o, "std::__1::");
+            i = i + (is (raw begins(raw from(t, i), others[0i64])) : 14i64 : 5i64);
+            continue;
+        }
+        drop put_byte(@o, raw byte_at(t, i));
+        i = i + 1i64;
+    }
+    pass raw buf_take(@o);
+};
+func:read_full_args = Args(string:t, int64:open, int64:depth) never fails {
+    Args:r = raw read_plain_args(t, open);
+    for (int64:i in 0i64...r.all.count) { string:one = raw full_text(raw arg(@r, i), depth + 1i64); r.all[i] = move(one); }
+    pass r;
+};

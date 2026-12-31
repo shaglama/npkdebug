@@ -41,6 +41,7 @@ use "./tree.npk".*;
 use "../lang/language.npk".*;
 use "../lang/rust_expr.npk".*;
 use "../lang/npk.npk".*;
+use "../view/bound.npk".*;
 
 #[derive(Copy)]
 pub enum:Token = { Done; Number; Char; Text; Name; Dollar; Sign; Real; Byte; Bytes; Broken; };          // the last four: only in Rust
@@ -147,7 +148,7 @@ func:syntax = int64(Desk->:d, Reading->:r) never fails {
     drop put(@d.said, "'.");
     pass 0i64;
 };
-func:expect = bool(Desk->:d, Reading->:r, string:s) never fails {
+pub func:expect = bool(Desk->:d, Reading->:r, string:s) never fails {
     if (r.rust) { pass raw rust_expect(d, r, s); }
     if (d.failed) { pass false; }
     if (!(raw is_sign(r, s))) { discard(raw syntax(d, r)); pass false; }
@@ -348,6 +349,9 @@ func:text_constant = int64(Desk->:d, Reading->:r) never fails {
 
 // --- types -------------------------------------------------------------------------------------------------------------------------------------------------------
 
+// C++ has no word of its own for it, and takes GCC's.
+func:is_restrict_word = bool(string:w, bool:cpp) never fails { pass (!cpp && (raw same(w, "restrict"))) || (raw same(w, "__restrict")) || (raw same(w, "__restrict__")); };
+
 func:is_type_word = bool(string:w) never fails {
     string[20]:words = ["char", "short", "int", "long", "signed", "unsigned", "float", "double", "void", "struct", "union", "enum", "const", "volatile", "_Bool", "__int128", "_Complex", "_Atomic", "class", "restrict"];
     for (int64:i in 0i64...20i64) { if (raw same(w, string_from_bytes(words[i].ptr, words[i].len))) { pass true; } }
@@ -460,6 +464,11 @@ func:type_here = bool(Desk->:d, Reading->:r) never fails {
     if (r.cpp && (raw is_sign(r, "::"))) { pass raw scoped_type_here(d, r); }
     if (r.token != Token.Name) { pass false; }
     string:w = raw word_here(r);
+    if (d.views.reading) {
+        TypeId:b = raw bound_type(d, w);
+        if (b.i != 0i64) { r.seen_type = b; r.seen_to = r.to; pass true; }
+        if (raw is_bound_value(d, w)) { pass false; }
+    }
     if (raw is_type_word(w)) { pass (r.cpp || !(raw same(w, "class"))); }
     if (r.cpp && ((raw same(w, "bool")) || (raw same(w, "wchar_t")) || (raw same(w, "char16_t")) || (raw same(w, "char32_t")))) { pass true; }
     Meaning:m = raw look_up(d, @r.scene, w);
@@ -499,7 +508,7 @@ func:base_type = TypeId(Desk->:d, Reading->:r) never fails {
         if (raw same(w, "const")) { is_const = true; }
         else if (raw same(w, "volatile")) { is_volatile = true; }
         else if (raw same(w, "_Atomic")) { is_atomic = true; }
-        else if (raw same(w, "restrict")) { is_restrict = true; }
+        else if (raw is_restrict_word(w, r.cpp)) { is_restrict = true; }
         else if (raw same(w, "_Complex")) { is_complex = true; some = true; }
         else if (t.i != 0i64) { break; }
         else if (raw same(w, "long")) { longs = longs + 1i64; some = true; }
@@ -531,6 +540,7 @@ func:base_type = TypeId(Desk->:d, Reading->:r) never fails {
         }
         else {
             if (some) { break; }
+            if (d.views.reading) { TypeId:b = raw bound_type(d, w); if (b.i != 0i64) { t = b; drop step(r); continue; } }
             if (r.cpp && (raw same(w, "bool"))) { base = T_BOOL; some = true; drop step(r); continue; }
             if (r.cpp) { if (raw scoped_type_here(d, r)) { t = r.seen_type; drop go_behind(r, r.seen_to); continue; } }
             Meaning:m = raw look_up(d, @r.scene, w);
@@ -582,7 +592,7 @@ func:around_type = TypeId(Desk->:d, Reading->:r, TypeId:given) never fails {
         if (raw is_sign(r, "&&")) { TypeId:n = raw new_type(d, Type{ kind: TypeKind.RvalueReference, has_sign: false, declared_only: false, name: NO_NAME, size: 8i64, target: t, first_part: 0i64, part_count: 0i64, entry: NO_DIE }); t = n; drop step(r); continue; }
         if (raw is_word_here(r, "const")) { t = raw with_quality(d, TypeKind.Const, t); drop step(r); continue; }
         if (raw is_word_here(r, "volatile")) { t = raw with_quality(d, TypeKind.Volatile, t); drop step(r); continue; }
-        if (raw is_word_here(r, "restrict")) { t = raw with_quality(d, TypeKind.Restrict, t); drop step(r); continue; }
+        if (r.token == Token.Name && (raw is_restrict_word(raw word_here(r), r.cpp))) { t = raw with_quality(d, TypeKind.Restrict, t); drop step(r); continue; }
         if (raw is_word_here(r, "_Atomic")) { t = raw with_quality(d, TypeKind.Atomic, t); drop step(r); continue; }
         break;
     }
@@ -768,7 +778,7 @@ func:this_node = int64(Desk->:d, Reading->:r) never fails {
     pass n;
 };
 // Whether a class has a member with a name, also one of its bases.
-func:has_member = bool(Desk->:d, TypeId:t, string:name, int64:depth) never fails {
+pub func:has_member = bool(Desk->:d, TypeId:t, string:name, int64:depth) never fails {
     TypeId:own = raw plain_type(d, t);
     if (depth > 30i64 || !(raw is_struct_kind(d.s.types[own.i].kind))) { pass false; }
     int64:n = raw part_count(d, own);
@@ -894,6 +904,7 @@ func:name = int64(Desk->:d, Reading->:r) never fails {
         if ((raw same(w, "true")) || (raw same(w, "false"))) { drop step(r); pass raw add_value(r, raw value_of_int(d, T_BOOL, is (raw same(w, "true")) : 1i64 : 0i64)); }
         if (raw same(w, "this")) { drop step(r); pass raw this_node(d, r); }
     }
+    if (d.views.reading) { int64:n = raw bound_node(d, r, w); if (n != 0i64 || d.failed) { pass n; } }
     if (r.cpp) {
         int64:n = raw scoped_node(d, r);
         if (n != 0i64 || d.failed) { pass n; }
@@ -1195,7 +1206,7 @@ func:infix = int64(Desk->:d, Reading->:r, int64:least) never fails {
     pass is (d.failed) : 0i64 : x;
 };
 
-func:assignment = int64(Desk->:d, Reading->:r) never fails {
+pub func:assignment = int64(Desk->:d, Reading->:r) never fails {
     if (r.rust) { pass raw rust_assignment(d, r); }
     int64:x = raw infix(d, r, 1i64);
     if (d.failed) { pass 0i64; }
@@ -1240,10 +1251,11 @@ func:comma = int64(Desk->:d, Reading->:r) never fails {
 // Reads an expression from `at` on, with names as they're meant at `scene`. Without `commas` it ends at one, and `taken` says
 // where. An error is said by itself.
 pub func:read_expression = Tree(Desk->:d, string:t, int64:at, Scene:scene, bool:commas) never fails {
-    bool:cpp = !(raw is_c_at(d, scene.in_unit));
+    // Views are written in the ways of C++, wherever the program stands
+    bool:cpp = d.views.reading || !(raw is_c_at(d, scene.in_unit));
     // Without a program that runs, names are meant as in the file of `main`
     if (cpp && scene.in_unit.i == 0i64) { scene.in_unit = raw main_unit(d); }
-    bool:rust = cpp && (raw same(raw language_at(d, scene.in_unit), "rust"));
+    bool:rust = cpp && !d.views.reading && (raw same(raw language_at(d, scene.in_unit), "rust"));
     Reading:r = Reading{ t: raw copy_of(raw from(t, at)), ends: t.len - at, scene: scene, cpp: cpp && !rust, rust: rust, commas: commas, depth: 0i64, token: Token.Done, from_: 0i64, to: 0i64, tree: raw tree_new(), seen_type: NO_TYPE, seen_to: 0i64, trouble: "" };
     drop list_push(@r.tree.nodes, Node{ kind: NodeKind.Constant, op: Op.Add, a: 0i64, b: 0i64, c: 0i64, next: 0i64, type: NO_TYPE, value: NO_VALUE, meaning: NO_MEANING, frame: NO_FRAME, name: NO_NAME, rust: RustNode.Nothing, face: NO_FACE, number: 0i64, flag: false });
     drop step(@r);

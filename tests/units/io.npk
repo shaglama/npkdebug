@@ -179,6 +179,12 @@ func:try_bytes = NIL(Checks->:c) never fails {
     drop ok(c, "a place behind the end", (raw cur_of(b, 25i64, 30i64)).bad && (raw cur_of(b, 0i64 - 1i64, 4i64)).bad);
     drop same_number(c, "eight bytes where four are", (raw u64_at(b, 20i64)) =>! int64, 0i64);
     drop same_number(c, "a half word anywhere", (raw u16_at(b, 17i64)) => int64, 26984i64);
+    // The least number of 64 bits needs all ten bytes: `std::numeric_limits<long>::min()`
+    uint8[10]:least = [128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 127u8];
+    uint8[]:ten = least[0i64...10i64];
+    r = raw cur_of(ten, 0i64, 10i64);
+    drop same_number(c, "the least of 64 bits", raw r_sleb(ten, @r), (0i64 - 9223372036854775807i64) - 1i64);
+    drop ok(c, "was all there", !r.bad && r.at == 10i64);
     r = raw cur_of(b, 0i64, 24i64);
     drop same_number(c, "a size that there isn't", (raw r_sized(b, @r, 3i64)) =>! int64, 0i64);
     drop ok(c, "is bad too", r.bad);

@@ -14,6 +14,34 @@ die() { echo "$0: $*" >&2; exit 1; }
 
 sha256_of() { sha256sum "$1" | cut -d ' ' -f 1; }
 
+# ubuntu_packages SECTION PART…: the folder .tools/SECTION-VERSION with what these packages of Ubuntu have in them. The first time they're
+# fetched, checked, and unpacked there. Nothing gets installed, and it needs no rights that others don't have.
+ubuntu_packages() {
+    section=$1 && shift
+    root=$PWD/.tools/$section-$(pin "$section" version)
+    [ -d "$root" ] && return
+    mkdir -p .tools
+    # Several gates may want it at once
+    exec 9>".tools/$section.lock"
+    flock 9
+    if [ ! -d "$root" ]; then
+        new=$(mktemp -d .tools/new-XXXXXX)
+        trap 'rm -rf "$new"' EXIT
+        for part in "$@"; do
+            path=$(pin "$section" "$part") want=$(pin "$section" "${part}_sha256") got=
+            for mirror in $(pin "$section" mirrors | tr , ' '); do
+                curl -fsSL --retry 3 --connect-timeout 15 -o "$new/$part.deb" "$mirror/$(printf %s "$path" | sed 's/+/%2b/g')" && got=$(sha256_of "$new/$part.deb") && break
+            done
+            [ "$got" = "$want" ] || die "${path##*/} has digest ${got:-of nothing}, and $want is pinned"
+            dpkg-deb -x "$new/$part.deb" "$new/root"
+        done
+        mv "$new/root" "$root"
+        rm -rf "$new"
+        trap - EXIT
+    fi
+    exec 9>&-
+}
+
 # in_parts IR OUT LEVEL: OUT.part0.o to OUT.part7.o are what llc makes of eight parts of a program, side by
 # side. There are eight on every machine, so that the same program comes out.
 in_parts() {

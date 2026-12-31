@@ -19,6 +19,7 @@ use "../dwarf/types.npk".*;
 use "../value/print_type.npk".*;
 use "./cpp_types.npk".*;
 use "../dwarf/type_store.npk".*;
+use "./short_names.npk".*;
 
 // A name in front of its parameters: `add` of `add(int, int)`, and all of `operator()`.
 pub func:bare_name = string(string:n) never fails {
@@ -136,7 +137,14 @@ func:gather_arguments = NIL(string:t, List<string>->:out, int64:depth) never fai
     }
     pass NIL;
 };
-// `Cache<std::string, Point>` with what `std::string` really is, or an empty text if none of the arguments has another name.
+// Whether the program was made with LLVM's library for C++: then there's a namespace `std::__1`.
+func:uses_libcxx = bool(Desk->:d) never fails {
+    List<Found>:found = raw list_init::<Found>(2i64);
+    for (int64:f in 1i64...d.dw.files.count) { if (d.dw.files[f].unit_count > 0i64) { drop find_names_in(@d.s, @d.dw, f, "std::__1", true, @found); } }
+    pass found.count > 0i64;
+};
+// `Cache<std::string, Point>` with what `std::string` really is, or an empty text if there's no other way to
+// write it.
 pub func:with_real_arguments = string(Desk->:d, Scene->:s, string:name) never fails {
     if ((raw find_byte(name, 60u8, 0i64)) < 0i64 || d.types.nicks.count > 0i64) { pass ""; }
     List<string>:all = raw list_init::<string>(4i64);
@@ -147,15 +155,22 @@ pub func:with_real_arguments = string(Desk->:d, Scene->:s, string:name) never fa
         if (!(raw starts_name(raw byte_at(one, 0i64))) || (raw find_byte(one, 60u8, 0i64)) >= 0i64) { continue; }
         Meaning:m = raw look_up_scoped(d, s, one);
         if (m.kind != MeaningKind.TypeName) { continue; }
+        // Also one of a namespace that goes by another name: `fs::path`
         TypeId:t = raw type_of(d, m.entry);
-        if (d.s.types[t.i].kind != TypeKind.Named) { continue; }
         string:own = raw canonical_name(raw type_text(d, raw plain_type(d, t)));
         if (raw same(own, one)) { continue; }
         drop list_push(@real_, Nick{ text: raw copy_of(one), shown: "", name: move(own), typedef: false });
     }
-    if (real_.count == 0i64) { pass ""; }
-    d.types.nicks = move(real_);
-    string:whole = raw args_with_nicks(d, name);
-    drop list_clear(@d.types.nicks);
-    pass whole;
+    string:whole = raw copy_of(name);
+    if (real_.count > 0i64) {
+        d.types.nicks = move(real_);
+        whole = raw args_with_nicks(d, name);
+        drop list_clear(@d.types.nicks);
+    }
+    // What the library fills in by itself is needed too
+    string:full = raw full_text(whole, 0i64);
+    if (raw uses_libcxx(d)) { full = raw llvm_text(full); }
+    full = raw canonical_name(full);
+    if (raw same(full, raw canonical_name(name))) { pass ""; }
+    pass full;
 };

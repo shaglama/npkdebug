@@ -1,0 +1,92 @@
+// `info pretty-printer`, `enable pretty-printer`, `disable pretty-printer` and `source FILE.view` (plan doc 04 §7, WP-36).
+
+mod:viewing;
+
+use "../contracts/diag_catalog.npk".*;
+use "../io/block.npk".*;
+use "../io/region.npk".*;
+use "../io/text.npk".*;
+use "../base/pattern.npk".*;
+use "../view/view_store.npk".*;
+use "../view/parse.npk".*;
+use "../view/show.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "../io/errors.npk".*;
+
+func:view_pattern = string(Desk->:d, int64:i) never fails { pass raw copy_of(string_from_bytes(d.views.views[i].pattern.ptr, d.views.views[i].pattern.len)); };
+// gdb's scripts say `global`, the name of a library, and `COLLECTION;NAME`. Here a view has a name only.
+func:name_meant = string(string:words) never fails {
+    string:t = raw copy_of(raw trim(words));
+    int64:cut = 0i64;
+    for (int64:i in 0i64...t.len) { uint8:c = raw byte_at(t, i); if (c == 59u8 || c == 32u8) { cut = i + 1i64; } }
+    string:last = raw copy_of(raw from(t, cut));
+    if ((raw same(last, "global")) || (raw same(last, "builtin")) || (raw begins(last, "libstdc")) || (raw same(last, "objfile"))) { pass ""; }
+    pass last;
+};
+func:is_wanted_view = bool(Desk->:d, int64:i, Pattern->:p, bool:all) never fails { if (all) { pass true; } pass raw fits(p, raw view_pattern(d, i)); };
+
+func:info_views = NIL(Desk->:d, string:words) never fails {
+    string:name = raw name_meant(words);
+    Pattern:p = raw pattern_of(name, false);
+    if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; }
+    for (int64:turn in 0i64...2i64) {
+        string:file = "";
+        bool:headed = false;
+        for (int64:i in 0i64...d.views.views.count) {
+            string:own = raw copy_of(string_from_bytes(d.views.views[i].file.ptr, d.views.views[i].file.len));
+            if ((own.len == 0i64) != (turn == 0i64) || !(raw is_wanted_view(d, i, @p, name.len == 0i64))) { continue; }
+            if (!headed || !(raw same(own, file))) {
+                if (turn == 0i64) { drop say_line(d, "built-in views:"); } else { drop say(d, "views of "); drop say(d, own); drop say_line(d, ":"); }
+                headed = true;
+                file = move(own);
+            }
+            drop say(d, "  ");
+            drop say(d, raw view_pattern(d, i));
+            drop say_line(d, is (d.views.views[i].off) : " [disabled]" : "");
+        }
+    }
+    pass NIL;
+};
+func:switch_views = NIL(Desk->:d, string:words, bool:on_) never fails {
+    string:name = raw name_meant(words);
+    Pattern:p = raw pattern_of(name, false);
+    if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; }
+    int64:changed = 0i64;
+    int64:now = 0i64;
+    for (int64:i in 0i64...d.views.views.count) {
+        if (d.views.views[i].off == on_ && (raw is_wanted_view(d, i, @p, name.len == 0i64))) { d.views.views[i].off = !on_; changed = changed + 1i64; }
+        if (!d.views.views[i].off) { now = now + 1i64; }
+    }
+    drop list_clear(@d.views.of_type);
+    drop say_number(d, changed);
+    drop say(d, is (changed == 1i64) : " printer " : " printers ");
+    drop say_line(d, is (on_) : "enabled" : "disabled");
+    drop say_number(d, now);
+    drop say(d, " of ");
+    drop say_number(d, d.views.views.count);
+    drop say_line(d, " printers enabled");
+    pass NIL;
+};
+pub func:view_command = bool(Desk->:d, int64:id, string:words) never fails {
+    if (id != C_INFO_PRETTY_PRINTER && id != C_ENABLE_PRETTY_PRINTER && id != C_DISABLE_PRETTY_PRINTER) { pass false; }
+    drop begin_views(d);
+    if (id == C_INFO_PRETTY_PRINTER) { drop info_views(d, words); } else { drop switch_views(d, words, id == C_ENABLE_PRETTY_PRINTER); }
+    pass true;
+};
+
+// `source FILE.view` adds the views of a file. They go before the built-in ones, and those of the file read last before all others.
+pub func:source_views = NIL(Desk->:d, string:path) never fails {
+    FileBytes:b = raw file_bytes(path);
+    if (b.fault != 0i64) {
+        drop warn(d, string_concat(string_concat(path, ": "), raw errno_words(0i64 - b.fault)));
+        pass NIL;
+    }
+    string:text = raw text_at(b.held, 0i64, b.len);
+    drop file_free(@b);
+    drop begin_views(d);
+    // Read once more, they take the place of the old ones
+    for (int64:i in 0i64...d.views.views.count) { if (raw same(string_from_bytes(d.views.views[i].file.ptr, d.views.views[i].file.len), path)) { d.views.views[i].base = ""; } }
+    discard(raw read_views(d, text, path));
+    pass NIL;
+};

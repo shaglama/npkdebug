@@ -45,7 +45,7 @@ pub func:common_type = TypeId(Desk->:d, TypeId:a, TypeId:b) never fails {
         // `long long` stays what it is if it's that wide by its name
         pass raw known_type(d, is (u) : T_ULONG : T_LONG);
     }
-    pass raw known_type(d, is (u) : T_UBIG : T_BIG);
+    pass raw known_type(d, is (u) : T_UINT128 : T_INT128);
 };
 
 func:division = NIL(Desk->:d) never fails { drop wrong(d, Code.ExprDivision, "Division by zero"); pass NIL; };
@@ -76,14 +76,14 @@ func:real_binary = ValueId(Desk->:d, Op:op, ValueId:a, ValueId:b) never fails {
     else if (op == Op.Multiply) { z = raw real_product(x, y); }
     else if (op == Op.Divide) { z = raw real_quotient(x, y); }
     else { pass raw not_these(d, "Integer-only operation on floating point number."); }
-    pass raw value_of_real(d, raw unqualified(d, t), z);
+    pass raw value_of_real(d, raw without_names(d, t), z);
 };
 
 func:whole_binary = ValueId(Desk->:d, Op:op, ValueId:a, ValueId:b) never fails {
     TypeId:t = raw common_type(d, raw value_type(d, a), raw value_type(d, b));
     TypeKind:ka = raw value_kind(d, a);
     TypeKind:kb = raw value_kind(d, b);
-    if (ka == TypeKind.Boolean && kb == TypeKind.Boolean && (op == Op.And || op == Op.Or || op == Op.Exclusive)) { t = raw value_type(d, a); }
+    if (ka == TypeKind.Boolean && kb == TypeKind.Boolean && (op == Op.And || op == Op.Or || op == Op.Exclusive)) { t = raw without_names(d, raw value_type(d, a)); }
     int64:size = d.s.types[t.i].size;
     bool:sign = d.s.types[t.i].has_sign;
     int128:x = raw signed_from((raw number_in(d, a)) =>! uint128, size, sign);
@@ -111,9 +111,10 @@ func:whole_binary = ValueId(Desk->:d, Op:op, ValueId:a, ValueId:b) never fails {
     }
     if (op == Op.Left || op == Op.Right) {
         // The type is that of the left side alone
-        TypeId:left = raw common_type(d, raw value_type(d, a), raw known_type(d, T_INT));
-        int64:wide = d.s.types[left.i].size;
-        bool:left_sign = d.s.types[left.i].has_sign;
+        TypeId:left = raw at_least_int(d, raw value_type(d, a));
+        Type:plain = d.s.types[(raw plain_type(d, left)).i];
+        int64:wide = plain.size;
+        bool:left_sign = plain.has_sign;
         int128:v = raw signed_from((raw number_in(d, a)) =>! uint128, wide, left_sign);
         int128:by = raw number_in(d, b);
         string:side = is (op == Op.Left) : "left" : "right";
@@ -139,6 +140,9 @@ func:whole_binary = ValueId(Desk->:d, Op:op, ValueId:a, ValueId:b) never fails {
     pass raw not_these(d, "Invalid binary operation on numbers.");
 };
 
+// What's as wide as an int stays what it is, also an enum. Only a name for it is gone.
+func:at_least_int = TypeId(Desk->:d, TypeId:t) never fails { if ((raw type_size(d, t)) < 4i64) { pass raw known_type(d, T_INT); } pass raw without_names(d, t); };
+
 func:order = int64(Desk->:d, ValueId:a, ValueId:b) never fails {              // -1, 0 or 1, and 2 if they can't be compared
     TypeKind:ka = raw value_kind(d, a);
     TypeKind:kb = raw value_kind(d, b);
@@ -158,7 +162,7 @@ func:order = int64(Desk->:d, ValueId:a, ValueId:b) never fails {              //
 };
 
 // The type behind a typedef, with the qualities that were on the way.
-func:without_names = TypeId(Desk->:d, TypeId:t) never fails {
+pub func:without_names = TypeId(Desk->:d, TypeId:t) never fails {
     Type:x = d.s.types[t.i];
     if (x.kind == TypeKind.Named) { pass raw without_names(d, x.target); }
     if (!(raw is_quality(x.kind))) { pass t; }
@@ -196,7 +200,7 @@ func:vector_binary = ValueId(Desk->:d, Op:op, ValueId:ga, ValueId:gb, bool:cpp) 
     TypeId:pb = raw plain_type(d, raw value_type(d, b));
     int64:n = raw array_len(d, pa);
     if (n != (raw array_len(d, pb)) || d.s.values[a.i].len != d.s.values[b.i].len) { pass raw not_these(d, "Cannot perform operation on vectors with different types"); }
-    ValueId:z = raw zero_value(d, raw value_type(d, a));
+    ValueId:z = raw zero_value(d, raw without_names(d, raw value_type(d, a)));
     int64:each = raw type_size(d, d.s.types[pa.i].target);
     for (int64:i in 0i64...n) {
         ValueId:x = raw element_value(d, a, i => int128);
@@ -382,7 +386,7 @@ pub func:unary = ValueId(Desk->:d, Op:op, ValueId:g, bool:cpp) never fails {
     if (raw has_operators(k)) { pass is (d.s.values[v.i].whereabouts != Whereabouts.Memory) : raw not_these(d, "Attempt to take address of value not located in memory.") : raw user_operator(d, op, cpp); }
     if (raw has_vector(d, v)) {
         TypeId:p = raw plain_type(d, raw value_type(d, v));
-        ValueId:z = raw zero_value(d, raw value_type(d, v));
+        ValueId:z = raw zero_value(d, raw without_names(d, raw value_type(d, v)));
         int64:each = raw type_size(d, d.s.types[p.i].target);
         int64:n = raw array_len(d, p);
         for (int64:i in 0i64...n) {
@@ -409,13 +413,12 @@ pub func:unary = ValueId(Desk->:d, Op:op, ValueId:g, bool:cpp) never fails {
         Real:r = raw real_in(d, v);
         if (d.failed) { pass NO_VALUE; }
         if (op == Op.Flip) { pass raw not_these(d, "Argument to complement operation not an integer, boolean."); }
-        pass raw value_of_real(d, raw unqualified(d, raw value_type(d, v)), is (op == Op.Minus) : raw real_difference(REAL_ZERO, r) : r);
+        pass raw value_of_real(d, raw without_names(d, raw value_type(d, v)), is (op == Op.Minus) : raw real_difference(REAL_ZERO, r) : r);
     }
     if (!(raw whole_kind(k))) {
         pass raw not_these(d, is (op == Op.Flip) : "Argument to complement operation not an integer, boolean." : is (op == Op.Minus) : "Argument to negate operation not a number." : "Argument to positive operation not a number.");
     }
-    // What's as wide as an int stays what it is, also an enum
-    TypeId:t = is ((raw type_size(d, raw value_type(d, v))) >= 4i64) : raw value_type(d, v) : raw known_type(d, T_INT);
+    TypeId:t = raw at_least_int(d, raw value_type(d, v));
     int128:n = raw number_in(d, v);
     if (d.failed) { pass NO_VALUE; }
     if (op == Op.Minus) { pass raw value_of_bits(d, t, 0u128 -% (n =>! uint128)); }
