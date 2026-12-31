@@ -140,6 +140,8 @@ Scripts are tested with files: [`tests/scripts`](../tests/scripts) has one for e
 
 Every pull request goes through the gates on one of GitHub's machines, and so does what gets into `main`. [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs `scripts/verify_all.sh` as you do here, on Ubuntu 26.04. [`setup-tools.sh`](../.github/ci/setup-tools.sh) gets the tools, and stops if one doesn't have the version or the checksum that's in `tests/tools.toml` or [`pins.env`](../.github/ci/pins.env).
 
+Several machines work side by side: one goes through the gates, and four share the faults of `planted`, each of which needs a build of its own. `PLANTED_PART=2/4 scripts/verify_all.sh planted` tries the share of the second one.
+
 `nikos` is left out there, because GitHub's machines don't have NIKOS. Run it here before you merge a change to the arithmetic, and at every checkpoint.
 
 ## When something fails

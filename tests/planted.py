@@ -5,7 +5,8 @@
 
 Each runs in a copy of the repository of its own, which shares the compiler and the compiled programs of the tests. With
 --few only those marked so are tried: one for each part, for a push and for GitHub. A WORD picks those with it in their
-file or their gate. Every package adds at least five for what it wrote (plan doc 06 §5.4).
+file or their gate. With PLANTED_PART=2/4 in the environment only the second quarter of them is tried, so that machines can
+share them. Every package adds at least five for what it wrote (plan doc 06 §5.4).
 """
 import concurrent.futures
 import os
@@ -352,12 +353,14 @@ def plant(fault):
 def main():
     few, words = "--few" in sys.argv, [w for w in sys.argv[1:] if not w.startswith("--")]
     faults = [f for f in PLANTED if (not few or f[4:]) and (not words or any(w in f[0] or w == f[3].split(" ")[0] for w in words))]
+    part, parts = (int(n) for n in (os.environ.get("PLANTED_PART") or "1/1").split("/"))
+    faults = faults[part - 1::parts]
     harness.build_all()
     # Each has several processes of its own
     with concurrent.futures.ThreadPoolExecutor(max(2, len(os.sched_getaffinity(0)) // 3)) as pool:
         said = list(pool.map(plant, faults))
     bad = [wrong for wrong, _ in said if wrong]
-    print("\n".join(bad) or f"each of {len(faults)} planted faults is found" + (f", and {len(PLANTED) - len(faults)} more weren't tried" if len(faults) < len(PLANTED) else ""))
+    print("\n".join(bad) or f"each of {len(faults)} planted faults is found" + (f", and {len(PLANTED) - len(faults)} more weren't tried here" if len(faults) < len(PLANTED) else ""))
     return 1 if bad or not faults else 0
 
 
