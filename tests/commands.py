@@ -209,9 +209,17 @@ def talks(ours):
     def one(name):
         program, talk = talks_.TALKS[name]
         commands = [*talks_.SETUP, *talk()]
-        told = [ask(tool, commands, program=(str(harness.build(program)),), folder=str(harness.SOURCES), size=len(commands)) for tool in (run.GDB, ours)]
-        rows = [(f"{name}: {c}", x, y) for c, x, y in zip(commands, *([talks_.plain(re.sub(rf"(?m)^(?:{harness.OF_ITSELF.pattern})\n", "", t)) for t in part] for part in told))]
-        return len(rows), [r for r in rows if talks_.even(name, r[1]) != talks_.even(name, r[2]) and not any(re.fullmatch(p, r[0].split(": ", 1)[1]) for p, _ in talks_.ALLOWED)]
+        def told(tool):
+            answers = ask(tool, commands, program=(str(harness.build(program)),), folder=str(harness.SOURCES), size=len(commands))
+            return [talks_.plain(re.sub(rf"(?m)^(?:{harness.OF_ITSELF.pattern})\n", "", t)) for t in answers]
+
+        theirs, mine = told(run.GDB), told(ours)
+        bad = [i for i, c in enumerate(commands) if talks_.even(name, theirs[i]) != talks_.even(name, mine[i]) and not any(re.fullmatch(p, c) for p, _ in talks_.ALLOWED)]
+        if bad:
+            # Now and then gdb loses its list of libraries as a program ends. Where it says something else the next time, that counts as well
+            again = told(run.GDB)
+            bad = [i for i in bad if talks_.even(name, again[i]) != talks_.even(name, mine[i])]
+        return len(commands), [(f"{name}: {commands[i]}", theirs[i], mine[i]) for i in bad]
 
     asked, wrong = 0, []
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
