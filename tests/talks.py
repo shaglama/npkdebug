@@ -683,6 +683,8 @@ TALKS = {
     **{p: (p, questions(p)) for p in ("constness", "named", "explored", "explored-too")},
     **{p: (p, questions("arguments")) for p in ("arguments", "arguments-clang")},
     **alone("mixed", "mixed", "mixed"),
+    **alone("settings values", "values", "settings-values"), **alone("settings calls", "calls", "settings-calls"), **alone("settings boxes", "boxes", "settings-boxes"),
+    **alone("settings objects", "objects", "settings-objects"), **alone("settings containers", "containers", "settings-containers"), **alone("settings parts", "parts", "settings-parts"),
     # Rust
     **{f"rusty {w}": ("rusty", questions(f"rust-{w}")) for w in ("values", "expressions", "more", "functions")},
     **{f"step {p}": (p, by_lines("rusty::main", n, "step")) for p, n in (("rusty", 110), ("rusty-fast", 100))}, "next rusty-v0": ("rusty-v0", by_lines("rusty::borrowed", 30, "next", "step", "next")),
@@ -743,6 +745,9 @@ ALLOWED_IN = {
     "library types": [(r"(whatis|break) std::(vector|map)<.*", "gdb knows these only with all that the library fills in"), (r"info breakpoints", "one of them only npkdebug has found")],
     **{n: [(r"ptype va", "gdb says that a function with any parameters has none"), (r"whatis (Ch<'a'>|L<-5l?>)", "gdb knows the first only as Ch<(char)97>, and has other words for what isn't there")] for n in ("arguments", "arguments-clang")},
     "LLVM's library": [(r"ptype (flags|hashed)", "npkdebug also says a class's own name for a type where gdb doesn't find it"), (r"ptype call", "gdb writes out the class of a lambda among the parameters")],
+    **{f"settings values {n}": [(r"show radix", "gdb only says it to somebody who types")] for n in (2, 3)},
+    "settings objects 5": [(r"break add.*", "gdb takes two away from the number that isn't there")],
+    "settings calls 4": [(r"continue", "it's about breakpoints of gdb's own")],
     "views methods": [(r"print window(\[1\]|\.size\(\))", "gdb has no method for std::span")],
     "views types": [(r"ptype (numbers|words|ages|texts|std::vector<.*)", "gdb shows only the name of a class of the library. For that there's `whatis`"),
                     (r"whatis (ages\.begin\(\)|map_it)", "gdb doesn't shorten the map's name if there's text in it")],

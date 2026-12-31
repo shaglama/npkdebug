@@ -42,6 +42,7 @@ use "../lang/language.npk".*;
 use "../lang/rust_expr.npk".*;
 use "../lang/npk.npk".*;
 use "../view/bound.npk".*;
+use "../value/charset.npk".*;
 
 #[derive(Copy)]
 pub enum:Token = { Done; Number; Char; Text; Name; Dollar; Sign; Real; Byte; Bytes; Broken; };          // the last four: only in Rust
@@ -288,6 +289,10 @@ func:wide_type = TypeId(Desk->:d, Reading->:r, int64:known) never fails {
     pass NO_TYPE;
 };
 
+func:no_letter = NIL(Desk->:d) never fails {
+    drop wrong_name(d, Code.ExprSyntax, "Could not convert character to `", is ((raw text_value(d, S_TARGET_CHARSET)).len == 0i64) : "ASCII" : raw text_value(d, S_TARGET_CHARSET), "' character set");
+    pass NIL;
+};
 func:character = int64(Desk->:d, Reading->:r) never fails {
     if (r.to < 0i64) { drop wrong(d, Code.ExprSyntax, "Unmatched single quote."); pass 0i64; }
     uint8:front = raw letter(r, r.from_);
@@ -297,7 +302,12 @@ func:character = int64(Desk->:d, Reading->:r) never fails {
     if (at >= ends) { drop wrong(d, Code.ExprSyntax, "A character constant must contain at least one character."); pass 0i64; }
     Written:c = raw written(d, r.t, @at, ends);
     if (!c.good) { pass 0i64; }
-    if (at < ends || (known == T_CHAR && c.code > 255u32 && !c.as_byte)) {
+    if (known == T_CHAR && d.letters.count > 0i64 && !c.as_byte && at >= ends) {
+        int64:own = raw byte_of_letter(d, c.code);
+        if (own < 0i64) { drop no_letter(d); pass 0i64; }
+        c.code = own =>! uint32;
+    }
+    if (at < ends || (known == T_CHAR && c.code > (is (d.letters.count > 0i64) : 255u32 : 127u32) && !c.as_byte)) {
         // It may be a name in quotes, such as that of a file
         if (known == T_CHAR) { pass raw quoted_name(d, r); }
         drop wrong(d, Code.ExprSyntax, "Invalid character constant.");
@@ -323,7 +333,12 @@ func:text_constant = int64(Desk->:d, Reading->:r) never fails {
         while (at < r.to - 1i64) unbounded {                   // `written` goes on
             Written:c = raw written(d, r.t, @at, r.to - 1i64);
             if (!c.good) { pass 0i64; }
-            if (width == 1i64) { if (c.as_byte || c.code < 128u32) { drop put_byte(@o, (c.code & 255u32) =>! uint8); } else { drop put_code(@o, c.code); } }
+            if (width == 1i64 && d.letters.count > 0i64 && !c.as_byte) {
+                int64:own = raw byte_of_letter(d, c.code);
+                if (own < 0i64) { drop no_letter(d); pass 0i64; }
+                drop put_byte(@o, own =>! uint8);
+            }
+            else if (width == 1i64) { if (c.as_byte || c.code < 128u32) { drop put_byte(@o, (c.code & 255u32) =>! uint8); } else { drop put_code(@o, c.code); } }
             else if (width == 2i64 && c.code > 65535u32) {
                 uint32:x = c.code - 65536u32;
                 uint32:h = 55296u32 + (x >> 10u32);
@@ -746,13 +761,19 @@ func:name_within = int64(Desk->:d, Reading->:r, string:outer) never fails {
         string:full = string_concat(string_concat(outer, "::"), name);
         Meaning:x = raw look_up_global(d, @r.scene, full);
         if (x.kind != MeaningKind.Nothing) { if (raw is_sign(r, "::")) { drop step(r); pass raw name_within(d, r, full); } pass raw meaning_node(d, r, full, x, r.scene.frame); }
+        if (m.kind == MeaningKind.Nothing) { pass raw not_known(d, outer); }
+        if (raw is_sign(r, "::")) {
+            drop wrong_name(d, Code.NameUnknown, "No type \"", name, "\" within class or namespace \"");
+            drop put(@d.said, outer);
+            drop put(@d.said, "\".");
+            pass 0i64;
+        }
         drop wrong_name(d, Code.NameUnknown, "No symbol \"", name, "\" in namespace \"");
         drop put(@d.said, outer);
         drop put(@d.said, "\".");
         pass 0i64;
     }
-    drop wrong_name(d, Code.NameUnknown, "No symbol \"", outer, "\" in current context.");
-    pass 0i64;
+    pass raw not_known(d, outer);
 };
 func:quoted_name = int64(Desk->:d, Reading->:r) never fails {
     string:name = raw copy_of(raw part(r.t, r.from_ + 1i64, r.to - 1i64));
@@ -762,7 +783,7 @@ func:quoted_name = int64(Desk->:d, Reading->:r) never fails {
     if (m.kind == MeaningKind.Nothing) {
         // Two letters can only be a mistake about one
         if (name.len <= 2i64 || (raw find_byte(name, 92u8, 0i64)) >= 0i64) { drop wrong(d, Code.ExprSyntax, "Invalid character constant."); }
-        else { drop wrong_name(d, Code.NameUnknown, "No symbol \"", name, "\" in current context."); }
+        else { discard(raw not_known(d, name)); }
         pass 0i64;
     }
     pass raw meaning_node(d, r, name, m, r.scene.frame);

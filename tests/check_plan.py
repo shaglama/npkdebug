@@ -396,8 +396,15 @@ print("\n".join(faults) or f"{len(packages)} packages, {len(gates)} gates, {len(
 if faults:
     sys.exit(1)
 if "--self-test" in sys.argv:
+    # On GitHub only a few of the faults of tests/planted.py are planted each time. So a change of the code mustn't leave one without its place
+    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests/cases")]
+    import planted  # noqa: E402
+    gone = [f"tests/planted.py: there's no {there!r} any more in {path}" for path, there, *_ in planted.PLANTED if there not in read(path)]
+    if gone:
+        print("\n".join(gone))
+        sys.exit(1)
     # These take a while and ask gdb a lot, so they're done once, and not in each copy
-    for words in (["scripts/gen_commands.py", "--check"], ["scripts/gen_printable.py", "--check"], ["scripts/gen_signals.py", "--check"], ["scripts/gen_npk_errors.py", "--check"], ["scripts/gen_views.py", "--check"], ["tests/views.py", "--self-test"]):
+    for words in (["scripts/gen_commands.py", "--check"], ["scripts/gen_printable.py", "--check"], ["scripts/gen_signals.py", "--check"], ["scripts/gen_npk_errors.py", "--check"], ["scripts/gen_views.py", "--check"], ["scripts/gen_charsets.py", "--check"], ["tests/views.py", "--self-test"]):
         r = subprocess.run([sys.executable, *words], cwd=ROOT, capture_output=True, text=True)
         if r.returncode:
             print(r.stdout + r.stderr)

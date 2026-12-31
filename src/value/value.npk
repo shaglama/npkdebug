@@ -817,7 +817,26 @@ pub func:changed_program = NIL(Desk->:d) never fails {
     pass NIL;
 };
 
+// What the user has forbidden: `set may-write-memory off` and `set may-write-registers off`. True if it is, and then it's said.
+pub func:memory_is_shut = bool(Desk->:d, uint64:to, int64:n) never fails {
+    if (raw is_on(d, S_MAY_WRITE_MEMORY)) { pass false; }
+    drop wrong(d, Code.RunMemory, "Writing to memory is not allowed (addr ");
+    drop put_hex(@d.said, to);
+    drop put(@d.said, ", len ");
+    drop put_signed(@d.said, n);
+    drop put(@d.said, ")");
+    pass true;
+};
+pub func:register_is_shut = bool(Desk->:d, int64:reg) never fails {
+    if (raw is_on(d, S_MAY_WRITE_REGISTERS)) { pass false; }
+    drop wrong(d, Code.RunRegister, "Writing to registers is not allowed (regno ");
+    drop put_signed(@d.said, reg);
+    drop put(@d.said, ")");
+    pass true;
+};
+
 pub func:change_memory = bool(Desk->:d, uint64:to, Block:b, int64:at, int64:n) never fails {
+    if (raw memory_is_shut(d, to, n)) { pass false; }
     if (!(raw runs(d)) || (raw allowed(d, to, n, true)) < n) { drop no_access(d, to); pass false; }
     if (n > 0i64 && (raw t_write(@d.s, @d.g, d.s.here_process, to, b, at, n)) != n) { drop no_access(d, to); pass false; }
     // A watched value that the user changes is no news
@@ -852,6 +871,7 @@ pub func:write_register_of = bool(Desk->:d, FrameId:f, int64:reg, int64:inside, 
         // Known: in the innermost frame it's the thread's, and in one further out it was worked out from the stack pointer
         if (d.frames[f.i].physical != d.frames[1i64].physical && reg == RSP) { drop wrong(d, Code.RunRegister, "Attempt to assign to an unmodifiable value."); pass false; }
     }
+    if (raw register_is_shut(d, reg)) { pass false; }
     RegBytes:r = raw t_register(@d.s, @d.g, d.s.here_thread, reg);
     if (r.len == 0i64) { drop wrong(d, Code.RunRegister, "value is not available"); pass false; }
     uint64:was = r.first;

@@ -284,6 +284,30 @@ pub func:object_words = string(Desk->:d, TypeId:f) never fails {
     pass string_concat(is (constant) : " const" : "", is (volatile_) : " volatile" : "");
 };
 // The names that a class has for types, with what they really stand for.
+// The types that a class has in it, as many levels of them as `set print type nested-type-limit` says. `margin` is what stands in front
+// of the first line of each for `ptype/o`, which leaves the others where they'd be without it.
+pub func:put_nested = NIL(Desk->:d, Buf->:o, TypeId:b, int64:indent, int64:margin) never fails {
+    DieRef:e = d.s.types[b.i].entry;
+    if (e.of.i == 0i64 || d.types.nested == 0i64) { pass NIL; }
+    int64:levels = d.types.nested;
+    d.types.nested = is (levels < 0i64) : levels : levels - 1i64;
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    bool:first = true;
+    Entry:c = raw first_child(@d.dw.abbrevs, @w, p.entry);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        if (c.tag == TAG_STRUCTURE_TYPE || c.tag == TAG_CLASS_TYPE || c.tag == TAG_UNION_TYPE || c.tag == TAG_ENUMERATION_TYPE) {
+            if (first) { drop put_byte(o, 10u8); first = false; }
+            drop put_times(o, 32u8, margin + indent + 4i64);
+            d.types.itself = raw type_of(d, DieRef{ of: e.of, at: c.at });
+            drop put_opened(d, o, d.types.itself, "", indent + 4i64, 1i64);
+            drop put(o, ";\n");
+        }
+        c = raw next_sibling(@d.dw.abbrevs, @w, c);
+    }
+    d.types.nested = levels;
+    pass NIL;
+};
 pub func:put_typedefs = NIL(Desk->:d, Buf->:o, TypeId:b, int64:indent, int64->:section) never fails {
     DieRef:e = d.s.types[b.i].entry;
     if (e.of.i == 0i64) { pass NIL; }

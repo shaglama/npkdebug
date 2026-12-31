@@ -71,7 +71,7 @@ PROGRAMS = {
     "pieces-clang4": ("pieces.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -gdwarf-4 -O2 -ffunction-sections -fdebug-ranges-base-address -no-pie -w {src} -o {out}"),
     "macros": ("macros.c", CC + " -g3 -O0 -no-pie {src} -o {out}"),
     "classes": ("classes.cc", CXX + " -g -O0 -no-pie {src} -o {out}"),
-    **{n: (f"{n}.cc", CXX + " -std=c++20 -g -O0 -no-pie {src} -o {out}") for n in ("objects", "shapes", "members", "tables", "thrown", "given", "overloads", "library", "containers", "wrapped", "constness", "arguments")},
+    **{n: (f"{n}.cc", CXX + " -std=c++20 -g -O0 -no-pie {src} -o {out}") for n in ("objects", "shapes", "members", "tables", "thrown", "given", "overloads", "library", "containers", "wrapped", "constness", "arguments", "boxes")},
     **{f"{n}-fast": (f"{n}.cc", CXX + " -std=c++20 -g -O2 -no-pie {src} -o {out}") for n in ("library", "references", "objects")},
     "objects-clang": ("objects.cc", "/usr/lib/llvm-20/bin/clang++ -std=c++20 -march=x86-64 -g -O0 -no-pie {src} -o {out}"),
     "arguments-clang": ("arguments.cc", "/usr/lib/llvm-20/bin/clang++ -std=c++20 -march=x86-64 -g -O0 -no-pie -w {src} -o {out}"),

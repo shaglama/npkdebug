@@ -57,6 +57,9 @@ GATES = {
     "hand": OURS + "tests/commands.py typed",
     "ways": OURS + "tests/commands.py ways",
     "narrow": OURS + "tests/commands.py narrow",
+    "options": OURS + "tests/commands.py options",
+    "refused": OURS + "tests/commands.py refused",
+    "set": OURS + "tests/commands.py --only settings talks",
     "typed": OURS + "tests/terminal.py a_program ctrl_c a_function the_program",
     "ended": OURS + "tests/stress.py asked",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
@@ -133,7 +136,7 @@ PLANTED = [
     ("src/dwarf/index.npk", "((new_one + 1u64) << 32u64)", "(new_one << 32u64)", "index"),
     ("src/dwarf/index.npk", "if (next > r.at) { r.at = next; } else { drop skip_children(b, @r, @c.kinds, t, @u); }", "r.at = is (next > r.at) : next + 1i64 : r.at;", "index"),
     ("src/dwarf/index_threads.npk", "drop put_int(answers, (k * 64i64) + 32i64, u - first);", "drop put_int(answers, (k * 64i64) + 32i64, (u - first) / 2i64 + 1i64);", "index"),
-    ("src/dwarf/index.npk", "if (!fits || (whole && in_row >= 0i64)) { continue; }", "if (fits) { continue; }", "index"),
+    ("src/dwarf/index.npk", "if (!fits) { continue; }\n        if (whole", "if (fits) { continue; }\n        if (whole", "index"),
     # WP-10
     ("src/dwarf/lines.npk", "LineStep:x = raw line_step(255i64,", "LineStep:x = raw line_step(254i64,", "lines", FEW),
     ("src/dwarf/lines.npk", "if (begins != 0u64 &&", "if (", "lines"),
@@ -146,7 +149,7 @@ PLANTED = [
     ("src/source/list.npk", "int64:first = line - (n / 2i64);", "int64:first = line - 5i64;", "commands"),
     # WP-11
     ("src/value/print_type.npk", "carried = carried | (raw quality_bits(d, x));                    // a constant", "                    // a constant", "talks"),
-    ("src/value/print_type.npk", "else if (n == 0i64 && !m.no_words) { drop put(@o, \"void\"); }", "else if (n == 0i64) { drop put(@o, \"void\"); }", "talks"),
+    ("src/value/print_type.npk", "else if (said_ == 0i64 && !m.no_words) { drop put(@o, \"void\"); }", "else if (said_ == 0i64) { drop put(@o, \"void\"); }", "talks"),
     ("src/value/print_type.npk", "        due = due +% 1i64;\n", "", "talks"),
     ("src/value/floats.npk", "first_bit: true, digits: 21i64", "first_bit: true, digits: 20i64", "floats", FEW),
     ("src/value/floats.npk", "scale = scale - 4i64; }", "scale = scale - 1i64; }", "talks"),
@@ -206,7 +209,7 @@ PLANTED = [
     # WP-19
     ("src/value/abi.npk", "if (((at + q.at) % own) != 0i64) { c.first = Class.Memory; pass NIL; }", "", "calls"),
     ("src/value/abi.npk", "if (a == Class.Whole || b == Class.Whole) { pass Class.Whole; }", "if (a == Class.Whole && b == Class.Whole) { pass Class.Whole; }", "calls", FEW),
-    ("src/expr/call.npk", "sp = (sp -% 128u64) & ~15u64;", "sp = sp & ~15u64;", "talks"),
+    ("src/expr/call.npk", "sp = (sp -% (is (d.run.reserved > 128i64) : d.run.reserved =>! uint64 : 128u64)) & ~15u64;", "sp = sp & ~15u64;", "talks"),
     ("src/expr/call.npk", "    drop set_reg(d, RBP, sp);", "", "talks"),
     ("src/value/abi.npk", "if (q.bit_len == 0i32 && (q.at % o) != 0i64) { pass 1i64; }\n            if (o > most) { most = o; }\n        }\n        pass is ((x.size % most) != 0i64) : 1i64 : most;", "if (o > most) { most = o; }\n        }\n        pass most;", "calls"),
     ("src/expr/call.npk", "d.s.values[v.i].len < 8i64) { pass raw cast_to(d, raw known_type(d, T_DOUBLE), v); }", "d.s.values[v.i].len < 4i64) { pass raw cast_to(d, raw known_type(d, T_DOUBLE), v); }", "calls"),
@@ -420,7 +423,7 @@ PLANTED = [
     # WP-37
     ("src/live/foreground.npk", "    drop hand_over(f, f.group);\n", "", "typed", FEW),
     ("src/live/foreground.npk", "if (f.has_theirs) { discard(raw k_ioctl(0i64, TCSETSW, f.ours.at + THEIRS)); }", "", "typed"),
-    ("src/live/interrupts.npk", "00Chexu8,", "000hexu8,", "ended"),
+    ("src/live/interrupts.npk", "0FAhexu8, 00Fhexu8,", "0FEhexu8, 00Fhexu8,", "ended"),
     ("src/cmd/interp.npk", "        discard(raw was_left(d)); ", "        ", "typed"),
     ("src/cmd/interp.npk", "if (signal != ASKED_TO_STOP) { d.quit = true; d.ended_by = signal; }", "", "ended"),
     ("src/cmd/interp.npk", "if (d.lines[i].kind == LineKind.Loop) { outermost = i; break; }", "", "typed"),
@@ -442,6 +445,24 @@ PLANTED = [
     ("src/source/spots.npk", "if (quote != 0u8 && c == quote) { quote = 0u8; continue; }", "", "ways"),
     ("src/cmd/interp.npk", "    d.screen_lines = lines;\n    drop set_value(d, S_WIDTH, raw numbered(\"\", columns));", "    d.screen_lines = lines;", "terminal"),
     ("src/cmd/interp.npk", "while (raw ends_in(text, \"\\\\\")) unbounded {", "while (false) unbounded {", "terminal"),
+    # WP-37, what settings do
+    ("src/run/stops.npk", "    if (d.run.why == Why.Trap) { d.run.why = before; }\n", "", "set", FEW),
+    ("src/cmd/settings.npk", "    else if (id == S_DPRINTF_STYLE || id == S_DPRINTF_FUNCTION || id == S_DPRINTF_CHANNEL) { drop renew_dprintfs(d); }\n", "", "set"),
+    ("src/run/going.npk", "        d.run.too_late = true;\n", "", "set"),
+    ("src/run/stops.npk", "d.run.told_already = true; ", "", "set"),
+    ("src/cmd/settings.npk", "if (e == 0i64) { break; }\n        drop put_byte(@o, e =>! uint8);", "drop put_byte(@o, e =>! uint8);", "set"),
+    ("src/expr/scene.npk", "if (raw same_letters(raw said_text(own), name)) { pass raw copy_of(raw said_text(own)); }", "", "set"),
+    ("src/cmd/framing.npk", "if (named) { drop say(d, \"Stack frame at \"); } else {", "if (false) { } else {", "set"),
+    ("src/npkdebug.npk", "if (d.failed && !d.s.options.is_process) { core = move(which); }", "", "options"),
+    ("src/npkdebug.npk", "d.s.last_result = is (d.failed) : EXIT_FAILED : EXIT_OK; }\n    drop say_error(d);", "}\n    drop say_error(d);", "options"),
+    ("src/cmd/typed.npk", "if (!answer && otherwise.len > 0i64) {", "if (!answer) {", "refused"),
+    ("src/lang/cpp_types.npk", "    d.types.nested = is (levels < 0i64) : levels : levels - 1i64;\n", "", "set"),
+    ("src/lang/cpp_types.npk", "            d.types.itself = raw type_of(d, DieRef{ of: e.of, at: c.at });\n            drop put_opened(d, o, d.types.itself,", "            drop put_opened(d, o, raw type_of(d, DieRef{ of: e.of, at: c.at }),", "set"),
+    ("src/live/libraries.npk", "    for (int64:i in 0i64...d.run.libraries.count) { int64:m = d.run.libraries[i].image; if (m != 0i64) {", "    for (int64:m in 1i64...d.s.images.count) { if (d.s.images[m].kind == ImageKind.Library) {", "set"),
+    ("src/cmd/breaks.npk", "if (raw same(own, names[k])) { continue; } }", "}", "set"),
+    ("src/cmd/table.npk", "((typed && d.by_hand) || (raw is_on(d, S_VERBOSE)))", "(typed && d.by_hand)", "set"),
+    ("src/cmd/line_editor.npk", "if (c == 27u8 && (raw byte_at(p, i + 1i64)) == 91u8) {", "if (false) {", "terminal prompt"),
+    ("src/cmd/line_editor.npk", "        last_line = i + 1i64;\n", "", "terminal prompt"),
 ]
 
 

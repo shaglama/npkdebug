@@ -542,12 +542,15 @@ func:counts_in_register = bool(Desk->:d, Location:l) never fails {
     Stop:t = d.s.stops[l.stop.i];
     pass t.number > 0i64 && t.enabled && t.kind == StopKind.HardBreak;
 };
+// A trap is a byte that's written into the program, and the user may have forbidden that.
+func:may_trap = bool(Desk->:d) never fails { pass (raw is_on(d, S_MAY_WRITE_MEMORY)) && (raw is_on(d, S_MAY_INSERT_BREAKPOINTS)); };
 // Puts all traps in, or takes them out. With `but`, none at this address.
 pub func:put_traps = NIL(Desk->:d, bool:in_, uint64:but) never fails {
     for (int64:i in 1i64...d.s.locations.count) {
         Location:l = d.s.locations[i];
         if (in_ && !l.inserted && l.address != but && (raw counts(d, l))) {
             if (raw trap_there(d, l.inferior, l.address)) { continue; }     // another place has it already
+            if (!(raw may_trap(d))) { continue; }
             int64:c = raw t_trap(@d.s, @d.g, raw process_that_runs(d, l.inferior), l.address);
             if (c >= 0i64) { l.covered = c =>! uint8; l.inserted = true; d.s.locations[i] = l; }
         } else if (l.inserted && (!in_ || l.address == but)) {
@@ -562,6 +565,7 @@ pub func:put_traps = NIL(Desk->:d, bool:in_, uint64:but) never fails {
         Goal:g = d.run.goals[i];
         if (in_ && !g.inserted && g.address != but) {
             if (raw trap_there(d, whose, g.address)) { continue; }
+            if (!(raw may_trap(d))) { continue; }
             int64:c = raw t_trap(@d.s, @d.g, theirs, g.address);
             if (c >= 0i64) { g.covered = c =>! uint8; g.inserted = true; d.run.goals[i] = g; }
         } else if (g.inserted && (!in_ || g.address == but)) {
@@ -578,13 +582,15 @@ pub func:traps_fit = bool(Desk->:d) never fails {
     List<Goal>:bad = raw list_init::<Goal>(1i64);              // `cfa` has the number of the breakpoint, 0 for our own
     for (int64:i in 1i64...d.s.locations.count) {
         Location:l = d.s.locations[i];
-        if (l.fits || l.inserted || !(raw counts(d, l))) { continue; }
+        if ((l.fits && (raw may_trap(d))) || l.inserted || !(raw counts(d, l))) { continue; }
         if (l.inferior != raw inferior_number(d)) { continue; }
-        if (raw has_memory_at(d, l.address)) { l.fits = true; d.s.locations[i] = l; continue; }
         int64:number = d.s.stops[l.stop.i].number;
+        if (!(raw may_trap(d))) { if (number <= 0i64) { continue; } }        // what's ours only tells of libraries
+        else if (raw has_memory_at(d, l.address)) { l.fits = true; d.s.locations[i] = l; continue; }
+        else if (raw is_added(d, (raw image_at(@d.s, l.address)).i)) { continue; }
         drop list_push(@bad, raw goal_of_frame(l.address, is (number > 0i64) : number =>! uint64 : 0u64));
     }
-    for (int64:i in 0i64...d.run.goals.count) { if (!(raw has_memory_at(d, d.run.goals[i].address))) { drop list_push(@bad, raw goal_of_frame(d.run.goals[i].address, 0u64)); } }
+    for (int64:i in 0i64...d.run.goals.count) { if (!(raw may_trap(d)) || !(raw has_memory_at(d, d.run.goals[i].address))) { drop list_push(@bad, raw goal_of_frame(d.run.goals[i].address, 0u64)); } }
     // Debug registers are shared anew each time, for what's watched may lie elsewhere by now
     for (int64:i in 0i64...d.run.watches.count) { if (d.run.watches[i].is_old && (raw watches_here(d, i))) { drop learn_value(d, i); drop renew_kind(d, i); d.run.watches[i].is_old = false; } }
     string:lacks = raw share_slots(d);
@@ -596,7 +602,17 @@ pub func:traps_fit = bool(Desk->:d) never fails {
         for (int64:i in 0i64...bad.count) { if (!bad[i].inserted && (next < 0i64 || bad[i].address < bad[is (next < 0i64) : 0i64 : next].address)) { next = i; } }
         if (next < 0i64) { break; }
         Goal:g = bad[next];
-        drop put_no_trap(@o, g.cfa =>! int64, g.address);
+        if ((raw is_on(d, S_MAY_WRITE_MEMORY)) || !(raw is_on(d, S_MAY_INSERT_BREAKPOINTS))) {
+            if (!(raw is_on(d, S_MAY_INSERT_BREAKPOINTS))) { drop warn(d, "May not insert breakpoints"); }
+            drop put_no_trap(@o, g.cfa =>! int64, g.address);
+        }
+        else {
+            drop put(@o, "Cannot insert breakpoint ");
+            drop put_signed(@o, g.cfa =>! int64);
+            drop put(@o, ": Writing to memory is not allowed (addr ");
+            drop put_hex(@o, g.address);
+            drop put(@o, ", len 1)\n");
+        }
         g.inserted = true;
         bad[next] = g;
     }
@@ -606,6 +622,13 @@ pub func:traps_fit = bool(Desk->:d) never fails {
     if (!d.run.beginning && !d.run.midway) { drop put(@d.said, "\n"); drop put_mark(d, @d.said, S_STYLE_ERROR_PREFIX); drop put(@d.said, "Command aborted."); }
     drop buf_free(@o);
     pass false;
+};
+// Whether somebody gave this file with `add-symbol-file`. The program may put it into its memory later.
+pub func:is_added = bool(Desk->:d, int64:image) never fails {
+    if (image == 0i64) { pass false; }
+    if (d.s.images[image].file < 0i64 || d.s.images[image].kind != ImageKind.Library) { pass false; }
+    for (int64:k in 0i64...d.run.libraries.count) { if (d.run.libraries[k].image == image) { pass false; } }
+    pass true;
 };
 func:has_memory_at = bool(Desk->:d, uint64:at) never fails { pass (raw memory(d, at, Block{ at: d.b.at + 64784i64, len: 8i64 }, 0i64, 1i64)) == 1i64; };
 func:put_no_trap = NIL(Buf->:o, int64:number, uint64:at) never fails {
@@ -656,17 +679,28 @@ func:frame_of_place = FrameId(Desk->:d, DieRef:function) never fails {
 func:condition_holds = bool(Desk->:d, int64:row, int64:place) never fails {
     string:words = raw stop_text(d, d.s.stops[row].condition);
     if (words.len == 0i64) { pass true; }
+    // Its own function comes by here: it can't wait for its answer
+    if (d.run.condition_of == row) { pass false; }
+    int64:around = d.run.condition_of;
+    d.run.condition_of = row;
     Mark:m = raw values_mark(d);
     d.failed = false;
     bool:nested = d.run.in_condition;
     d.run.in_condition = true;
+    Why:before = d.run.why;
+    int64:open_ = d.run.calls.count;
     FrameId:chosen = d.s.here_frame;
     if (place > 0i64) { d.s.here_frame = raw frame_of_place(d, d.s.locations[d.s.stops[row].first_location.i + place - 1i64].function); }
     ValueId:v = raw value_of_words(d, words);
     d.s.here_frame = chosen;
     d.run.in_condition = nested;
+    d.run.condition_of = around;
+    // That a function of the condition came back is no reason to stay
+    if (d.run.why == Why.Trap) { d.run.why = before; }
     bool:yes = false;
     if (!d.failed) { yes = raw is_true(d, v); }
+    // Where its function has stopped, the program stays, and that has been told
+    else if ((raw runs(d)) && d.run.calls.count > open_) { d.run.told_already = true; drop list_clear(@d.run.hits); drop list_clear(@d.run.hit_places); drop list_clear(@d.run.hit_words); }
     if (d.failed) {
         d.failed = false;
         d.run.condition_failed = true;
@@ -916,7 +950,12 @@ pub func:hit_at = bool(Desk->:d, uint64:address) never fails {
         if (place == 0i64) { continue; }
         if (t.number == RESOLVED) { drop resolver_is_done(d, i, address); continue; }
         if (t.number == LEFT) { if (raw function_left(d, i)) { stays = true; } continue; }
-        if (t.number < 0i64) { if (raw libraries_changed(d)) { stays = true; } continue; }
+        if (t.number < 0i64) {
+            // Behind the first three stand those where the linker only begins
+            if (place > 3i64) { List<string>:none = raw list_init::<string>(1i64); if (raw is_on(d, S_STOP_ON_SOLIB_EVENTS)) { drop say_event(d, @none, @none); stays = true; } continue; }
+            if (raw libraries_changed(d)) { stays = true; }
+            continue;
+        }
         if (d.s.locations[t.first_location.i + place - 1i64].resolver) {
             t.hits = t.hits + 1i64;
             d.s.stops[i] = t;
@@ -943,9 +982,20 @@ func:print_there = NIL(Desk->:d, int64:row) never fails {
     // Its own words are done at once. `commands` can have put others there
     if ((raw begins(words, "printf ")) && (raw find_byte(words, 10u8, 0i64)) == words.len - 1i64) { drop print_formatted(d, raw copy_of(raw trim(raw from(words, 7i64)))); }
     else {
+        // It may be a function of the program that writes, and then this stop goes on where it was. That function may come by here itself,
+        // and says nothing then, or there'd be no end
+        if (d.run.in_print) { drop values_drop(d, m); pass NIL; }
+        d.run.in_print = true;
+        Going_:k = raw keep_going(d);
+        d.run.why = Why.Trap;
         int64:base = d.lines.count;
         drop do_text(d, LineKind.Inner, words, 0i64);
         drop do_lines(d, base);
+        bool:bad = d.failed;
+        drop restore_going(d, @k);
+        if (d.run.why == Why.Trap) { d.run.why = k.why; }
+        d.run.in_print = false;
+        d.failed = bad;
     }
     drop write_out(d);
     drop values_drop(d, m);

@@ -69,6 +69,7 @@ func:inferior = NIL(Desk->:d, string:words) never fails {
     int64:i = raw inferior_numbered(d, n);
     if (i < 0i64) { drop wrong(d, Code.CliWords, "Inferior ID "); drop put_signed(@d.said, n); drop put(@d.said, " not known."); pass NIL; }
     drop enter_inferior(d, i);
+    if ((raw quiet_from(d)) >= 0i64) { if (!(raw runs(d))) { drop drop_ended(d); } pass NIL; }
     drop say(d, "[Switching to inferior ");
     drop say_number(d, n);
     drop say(d, " ");
@@ -166,7 +167,6 @@ func:add_inferiors = NIL(Desk->:d, string:words, bool:clones) never fails {
         // As with gdb, other words mean nothing
     }
     if (clones) { path = raw path_of(d, source_); }
-    if (path.len > 0i64) { path = raw absolute(path); }
     for (int64:k in 0i64...copies) {
         int64:here_space = d.run.here_space;
         int64:i = raw new_inferior(d, raw new_space(d));
@@ -250,9 +250,13 @@ pub func:attach = NIL(Desk->:d, string:words) never fails {
     }
     drop leave_core(d);
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (process-id to attach)."); pass NIL; }
-    Number:n = raw digits(words, 0i64, 10u64);
-    if (!n.good || n.len != words.len || n.value > 2147483647u64) { drop wrong_name(d, Code.CliWords, "Illegal process-id: ", words, "."); pass NIL; }
-    int64:id = n.value =>! int64;
+    // Written as a number in C, also with a sign. What's too large for a process or below zero is none
+    int64:at = is ((raw byte_at(words, 0i64)) == 45u8 || (raw byte_at(words, 0i64)) == 43u8) : 1i64 : 0i64;
+    bool:hex = (raw byte_at(words, at)) == 48u8 && ((raw byte_at(words, at + 1i64)) | 32u8) == 120u8;
+    if (hex) { at = at + 2i64; }
+    Number:n = raw digits(words, at, is (hex) : 16u64 : is ((raw byte_at(words, at)) == 48u8) : 8u64 : 10u64);
+    if (n.len == 0i64 || at + n.len != words.len) { drop wrong_name(d, Code.CliWords, "Illegal process-id: ", words, "."); pass NIL; }
+    int64:id = is (!n.good || n.value > 2147483647u64 || (raw byte_at(words, 0i64)) == 45u8) : 2147483647i64 : n.value =>! int64;
     if (!(raw has_live(d))) { d.s.last_thread_number = 0i64; d.run.most_threads = 1i64; }
     if (d.by_hand) {
         drop say(d, is (d.program.i == 0i64) : "Attaching to " : "Attaching to program: ");

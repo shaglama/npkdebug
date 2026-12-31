@@ -16,17 +16,21 @@ Options have one dash or two, and a value behind `=` or as the next word.
 | `--args` | what follows are the program and its arguments |
 | `-batch`, `-batch-silent` | end after the commands of `-ex` and `-x`; no questions, no pages |
 | `-ex CMD`, `-x FILE`, `-iex CMD`, `-ix FILE` | commands, before or (`i`) before the program is loaded; in the order given |
-| `-p PID`, `-c FILE`, `-e FILE`, `-s FILE` | a process, a core file, the program, the symbols |
+| `-p PID`, `-c FILE`, `-e FILE`, `-s FILE`, `-se FILE` | a process, a core file, the program, its symbols, both. A number behind the program is a process, or else the name of a core file |
 | `-i=mi`, `-i=mi2` to `mi4`, `-i=dap` | the interface (doc 04 §8) |
 | `-q`, `-nx`, `-nh` | no greeting; no files with settings |
-| `-cd DIR`, `-d DIR`, `-tty NAME`, `-tui`, `-w`, `-l N` | as in gdb |
+| `-cd DIR`, `-d DIR` | the folder to begin in; one more to look for source in |
+| `-tty NAME` | the terminal of the program that's debugged |
+| `-readnow`, `-readnever` | read everything at once; or only the linker's names |
+| `-w` | `set write on` |
+| `-tui`, `-l N` | as in gdb |
 | `--return-child-result` | the exit code is the program's |
 | `--tape FILE` | open a recording (doc 04 §3) |
 | `--serve PLACE` | be the other side of `target remote` (doc 03 §11) |
 | `--report[=json]` | run the program, and explain its end (doc 04 §5) |
 | `--version`, `--help`, `--configuration` | say so, and end |
 
-`-readnow`, `-readnever`, `-statistics`, `-data-directory` and the like, which are about gdb's insides, are taken and do nothing. `-P` and other options for Python are refused.
+With `-batch`, the exit code is 1 if the last command failed, or the start if no command follows. `-statistics`, `-data-directory` and the like, which are about gdb's insides, are taken and do nothing. `-P` and other options for Python are refused.
 
 **Files with settings**: `$XDG_CONFIG_HOME/npkdebug/init`, or `~/.npkdebuginit` if that isn't there, before the program is loaded; then `.npkdebuginit` in the current folder, if `set auto-load safe-path` has it. The second may come from somebody else, so npkdebug says how to allow it and reads it only then. gdb's own files aren't read: they often have Python in them.
 
@@ -34,13 +38,15 @@ Options have one dash or two, and a value behind `=` or as the next word.
 
 - **Names can be shortened** as long as it's clear what's meant, and some short names are fixed: `b`, `c`, `n`, `s`, `p`, `i`, `l`, `u`, `r`, `k`, `d`, `f`, `h`, `x`, `bt`. What isn't clear is an error that lists the choices (`case:short_names_that_are_not_clear`).
 - **An empty line** at a terminal repeats the last command; `x` and `list` go on where they ended (`case:x_goes_on_where_it_ended`).
-- **Settings** are read with `show` and set with `set`: `on` and `off`, numbers, `unlimited`, one word of several, text. `show` answers in a sentence (`case:settings_are_shown_in_a_sentence`). `with SETTING -- COMMAND` sets one for one command.
+- **Settings** are read with `show` and set with `set`: `on` and `off`, numbers, `unlimited`, one word of several, text. `show` answers in a sentence (`case:settings_are_shown_in_a_sentence`). `with SETTING -- COMMAND` sets one for one command. A number may be an expression, and texts such as `prompt` have the escapes of C. A setting that's taken is also obeyed: what npkdebug can't do is refused. So `set architecture` takes only x86-64, and `set target-charset` UTF-8 and the 229 sets with one byte for each character.
+- **The prompt** can have the frame, the thread, a setting, the folder and colours in it: `set extended-prompt \f:\f{level} \w> ` (`help set extended-prompt`).
 - **Scripts**: `define` with `$arg0` and `$argc`, `document`, hooks, `if`, `while`, `loop_break`, `loop_continue`, `source`, `printf`, `echo`, `eval`, `output`, `alias`, `pipe`, `shell`, `set logging` (`case:functions_loops_and_decisions`, `case:words_are_put_together`). An error ends the script (`case:an_error_ends_a_script`).
 - **Commands of a breakpoint** run when it stops the program, and `silent` keeps the stop quiet (`case:commands_run_at_a_breakpoint`).
 - **The line editor** has Emacs' keys and vi's, history in a file, search with Ctrl-R, and completion of commands, settings, names, files and members (`case:completion_lists_what_fits`).
 - **Pages**: long output stops at each screenful at a terminal only.
 - **Typed or not.** Whoever types a command, or gives it with `-ex`, is told what it did (`Continuing.`, `Note: breakpoint 1 also set at pc …`), and asked before something is lost. In a script, in a command of the user's own and in a batch, it's just done. `with`, `eval`, `pipe`, `thread apply` and the like hand on which of the two it is.
 - **Long lines** break between arguments, fields, elements and parameters, and go on further in. `width` and `height` are those of the terminal, also after its size has changed; without a terminal, pages have no end. A batch breaks no lines.
+- **Who says no** to a question is told what comes of it, or nothing, as with gdb. `set interactive-mode` says whether somebody is there to be asked.
 - **Names of files** can stand in quotes, have a backslash in front of a blank, and begin with `~/`.
 
 **There's no Python.** An interpreter would need a C library in a program that has none. What people use it for has another way here: how a type is shown is a *view* (doc 04 §7), editors and larger tools use MI or DAP, and an agent uses `--report`. `python` says so, and names these.
@@ -190,9 +196,12 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:types_of_the_library_may_be_named_as_they_are_shown` | C | gdb says `std::vector<int>`, but knows it only as `std::vector<int, std::allocator<int> >`. |
 | `case:a_span_has_methods` | D | `window.size()` and `window[1]` of a `std::span` can't be called when the compiler has folded them in. |
 | `case:the_method_for_what_is_not_constant` | A | Of two methods `get()`, gdb takes the one for constant objects also where the object isn't. |
+| `case:a_base_for_numbers_is_shown_wherever_it_is_asked_for` | A | In a script, `show radix` says nothing. |
+| `case:a_letter_in_the_program_s_character_set` | C | With `set target-charset ISO-8859-1`, gdb knows `"é"` but not `'é'`, for it looks at how many bytes were typed. |
+| `case:a_condition_may_call_the_function_that_it_stands_at` | B | `break leaf if leaf(n) == 4`: the call comes by the breakpoint, whose condition calls the function again, and so on. The same with `set dprintf-style call` in the function that prints. `npkdebug` lets such a call pass. |
 | `case:members_without_a_name_are_explored` | B | `explore` fails at a member that has no name, and takes the rest of what a pipe holds for itself. |
 
-**Small ones** that no case asks for are named in `ALLOWED` of `tests/talks.py`, each with its reason: gdb loses the sign of a `_Float16`, or a character in front of an incomplete one; it takes the bits around a bit field for its own when that's cast to a structure; it doesn't add up two `_Bool`. `print/a main` has the address of `main`, and gdb says that it can't be converted. In a core file it finds the wide registers only if their area has a size that it knows: on processors with AMX, and on some of AMD's, it leaves them out or has no values, while `npkdebug` reads and writes where each part lies. Of `rwatch` for more than the processor can look after, npkdebug says so at once, and gdb when the program starts, which then can't go on. Of several functions with one name, gdb goes over them in the order of its own memory, and `npkdebug` by their addresses. `print x@entry` of a reference is what it led to when the function was called. A step into `memcpy`, with the C library's debug information at hand: gdb waits at the code that once chose the function, and the program runs to its end; `npkdebug` goes into the chosen one. gdb damages its own memory over some arrays larger than `max-value-size`. It takes a parameter of a folded function for unknown if a variable of the same name is, and `npkdebug` shows whichever is known. A field of a text or a slice of Rust can be asked for by its name. Behind `struct` Tab offers only structures and behind a `$` only variables and registers, where gdb lists the linker's names as well.
+**Small ones** that no case asks for are named in `ALLOWED` of `tests/talks.py`, each with its reason: gdb loses the sign of a `_Float16`, or a character in front of an incomplete one; it takes the bits around a bit field for its own when that's cast to a structure; it doesn't add up two `_Bool`. `print/a main` has the address of `main`, and gdb says that it can't be converted. In a core file it finds the wide registers only if their area has a size that it knows: on processors with AMX, and on some of AMD's, it leaves them out or has no values, while `npkdebug` reads and writes where each part lies. Of `rwatch` for more than the processor can look after, npkdebug says so at once, and gdb when the program starts, which then can't go on. Of several functions with one name, gdb goes over them in the order of its own memory, and `npkdebug` by their addresses. `print x@entry` of a reference is what it led to when the function was called. A step into `memcpy`, with the C library's debug information at hand: gdb waits at the code that once chose the function, and the program runs to its end; `npkdebug` goes into the chosen one. gdb damages its own memory over some arrays larger than `max-value-size`. It takes a parameter of a folded function for unknown if a variable of the same name is, and `npkdebug` shows whichever is known. A field of a text or a slice of Rust can be asked for by its name. `remove-symbol-file` finds a file by the name that it was given. A breakpoint in a file that `add-symbol-file` brought waits for the memory there; gdb lists it as `<PENDING>`. A wrong number in the list of `multiple-symbols ask` is named as it was typed, and gdb takes two away from it. With `verbose on`, `npkdebug` names a file when it reads it, and gdb again when it only looks at it again. `source x.py` says that there's no Python. A function that's called stops at a breakpoint whose condition calls another one, and that takes too long: sometimes gdb ends there with an internal error. A number too large for a process is cut to 32 bits by `attach`, so 4294967297 is process 1; for `npkdebug` it's none. `\p`, `\f` and `\t` in an extended prompt know what a command shows too, and not the other attributes of gdb's objects in Python. Behind `struct` Tab offers only structures and behind a `$` only variables and registers, where gdb lists the linker's names as well.
 
 **At a terminal**, where a case can't go (`tests/terminal.py`): Ctrl-C that stops the program also ends a loop that would let it go on at once (D). gdb goes on in the loop, and there's no way out of it.
 

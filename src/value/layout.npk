@@ -67,12 +67,14 @@ func:put_members = NIL(Desk->:d, Buf->:o, TypeId:b, int64:level, int64:base, boo
         }
         drop put_times(o, 32u8, level + 4i64);
         TypeKind:k = d.s.types[p.type.i].kind;
-        if (raw is_struct_kind(k)) { drop put_laid_out(d, o, p.type, name, level + 4i64, base + (is (union_) : 0i64 : at), hex); }
+        // One that goes by another name in this class stays closed
+        if ((raw is_struct_kind(k)) && (raw declared(d, p.type, "", false)).nick.len == 0i64) { drop put_laid_out(d, o, p.type, name, level + 4i64, base + (is (union_) : 0i64 : at), hex); }
         else { drop put_opened(d, o, p.type, name, level + 4i64, 0i64); }
         if (p.bit_len != 0i32) { drop put(o, " : "); drop put_signed(o, p.bit_len => int64); }
         drop put(o, ";\n");
     }
     int64:whole = raw type_size(d, b);
+    if (scoped) { bool:kept = d.types.no_methods; d.types.no_methods = true; drop put_nested(d, o, b, level, COLUMN); d.types.no_methods = kept; }
     if (!union_ && ends > 0i64) { drop put_hole(o, (whole * 8i64) - ends, "padding"); }
     drop put_byte(o, 10u8);
     drop put_times(o, 32u8, COLUMN + level + 4i64);

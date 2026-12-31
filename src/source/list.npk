@@ -443,6 +443,7 @@ func:search = NIL(Desk->:d, string:words, bool:back) never fails {
     Pattern:p = raw pattern_of(string_from_bytes(d.searched.ptr, d.searched.len), false);
     if (p.fault.len > 0i64) { drop wrong(d, Code.CliWords, p.fault); pass NIL; }
     int64:o = raw open_source(d, d.shown.file);
+    if (!(raw is_on(d, S_SOURCE_OPEN))) { drop wrong(d, Code.FileAccess, "source code access disabled"); pass NIL; }
     if (!(raw is_open(d, o))) { drop wrong(d, Code.FileAccess, raw shown_name(d, d.shown.file)); drop put(@d.said, ": No such file or directory."); pass NIL; }
     int64:line = is (back) : d.shown.last - 1i64 : d.shown.last + 1i64;
     int64:count = raw line_count(d, o);
@@ -470,10 +471,10 @@ func:search = NIL(Desk->:d, string:words, bool:back) never fails {
 func:show_folders = NIL(Desk->:d) never fails { drop say(d, "Source directories searched: "); drop say_line(d, raw source_path(d)); pass NIL; };
 
 // Puts folders in front of the others. Colons and blanks divide them.
-func:add_folders = NIL(Desk->:d, string:words, bool:alone) never fails {
+pub func:add_folders = NIL(Desk->:d, string:words, bool:alone) never fails {
     drop forget_sources(d);
     if (words.len == 0i64) {
-        if (!alone) { if (!(raw yes_if_typed(d, "Reinitialize source path to empty? "))) { pass NIL; } }
+        if (!alone) { if (!(raw typed_or_else(d, "Reinitialize source path to empty? ", ""))) { pass NIL; } }
         drop set_value(d, S_DIRECTORIES, "$cdir:$cwd");
         if (d.by_hand && !alone) { drop show_folders(d); }
         pass NIL;
@@ -550,7 +551,7 @@ func:unset_substitute = NIL(Desk->:d, string:words) never fails {
     string:from_ = raw copy_of(raw next_word(words, @at));
     if (at < words.len) { drop wrong(d, Code.CliWords, "Incorrect usage, too many arguments in command"); pass NIL; }
     if (from_.len == 0i64) {
-        if (!(raw yes_to(d, "Delete all source path substitution rules? "))) { pass NIL; }
+        if (!(raw yes_or_else(d, "Delete all source path substitution rules? ", "Canceled"))) { pass NIL; }
         drop list_clear(@d.substitutes);
     }
     else if (!(raw take_substitute(d, from_))) { drop wrong_name(d, Code.CliWords, "No substitution rule defined for `", from_, "'"); pass NIL; }

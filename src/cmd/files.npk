@@ -99,7 +99,7 @@ pub func:find_debug = NIL(Desk->:d, ImageId:i) never fails {
 
 // Says what's read, where somebody waits for it.
 pub func:say_reading = NIL(Desk->:d, string:given) never fails {
-    if (!d.by_hand) { pass NIL; }
+    if (!(raw tells_reading(d, true))) { pass NIL; }
     drop say(d, "Reading symbols from ");
     drop say(d, given);
     drop say(d, "...\n");
@@ -135,7 +135,7 @@ pub func:exchange_program = NIL(Desk->:d, string:path) never fails {
 };
 
 // Whether another file may take the place of the one that runs.
-func:may_change = bool(Desk->:d) never fails { pass d.s.here_process.i == 0i64 || (raw yes_if_typed(d, "A program is being debugged already.\nAre you sure you want to change the file? ")); };
+func:may_change = bool(Desk->:d) never fails { pass d.s.here_process.i == 0i64 || (raw typed_or_else(d, "A program is being debugged already.\nAre you sure you want to change the file? ", "File not changed.")); };
 // The file that the program's names are from, or none. One that has just been read doesn't count yet.
 func:names_from = ImageId(Desk->:d) never fails { pass raw names_before(d, NO_IMAGE); };
 func:names_before = ImageId(Desk->:d, ImageId:new) never fails {
@@ -149,7 +149,7 @@ func:may_exchange_names = bool(Desk->:d, string:given) never fails {
     pass raw yes_if_typed(d, string_concat(string_concat("Load new symbol table from \"", given), "\"? "));
 };
 func:say_if_bare = NIL(Desk->:d, string:given) never fails {
-    if (d.by_hand && !(raw has_debug(@d.s, @d.f))) { drop say(d, "(No debugging symbols found in "); drop say(d, given); drop say(d, ")\n"); }
+    if ((raw tells_reading(d, true)) && !(raw has_debug(@d.s, @d.f))) { drop say(d, "(No debugging symbols found in "); drop say(d, given); drop say(d, ")\n"); }
     pass NIL;
 };
 
@@ -189,9 +189,9 @@ func:run_instead = NIL(Desk->:d, ImageId:new, string:path) never fails {
 func:load_file = NIL(Desk->:d, string:words) never fails {
     FileWords:x = raw read_file_words(d, words, false);
     if (!x.good) { pass NIL; }
-    d.reads_never = x.only_names;
+    d.reads_never = x.only_names || d.s.options.reads_never;
     drop load_program(d, x.path);
-    d.reads_never = false;
+    d.reads_never = d.s.options.reads_never;
     if (!d.failed) { drop say_read_now(d, @x); }
     pass NIL;
 };
@@ -250,7 +250,7 @@ struct:FileWords = {
     bool:only_names;               // -readnever: only the names of its symbols
     uint64:moved;
 };
-func:at_home = string(Desk->:d, string:p) never fails {
+pub func:at_home = string(Desk->:d, string:p) never fails {
     if (!(raw same(p, "~")) && !(raw begins(p, "~/"))) { pass raw copy_of(p); }
     pass string_concat(raw from_environment(d, "HOME"), raw from(p, 1i64));
 };
@@ -283,6 +283,20 @@ func:read_file_words = FileWords(Desk->:d, string:words, bool:may_move) never fa
 };
 func:say_read_now = NIL(Desk->:d, FileWords->:x) never fails { if (d.by_hand && x.now) { drop say(d, "Expanding full symbols from "); drop say(d, x.path); drop say_line(d, "..."); } pass NIL; };
 
+// `-s FILE`
+pub func:only_symbols = NIL(Desk->:d, string:path) never fails {
+    drop symbol_file(d, raw as_words(path));
+    if (!d.failed) { drop files_are_new(d); }
+    pass NIL;
+};
+// `-e FILE`
+pub func:only_program = NIL(Desk->:d, string:path) never fails { drop exec_file(d, raw as_words(path)); pass NIL; };
+// A name as it's written where words are read as a shell reads them.
+func:as_words = string(string:path) never fails {
+    Buf:q = raw buf_new();
+    for (int64:i in 0i64...path.len) { drop put_byte(@q, 92u8); drop put_byte(@q, raw byte_at(path, i)); }
+    pass raw buf_take(@q);
+};
 func:symbol_file = NIL(Desk->:d, string:given) never fails {
     if (given.len == 0i64) {
         ImageId:old_ = raw names_from(d);
@@ -390,6 +404,12 @@ func:add_symbol_file = NIL(Desk->:d, string:words) never fails {
     pass NIL;
 };
 
+func:remove_added = NIL(Desk->:d, ImageId:i) never fails {
+    if (!(raw yes_if_typed(d, string_concat(string_concat("Remove symbol table from file \"", raw name_text(@d.s, d.s.images[i.i].path)), "\"? ")))) { pass NIL; }
+    drop forget_image(d, i);
+    drop renew_stops(d);
+    pass NIL;
+};
 func:remove_symbol_file = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "remove-symbol-file: no symbol file provided"); pass NIL; }
     if (raw begins(words, "-a")) {
@@ -397,20 +417,14 @@ func:remove_symbol_file = NIL(Desk->:d, string:words) never fails {
         if (v.len == 0i64) { drop wrong(d, Code.CliWords, "remove-symbol-file: no address provided"); pass NIL; }
         uint64:at = (raw digits(v, is (raw begins(v, "0x")) : 2i64 : 0i64, is (raw begins(v, "0x")) : 16u64 : 10u64)).value;
         ImageId:i = raw image_at(@d.s, at);
-        if (d.s.images[i.i].kind != ImageKind.Library) { drop wrong(d, Code.NameUnknown, "No symbol file found"); pass NIL; }
-        if (!(raw yes_if_typed(d, string_concat(string_concat("Remove symbol table from file \"", raw name_text(@d.s, d.s.images[i.i].path)), "\"? ")))) { pass NIL; }
-        drop forget_image(d, i);
-        drop renew_stops(d);
+        if (!(raw is_added(d, i.i))) { drop wrong(d, Code.NameUnknown, "No symbol file found"); pass NIL; }
+        drop remove_added(d, i);
         pass NIL;
     }
     int64:at = 0i64;
     string:path = raw absolute(raw at_home(d, raw next_shell_word(words, @at)));
     for (int64:i in 1i64...d.s.images.count) {
-        if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Library && (raw same(raw name_text(@d.s, d.s.images[i].path), path))) {
-            drop forget_image(d, ImageId{ i: i });
-            drop renew_stops(d);
-            pass NIL;
-        }
+        if ((raw is_added(d, i)) && (raw same(raw name_text(@d.s, d.s.images[i].path), path))) { drop remove_added(d, ImageId{ i: i }); pass NIL; }
     }
     drop wrong(d, Code.NameUnknown, "No symbol file found");
     pass NIL;

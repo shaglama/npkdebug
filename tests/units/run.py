@@ -155,6 +155,10 @@ def index(program, folder):
             for _ in range(8):
                 if '"' in node["says"].get("name", ""):
                     return re.match(r'"(.*)"\)$', node["says"]["name"])[1].replace('\\"', '"'), node
+                # `typedef struct { ... } Named;` has a name for the linker, and no other: its length and itself
+                own = re.match(r'"(\d+)(.*)"\)$', node["says"].get("linkage_name", ""))
+                if node["tag"] in into and own and int(own[1]) == len(own[2]):
+                    return own[2], node
                 to = node["says"].get("specification") or node["says"].get("abstract_origin")
                 if not to:
                     return None, node

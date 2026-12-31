@@ -1,0 +1,62 @@
+// Which characters the program's texts are made of: UTF-8, or a set with one byte for each character (plan doc 02 §4, WP-15).
+//
+// `set target-charset` chooses it. What's shown is UTF-8 always, or bytes by their numbers.
+
+mod:charset;
+
+use "../contracts/diag_catalog.npk".*;
+use "../io/text.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "./charset_tables.npk".*;
+
+fixed uint32:NO_SIGN = 65533u32;
+
+// The row of a set by its name, or -1.
+func:charset_row = int64(string:name) never fails {
+    for (int64:i in 0i64...CHARSET_COUNT) {
+        string:row = string_from_bytes(CHARSETS[i].ptr, CHARSETS[i].len);
+        int64:ends = raw find_byte(row, 1u8, 0i64);
+        string:names = raw part(row, 0i64, ends);
+        int64:at = 0i64;
+        while (at < names.len) decreases names.len - at { if (raw same(raw next_word(names, @at), name)) { pass i; } }
+    }
+    pass 0i64 - 1i64;
+};
+func:is_of_utf8 = bool(string:name) never fails { pass (raw same(name, "UTF-8")) || (raw same(name, "UTF8")) || (raw same(name, "ISO-10646/UTF8/")) || (raw same(name, "ISO-10646/UTF-8/")) || (raw same(name, "ISO-IR-193")) || (raw same(name, "WCHAR_T")); };
+
+// Whether npkdebug can read texts of a set. `wide`: for characters of several bytes, and there it's UTF-16 or UTF-32.
+pub func:knows_charset = bool(string:name, bool:wide) never fails {
+    if (raw same(name, "auto")) { pass true; }
+    if (wide) { pass (raw begins(name, "UTF-16")) || (raw begins(name, "UTF16")) || (raw begins(name, "UTF-32")) || (raw begins(name, "UTF32")) || (raw begins(name, "UCS")) || (raw same(name, "WCHAR_T")); }
+    pass (raw is_of_utf8(name)) || (raw charset_row(name)) >= 0i64;
+};
+// From now on texts are read by this set. It's one that's known.
+pub func:learn_charset = NIL(Desk->:d, string:name) never fails {
+    drop list_clear(@d.letters);
+    d.text_utf8 = is (raw same(name, "auto")) : d.locale_utf8 : raw is_of_utf8(name);
+    if (d.text_utf8 || (raw same(name, "auto"))) { pass NIL; }
+    int64:i = raw charset_row(name);
+    if (i < 0i64) { pass NIL; }
+    string:row = string_from_bytes(CHARSETS[i].ptr, CHARSETS[i].len);
+    int64:at = (raw find_byte(row, 1u8, 0i64)) + 1i64;
+    if ((raw byte_at(row, at)) == 65u8) { for (int64:c in 0i64...128i64) { drop list_push(@d.letters, c =>! uint32); } }
+    at = at + 1i64;
+    while (at < row.len && d.letters.count < 256i64) decreases row.len - at {
+        uint8:c = raw byte_at(row, at);
+        int64:n = is (c < 128u8) : 1i64 : is (c < 224u8) : 2i64 : is (c < 240u8) : 3i64 : 4i64;
+        uint32:v = (c => uint32) & (is (n == 1i64) : 127u32 : is (n == 2i64) : 31u32 : is (n == 3i64) : 15u32 : 7u32);
+        for (int64:k in 1i64...n) { v = (v << 6u32) | (((raw byte_at(row, at + k)) & 63u8) => uint32); }
+        drop list_push(@d.letters, v);
+        at = at + n;
+    }
+    pass NIL;
+};
+// What a byte is, or NO_SIGN. Only with a table.
+pub func:letter_of_byte = uint32(Desk->:d, uint8:c) never fails { pass is ((c => int64) < d.letters.count) : d.letters[c => int64] : NO_SIGN; };
+pub func:is_letter_there = bool(uint32:c) pure never fails { pass c != NO_SIGN; };
+// The byte that a character is in the program, or -1.
+pub func:byte_of_letter = int64(Desk->:d, uint32:c) never fails {
+    for (int64:i in 0i64...d.letters.count) { if (d.letters[i] == c && c != NO_SIGN) { pass i; } }
+    pass 0i64 - 1i64;
+};

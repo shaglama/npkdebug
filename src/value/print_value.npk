@@ -35,6 +35,7 @@ use "./printable.npk".*;
 use "../lang/cpp_casts.npk".*;
 use "../lang/rust.npk".*;
 use "../view/show.npk".*;
+use "./charset.npk".*;
 
 // How something is to look: the settings of `set print`, and what the command said otherwise.
 #[derive(Copy)]
@@ -100,18 +101,12 @@ func:put_place_to = NIL(Desk->:d, Buf->:o, uint64:at, Look->:l) never fails {
 
 // --- characters ---------------------------------------------------------------------------------------------------------------------------------------
 
-pub func:is_utf8 = bool(Desk->:d) never fails {
-    string:asked = raw text_value(d, S_TARGET_CHARSET);
-    if (!(raw begins(asked, "auto"))) { pass (raw find(asked, "UTF", 0i64)) >= 0i64 || (raw find(asked, "utf", 0i64)) >= 0i64; }
-    pass d.locale_utf8;
-};
-
 #[derive(Copy)]
 enum:Decoded = { Good; Bad; Cut; };                            // Cut: the text ends inside of it
 #[derive(Copy)]
 struct:Sign = { Decoded:how; uint32:code; int64:len; };        // a character, and how many bytes it takes
 
-func:read_sign = Sign(Block:b, int64:at, int64:ends, int64:width, bool:utf8) never fails {
+func:read_sign = Sign(Desk->:d, Block:b, int64:at, int64:ends, int64:width) never fails {
     if (width == 4i64) { uint32:c = raw get32(b, at); pass Sign{ how: is (c < 1114112u32 && !(c >= 55296u32 && c < 57344u32)) : Decoded.Good : Decoded.Bad, code: c, len: 4i64 }; }
     if (width == 2i64) {
         uint32:c = (raw get16(b, at)) => uint32;
@@ -123,9 +118,10 @@ func:read_sign = Sign(Block:b, int64:at, int64:ends, int64:width, bool:utf8) nev
         }
         pass Sign{ how: is (c >= 56320u32 && c < 57344u32) : Decoded.Bad : Decoded.Good, code: c, len: 2i64 };
     }
+    if (d.letters.count > 0i64) { uint32:own = raw letter_of_byte(d, raw get8(b, at)); pass Sign{ how: is (raw is_letter_there(own)) : Decoded.Good : Decoded.Bad, code: own, len: 1i64 }; }
     uint32:c = (raw get8(b, at)) => uint32;
     if (c < 128u32) { pass Sign{ how: Decoded.Good, code: c, len: 1i64 }; }
-    if (!utf8) { pass Sign{ how: Decoded.Bad, code: c, len: 1i64 }; }
+    if (!d.text_utf8) { pass Sign{ how: Decoded.Bad, code: c, len: 1i64 }; }
     int64:n = is (c >= 194u32 && c < 224u32) : 2i64 : is (c >= 224u32 && c < 240u32) : 3i64 : is (c >= 240u32 && c < 248u32) : 4i64 : is (c >= 248u32 && c < 252u32) : 5i64 : is (c >= 252u32 && c < 254u32) : 6i64 : 0i64;
     if (n == 0i64) { pass Sign{ how: Decoded.Bad, code: c, len: 1i64 }; }
     uint32:v = c & (is (n == 2i64) : 31u32 : is (n == 3i64) : 15u32 : 7u32);
@@ -186,7 +182,6 @@ pub func:put_text_of = NIL(Desk->:d, Buf->:o, Block:b, int64:at, int64:count, in
     bool:dots = more;
     if (!more && n > 0i64) { bool:zero = true; for (int64:i in 0i64...width) { if ((raw get8(b, at + ((n - 1i64) * width) + i)) != 0u8) { zero = false; } } if (zero) { n = n - 1i64; } }
     if (n == 0i64) { drop put(o, prefix); drop put(o, "\"\""); pass NIL; }
-    bool:utf8 = raw is_utf8(d);
     int64:ends = at + (n * width);
     int64:i = at;
     int64:shown = 0i64;
@@ -196,7 +191,7 @@ pub func:put_text_of = NIL(Desk->:d, Buf->:o, Block:b, int64:at, int64:count, in
     int64:most = is (l.characters < 0i64) : 9223372036854775807i64 : l.characters;
     int64:turn = is (l.repeats < 0i64) : 9223372036854775807i64 : l.repeats;
     while (i < ends && shown < most) decreases ends - i {
-        Sign:s = raw read_sign(b, i, ends, width, utf8);
+        Sign:s = raw read_sign(d, b, i, ends, width);
         if (s.len < 1i64) { break; }
         if (s.how == Decoded.Cut) {
             if (open) { drop put_byte(o, 34u8); open = false; }
@@ -271,7 +266,7 @@ func:put_char = NIL(Desk->:d, Buf->:o, TypeId:t, uint128:bits, int64:size) never
     drop put_byte(o, 39u8);
     bool:after = false;
     int64:width = is (size == 2i64) : 2i64 : is (size >= 4i64) : 4i64 : 1i64;
-    Sign:s = raw read_sign(b, 0i64, width, width, raw is_utf8(d));
+    Sign:s = raw read_sign(d, b, 0i64, width, width);
     if (s.how == Decoded.Cut) { s.how = Decoded.Bad; }
     drop put_sign(o, b, 0i64, s, width, 39u8, @after);
     drop put_byte(o, 39u8);
@@ -440,6 +435,14 @@ pub func:put_formatted = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails
     else if (f == 99u8) {                                                                                   // c
         int64:one = is (size > 1i64 && !(t.kind == TypeKind.Character)) : 1i64 : size;
         int128:n = raw signed_from(bits, one, sign);
+        int64:base = raw number_of(d, S_OUTPUT_RADIX);
+        if (base != 10i64) {
+            // In such a base a character is a number
+            uint128:part_ = is (one >= 16i64) : bits : bits & ((1u128 << ((one * 8i64) =>! uint128)) - 1u128);
+            drop put(o, is (base == 16i64) : "0x" : is (part_ == 0u128) : "" : "0");
+            drop put_bits(o, part_, is (base == 16i64) : 4u128 : 3u128, 0i64, false);
+            pass NIL;
+        }
         TypeId:ct = is (t.kind == TypeKind.Character) : raw value_type(d, v) : raw known_type(d, is (sign) : T_SCHAR : T_UCHAR);
         drop put_whole(o, n, sign);
         drop put_byte(o, 32u8);
@@ -473,6 +476,14 @@ func:put_plain_number = NIL(Desk->:d, Buf->:o, ValueId:v) never fails {
     if (t.kind == TypeKind.Decimal) { drop put_tens(o, raw tens_of(bits, size)); pass NIL; }
     if (t.kind == TypeKind.Enumeration) { drop read_parts(d, p); t = d.s.types[p.i]; }
     int128:n = raw signed_from(bits, size, t.has_sign);
+    int64:base = raw number_of(d, S_OUTPUT_RADIX);
+    if (base != 10i64 && t.kind != TypeKind.Enumeration && t.kind != TypeKind.Flags) {
+        // As if a letter had asked for it
+        Look:own = raw look_now(d);
+        own.format = is (base == 16i64) : 120u8 : 111u8;
+        drop put_formatted(d, o, v, @own);
+        pass NIL;
+    }
     if (t.kind == TypeKind.Boolean && (n == 0i128 || n == 1i128)) { drop put(o, is (n == 1i128) : "true" : "false"); pass NIL; }
     if (t.kind == TypeKind.Enumeration || t.kind == TypeKind.Flags) {
         if (d.types.more[p.i].bit_flags && t.has_sign == false && (raw type_name(d, p)).len > 0i64 && t.entry.of.i == 0i64) { drop put_register_flags(d, o, p, n =>! uint128); pass NIL; }

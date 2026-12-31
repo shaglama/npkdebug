@@ -43,6 +43,7 @@ OWN_SENTENCE = {
 }
 OWN_SENTENCE["auto-load safe-path"] = (f"List of directories from which it is safe to auto-load files is {HOLE}.\x02/\x03Auto-load files are safe to load from any directory."
                                        "\x02\x03There is no directory from which it is safe to auto-load files.")
+OWN_SENTENCE["history filename"] = f"The filename in which to record the command history is \"{HOLE}\"."
 OWN_SENTENCE["auto-load local-gdbinit"] = (f"Auto-loading of .npkdebuginit script from current directory is {HOLE}.")
 # Names that gdb knows and doesn't list any more. They take part in what a short name could mean.
 OLD = ["flushregs", "goto-bookmark", "info auto-load-scripts", "save-tracepoints", "tabset", "target record"]

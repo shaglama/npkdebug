@@ -185,6 +185,7 @@ pub func:put_values = NIL(Desk->:d, Buf->:o, TypeId:t) never fails {
     for (int64:i in 0i64...n) {
         TypePart:p = raw type_part(d, t, i);
         if (i > 0i64) { drop put(o, ", "); }
+        if (d.types.for_screen) { drop may_break(d, o, 4i64); }
         drop put(o, raw name_text(@d.s, p.name));
         if (p.at != due) {
             drop put(o, " = ");
@@ -205,7 +206,9 @@ pub func:put_opened = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:indent
     if (d.s.types[b.i].declared_only) { b = raw definition_of(d, b); }
     Type:k = d.s.types[b.i];
     bool:open_it = (raw is_made(k.kind)) && (depth >= 1i64 || (k.name.i == 0i64 && depth >= 0i64));
-    if (!open_it || x.nick.len > 0i64) { drop put_declared(o, x.front, raw either(x.nick.len > 0i64, x.nick, raw base_name(d, b)), x.around); pass NIL; }
+    bool:short_ = x.nick.len > 0i64 && t.i != d.types.itself.i;
+    d.types.itself = NO_TYPE;
+    if (!open_it || short_) { drop put_declared(o, x.front, raw either(short_, x.nick, raw base_name(d, b)), x.around); pass NIL; }
     // What a class has in it doesn't depend on the language that counts now
     bool:scoped = b.i != 0i64 && (!(raw names_need_words(d, b)) || (k.entry.of.i != 0i64 && !(raw is_c_unit(d, k.entry.of))));
     drop put(o, x.front);
@@ -252,6 +255,7 @@ pub func:put_opened = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:indent
         }
         if (is_class && !k.declared_only) {
             if (!d.types.no_methods) { drop put_methods(d, o, b, indent, @section); }
+            drop put_nested(d, o, b, indent, 0i64);
             if (!d.types.no_typedefs) { drop put_typedefs(d, o, b, indent, @section); }
             if (o.len == start) { drop put_times(o, 32u8, indent + 4i64); drop put(o, "<no data fields>\n"); }
         }

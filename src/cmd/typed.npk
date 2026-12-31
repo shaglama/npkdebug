@@ -17,12 +17,21 @@ use "./settings.npk".*;
 
 // --- questions --------------------------------------------------------------------------------------------------------------------
 
+// `set interactive-mode`: whether somebody is there for questions. By itself it's whoever sits at a terminal.
+pub func:somebody_answers = bool(Desk->:d) never fails {
+    if (d.s.options.batch) { pass false; }
+    string:how = raw text_value(d, S_INTERACTIVE_MODE);
+    pass is (raw same(how, "auto")) : d.input.terminal : raw same(how, "on");
+};
+
 // Asks whether it's to be done. Where nobody can answer, it is.
-pub func:yes_to = bool(Desk->:d, string:question) never fails {
+pub func:yes_to = bool(Desk->:d, string:question) never fails { pass raw yes_or_else(d, question, "Not confirmed."); };
+// Who says no is told `otherwise`, or nothing if that's empty.
+pub func:yes_or_else = bool(Desk->:d, string:question, string:otherwise) never fails {
     if (!(raw is_on(d, S_CONFIRM))) { pass true; }
     drop say(d, question);
     drop say(d, "(y or n) ");
-    if (!d.input.terminal || d.s.options.batch) { drop say(d, "[answered Y; input not from terminal]\n"); pass true; }
+    if (!(raw somebody_answers(d))) { drop say(d, "[answered Y; input not from terminal]\n"); pass true; }
     drop write_out(d);
     Buf:line = raw buf_new();
     defer { drop buf_free(@line); }
@@ -31,7 +40,7 @@ pub func:yes_to = bool(Desk->:d, string:question) never fails {
     while (true) unbounded {
         bool:some = raw read_line(@d.input, @line);
         d.unfinished = "";                                     // the line of the question has its end
-        if (!some) { if (d.input.left_) { pass false; } answer = true; break; }
+        if (!some) { if (d.input.left_) { pass false; } drop say(d, "EOF [assumed Y]\n"); answer = true; break; }
         uint8:c = raw byte_at(raw trim(raw buf_view(@line)), 0i64);
         if (c == 121u8 || c == 89u8) { answer = true; break; }
         if (c == 110u8 || c == 78u8) { break; }
@@ -40,7 +49,7 @@ pub func:yes_to = bool(Desk->:d, string:question) never fails {
         drop say(d, "(y or n) ");
         drop write_out(d);
     }
-    if (!answer) { drop wrong(d, Code.CliWords, "Not confirmed."); }
+    if (!answer && otherwise.len > 0i64) { drop wrong(d, Code.CliWords, otherwise); }
     pass answer;
 };
 // The other way round: without somebody to answer, it's no.
@@ -48,7 +57,7 @@ pub func:no_unless_typed = bool(Desk->:d, string:question) never fails {
     if (!(raw is_on(d, S_CONFIRM))) { pass false; }
     drop say(d, question);
     drop say(d, "(y or [n]) ");
-    if (!d.input.terminal || d.s.options.batch) { drop say(d, "[answered N; input not from terminal]\n"); pass false; }
+    if (!(raw somebody_answers(d))) { drop say(d, "[answered N; input not from terminal]\n"); pass false; }
     drop write_out(d);
     Buf:line = raw buf_new();
     defer { drop buf_free(@line); }
@@ -59,6 +68,7 @@ pub func:no_unless_typed = bool(Desk->:d, string:question) never fails {
 };
 // What a script just does, without a question.
 pub func:yes_if_typed = bool(Desk->:d, string:question) never fails { if (!d.by_hand) { pass true; } pass raw yes_to(d, question); };
+pub func:typed_or_else = bool(Desk->:d, string:question, string:otherwise) never fails { if (!d.by_hand) { pass true; } pass raw yes_or_else(d, question, otherwise); };
 
 // --- lines from before --------------------------------------------------------------------------------------------------------------
 

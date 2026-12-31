@@ -67,7 +67,27 @@ func:note_met = NIL(Desk->:d) never fails {
 };
 pub func:is_stuck = bool(Desk->:d) never fails { pass d.failed && d.run.midway && d.code == Code.RunMemory && (raw begins(raw buf_view(@d.said), "Warning:")); };
 // Tells why the program stopped, and where. `in_line`: a step ended in the function where it began, so the line is enough.
+func:say_switch = NIL(Desk->:d) never fails {
+    drop say(d, "[Switching to ");
+    drop put_thread(d, @d.out, d.s.here_thread);
+    drop say_line(d, "]");
+    pass NIL;
+};
 pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
+    int64:from_ = raw quiet_from(d);
+    ThreadId:was = before;
+    if (from_ >= 0i64 && !d.failed && d.run.why != Why.Ended && (raw runs(d))) {
+        // That it's another thread or that a signal came is said all the same
+        if (d.s.here_thread.i != was.i && was.i != 0i64) { drop say_switch(d); was = d.s.here_thread; }
+        if (d.run.why == Why.Signal) { drop say_signal(d, d.s.here_thread); }
+        from_ = d.out.len;
+    }
+    drop report_news(d, was, in_line);
+    drop quiet_to(d, from_);
+    if (!d.failed && (raw is_on(d, S_EXEC_DONE_DISPLAY))) { drop say_line(d, "completed."); }
+    pass NIL;
+};
+func:report_news = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
     // What was still to be done at an earlier stop isn't done any more
     d.goings = (d.goings + 1i64) & 1152921504606846975i64;
     d.after_stop = "";
@@ -92,7 +112,7 @@ pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails 
         uint64:pc = raw register_of(d, d.s.here_thread, RIP);
         for (int64:k in 0i64...d.run.calls.count) { if (d.run.calls[k].home == pc) { drop end_call(d, k); drop list_clear(@d.run.met); drop list_around_frame(d); pass NIL; } }
     }
-    if (!d.failed) { drop hook_of_stop(d); }
+    if (!d.failed && !d.run.told_already) { drop hook_of_stop(d); }
     // What's to be done at the breakpoints that were hit, the first one first. `silent` in front says that nobody is told
     int64:told = 0i64 - 1i64;
     if (d.run.why == Why.Place) {
@@ -102,16 +122,14 @@ pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails 
             if (!silent && told < 0i64) { told = i; }
             d.after_stop = string_concat(string_from_bytes(d.after_stop.ptr, d.after_stop.len), raw from(own, is (silent) : 7i64 : 0i64));
         }
+        if (d.run.told_already) { d.run.told_already = false; d.run.no_reason = false; drop list_clear(@d.run.met); told = 0i64 - 1i64; }
         if (told < 0i64 && d.run.hits.count > 0i64) { drop delete_hit(d); pass NIL; }
     }
-    if (d.s.here_thread.i != before.i && before.i != 0i64) {
-        drop say(d, "[Switching to ");
-        drop put_thread(d, @d.out, d.s.here_thread);
-        drop say_line(d, "]");
-    }
+    if (d.s.here_thread.i != before.i && before.i != 0i64) { drop say_switch(d); }
     if ((d.run.why == Why.Trap || d.run.why == Why.Back) && d.run.event_words.len > 0i64) { drop say(d, d.run.event_words); }
-    if (d.run.why == Why.Signal) { drop say_signal(d, d.s.here_thread); drop show_stop(d); }
-    else if (d.run.why == Why.Place && d.run.hits.count == 0i64 && d.run.event_words.len > 0i64) { drop say(d, d.run.event_words); drop show_stop(d); }
+    if (d.run.too_late) { d.run.too_late = false; d.run.no_reason = true; drop say_line(d, "\nProgram stopped."); drop show_stop(d); }
+    else if (d.run.why == Why.Signal) { drop say_signal(d, d.s.here_thread); drop show_stop(d); }
+    else if (d.run.why == Why.Place && d.run.hits.count == 0i64 && d.run.event_words.len > 0i64) { drop say(d, d.run.event_words); if (!d.run.library_event) { drop show_stop(d); } }
     else if (d.run.why == Why.Place && (raw say_watched(d, told))) { drop show_stop(d); }
     else if (d.run.why == Why.Place && d.run.hits.count > 0i64) {
         told = raw first_break(d);
@@ -226,7 +244,7 @@ func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
     }
     if (words.len > 0i64) { drop set_value(d, S_ARGS, words); }
     if (raw can_go(d)) {
-        if (!(raw yes_if_typed(d, "The program being debugged has been started already.\nStart it from the beginning? "))) { pass NIL; }
+        if (!(raw typed_or_else(d, "The program being debugged has been started already.\nStart it from the beginning? ", "Program not restarted."))) { pass NIL; }
         drop kill_it(d);
         drop drop_stops_of_threads(d);
     }
@@ -245,7 +263,7 @@ func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
         drop list_push(@env, move(e));
     }
     string:folder = raw copy_of(raw text_value(d, S_CWD));
-    StartOrder:o = StartOrder{ program: raw copy_of(d.program_path), words: raw copy_of(raw text_value(d, S_ARGS)), environment: move(env),
+    StartOrder:o = StartOrder{ terminal: raw copy_of(raw text_value(d, S_INFERIOR_TTY)), program: raw copy_of(d.program_path), words: raw copy_of(raw text_value(d, S_ARGS)), environment: move(env),
                                folder: move(folder), shell: is (raw is_on(d, S_STARTUP_WITH_SHELL)) : raw shell_path(d) : "",
                                wrapper: raw copy_of(raw text_value(d, S_EXEC_WRAPPER)), random_places: !(raw is_on(d, S_DISABLE_RANDOMIZATION)) };
     if (!(raw has_live(d))) { d.s.last_thread_number = 0i64; d.run.most_threads = 1i64; }
@@ -263,7 +281,7 @@ func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
     drop renew_stops(d);
     d.run.beginning = true;
     if (how == StartHow.NotAtAll && !(raw traps_fit(d))) { d.run.beginning = false; pass NIL; }
-    if (how == StartHow.NotAtAll) { d.run.beginning = false; drop say_line(d, "\nProgram stopped."); drop show_stop(d); drop show_displays(d); pass NIL; }
+    if (how == StartHow.NotAtAll) { d.run.beginning = false; drop say_line(d, "\nProgram stopped."); int64:from_ = raw quiet_from(d); drop show_stop(d); drop quiet_to(d, from_); drop show_displays(d); pass NIL; }
     d.run.fresh = true;
     drop go_on(d);
     d.run.beginning = false;
@@ -406,7 +424,7 @@ func:handle = NIL(Desk->:d, string:words) never fails {
     for (int64:k in 0i64...asked.count) {
         int64:row = asked[k];
         string:w = raw copy_of(raw signal_name(row));
-        if ((raw same(w, "SIGTRAP")) || (raw same(w, "SIGINT"))) { if (!(raw yes_to(d, string_concat(w, " is used by the debugger.\nAre you sure you want to change it? ")))) { pass NIL; } }
+        if ((raw same(w, "SIGTRAP")) || (raw same(w, "SIGINT"))) { if (!(raw yes_or_else(d, string_concat(w, " is used by the debugger.\nAre you sure you want to change it? "), "Not confirmed, unchanged."))) { pass NIL; } }
         meant[row] = true;
     }
     for (int64:k in 0i64...acts.count) {

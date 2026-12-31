@@ -326,7 +326,54 @@ pub func:look_up_symbol = Meaning(Desk->:d, string:name) never fails {
     m.symbol = n;
     pass m;
 };
+// `set case-sensitive off`: the name that's really there, if one is the same but for small and capital letters.
+pub func:any_case = bool(Desk->:d) never fails { pass raw same(raw text_value(d, S_CASE_SENSITIVE), "off"); };
+pub func:in_its_case = string(Desk->:d, Scene->:s, string:name) never fails {
+    List<DieRef>:blocks = raw blocks_of(d, s);
+    int64:i = blocks.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        List<DieRef>:names = raw list_init::<DieRef>(8i64);
+        drop names_of_block(d, blocks[i], @names);
+        for (int64:k in 0i64...names.count) { string:own = raw name_at(d, names[k]); if (raw same_letters(own, name)) { pass own; } }
+    }
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        NameIndex:x = raw index_of(@d.s, @d.dw, f);
+        for (int64:k in 0i64...x.count) {
+            NameRow:r = raw name_row(x, k);
+            Saying:own = raw entry_name(@d.s, @d.dw, r.entry);
+            if (own.len == name.len) { if (raw same_letters(raw said_text(own), name)) { pass raw copy_of(raw said_text(own)); } }
+        }
+    }
+    for (int64:k in 1i64...d.s.images.count) {
+        Image:m = d.s.images[k];
+        if (m.file < 0i64) { continue; }
+        for (int64:n in m.first_symbol...(m.first_symbol + m.symbol_count)) {
+            string:own = raw symbol_name(@d.s, @d.f, ImageId{ i: k }, SymbolId{ i: n });
+            if (raw ends_in(own, "@plt")) { own = raw copy_of(raw part(own, 0i64, own.len - 4i64)); }
+            if (raw same_letters(own, name)) { pass raw copy_of(own); }
+        }
+    }
+    pass "";
+};
 pub func:look_up = Meaning(Desk->:d, Scene->:s, string:name) never fails {
+    Meaning:m = raw look_up_as_said(d, s, name);
+    if (m.kind != MeaningKind.Nothing || !(raw any_case(d))) { pass m; }
+    string:own = raw in_its_case(d, s, name);
+    pass is (own.len == 0i64) : m : raw look_up_as_said(d, s, own);
+};
+// The name as the program has it.
+pub func:as_written = string(Desk->:d, string:name) never fails {
+    if (!(raw any_case(d))) { pass raw copy_of(name); }
+    Scene:s = raw scene_here(d);
+    Meaning:m = raw look_up_as_said(d, @s, name);
+    if (m.kind != MeaningKind.Nothing) { pass raw copy_of(name); }
+    string:own = raw in_its_case(d, @s, name);
+    if (own.len == 0i64) { pass raw copy_of(name); }
+    pass own;
+};
+func:look_up_as_said = Meaning(Desk->:d, Scene->:s, string:name) never fails {
     Meaning:m = raw look_up_local(d, s, name);
     if (m.kind == MeaningKind.Nothing) { m = raw look_up_global(d, s, name); }
     if (m.kind == MeaningKind.Nothing && (raw find_byte(name, 40u8, 0i64)) > 0i64) {
@@ -350,7 +397,10 @@ pub func:look_up_tag = TypeId(Desk->:d, Scene->:s, string:name, TypeKind:kind) n
         Meaning:t = raw own_type(d, blocks[i], name, true);
         if (t.kind == MeaningKind.TypeName) { pass raw type_of(d, t.entry); }
     }
-    pass raw tag_named(d, name, kind, s.in_unit);
+    TypeId:found = raw tag_named(d, name, kind, s.in_unit);
+    if (found.i != 0i64 || !(raw any_case(d))) { pass found; }
+    string:own = raw in_its_case(d, s, name);
+    pass is (own.len == 0i64) : found : raw tag_named(d, own, kind, s.in_unit);
 };
 
 // The entry that another one lies in, or NO_DIE for one directly below the unit.

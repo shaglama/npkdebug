@@ -305,6 +305,7 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
                 uint64:x = (p.attribute => int64) =>! uint64;
                 uint64:form = (p.form => int64) =>! uint64;
                 if (x == AT_NAME) { name = raw read_said(d, @u, b, section, @r, form, p.constant); }
+                else if (x == AT_LINKAGE_NAME && what == What.Tag) { Saying:v = raw name_for_linker(raw read_said(d, @u, b, section, @r, form, p.constant)); if (name.what == Said.Nothing) { name = v; } }
                 else if (x == AT_DECLARATION) { declared = (raw read_said(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
                 else if (x == AT_EXTERNAL) { is_global = (raw read_said(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
                 else if (x == AT_SPECIFICATION || x == AT_ABSTRACT_ORIGIN) { Saying:v = raw read_said(d, @u, b, section, @r, form, p.constant); if (v.what == Said.Entry && v.number < (section.len =>! uint64)) { target = v.number =>! int64; } }
@@ -517,6 +518,15 @@ pub func:index_of = NameIndex(Session->:s, DebugInfo->:g, int64:file) never fail
     pass x;
 };
 
+// `typedef struct { ... } Named;` gives a name for the linker, `5Named`: its length and itself. NOT_SAID if it's another kind of name.
+func:name_for_linker = Saying(Saying:v) never fails {
+    if (v.what != Said.Text) { pass NOT_SAID; }
+    Block:b = raw said_bytes(v);
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < b.len && i < 5i64) decreases b.len - i { uint8:c = raw get8(b, i); if (c < 48u8 || c > 57u8) { break; } n = (n * 10i64) + ((c - 48u8) => int64); i = i + 1i64; }
+    pass is (i > 0i64 && n > 0i64 && i + n == b.len) : Saying{ what: Said.Text, number: 0u64, at: v.at + i, len: n } : NOT_SAID;
+};
 // What an entry is called, also if another entry says it. A view.
 pub func:entry_name = Saying(Session->:s, DebugInfo->:g, DieRef:e) never fails {
     DieRef:at = e;
@@ -525,6 +535,10 @@ pub func:entry_name = Saying(Session->:s, DebugInfo->:g, DieRef:e) never fails {
         Place:p = raw place_of(s, g, at);
         Saying:n = raw said_by(@g.abbrevs, @p.walk, p.entry, AT_NAME);
         if (n.what == Said.Text && n.len > 0i64) { pass n; }
+        if (p.entry.tag == TAG_STRUCTURE_TYPE || p.entry.tag == TAG_CLASS_TYPE || p.entry.tag == TAG_UNION_TYPE) {
+            Saying:by_link = raw name_for_linker(raw said_by(@g.abbrevs, @p.walk, p.entry, AT_LINKAGE_NAME));
+            if (by_link.what == Said.Text) { pass by_link; }
+        }
         Saying:v = raw said_by(@g.abbrevs, @p.walk, p.entry, AT_SPECIFICATION);
         if (v.what == Said.Nothing) { v = raw said_by(@g.abbrevs, @p.walk, p.entry, AT_ABSTRACT_ORIGIN); }
         if (v.what == Said.Nothing) { break; }
