@@ -22,6 +22,7 @@ pub struct:StartOrder = {
     string:folder;               // where it begins, or "" for here
     string:shell;                // which one reads the words, or "" for none: they're cut at blanks then
     string:wrapper;              // a command in front of the program, or ""
+    string:terminal;             // another one than ours, or ""
     bool:random_places;          // its memory may be somewhere else each time
 };
 
@@ -30,6 +31,7 @@ pub struct:Started = { int64:process; string:fault; };       // the process, or 
 pub fixed string:BECOME = "--npkdebug-become";
 fixed int64:CHANNEL = 3i64;                                  // the child's end of the socket
 fixed int64:TIOCSPGRP = 21520i64;
+fixed int64:TIOCSCTTY = 21518i64;
 
 // --- words in a block ---------------------------------------------------------------------------------------------------
 
@@ -100,13 +102,14 @@ func:give_up = NIL(string:step, int64:fault) never fails {
     pass NIL;
 };
 
-// If we were started as `npkdebug --npkdebug-become HOW FOLDER PATH NAME WORD...`, this doesn't come back.
+// If we were started as `npkdebug --npkdebug-become HOW FOLDER TERMINAL PATH NAME WORD...`, this doesn't come back.
 pub func:become_if_asked = NIL(cstring[]:argv) never fails {
-    if (argv.len < 6i64) { pass NIL; }
+    if (argv.len < 7i64) { pass NIL; }
     if (!(raw same(string_from_bytes(argv[1i64].ptr, argv[1i64].len), BECOME))) { pass NIL; }
     string:how = string_from_bytes(argv[2i64].ptr, argv[2i64].len);
     string:folder = string_from_bytes(argv[3i64].ptr, argv[3i64].len);
-    string:path = string_from_bytes(argv[4i64].ptr, argv[4i64].len);
+    string:terminal = string_from_bytes(argv[4i64].ptr, argv[4i64].len);
+    string:path = string_from_bytes(argv[5i64].ptr, argv[5i64].len);
     Block:b = raw block_new(4096i64);
     int64:r = raw k_close_on_exec(CHANNEL);
     if (r < 0i64) { drop k_exit(126i64); }
@@ -114,12 +117,19 @@ pub func:become_if_asked = NIL(cstring[]:argv) never fails {
     if (traced) {
         r = raw k_prctl(PR_SET_PDEATHSIG, 0i64);               // we may outlive who started us
         if (r < 0i64) { drop give_up("d", r); }
-        // A group of our own, which gets the terminal if there is one
-        r = raw k_setpgid(0i64, 0i64);
+        // With a terminal of its own it's in nobody else's session. Otherwise it's a group of its own, which gets the terminal if there is one
+        r = is (terminal.len > 0i64) : raw k_setsid() : raw k_setpgid(0i64, 0i64);
         if (r < 0i64) { drop give_up("g", r); }
         r = raw k_signal_ignore(SIGTTOU, b);
         drop put32(b, 64i64, (raw k_getpid()) =>! uint32);
-        r = raw k_ioctl(0i64, TIOCSPGRP, b.at + 64i64);        // an error means that there's none
+        if (terminal.len == 0i64) { r = raw k_ioctl(0i64, TIOCSPGRP, b.at + 64i64); }        // an error means that there's none
+        else {
+            int64:t = raw k_open(terminal, OPEN_READ_WRITE);
+            if (t < 0i64) { drop give_up("t", t); }
+            for (int64:n in 0i64...3i64) { r = raw k_dup_to(t, n); if (r < 0i64) { drop give_up("t", r); } }
+            drop k_close(t);
+            r = raw k_ioctl(0i64, TIOCSCTTY, 0i64);            // what isn't a terminal, but a file, does as well
+        }
     }
     for (int64:n in 1i64...65i64) { r = raw k_signal_default(n, b); }          // two of them can't be changed
     r = raw k_block_signals(0u64, b);
@@ -143,7 +153,7 @@ pub func:become_if_asked = NIL(cstring[]:argv) never fails {
         if (r != 1i64) { drop k_exit(126i64); }
     }
     List<string>:words = raw list_init::<string>(argv.len);
-    for (int64:i in 5i64...argv.len) { drop add(@words, string_from_bytes(argv[i].ptr, argv[i].len)); }
+    for (int64:i in 6i64...argv.len) { drop add(@words, string_from_bytes(argv[i].ptr, argv[i].len)); }
     cstring[]:mine = environ();
     List<string>:env = raw list_init::<string>(mine.len + 1i64);
     for (int64:i in 0i64...mine.len) { drop add(@env, string_from_bytes(mine[i].ptr, mine[i].len)); }
@@ -204,6 +214,7 @@ func:why_not = Started(StartOrder->:o, string:said, Status:s) never fails {
         Number:e = raw digits(said, 1i64, 10u64);
         int64:fault = 0i64 - (e.value =>! int64);
         uint8:step = raw byte_at(said, 0i64);
+        if (step == 116u8) { pass raw no_start(string_concat(string_concat(string_concat(o.terminal, ":"), raw errno_words(0i64 - fault)), ".\nDuring startup program exited with code 1."), 0i64); }
         if (step == 102u8) { pass raw no_start(string_concat("the folder ", o.folder), fault); }
         if (step == 120u8 && o.shell.len > 0i64) { pass raw no_start(o.shell, fault); }
         if (step == 120u8) { pass raw no_start(o.program, fault); }
@@ -235,6 +246,7 @@ pub func:start_program = Started(Live->:l, StartOrder->:o) never fails {
     drop add(@words, BECOME);
     drop add(@words, is (o.random_places) : "r" : "f");
     drop add(@words, o.folder);
+    drop add(@words, o.terminal);
     int64:programs = 1i64;                                      // how often the child becomes another one
     if (o.shell.len > 0i64) {
         string:name = raw quoted(o.program);
@@ -328,6 +340,7 @@ pub func:run_command = Status(Live->:l, string:shell, string:command, List<strin
     drop add(@words, "npkdebug");
     drop add(@words, BECOME);
     drop add(@words, "c");
+    drop add(@words, "");
     drop add(@words, "");
     drop add(@words, shell);
     drop add(@words, shell);

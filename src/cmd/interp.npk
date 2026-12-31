@@ -55,6 +55,7 @@ use "./inside.npk".*;
 use "./beginning.npk".*;
 use "../live/interrupts.npk".*;
 use "../run/forks.npk".*;
+use "./prompts.npk".*;
 
 // Commands that have parts, but mean something with other words behind them too.
 func:takes_words = bool(int64:id) pure never fails {
@@ -265,6 +266,14 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
         string:word = raw copy_of(raw trim(line));
         if ((raw same(word, "loop_break")) || (raw same(word, "loop_continue"))) { if (raw leave(d, raw same(word, "loop_continue"))) { pass NIL; } }
     }
+    // An old name of a setting, which gdb doesn't list
+    int64:behind_ = 0i64;
+    string:word_ = raw copy_of(raw next_word(line, @behind_));
+    if ((raw same(word_, "tty")) || (raw same(word_, "tt"))) {
+        bool:own_ = false;
+        for (int64:i in 0i64...d.own.count) { if (raw begins(string_from_bytes(d.own[i].name.ptr, d.own[i].name.len), "tt")) { own_ = true; } }
+        if (!own_) { line = string_concat("set inferior-tty", raw from(line, word_.len)); }
+    }
     Meant:m = raw command_of(d, line);
     // An alias gives its text, which can't be another alias: that was looked up when it was made
     if (m.id >= COMMAND_COUNT) {
@@ -292,7 +301,7 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
         if (ends > m.at + words.len && (raw byte_at(line, ends - 1i64)) == 10u8) { words = raw copy_of(raw part(line, m.at, ends)); }
     }
     // A prompt has a blank at its end, as a rule
-    if (m.id == C_SET) { if (raw begins(words, "prompt ")) { words = raw copy_of(raw from(line, m.at)); } drop set(d, words); pass NIL; }
+    if (m.id == C_SET) { if ((raw begins(words, "prompt ")) || (raw begins(words, "extended-prompt "))) { words = raw copy_of(raw from(line, m.at)); } drop set(d, words); pass NIL; }
     if (m.id == C_HELP) { drop help_words(d, words); pass NIL; }
     if (m.id == C_ALIAS) { drop alias(d, words); pass NIL; }
     if (m.id == C_APROPOS) { drop apropos(d, words); pass NIL; }
@@ -448,12 +457,6 @@ pub func:do_lines = NIL(Desk->:d, int64:base) never fails {
     pass NIL;
 };
 
-pub func:say_error = NIL(Desk->:d) never fails {
-    drop write_out(d);
-    if (d.failed) { drop write_error(d); }
-    pass NIL;
-};
-
 // One line of the user's, with all that comes of it.
 pub func:do_line = NIL(Desk->:d, string:text) never fails {
     d.column = 0i64;                                           // whoever typed it has ended the line
@@ -474,7 +477,7 @@ func:begin_page = NIL(Desk->:d) never fails {
     pass NIL;
 };
 
-func:ends_here = NIL(Desk->:d) never fails { drop say(d, is (d.input.terminal) : "quit\n" : ""); d.quit = raw may_leave(d); if (!d.quit) { drop say_error(d); d.failed = false; } drop write_out(d); pass NIL; };
+func:ends_here = NIL(Desk->:d) never fails { if (d.input.terminal) { drop say(d, "quit\n"); } d.quit = raw may_leave(d); if (!d.quit) { drop say_error(d); d.failed = false; } drop write_out(d); pass NIL; };
 
 // `width` and `height` are those of the terminal, again after its size has changed. Without one, pages have no end.
 pub func:note_size = NIL(Desk->:d) never fails {
@@ -513,13 +516,15 @@ pub func:listen = NIL(Desk->:d) never fails {
         if (can_edit && (raw is_on(d, S_EDITING))) {
             drop write_out(d);
             // What stands in front of the prompt, for the last output had no end of a line, belongs to what's drawn
-            Typed:t = raw edit_line(d, @e, string_concat(d.unfinished, raw text_value(d, S_PROMPT)));
+            string:prompt = raw prompt_now(d);
+            string:front = string_concat(d.unfinished, prompt);
+            Typed:t = raw edit_line(d, @e, front);
             d.unfinished = "";
             if (t == Typed.Over) { if (raw was_left(d)) { d.failed = false; continue; } drop ends_here(d); continue; }
             if (t == Typed.Left) { drop say(d, "Quit\n"); continue; }
             text = raw copy_of(e.line);
         } else {
-            drop say(d, raw text_value(d, S_PROMPT));
+            drop say(d, raw prompt_now(d));
             drop write_out(d);
             if (!(raw read_line(@d.input, @line))) {
                 if (d.input.left_) { if (raw was_left(d)) { d.failed = false; drop say(d, is (d.quit) : "" : "Quit\n"); } continue; }

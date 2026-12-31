@@ -1,0 +1,94 @@
+// The prompt, with what `set extended-prompt` puts into it: the frame, the thread, a setting, the folder (plan doc 02 §2, WP-37).
+//
+// The words are worked out anew each time that somebody is asked for a command. What comes out is kept as `prompt`.
+
+mod:prompts;
+
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/errors.npk".*;
+use "../io/text.npk".*;
+use "../lang/language.npk".*;
+use "../run/going.npk".*;
+use "../stack/frames.npk".*;
+use "./gdb_names.npk".*;
+use "./plain.npk".*;
+use "./settings.npk".*;
+use "./table.npk".*;
+use "./running.npk".*;
+use "../io/paths.npk".*;
+
+func:no_such = NIL(Buf->:o, string:what, string:whose) never fails {
+    drop put(o, "<no attribute ");
+    drop put(o, what);
+    drop put(o, whose);
+    pass NIL;
+};
+func:put_of_frame = NIL(Desk->:d, Buf->:o, string:what) never fails {
+    if (!(raw runs(d)) || (raw chosen_frame(d)).i == 0i64) { drop put(o, "<no frame>"); pass NIL; }
+    FrameId:f = d.s.here_frame;
+    if ((raw same(what, "name")) || (raw same(what, "function"))) { drop put(o, raw frame_function(d, f)); }
+    else if (raw same(what, "level")) { drop put_signed(o, d.s.frames[f.i].level); }
+    else if (raw same(what, "pc")) { drop put_unsigned(o, d.s.frames[f.i].pc); }
+    else if (raw same(what, "language")) { drop put(o, raw language_at(d, UnitId{ i: 0i64 })); }
+    else { drop no_such(o, what, " on current frame>"); }
+    pass NIL;
+};
+func:put_of_thread = NIL(Desk->:d, Buf->:o, string:what) never fails {
+    ThreadId:t = d.s.here_thread;
+    if (!(raw runs(d)) || t.i == 0i64) { drop no_such(o, what, " on current thread>"); }
+    else if (raw same(what, "num")) { drop put_signed(o, d.s.threads[t.i].number); }
+    else if (raw same(what, "global_num")) { drop put_signed(o, d.s.threads[t.i].overall); }
+    else if (raw same(what, "name")) { drop put(o, raw thread_name(d, t)); }
+    else if (raw same(what, "ptid_string")) { drop put_thread(d, o, t); }
+    else { drop no_such(o, what, " on current thread>"); }
+    pass NIL;
+};
+func:put_of_setting = NIL(Desk->:d, Buf->:o, string:what) never fails {
+    Buf:name = raw buf_new();
+    SettingAt:s = raw find_setting(what, @name);
+    drop buf_free(@name);
+    if (s.id < 0i64 || s.taken < what.len) { drop wrong_name(d, Code.CliWords, "Could not find parameter `", what, "'."); pass NIL; }
+    string:v = raw copy_of(raw text_value(d, s.id));
+    if (raw same(v, "on")) { drop put(o, "True"); } else if (raw same(v, "off")) { drop put(o, "False"); } else { drop put(o, v); }
+    pass NIL;
+};
+
+pub func:prompt_now = string(Desk->:d) never fails {
+    string:words = raw copy_of(raw text_value(d, S_EXTENDED_PROMPT));
+    if (words.len == 0i64) { pass raw copy_of(raw text_value(d, S_PROMPT)); }
+    d.failed = false;
+    Buf:o = raw buf_new();
+    int64:i = 0i64;
+    while (i < words.len) decreases words.len - i {
+        uint8:c = raw byte_at(words, i);
+        i = i + 1i64;
+        if (c != 92u8 || i >= words.len) { if (c != 92u8) { drop put_byte(@o, c); } continue; }
+        c = raw byte_at(words, i);
+        i = i + 1i64;
+        // Only these take something in braces
+        string:what = "";
+        int64:shut = is ((raw byte_at(words, i)) == 123u8) : raw find_byte(words, 125u8, i) : 0i64 - 1i64;
+        bool:named = shut > 0i64 && (raw find_byte("[]\\efnprtvw", c, 0i64)) >= 0i64;
+        if (named) { what = raw copy_of(raw part(words, i + 1i64, shut)); i = shut + 1i64; }
+        if (c == 102u8) { drop put_of_frame(d, @o, raw either(named, what, "name")); }
+        else if (c == 116u8) { drop put_of_thread(d, @o, raw either(named, what, "num")); }
+        else if (c == 112u8) { drop put_of_setting(d, @o, what); }
+        else if (c == 119u8) { drop put(@o, raw here()); }
+        else if (c == 118u8) { drop put(@o, raw from(VERSION, 9i64)); }
+        else if (c == 101u8) { drop put_byte(@o, 27u8); }
+        else if (c == 110u8) { drop put_byte(@o, 10u8); }
+        else if (c == 114u8) { drop put_byte(@o, 13u8); }
+        else if (c == 91u8) { drop put_byte(@o, 1u8); }
+        else if (c == 93u8) { drop put_byte(@o, 2u8); }
+        else { drop put_byte(@o, c); }
+        if (d.failed) { break; }
+    }
+    // With a mistake in it, the prompt stays what it was
+    if (d.failed) { drop say_error(d); d.failed = false; } else { drop set_value(d, S_PROMPT, raw buf_view(@o)); }
+    drop buf_free(@o);
+    pass raw copy_of(raw text_value(d, S_PROMPT));
+};

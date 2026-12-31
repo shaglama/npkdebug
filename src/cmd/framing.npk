@@ -184,6 +184,7 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
     if ((raw same(arguments, "presence")) && all.count > 0i64) { drop put(o, "..."); pass NIL; }
     Look:l = raw look_now(d);
     l.plain_only = raw same(arguments, "scalars");
+    if (raw is_on(d, S_PRINT_RAW_FRAME_ARGUMENTS)) { l.raw_values = true; }
     for (int64:i in 0i64...all.count) {
         if (i > 0i64) { drop put(o, ", "); }
         drop may_break(d, o, 4i64);
@@ -449,12 +450,17 @@ func:option_value = string(Desk->:d, string:words, int64->:at, string:option, st
     pass "";
 };
 
+fixed string:STACK_OPTIONS = "entry-values frame-arguments raw-frame-arguments frame-info past-main past-entry full no-filters hide";
 func:backtrace = NIL(Desk->:d, string:words) never fails {
     string:arguments = raw way(d, S_PRINT_FRAME_ARGUMENTS);
     string:info = raw way(d, S_PRINT_FRAME_INFO);
     string:entries = raw way(d, S_PRINT_ENTRY_VALUES);
-    string:past = raw copy_of(raw text_value(d, S_BACKTRACE_PAST_MAIN));
+    // These are set for this command only
+    int64[3]:for_now = [S_BACKTRACE_PAST_MAIN, S_BACKTRACE_PAST_ENTRY, S_PRINT_RAW_FRAME_ARGUMENTS];
+    int64[3]:before = [0i64, 0i64, 0i64];
+    for (int64:i in 0i64...3i64) { before[i] = raw number_of(d, for_now[i]); }
     bool:past_changed = false;
+    int64:level = d.s.here_frame.i - 1i64;
     bool:full = false;
     int64:at = 0i64;
     while (at < words.len) unbounded {                         // each round takes a word
@@ -463,20 +469,26 @@ func:backtrace = NIL(Desk->:d, string:words) never fails {
         if (raw same(w, "--")) { at = i; break; }
         if ((raw begins(w, "-")) && !(raw is_digit(raw byte_at(w, 1i64)))) {
             string:o = raw copy_of(raw from(w, 1i64));
-            if (o.len >= 2i64 && (raw begins("full", o))) { full = true; }
-            else if ((raw begins("hide", o)) || (raw begins("no-filters", o)) || (raw begins("raw-frame-arguments", o))) { }
-            else if (o.len >= 7i64 && (raw begins("frame-arguments", o))) { arguments = raw option_value(d, words, @i, "frame-arguments", "all scalars none presence"); }
-            else if (o.len >= 7i64 && (raw begins("frame-info", o))) { info = raw option_value(d, words, @i, "frame-info", "auto source-line location source-and-location location-and-address short-location"); }
+            int64:fits_ = 0i64;
+            int64:k = 0i64;
+            while (k < STACK_OPTIONS.len) unbounded { if (raw begins(raw next_word(STACK_OPTIONS, @k), o)) { fits_ = fits_ + 1i64; } }      // each round takes a word
+            if (fits_ > 1i64) { drop wrong_name(d, Code.CliWords, "Ambiguous option at: ", raw from(words, at), ""); break; }
+            if (raw begins("full", o)) { full = true; }
+            else if ((raw begins("hide", o)) || (raw begins("no-filters", o))) { }
+            else if (raw begins("frame-arguments", o)) { arguments = raw option_value(d, words, @i, "frame-arguments", "all scalars none presence"); }
+            else if (raw begins("frame-info", o)) { info = raw option_value(d, words, @i, "frame-info", "auto source-line location source-and-location location-and-address short-location"); }
             else if ((raw begins("entry-values", o))) { entries = raw option_value(d, words, @i, "entry-values", "no only preferred if-needed both compact default"); }
-            else if ((raw begins("past-main", o)) || (raw begins("past-entry", o))) {
-                bool:main_ = raw begins("past-main", o);
+            else if ((raw begins("past-main", o)) || (raw begins("past-entry", o)) || (raw begins("raw-frame-arguments", o))) {
+                int64:which = is (raw begins("past-main", o)) : 0i64 : is (raw begins("past-entry", o)) : 1i64 : 2i64;
                 int64:k = i;
                 string:v = raw copy_of(raw next_word(words, @k));
                 bool:yes = true;
-                if ((raw same(v, "on")) || (raw same(v, "off"))) { yes = raw same(v, "on"); i = k; }
-                if (main_) { drop set_value(d, S_BACKTRACE_PAST_MAIN, is (yes) : "on" : "off"); past_changed = true; drop forget_frames(d); }
+                if ((raw find(" on 1 yes enable ", string_concat(string_concat(" ", v), " "), 0i64)) >= 0i64 && v.len > 0i64) { i = k; }
+                else if ((raw find(" off 0 no disable ", string_concat(string_concat(" ", v), " "), 0i64)) >= 0i64 && v.len > 0i64) { yes = false; i = k; }
+                drop set_value(d, for_now[which], is (yes) : "on" : "off");
+                if (which != 2i64) { past_changed = true; drop forget_frames(d); }
             }
-            else { drop wrong_name(d, Code.CliWords, "Unrecognized option at: ", raw from(words, at), ""); }
+            else { break; }                                    // then it's an expression
             if (d.failed) { break; }
             at = i;
             continue;
@@ -486,7 +498,13 @@ func:backtrace = NIL(Desk->:d, string:words) never fails {
         break;
     }
     if (!d.failed) { drop show_stack(d, raw copy_of(raw from(words, at)), full, arguments, info, entries); }
-    if (past_changed) { bool:bad = d.failed; drop set_value(d, S_BACKTRACE_PAST_MAIN, past); d.failed = bad; drop changed_program(d); }
+    bool:bad = d.failed;
+    for (int64:i in 0i64...3i64) { if ((raw number_of(d, for_now[i])) != before[i]) { drop set_value(d, for_now[i], is (before[i] == 1i64) : "on" : "off"); } }
+    d.failed = bad;
+    if (past_changed) {
+        drop changed_program(d);
+        if (level > 0i64) { if (raw has_frame(d, level)) { d.s.here_frame = FrameId{ i: level + 1i64 }; } }
+    }
     pass NIL;
 };
 
@@ -538,7 +556,7 @@ pub func:list_around_frame = NIL(Desk->:d) never fails {
 };
 func:choose = NIL(Desk->:d, int64:level, bool:quiet) never fails {
     d.s.here_frame = FrameId{ i: level + 1i64 };
-    if (!quiet) { drop show_frame(d, d.s.here_frame, SAY_LINE | SAY_PLACE); }
+    if (!quiet && (raw quiet_from(d)) < 0i64) { drop show_frame(d, d.s.here_frame, SAY_LINE | SAY_PLACE); }
     pass NIL;
 };
 pub func:needs_frame = bool(Desk->:d) never fails {
@@ -573,20 +591,21 @@ func:up_by = NIL(Desk->:d, string:words, bool:down, bool:quiet) never fails {
     pass NIL;
 };
 
+func:frame_of_function = int64(Desk->:d, string:words) never fails {
+    List<Spot>:spots = raw list_init::<Spot>(2i64);
+    drop places_of_name(d, words, false, @spots);
+    d.failed = false;
+    Named:n = raw symbol_known_as(@d.s, @d.f, words);
+    if (spots.count == 0i64 && n.symbol.i == 0i64) { drop wrong_name(d, Code.NameUnknown, "Function \"", words, "\" not defined."); pass 0i64 - 1i64; }
+    int64:level = 0i64;
+    while (raw has_frame(d, level)) unbounded { if (raw same(raw frame_function(d, FrameId{ i: level + 1i64 }), words)) { pass level; } level = level + 1i64; }       // until the stack ends
+    drop wrong_name(d, Code.RunNoProgram, "No frame for function \"", words, "\".");
+    pass 0i64 - 1i64;
+};
+
 // Finds the frame that words mean: a number, `level N`, `function NAME` or `address A`. -1 with an error.
 func:frame_meant = int64(Desk->:d, string:words, int64:way_) never fails {
-    if (way_ == 1i64) {                                        // by function
-        if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Missing function name argument"); pass 0i64 - 1i64; }
-        List<Spot>:spots = raw list_init::<Spot>(2i64);
-        drop places_of_name(d, words, false, @spots);
-        d.failed = false;
-        Named:n = raw symbol_known_as(@d.s, @d.f, words);
-        if (spots.count == 0i64 && n.symbol.i == 0i64) { drop wrong_name(d, Code.NameUnknown, "Function \"", words, "\" not defined."); pass 0i64 - 1i64; }
-        int64:level = 0i64;
-        while (raw has_frame(d, level)) unbounded { if (raw same(raw frame_function(d, FrameId{ i: level + 1i64 }), words)) { pass level; } level = level + 1i64; }       // until the stack ends
-        drop wrong_name(d, Code.RunNoProgram, "No frame for function \"", words, "\".");
-        pass 0i64 - 1i64;
-    }
+    if (way_ == 1i64) { pass raw frame_of_function(d, raw as_written(d, words)); }
     ValueId:v = raw value_of_words(d, words);
     if (d.failed) { pass 0i64 - 1i64; }
     if (way_ == 2i64) {                                        // by the address of its frame
@@ -605,6 +624,7 @@ func:frame_meant = int64(Desk->:d, string:words, int64:way_) never fails {
     pass n;
 };
 func:frame_command = NIL(Desk->:d, string:words, int64:way_, bool:info, bool:quiet) never fails {
+    if (way_ != 0i64 && words.len == 0i64) { drop wrong(d, Code.CliWords, is (way_ == 1i64) : "Missing function name argument" : "Argument required (expression to compute)."); pass NIL; }
     if (!(raw runs(d)) && (words.len > 0i64 || way_ != 0i64)) {
         if (way_ == 0i64) { ValueId:v = raw value_of_words(d, words); if (d.failed) { pass NIL; } discard(raw number_in(d, v)); if (d.failed) { pass NIL; } }
         drop wrong(d, Code.RunNoProgram, "No registers.");
@@ -614,7 +634,8 @@ func:frame_command = NIL(Desk->:d, string:words, int64:way_, bool:info, bool:qui
     int64:level = d.s.frames[d.s.here_frame.i].level;
     if (words.len > 0i64 || way_ != 0i64) { level = raw frame_meant(d, words, way_); }
     if (level < 0i64 || d.failed) { pass NIL; }
-    if (info) { drop info_frame(d, level); } else { drop choose(d, level, quiet); }
+    if (info) { drop info_frame(d, level, words.len > 0i64); } else if (words.len == 0i64 && !quiet) { drop show_frame(d, d.s.here_frame, SAY_LINE | SAY_PLACE); }
+    else { drop choose(d, level, quiet); }
     pass NIL;
 };
 
@@ -633,16 +654,14 @@ func:is_outermost = bool(Desk->:d, int64:row) never fails {
     pass up.regs[RIP].how == Kept.Unknown;
 };
 func:frame_address = uint64(Desk->:d, int64:row) never fails { pass is (raw is_outermost(d, row)) : 0u64 : d.frames[row].cfa; };
-func:info_frame = NIL(Desk->:d, int64:level) never fails {
+func:info_frame = NIL(Desk->:d, int64:level, bool:named) never fails {
     FrameId:f = FrameId{ i: level + 1i64 };
     bool:more = raw has_frame(d, level + 1i64);
     drop with_caller(d, f);
     int64:row = d.frames[f.i].physical;
     FrameMore:own = d.frames[row];
     bool:folded = row != f.i;
-    drop say(d, "Stack level ");
-    drop say_number(d, level);
-    drop say(d, ", frame at ");
+    if (named) { drop say(d, "Stack frame at "); } else { drop say(d, "Stack level "); drop say_number(d, level); drop say(d, ", frame at "); }
     bool:first = raw is_outermost(d, row);
     drop put_at(d, is (first) : 0u64 : own.cfa);
     drop say(d, ":\n rip = ");

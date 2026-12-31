@@ -140,7 +140,7 @@ func:block_behind = Lines_(Desk->:d, Line->:l, int64:depth, bool:words) never fa
 
 // Says how a block is typed.
 func:tell_how = NIL(Desk->:d, Line->:l, string:what) never fails {
-    if (l.kind != LineKind.Command || l.file.len > 0i64 || !d.input.terminal) { pass NIL; }
+    if (l.kind != LineKind.Command || l.file.len > 0i64 || !(raw somebody_answers(d))) { pass NIL; }
     drop say(d, what);
     drop say(d, "\nEnd with a line saying just \"end\".\n");
     pass NIL;
@@ -397,10 +397,10 @@ func:define = NIL(Desk->:d, string:words, Line->:l) never fails {
     if (n.id >= COMMAND_COUNT) {
         // A prefix that has no lines yet gets them without a question
         if (d.own[n.id - COMMAND_COUNT].defined && (!d.own[n.id - COMMAND_COUNT].prefix || d.own[n.id - COMMAND_COUNT].text.len > 0i64)) {
-            if (!(raw yes_to(d, string_concat(string_concat("Redefine command \"", words), "\"? ")))) { pass NIL; }
+            if (!(raw yes_or_else(d, string_concat(string_concat("Redefine command \"", words), "\"? "), string_concat(string_concat("Command \"", words), "\" not redefined.")))) { pass NIL; }
         }
     }
-    else if (n.id >= 0i64 && (raw same(raw command_name(n.id), n.name))) { if (!(raw yes_to(d, string_concat(string_concat("Really redefine built-in command \"", words), "\"? ")))) { pass NIL; } }
+    else if (n.id >= 0i64 && (raw same(raw command_name(n.id), n.name))) { if (!(raw yes_or_else(d, string_concat(string_concat("Really redefine built-in command \"", words), "\"? "), string_concat(string_concat("Command \"", words), "\" not redefined.")))) { pass NIL; } }
     // A hook belongs to a command that's there
     string:last = raw last_word(n.name);
     int64:cut = is (raw begins(last, "hook-")) : 5i64 : is (raw begins(last, "hookpost-")) : 9i64 : 0i64;
@@ -418,7 +418,7 @@ func:define = NIL(Desk->:d, string:words, Line->:l) never fails {
         }
         if (!is_one) {
             drop warn(d, string_concat(string_concat("Your new `", words), "' command does not hook any existing command."));
-            if (!(raw yes_to(d, "Proceed? "))) { pass NIL; }
+            if (!(raw yes_or_else(d, "Proceed? ", "Not confirmed."))) { pass NIL; }
         }
     }
     drop tell_how(d, l, string_concat(string_concat("Type commands for definition of \"", words), "\"."));

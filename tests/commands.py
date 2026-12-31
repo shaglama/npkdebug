@@ -25,10 +25,12 @@ something else on purpose, it's named below with the reason.
 import argparse
 import concurrent.futures
 import contextlib
+import itertools
 import os
 import pathlib
 import random
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -110,8 +112,8 @@ def names(ours):
 
 # Set in this test, or gdb's words depend on where it runs or on what belongs to a later package
 NOT_ASKED = re.compile(r"(args|language|environment|prompt|extended-prompt|logging .*|style enabled|width|height|debug-file-directory|history .*|cwd|sysroot|data-directory|interactive-mode"
-                       r"|remote .*|.*radix|.*charset|architecture|osabi|agent|directories|disassembler-options|exec-direction|extension-language|range-stepping|substitute-path"
-                       r"|trace-.*|record .*|auto-load .*|pagination|print characters|breakpoint condition-evaluation|case-sensitive|check .*|max-value-size|scheduler-locking|tui .*)$")
+                       r"|remote .*|radix|.*charset|architecture|osabi|agent|directories|exec-direction|range-stepping|substitute-path"
+                       r"|trace-.*|record .*|auto-load .*|tui .*)$")
 VALUES = {
     "Switch": ["on", "off", "1", "0", "yes", "no", "enable", "disable", "", "x", "o"], "Tri": ["on", "off", "auto", "1", "0", "-1", "a", "au", "yes", "nosuch", ""],
     "Count": ["5", "1", "0", "unlimited", "-1", "-7", "x", "u", "3000000000", ""], "Number": ["5", "0", "-1", "-3", "x", ""], "Text": ["abc"],
@@ -396,6 +398,96 @@ def beginnings(ours):
         return len(ways), wrong
 
 
+# What's behind npkdebug's name. Each is a run of its own, in the folder of the programs
+OPTIONS = r"""
+-batch -s calls -ex 'info files'
+-batch -s calls -e scopes -ex 'info files' -ex 'break leaf'
+-batch -se calls -ex 'info line leaf'
+-batch -d /tmp -d /usr calls -ex 'show directories'
+-batch -cd /tmp -ex pwd
+-batch -cd /nosuch -ex pwd
+-batch-silent calls -ex 'run' -ex 'print 1' -ex 'nosuch'
+-batch-silent calls -ex run
+-batch -return-child-result calls -ex run
+-batch --return-child-result calls -ex 'break leaf' -ex run -ex kill
+-batch --return-child-result calls
+-batch -readnever calls -ex 'info line leaf' -ex 'break leaf' -ex run -ex bt
+-batch -readnow calls -ex 'info line leaf'
+-batch -write -ex 'show write'
+-batch nosuch
+-batch -s nosuch
+-batch -e nosuch
+-batch -c nosuch
+-batch -cd /nosuch
+-batch -cd /nosuch calls
+-batch -s nosuch -e calls
+-batch -s calls -e nosuch
+-batch 999999
+-batch 0
+-batch -pid x
+-batch -pid 12x
+-batch -pid 0
+-batch -pid -1
+-batch calls 12x
+-batch calls 999999 -ex pwd
+-batch -tty /dev/null calls -ex run -ex 'show inferior-tty'
+-batch calls -ex 'set inferior-tty /tmp/nosuch' -ex run
+-batch calls -ex 'set inferior-tty /dev/null' -ex 'break leaf' -ex run -ex 'call puts("x")' -ex continue -ex 'set inferior-tty' -ex 'delete' -ex run
+-batch -ex 'tty /dev/null' -ex 'show inferior-tty' calls -ex run
+-batch -x nosuch calls
+-batch nosuch -ex 'print 1'
+-batch calls nosuch -ex 'print 1'
+calls -readnow
+calls -s scopes
+-s scopes
+-readnever calls
+-batch --args calls a 'b c' -ex 'show args'
+-batch calls -ex 'info line leaf' -ex nosuch
+-batch calls -ex nosuch -ex 'print 1'
+-ex 'quit 5'
+-batch -ex 'quit 5'
+-batch -ex 'quit'
+-batch -pid=999999999
+calls 999999
+-batch values -ex 'set target-charset EBCDIC-US' -ex 'print "\301"' -ex "print 'A'" -ex 'print "AB"' -ex 'print (char)0xc1' -ex 'break show' -ex run -ex 'print words[0]' -ex 'x/s words[1]'
+-batch values -ex 'set target-charset 500' -ex 'show target-charset' -ex 'print "\301"' -ex 'print sizeof("ab")' -ex 'print/x "AZ09"'
+-batch calls -ex 'set startup-with-shell off' -ex 'run >x' -ex 'set args $HOME' -ex run
+""".strip().split("\n")
+
+
+def options(ours):
+    """What a start with options says, and which number it ends with."""
+    def told(tool, line):
+        r = subprocess.run([*tool, *shlex.split(line)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=dict(ENV, TERM="dumb"), cwd=harness.BUILT, timeout=100)
+        said = re.sub(rf"(?m)^(?:{harness.OF_ITSELF.pattern})\n", "", r.stdout.replace("(gdb)", "(npkdebug)"))
+        return f"{talks_.plain(said)}\nIt ends with {r.returncode}"
+
+    for name in ("calls", "scopes", "values"):
+        harness.build(name)
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        both = list(pool.map(lambda line: (line, told([*run.GDB, "-q", "-nx"], line), told([ours[0], "-q", "-nx"], line)), OPTIONS))
+    return len(OPTIONS), [(line, x, y) for line, x, y in both if x != y]
+
+
+def refused(ours):
+    """What's said to somebody who answers each question with no. The answers come from a pipe, which `set interactive-mode on` takes for a person."""
+    parts = (harness.ROOT / "tests/questions/answered-no.txt").read_text().replace("PROGRAMS/", str(harness.BUILT) + "/").split("---\n")
+    program = str(harness.build("calls"))
+    for name in ("fast", "values"):
+        harness.build(name)
+
+    def told(tool, part):
+        said = subprocess.run([*tool, "-q", "-nx", program], input=part, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(ENV, TERM="dumb"), cwd=harness.SOURCES, timeout=100).stdout
+        return talks_.plain(re.sub(rf"(?m)^(?:{harness.OF_ITSELF.pattern})\n", "", said.replace("(npkdebug)", "(gdb)"))).split("(gdb) ")
+
+    asked, wrong = 0, []
+    for part in parts:
+        theirs, mine = told(run.GDB, part), told(ours, part)
+        asked += len(theirs)
+        wrong += [(f"refused: answer {i}", x, y) for i, (x, y) in enumerate(itertools.zip_longest(theirs, mine, fillvalue="(nothing)")) if x != y]
+    return asked, wrong
+
+
 def threads(ours):
     """The same programs 40 times each: their threads come, stop and go in another order each time, and this
     is always the same."""
@@ -630,7 +722,7 @@ def main():
     if a.only:
         talks_.TALKS = {k: v for k, v in talks_.TALKS.items() if any(w in k for w in a.only.split(","))}
         assert talks_.TALKS, f"no talk has {a.only} in its name"
-    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "typed": typed, "ways": ways, "narrow": narrow, "libraries": libraries, "beginnings": beginnings, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
+    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "typed": typed, "ways": ways, "narrow": narrow, "libraries": libraries, "beginnings": beginnings, "options": options, "refused": refused, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
     bad = 0
     chosen = a.parts or list(parts)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:

@@ -65,8 +65,7 @@ func:read_library = ImageId(Desk->:d, string:path, uint64:bias) never fails {
         drop warn(d, string_concat(string_concat("Could not load shared library symbols for ", path), ".\nDo you need \"set solib-search-path\" or \"set sysroot\"?"));
         pass NO_IMAGE;
     }
-    drop find_debug(d, l.image);
-    drop read_units(d, l.image);
+    if (!d.s.options.reads_never) { drop find_debug(d, l.image); drop read_units(d, l.image); }
     pass l.image;
 };
 
@@ -95,17 +94,44 @@ pub func:add_from_memory = bool(Desk->:d, uint64:at) never fails {
 };
 
 // At the first instruction of the program: its linker is there, and all else comes later.
+// Libraries are told one by one, or in one line.
+func:tell_some = bool(Desk->:d, bool:typed) never fails {
+    if (!(raw tells_reading(d, typed))) { pass false; }
+    if (raw same(raw text_value(d, S_PRINT_SYMBOL_LOADING), "full")) { pass true; }
+    drop say_line(d, "Loading symbols for shared libraries.");
+    drop write_out(d);
+    pass false;
+};
+func:tell_read = NIL(Desk->:d, string:path, int64:image) never fails {
+    drop say(d, "Reading symbols from ");
+    drop say(d, path);
+    drop say_line(d, "...");
+    if (d.s.images[image].unit_count == 0i64 && d.s.images[d.s.images[image].debug.i].unit_count == 0i64) { drop say(d, "(No debugging symbols found in "); drop say(d, path); drop say_line(d, ")"); }
+    drop write_out(d);
+    pass NIL;
+};
+func:tell_kernel_library = NIL(Desk->:d) never fails {
+    for (int64:i in 1i64...d.s.images.count) {
+        Image:x = d.s.images[i];
+        if (x.kind != ImageKind.Kernel || x.file < 0i64) { continue; }
+        if (raw tell_some(d, false)) { Buf:o = raw buf_new(); drop put(@o, "system-supplied DSO at "); drop put_hex(@o, x.bias); drop tell_read(d, raw buf_take(@o), i); }
+        break;
+    }
+    pass NIL;
+};
 pub func:begin_libraries = NIL(Desk->:d) never fails {
     drop forget_libraries(d);
     uint64:base = raw auxiliary(d, AUX_BASE);
     if (d.program.i == 0i64) { pass NIL; }
     // Also a program without a linker has it
     drop add_kernel_library(d);
-    if (base == 0u64) { pass NIL; }
+    if (base == 0u64) { drop tell_kernel_library(d); pass NIL; }
     string:path = raw interpreter(d);
     if (path.len == 0i64) { pass NIL; }
     ImageId:i = raw add_library(d, path, base);
     if (i.i == 0i64) { pass NIL; }
+    if (raw tell_some(d, false)) { drop tell_read(d, path, i.i); }
+    drop tell_kernel_library(d);
     d.run.spaces = 1i64;
     d.run.linker = i;
     SymbolId:list = raw symbol_in(@d.s, @d.f, i, "_r_debug");
@@ -118,6 +144,13 @@ pub func:begin_libraries = NIL(Desk->:d) never fails {
         if ((raw same(probes[k].name, "init_complete")) || (raw same(probes[k].name, "reloc_complete")) || (raw same(probes[k].name, "unmap_complete"))) { drop list_push(@places, probes[k].address +% base); }
     }
     d.run.has_probes = places.count == 3i64;
+    // Where the linker begins with its work nothing has changed yet. Only who wants to stop at everything stops there
+    if (d.run.has_probes && (raw is_on(d, S_STOP_ON_SOLIB_EVENTS))) {
+        for (int64:k in 0i64...probes.count) {
+            if (!(raw same(probes[k].provider, "rtld"))) { continue; }
+            if ((raw same(probes[k].name, "init_start")) || (raw same(probes[k].name, "map_start")) || (raw same(probes[k].name, "unmap_start"))) { drop list_push(@places, probes[k].address +% base); }
+        }
+    }
     if (!d.run.has_probes) {
         drop list_clear(@places);
         SymbolId:brk = raw symbol_in(@d.s, @d.f, i, "_dl_debug_state");
@@ -131,6 +164,30 @@ pub func:begin_libraries = NIL(Desk->:d) never fails {
         drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: places[k], enabled: true, inserted: false, fits: false, unfit: false, covered: 0u8, slot: 0i8 - 1i8,
                                                  inferior: raw inferior_number(d), line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
     }
+    // `set auto-solib-add off`: its list is all that was wanted of it
+    if (!(raw is_on(d, S_AUTO_SOLIB_ADD))) {
+        for (int64:k in 0i64...d.run.libraries.count) { SharedLibrary:x = d.run.libraries[k]; if (x.image == i.i) { x.image = 0i64; d.run.libraries[k] = x; } }
+        drop forget_with_debug(d, i);
+        d.run.linker = NO_IMAGE;
+    }
+    pass NIL;
+};
+// The linker has been at work, and `set stop-on-solib-events` wants to know.
+pub func:say_event = NIL(Desk->:d, List<string>->:came, List<string>->:went) never fails {
+    Buf:o = raw buf_new();
+    if ((<-came).count == 0i64 && (<-went).count == 0i64) { drop put(@o, "Stopped due to shared library event (no libraries added or removed)\n"); }
+    else { drop put(@o, "Stopped due to shared library event:\n"); }
+    for (int64:turn in 0i64...2i64) {
+        int64:n = is (turn == 0i64) : (<-went).count : (<-came).count;
+        for (int64:i in 0i64...n) {
+            string:name = is (turn == 0i64) : raw copy_of(string_from_bytes((<-went)[i].ptr, (<-went)[i].len)) : raw copy_of(string_from_bytes((<-came)[i].ptr, (<-came)[i].len));
+            drop put(@o, is (i > 0i64) : "    " : is (turn == 0i64) : "  Inferior unloaded " : "  Inferior loaded ");
+            drop put(@o, name);
+            drop put_byte(@o, 10u8);
+        }
+    }
+    d.run.event_words = raw buf_take(@o);
+    d.run.library_event = true;
     pass NIL;
 };
 func:interpreter = string(Desk->:d) never fails {
@@ -143,7 +200,9 @@ func:interpreter = string(Desk->:d) never fails {
 };
 
 pub func:forget_libraries = NIL(Desk->:d) never fails {
-    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && (d.s.images[i].kind == ImageKind.Library || d.s.images[i].kind == ImageKind.Kernel)) { drop forget_with_debug(d, ImageId{ i: i }); } }
+    // Files that somebody gave with `add-symbol-file` stay
+    for (int64:i in 0i64...d.run.libraries.count) { int64:m = d.run.libraries[i].image; if (m != 0i64) { if (d.s.images[m].file >= 0i64) { drop forget_with_debug(d, ImageId{ i: m }); } } }
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Kernel) { drop forget_with_debug(d, ImageId{ i: i }); } }
     int64:own = raw inferior_number(d);
     for (int64:i in 1i64...d.s.stops.count) {
         Stop:t = d.s.stops[i];
@@ -176,6 +235,7 @@ pub func:libraries_changed = bool(Desk->:d) never fails {
     List<bool>:there = raw list_init::<bool>(8i64);             // by the rows of libraries
     for (int64:i in 0i64...d.run.libraries.count) { drop list_push(@there, false); }
     List<string>:came = raw list_init::<string>(4i64);
+    List<int64>:read_ = raw list_init::<int64>(4i64);          // their images
     int64:n = 0i64;
     int64:space = 0i64;
     d.run.spaces = 0i64;
@@ -230,6 +290,7 @@ pub func:libraries_changed = bool(Desk->:d) never fails {
             x.order = n;
             // Somebody may want to know about it later, or never
             if (!(raw is_on(d, S_AUTO_SOLIB_ADD))) { drop forget_with_debug(d, i); x.image = 0i64; }
+            else { drop list_push(@read_, i.i); }
             d.run.libraries[row] = x;
             drop list_push(@there, true);
             drop list_push(@came, move(name));
@@ -252,12 +313,16 @@ pub func:libraries_changed = bool(Desk->:d) never fails {
         drop forget_with_debug(d, ImageId{ i: x.image });
     }
     drop list_truncate(@d.run.libraries, kept);
-    if (came.count == 0i64 && went.count == 0i64) { pass false; }
+    bool:tells = (raw is_on(d, S_STOP_ON_SOLIB_EVENTS)) && !d.run.nobody_told;
+    if (came.count == 0i64 && went.count == 0i64) { if (tells) { drop say_event(d, @came, @went); } pass tells; }
+    if (came.count > 0i64) {
+        if (raw tell_some(d, false)) { for (int64:i in 0i64...read_.count) { drop tell_read(d, raw copy_of(raw name_text(@d.s, d.s.images[read_[i]].path)), read_[i]); } }
+    }
     drop forget_frames(d);
     drop renew_stops(d);
     bool:stays = raw caught(d, @came, true);
     if (raw caught(d, @went, false)) { stays = true; }
-    if (!stays && (raw is_on(d, S_STOP_ON_SOLIB_EVENTS))) { d.run.library_event = true; stays = true; }
+    if (!stays && tells) { drop say_event(d, @came, @went); stays = true; }
     pass stays;
 };
 // The C library cancels threads and changes their owner by two signals of its own, and nobody else wants to know of them.
@@ -396,15 +461,15 @@ func:read_libraries = NIL(Desk->:d, string:words) never fails {
     if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; }
     bool:some = false;
     bool:found = false;
+    bool:one_by_one = raw tell_some(d, true);
     for (int64:i in 0i64...d.run.libraries.count) {
         SharedLibrary:x = d.run.libraries[i];
         string:path = raw copy_of(raw name_text(@d.s, x.path));
         if (words.len > 0i64) { if (!(raw fits(@p, path))) { continue; } }
         found = true;
         if (x.image != 0i64) { if (d.by_hand && words.len > 0i64) { drop say(d, "Symbols already loaded for "); drop say_line(d, path); } continue; }
-        if (d.by_hand) { drop say(d, "Reading symbols from "); drop say(d, path); drop say_line(d, "..."); drop write_out(d); }
         x.image = (raw read_library(d, path, x.bias)).i;
-        if (d.by_hand && d.s.images[x.image].unit_count == 0i64 && d.s.images[d.s.images[x.image].debug.i].unit_count == 0i64) { drop say(d, "(No debugging symbols found in "); drop say(d, path); drop say_line(d, ")"); }
+        if (one_by_one) { drop tell_read(d, path, x.image); }
         for (int64:k in 0i64...d.run.libraries.count) { SharedLibrary:y = d.run.libraries[k]; if (y.bias == x.bias && y.low == x.low) { y.image = x.image; d.run.libraries[k] = y; } }
         some = true;
     }

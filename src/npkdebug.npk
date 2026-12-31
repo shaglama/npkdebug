@@ -25,6 +25,7 @@ use "./cmd/inferiors.npk".*;
 use "./run/forks.npk".*;
 use "./cmd/cores.npk".*;
 use "./cmd/beginning.npk".*;
+use "./source/list.npk".*;
 
 // Writes one text to standard output or standard error, and ends.
 func:say_and_end = NIL(string:text, int64:file) never fails {
@@ -37,6 +38,24 @@ func:say_and_end = NIL(string:text, int64:file) never fails {
 };
 
 // The commands of -ex and the files of -x, or those of -iex and -ix.
+// What the options say before a file is read.
+// What was given to begin with counts for -batch, if nothing comes behind it.
+func:end_of_start = NIL(Desk->:d) never fails {
+    if (d.s.options.batch) { d.s.last_result = is (d.failed) : EXIT_FAILED : EXIT_OK; }
+    drop say_error(d);
+    d.failed = false;
+    pass NIL;
+};
+
+func:take_options = NIL(Desk->:d) never fails {
+    if (d.s.options.folder.len > 0i64) { drop change_folder(d, raw copy_of(string_from_bytes(d.s.options.folder.ptr, d.s.options.folder.len))); drop end_of_start(d); }
+    for (int64:i in 0i64...d.s.options.source_folders.count) { drop add_folders(d, raw copy_of(string_from_bytes(d.s.options.source_folders[i].ptr, d.s.options.source_folders[i].len)), false); }
+    if (d.s.options.terminal.len > 0i64) { drop set_value(d, S_INFERIOR_TTY, raw copy_of(string_from_bytes(d.s.options.terminal.ptr, d.s.options.terminal.len))); }
+    d.reads_never = d.s.options.reads_never;
+    if (d.s.options.write) { drop set_value(d, S_WRITE, "on"); }
+    pass NIL;
+};
+
 func:do_work = NIL(Desk->:d, bool:early) never fails {
     for (int64:i in 0i64...d.s.options.work.count) {
         if (d.quit) { break; }
@@ -65,7 +84,9 @@ async func:main = int32(cstring[]:argv) {
     drop become_if_asked(argv);
     Asked:a = raw read_command_line(argv);
     if (a.wrong.len > 0i64) { drop say_and_end(string_concat("npkdebug: ", a.wrong), 2i64); exit EXIT_USAGE; }
+    if (a.help) { drop say_and_end(HELP, 1i64); exit EXIT_OK; }
     if (a.version) { drop say_and_end(VERSION, 1i64); exit EXIT_OK; }
+    if (a.configuration) { drop say_and_end(CONFIGURATION, 1i64); exit EXIT_OK; }
     Desk:d = raw desk_new();
     drop desk_begin(@d);
     d.asked = raw interrupts_begin();
@@ -75,16 +96,28 @@ async func:main = int32(cstring[]:argv) {
     drop settings_begin(@d);
     if (d.s.options.batch) { drop set_value(@d, S_HEIGHT, "unlimited"); drop set_value(@d, S_WIDTH, "unlimited"); } else { drop note_size(@d); }
     drop variables_begin(@d);
+    if (!d.s.options.quiet && !d.s.options.batch) { drop say_line(@d, GREETING); }
+    drop take_options(@d);
     drop read_own_settings(@d);
     drop do_work(@d, true);
     if (d.s.options.program.len > 0i64 && !d.quit) {
         string:program = raw copy_of(string_from_bytes(d.s.options.program.ptr, d.s.options.program.len));
         d.by_hand = !d.s.options.batch;
-        drop load_program(@d, program);
+        if (d.s.options.only_exec) { drop only_program(@d, program); } else { drop load_program(@d, program); }
+        if (!d.failed && d.s.options.reads_now && d.by_hand) { drop say(@d, "Expanding full symbols from "); drop say(@d, program); drop say_line(@d, "..."); }
         d.by_hand = false;
         (await prepare(@d)) ?! MachineFault;
-        drop say_error(@d);
-        d.failed = false;
+        drop end_of_start(@d);
+    }
+    if (d.s.options.symbols.len > 0i64 && !d.quit) {
+        d.by_hand = !d.s.options.batch;
+        // Nobody is asked whether they may take the place of the program's own
+        string:confirm = raw copy_of(raw text_value(@d, S_CONFIRM));
+        drop set_value(@d, S_CONFIRM, "off");
+        drop only_symbols(@d, raw copy_of(string_from_bytes(d.s.options.symbols.ptr, d.s.options.symbols.len)));
+        drop set_value(@d, S_CONFIRM, confirm);
+        d.by_hand = false;
+        drop end_of_start(@d);
     }
     string:words = "";
     for (int64:i in 0i64...d.s.options.arguments.count) {
@@ -93,14 +126,23 @@ async func:main = int32(cstring[]:argv) {
         words = string_concat(words, q);
     }
     if (words.len > 0i64) { drop set_value(@d, S_ARGS, words); }
-    if (d.s.options.core.len > 0i64 && !d.quit) { drop core_file(@d, raw copy_of(string_from_bytes(d.s.options.core.ptr, d.s.options.core.len))); drop say_error(@d); d.failed = false; }
-    if (d.s.options.attach_to != 0i64 && !d.quit) { drop attach(@d, raw numbered("", d.s.options.attach_to)); drop say_error(@d); d.failed = false; }
+    d.by_hand = !d.s.options.batch;
+    string:core = raw copy_of(string_from_bytes(d.s.options.core.ptr, d.s.options.core.len));
+    if (d.s.options.attach_to.len > 0i64 && !d.quit) {
+        string:which = raw copy_of(string_from_bytes(d.s.options.attach_to.ptr, d.s.options.attach_to.len));
+        drop attach(@d, which);
+        // What nobody calls a process may be the name of a core file
+        if (d.failed && !d.s.options.is_process) { core = move(which); }
+        drop end_of_start(@d);
+    }
+    if (core.len > 0i64 && !d.quit) { drop core_file(@d, core); drop end_of_start(@d); }
+    d.by_hand = false;
     if (!d.quit) { drop read_settings_here(@d); }
     drop do_work(@d, false);
     if (!d.s.options.batch && !d.quit) { drop listen(@d); }
     drop leave_all(@d);
     drop write_out(@d);
-    int32:code = is (d.ended_by != 0i64) : (128i64 + d.ended_by) =>! int32 : is (d.s.options.batch || d.quit) : d.s.last_result : EXIT_OK;
+    int32:code = is (d.ended_by != 0i64) : (128i64 + d.ended_by) =>! int32 : is (d.s.options.child_result) : (d.child_code & 255i64) =>! int32 : is (d.s.options.batch || d.quit) : d.s.last_result : EXIT_OK;
     drop desk_free(@d);
     exit code;
 };

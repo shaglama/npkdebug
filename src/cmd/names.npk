@@ -306,7 +306,7 @@ func:is_known_data = bool(Desk->:d, string:name) never fails {
 func:list_names = NIL(Desk->:d, NameKind:kind, string:words) never fails {
     Wanted:w = raw read_wanted(d, kind, words);
     if (d.failed) { pass NIL; }
-    Pattern:p = raw pattern_of(w.words, false);
+    Pattern:p = raw pattern_of(w.words, raw any_case(d));
     Pattern:q = raw pattern_of(w.type, false);
     if (p.fault.len > 0i64 || q.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", raw either(p.fault.len > 0i64, p.fault, q.fault), ""); pass NIL; }
     if (!w.quiet) { drop put_heading(d, @w); }
@@ -338,7 +338,7 @@ pub func:break_at_all = NIL(Desk->:d, string:words) never fails {
     }
     string:file = raw copy_of(raw trim(raw part(words, 0i64, is (cut < 0i64) : 0i64 : cut)));
     string:name_words = raw copy_of(raw trim(raw from(words, cut + 1i64)));
-    Pattern:p = raw pattern_of(name_words, false);
+    Pattern:p = raw pattern_of(name_words, raw any_case(d));
     Pattern:q = raw pattern_of("", false);
     if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; }
     Wanted:w = Wanted{ kind: NameKind.Function, quiet: true, only_debug: false, has_type: false, type: "", words: move(name_words) };
@@ -519,8 +519,9 @@ func:is_type_of_c = bool(string:name) never fails {
     for (int64:i in 0i64...20i64) { if (raw same(name, string_from_bytes(all[i].ptr, all[i].len))) { pass true; } }
     pass false;
 };
-func:info_address = NIL(Desk->:d, string:words) never fails {
-    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required."); pass NIL; }
+func:info_address = NIL(Desk->:d, string:given) never fails {
+    if (given.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required."); pass NIL; }
+    string:words = raw as_written(d, given);
     Scene:s = raw scene_here(d);
     Meaning:m = raw look_up(d, @s, words);
     if (m.kind == MeaningKind.Nothing) {
@@ -531,7 +532,9 @@ func:info_address = NIL(Desk->:d, string:words) never fails {
     if (m.kind == MeaningKind.Nothing && (raw is_type_of_c(words))) { drop say(d, "Symbol \""); drop say(d, words); drop say_line(d, "\" is a typedef."); pass NIL; }
     if (m.kind == MeaningKind.Nothing) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", words, "\" in current context."); pass NIL; }
     drop say(d, "Symbol \"");
-    if (m.kind == MeaningKind.Function && m.entry.of.i != 0i64) { drop say(d, raw function_known_as(d, m.entry, false)); } else { drop say(d, words); }
+    if (m.kind == MeaningKind.Function && m.entry.of.i != 0i64) { drop say(d, raw function_known_as(d, m.entry, false)); }
+    else if (m.kind == MeaningKind.Symbol) { drop say(d, given); }
+    else { drop say(d, words); }
     drop say(d, "\" is ");
     if (m.kind == MeaningKind.Symbol) { drop say(d, "at "); drop say_hex(d, m.symbol.address); drop say_line(d, " in a file compiled without debugging."); pass NIL; }
     Buf:o = raw buf_new();

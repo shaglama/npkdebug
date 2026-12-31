@@ -80,7 +80,7 @@ pub func:note_shell = NIL(Desk->:d, Status:r) never fails {
 
 func:say_folder = NIL(Desk->:d) never fails { drop say(d, "Working directory "); drop say(d, raw here()); drop say(d, ".\n"); pass NIL; };
 
-func:change_folder = NIL(Desk->:d, string:words) never fails {
+pub func:change_folder = NIL(Desk->:d, string:words) never fails {
     string:to = raw either(words.len == 0i64, "~", words);
     if ((raw same(to, "~")) || (raw begins(to, "~/"))) { to = string_concat(raw from_environment(d, "HOME"), raw from(to, 1i64)); }
     int64:r = raw k_chdir(to);
@@ -136,6 +136,11 @@ pub func:source = NIL(Desk->:d, string:given) never fails {
         // For a script that names another one that isn't there, that's no reason to end
         if (d.by_hand) { drop wrong_name(d, Code.FileAccess, given, ": ", raw errno_words(0i64 - m.fault)); drop put_byte(@d.said, 46u8); }
         else { drop warn(d, string_concat(string_concat(given, ": "), raw errno_words(0i64 - m.fault))); }
+        pass NIL;
+    }
+    if ((raw ends_in(path, ".py")) && !(raw same(raw text_value(d, S_SCRIPT_EXTENSION), "off"))) {
+        drop file_free(@m);
+        drop wrong_name(d, Code.CliLeftOut, "", given, " is in Python, and there is no Python here. A view says how a type is shown, and other programs use -i=mi, -i=dap or --report");
         pass NIL;
     }
     string:all = raw text_at(m.held, 0i64, m.len);
@@ -212,7 +217,7 @@ pub func:set_environment = NIL(Desk->:d, string:words) never fails {
 };
 
 func:unset_environment = NIL(Desk->:d, string:words) never fails {
-    if (words.len == 0i64) { if (raw yes_if_typed(d, "Delete all environment variables? ")) { d.environment = raw list_init::<string>(16i64); } pass NIL; }
+    if (words.len == 0i64) { if (raw typed_or_else(d, "Delete all environment variables? ", "")) { d.environment = raw list_init::<string>(16i64); } pass NIL; }
     int64:i = raw place_in_environment(d, words);
     if (i < 0i64) { pass NIL; }
     List<string>:rest = raw list_init::<string>(d.environment.count);
@@ -248,6 +253,8 @@ func:show_environment = NIL(Desk->:d, string:name) never fails {
 // --- show ------------------------------------------------------------------------------------------------------------------------
 
 pub fixed string:VERSION = "npkdebug 0.0.1";
+pub fixed string:GREETING = "npkdebug 0.0.1\nFor help, type \"help\". `show version` says more.";
+pub fixed string:CONFIGURATION = "npkdebug 0.0.1, for programs on x86-64 with Linux.\nOne static file, made by the compiler of Nitpick.";
 
 pub func:say_license = NIL(Desk->:d) never fails {
     drop say(d, "npkdebug is free software under the Apache License, Version 2.0. The file LICENSE has the text, and so has\nhttps://www.apache.org/licenses/LICENSE-2.0. You may use, change and pass it on under its terms.\n");

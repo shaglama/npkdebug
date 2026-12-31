@@ -317,6 +317,9 @@ pub func:step_line = bool(Desk->:d, StepKind:kind, Begun_->:b, bool:until_) neve
     b.by = d.s.here_thread;
     d.run.went_in = false;
     bool:lines = b.line > 0i64 || b.out;
+    // `set step-mode on`: code without lines is gone through by single instructions
+    bool:slow = raw is_on(d, S_STEP_MODE);
+    if (!lines && slow && !until_) { bool:done = raw step_insn(d, kind == StepKind.Over); if (done) { d.run.why = Why.Step; } pass done; }
     if (!lines) {
         // Without lines it goes on until the function ends, and `until` for one instruction, but not backwards
         Named:n = raw symbol_at(@d.s, @d.f, raw rip(d), true);
@@ -360,8 +363,9 @@ pub func:step_line = bool(Desk->:d, StepKind:kind, Begun_->:b, bool:until_) neve
             uint64:real_ = raw behind_stub(d, now);
             if (real_ != 0u64) { target = real_; }
             bool:returned = false;
-            if (kind == StepKind.Into && lines && !(raw is_resolver(d, target)) && (raw has_line(d, target)) && !(raw is_skipped(d, target))) {
-                uint64:begins_ = raw step_place(d, target);
+            bool:known = raw has_line(d, target);
+            if (kind == StepKind.Into && lines && !(raw is_resolver(d, target)) && (known || slow) && !(raw is_skipped(d, target))) {
+                uint64:begins_ = is (known) : raw step_place(d, target) : target;
                 if (begins_ != now) {
                     // Should it never come there, it isn't lost: it comes back
                     drop list_push(@d.run.goals, raw goal_anywhere(home, NO_DIE));

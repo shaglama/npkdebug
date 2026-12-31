@@ -62,9 +62,21 @@ pub struct:Here = { int64:debug; UnitId:in_unit; LineAt:line; uint64:address; };
 
 // The unit and the line that an address in memory belongs to.
 pub func:here_at = Here(Desk->:d, uint64:address) never fails {
-    Here:h = Here{ debug: 0i64, in_unit: NO_UNIT, line: NO_LINE, address: address };
     ImageId:i = raw image_at(@d.s, address);
-    if (i.i == 0i64) { pass h; }
+    if (i.i == 0i64) { pass Here{ debug: 0i64, in_unit: NO_UNIT, line: NO_LINE, address: address }; }
+    Here:h = raw here_in(d, i, address);
+    if (h.in_unit.i != 0i64 || h.line.line != 0i64) { pass h; }
+    // Files that somebody gave may lie over each other
+    for (int64:k in (i.i + 1i64)...d.s.images.count) {
+        Image:m = d.s.images[k];
+        if (m.file < 0i64 || address < m.low +% m.bias || address >= m.high +% m.bias || (m.kind != ImageKind.Library && m.kind != ImageKind.Program)) { continue; }
+        Here:other = raw here_in(d, ImageId{ i: k }, address);
+        if (other.in_unit.i != 0i64) { pass other; }
+    }
+    pass h;
+};
+func:here_in = Here(Desk->:d, ImageId:i, uint64:address) never fails {
+    Here:h = Here{ debug: 0i64, in_unit: NO_UNIT, line: NO_LINE, address: address };
     h.debug = raw file_about(@d.dw, i);
     h.address = address -% d.s.images[i.i].bias;
     if (h.debug == 0i64) {
@@ -681,6 +693,7 @@ pub func:read_where = Where(Desk->:d, string:t, int64:at, bool:data) never fails
     if (colon >= 0i64) {
         string:front = raw unquoted(raw part(words, 0i64, colon));
         string:rest = raw unquoted(raw from(words, colon + 1i64));
+        if (raw any_case(d)) { Scene:s = raw scene_here(d); d.failed = false; string:own = raw in_its_case(d, @s, rest); if (own.len > 0i64) { rest = move(own); } }
         if (!(raw has_lines(d))) { drop no_table(d); pass w; }
         List<int64>:files = raw files_named(d, front);
         if (files.count == 0i64) { if (raw line_of_function(d, front, rest, @w)) { pass w; } }
@@ -724,6 +737,12 @@ pub func:read_where = Where(Desk->:d, string:t, int64:at, bool:data) never fails
         drop list_push(@w.spots, x);
         w.good = true;
         pass w;
+    }
+    if (raw any_case(d)) {
+        Scene:s = raw scene_here(d);
+        d.failed = false;
+        string:own = raw in_its_case(d, @s, name);
+        if (own.len > 0i64 && !(raw same(own, name))) { Where:x = raw read_where(d, own, 0i64, data); x.next = w.next; pass x; }
     }
     if (!(raw has_lines(d)) && !(raw has_symbols(d))) { drop no_table(d); }
     else { drop wrong_name(d, Code.NameUnknown, "Function \"", name, "\" not defined."); }

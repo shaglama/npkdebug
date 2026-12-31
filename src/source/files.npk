@@ -118,7 +118,8 @@ pub func:forget_sources = NIL(Desk->:d) never fails {
     pass NIL;
 };
 
-pub func:is_open = bool(Desk->:d, int64:o) never fails { pass d.opened[o].bytes.fault == 0i64; };
+// `set source open off`: nobody looks into the source.
+pub func:is_open = bool(Desk->:d, int64:o) never fails { pass d.opened[o].bytes.fault == 0i64 && (raw is_on(d, S_SOURCE_OPEN)); };
 pub func:line_count = int64(Desk->:d, int64:o) never fails { pass is (d.opened[o].starts.count == 0i64) : 0i64 : d.opened[o].starts.count - 1i64; };
 // A line without its end, as a copy.
 pub func:source_line = string(Desk->:d, int64:o, int64:line) never fails {
@@ -141,7 +142,7 @@ pub func:say_line_of_unit = NIL(Desk->:d, int64:file, int64:line, UnitId:u) neve
         drop say_line(d, raw source_line(d, o, line));
         pass NIL;
     }
-    if (d.missing != o + 1i64 || (u.i != 0i64 && d.missing_unit.i != u.i)) {
+    if ((raw is_on(d, S_SOURCE_OPEN)) && (d.missing != o + 1i64 || (u.i != 0i64 && d.missing_unit.i != u.i))) {
         d.missing = o + 1i64;
         d.missing_unit = u;
         Buf:w = raw buf_new();

@@ -21,12 +21,13 @@ pub struct:Foreground = {
     int64:group;                 // that of npkdebug itself
     bool:given;                  // the program has it
     bool:has_theirs;
+    bool:elsewhere;              // the program has another terminal: `set inferior-tty`
 };
 fixed int64:THEIRS = 64i64;
 fixed int64:NUMBERS = 128i64;
 
 pub func:foreground_new = Foreground() never fails {
-    Foreground:f = Foreground{ ours: raw block_new(4096i64), shared: false, group: raw k_getpgid(0i64), given: false, has_theirs: false };
+    Foreground:f = Foreground{ ours: raw block_new(4096i64), shared: false, group: raw k_getpgid(0i64), given: false, has_theirs: false, elsewhere: false };
     int64:r = raw k_ioctl(0i64, TIOCGPGRP, f.ours.at + NUMBERS);
     f.shared = r >= 0i64 && (raw int32_at(f.ours, NUMBERS)) == f.group;
     // Who takes the terminal back does so from the background, and mustn't be stopped for that
@@ -40,7 +41,7 @@ func:hand_over = NIL(Foreground->:f, int64:group) never fails {
 };
 // The program goes on. `process` is one that we've started: another one has a terminal of its own.
 pub func:give_terminal = NIL(Foreground->:f, int64:process) never fails {
-    if (!f.shared || f.given) { pass NIL; }
+    if (!f.shared || f.given || f.elsewhere) { pass NIL; }
     int64:group = raw k_getpgid(process);
     if (group <= 0i64 || group == f.group) { pass NIL; }
     discard(raw k_ioctl(0i64, TCGETS, f.ours.at));

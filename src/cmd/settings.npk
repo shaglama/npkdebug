@@ -16,6 +16,15 @@ use "./table.npk".*;
 use "./logging.npk".*;
 use "../lang/language.npk".*;
 use "./running.npk".*;
+use "../expr/eval.npk".*;
+use "../value/value.npk".*;
+use "../run/forks.npk".*;
+use "../contracts/rows.npk".*;
+use "../value/charset.npk".*;
+use "./breaks.npk".*;
+use "../io/paths.npk".*;
+use "./plain.npk".*;
+use "./files.npk".*;
 
 pub fixed int64:NO_LIMIT = 0i64 - 1i64;
 
@@ -60,6 +69,10 @@ func:choice_named = string(string:choices, int64:n) never fails {
 func:keep = NIL(Desk->:d, int64:id, string:value, int64:number) never fails {
     d.values[id] = raw copy_of(value);
     d.numbers[id] = number;
+    if (d.values.count == SETTING_COUNT) {
+        if (id == S_CHARSET) { d.values[S_HOST_CHARSET] = raw copy_of(value); d.values[S_TARGET_CHARSET] = raw copy_of(value); }
+        if (id == S_CHARSET || id == S_TARGET_CHARSET) { drop learn_charset(d, value); }
+    }
     if (id == S_LOGGING_ENABLED && d.values.count == SETTING_COUNT) { drop switch_log(d, number == 1i64); }
     // How far the stack goes depends on these, so it's asked again
     if (id == S_BACKTRACE_LIMIT || id == S_BACKTRACE_PAST_ENTRY || id == S_BACKTRACE_PAST_MAIN) {
@@ -82,6 +95,59 @@ func:is_taken = int64(string:which, string:number) never fails {
     pass 0i64;
 };
 
+func:refuse_base = NIL(Desk->:d, string:what, int64:value) never fails {
+    drop wrong(d, Code.CliWords, what);
+    drop put(@d.said, " radix ``decimal ");
+    drop put_signed(@d.said, value);
+    drop put(@d.said, is (raw begins(what, "N")) : "''; input radix unchanged." : "''; output radix unchanged.");
+    pass NIL;
+};
+// `decimal 16, hex 10, octal 20`
+func:say_base = NIL(Desk->:d, string:what, int64:base) never fails {
+    drop say(d, what);
+    drop say(d, "decimal ");
+    drop say_number(d, base);
+    drop say(d, ", hex ");
+    drop put_base(@d.out, base =>! uint64, 16u64, 0i64);
+    drop say(d, ", octal ");
+    drop put_base(@d.out, base =>! uint64, 8u64, 0i64);
+    drop say_line(d, ".");
+    pass NIL;
+};
+
+// These say how the program is dealt with, and that can't change under it.
+func:is_for_a_start = bool(int64:id) pure never fails {
+    pass id == S_NON_STOP || id == S_MI_ASYNC || id == S_OBSERVER || id == S_MAY_INTERRUPT || id == S_MAY_INSERT_BREAKPOINTS || id == S_MAY_INSERT_TRACEPOINTS || id == S_MAY_INSERT_FAST_TRACEPOINTS;
+};
+// What a setting does besides being kept.
+func:after_setting = NIL(Desk->:d, int64:id) never fails {
+    if (id == S_RADIX) {
+        int64:base = raw number_of(d, S_RADIX);
+        d.numbers[S_INPUT_RADIX] = base;
+        d.numbers[S_OUTPUT_RADIX] = base;
+        d.values[S_INPUT_RADIX] = raw numbered("", base);
+        d.values[S_OUTPUT_RADIX] = raw numbered("", base);
+        if (d.by_hand) { drop say_base(d, "Input and output radices now set to ", base); }
+    }
+    else if (id == S_INPUT_RADIX && d.by_hand) { drop say_base(d, "Input radix now set to ", raw number_of(d, id)); }
+    else if (id == S_OUTPUT_RADIX && d.by_hand) { drop say_base(d, "Output radix now set to ", raw number_of(d, id)); }
+    // C and the others here have letters of both kinds, and don't watch over the size of a number
+    else if ((id == S_CASE_SENSITIVE && (raw same(raw text_value(d, id), "off"))) || (id == S_CHECK_RANGE && ((raw same(raw text_value(d, id), "on")) || (raw same(raw text_value(d, id), "warn"))))) {
+        drop warn(d, is (id == S_CASE_SENSITIVE) : "the current case sensitivity setting does not match the language." : "the current range check setting does not match the language.");
+    }
+    else if (id == S_ARCHITECTURE && d.values.count == SETTING_COUNT) { drop say_sentence(d, id); }
+    else if (id == S_DPRINTF_STYLE || id == S_DPRINTF_FUNCTION || id == S_DPRINTF_CHANNEL) { drop renew_dprintfs(d); }
+    else if (id == S_OBSERVER) {
+        bool:on_ = raw is_on(d, S_OBSERVER);
+        // Who only looks on changes nothing
+        int64[5]:may = [S_MAY_WRITE_MEMORY, S_MAY_WRITE_REGISTERS, S_MAY_INSERT_BREAKPOINTS, S_MAY_INSERT_TRACEPOINTS, S_MAY_INTERRUPT];
+        for (int64:i in 0i64...5i64) { drop set_value(d, may[i], is (on_) : "off" : "on"); }
+        if (on_) { drop set_value(d, S_NON_STOP, "on"); drop set_value(d, S_PAGINATION, "off"); drop set_value(d, S_MAY_INSERT_FAST_TRACEPOINTS, "on"); }
+        if (d.by_hand) { drop say_line(d, is (on_) : "Observer mode is now on." : "Observer mode is now off."); }
+    }
+    pass NIL;
+};
+
 func:set_number = NIL(Desk->:d, int64:id, string:v, bool:has_limit, string:which, string:word) never fails {
     if (v.len == 0i64) {
         if (word.len > 0i64) { drop wrong_name(d, Code.CliWords, "Argument required (integer to set it to, or one of: \"", word, "\", \"unlimited\")."); pass NIL; }
@@ -91,22 +157,29 @@ func:set_number = NIL(Desk->:d, int64:id, string:v, bool:has_limit, string:which
     if (word.len > 0i64 && (raw begins(word, v))) { drop keep(d, id, word, 0i64 - 2i64); pass NIL; }
     if (has_limit && (raw begins("unlimited", v))) { drop keep(d, id, "unlimited", NO_LIMIT); pass NIL; }
     bool:minus = (raw byte_at(v, 0i64)) == 45u8;
-    bool:hex = raw begins(v, "0x");
-    Number:n = raw digits(v, is (hex) : 2i64 : is (minus) : 1i64 : 0i64, is (hex) : 16u64 : 10u64);
-    int64:taken = n.len + (is (hex) : 2i64 : is (minus) : 1i64 : 0i64);
-    if (!n.good || taken != v.len || n.value > 1000000000000u64) {
-        // gdb takes an expression here, so a name is one that isn't there
-        if (raw has_debug(@d.s, @d.f)) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", v, "\" in current context."); }
-        else { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); }
-        pass NIL;
+    Number:n = raw digits(v, is (minus) : 1i64 : 0i64, 10u64);
+    int64:value = 0i64;
+    // Some are set before the one for the base is there
+    int64:base = is (d.numbers.count > S_INPUT_RADIX) : d.numbers[S_INPUT_RADIX] : 10i64;
+    if (n.good && n.len + (is (minus) : 1i64 : 0i64) == v.len && n.value < 1000000000000u64 && (base == 10i64 || base == 0i64) && !((raw byte_at(v, 0i64)) == 48u8 && v.len > 1i64)) {
+        value = is (minus) : 0i64 - (n.value =>! int64) : n.value =>! int64;
     }
-    int64:value = is (minus) : 0i64 - (n.value =>! int64) : n.value =>! int64;
+    else {
+        // It may be any expression
+        ValueId:x = raw value_of_words(d, v);
+        if (d.failed) { pass NIL; }
+        if ((raw value_kind(d, x)) == TypeKind.Void) { drop wrong(d, Code.ExprTypes, "Value can't be converted to integer."); pass NIL; }
+        value = (raw number_in(d, x)) =>! int64;
+        if (d.failed) { pass NIL; }
+    }
     Buf:b = raw buf_new();
     defer { drop buf_free(@b); }
     drop put_signed(@b, value);
     string:shown = raw buf_copy(@b);
     // With less than 16 bytes some numbers couldn't be read either. gdb says so as an error, and takes 16
     if (id == S_MAX_VALUE_SIZE && value >= 0i64 && value < 16i64) { drop keep(d, id, "16", 16i64); drop wrong(d, Code.CliWords, "max-value-size set too low, increasing to 16 bytes"); pass NIL; }
+    if (id == S_INPUT_RADIX && value >= 0i64 && value < 2i64) { drop refuse_base(d, "Nonsense input", value); pass NIL; }
+    if ((id == S_OUTPUT_RADIX || id == S_RADIX) && value >= 0i64 && value != 8i64 && value != 10i64 && value != 16i64) { drop refuse_base(d, "Unsupported output", value); pass NIL; }
     // 0 and the numbers below it mean something else for each setting. All below -1 are like -5
     if (value <= 0i64) {
         int64:how = raw is_taken(which, raw either(value < 0i64 - 1i64, "-5", shown));
@@ -175,6 +248,19 @@ pub func:set_value = NIL(Desk->:d, int64:id, string:given) never fails {
     if (raw same(kind, "Text")) {
         string:needs = raw between_bars(r, 5i64);
         if (v.len == 0i64 && needs.len > 0i64) { drop wrong(d, Code.CliWords, needs); pass NIL; }
+        if (id == S_DISASSEMBLER_OPTIONS && v.len > 0i64) { drop remark(d, "'set disassembler-options ...' is not supported on this architecture."); pass NIL; }
+        if (id == S_EXTENSION_LANGUAGE) {
+            // Which language a file's ending stands for. The endings that npkdebug knows are its own
+            if ((raw byte_at(v, 0i64)) != 46u8) { drop wrong_name(d, Code.CliWords, "'", v, "': Filename extension must begin with '.'"); }
+            else if ((raw find_byte(v, 32u8, 0i64)) < 0i64) { drop wrong_name(d, Code.CliWords, "'", v, "': two arguments required -- filename extension and language"); }
+        }
+        if (id == S_HISTORY_FILENAME && v.len > 0i64) {
+            // As it's written, but for the folder in front
+            string:own = raw at_home(d, v);
+            if ((raw byte_at(own, 0i64)) != 47u8) { own = string_concat(string_concat(raw here(), "/"), own); }
+            drop keep(d, id, own, 0i64);
+            pass NIL;
+        }
         drop keep(d, id, given, 0i64);
         pass NIL;
     }
@@ -198,13 +284,26 @@ pub func:set_value = NIL(Desk->:d, int64:id, string:given) never fails {
     int64:c = raw choice_of(choices, v);
     if (c == NOT_THERE) { drop wrong_name(d, Code.CliWords, "Undefined item: \"", v, "\"."); pass NIL; }
     if (c == NOT_CLEAR) { drop wrong_name(d, Code.CliWords, "Ambiguous item \"", v, "\"."); pass NIL; }
-    if (id == S_SCHEDULER_LOCKING && c != 3i64 && d.values.count == SETTING_COUNT && d.s.here_process.i == 0i64) {
+    if (id == S_SCHEDULER_LOCKING && d.values.count == SETTING_COUNT && d.s.here_process.i == 0i64) {
         // Only what runs has threads to hold
         drop keep(d, id, "off", 0i64);
         drop wrong_name(d, Code.RunNoProgram, "Target '", is (d.program.i == 0i64) : "None" : "exec", "' cannot support this command.");
         pass NIL;
     }
-    drop keep(d, id, raw choice_named(choices, c), c);
+    string:chosen = raw choice_named(choices, c);
+    if (id == S_ARCHITECTURE && !(raw same(chosen, "auto")) && !(raw same(chosen, "i386:x86-64"))) {
+        drop wrong_name(d, Code.CliWords, "npkdebug only knows programs for x86-64, and not for ", chosen, "");
+        pass NIL;
+    }
+    if ((id == S_CHARSET || id == S_TARGET_CHARSET || id == S_TARGET_WIDE_CHARSET) && !(raw knows_charset(chosen, id == S_TARGET_WIDE_CHARSET))) {
+        drop wrong_name(d, Code.CliWords, "npkdebug can't read the character set ", chosen, "");
+        pass NIL;
+    }
+    if (id == S_BREAKPOINT_CONDITION_EVALUATION && (raw same(chosen, "target"))) {
+        drop warn(d, "Target does not support breakpoint condition evaluation.\nUsing host evaluation mode instead.");
+        pass NIL;
+    }
+    drop keep(d, id, chosen, c);
     pass NIL;
 };
 
@@ -221,6 +320,9 @@ pub func:settings_begin = NIL(Desk->:d) never fails {
     if (l.len == 0i64) { l = raw from_environment(d, "LC_CTYPE"); }
     if (l.len == 0i64) { l = raw from_environment(d, "LANG"); }
     d.locale_utf8 = (raw find(l, "UTF-8", 0i64)) >= 0i64 || (raw find(l, "utf8", 0i64)) >= 0i64 || (raw find(l, "utf-8", 0i64)) >= 0i64 || (raw find(l, "UTF8", 0i64)) >= 0i64;
+    drop learn_charset(d, "auto");
+    // The folder where npkdebug was started has its history
+    drop set_value(d, S_HISTORY_FILENAME, raw absolute(".npkdebug_history"));
     // Colours and signs are for a terminal that has them, and for who wants them
     string:kind = raw from_environment(d, "TERM");
     bool:styled = !d.s.options.batch && kind.len > 0i64 && !(raw same(kind, "dumb")) && (raw from_environment(d, "NO_COLOR")).len == 0i64;
@@ -319,6 +421,30 @@ pub func:say_sentence = NIL(Desk->:d, int64:id) never fails {
         if (raw is_other_language(d)) { drop say_line(d, "Warning: the current language does not match this frame."); }
         pass NIL;
     }
+    if (id == S_DISASSEMBLER_OPTIONS) { drop say_line(d, "The current disassembler options are ''\n"); drop say_line(d, "There are no disassembler options available for this architecture."); pass NIL; }
+    if (id == S_BREAKPOINT_CONDITION_EVALUATION && (raw same(value, "auto"))) { drop say_line(d, "Breakpoint condition evaluation mode is auto (currently host)."); pass NIL; }
+    if (id == S_ARCHITECTURE && (raw same(value, "auto"))) { drop say_line(d, "The target architecture is set to \"auto\" (currently \"i386:x86-64\")."); pass NIL; }
+    if (id == S_CHARSET) { drop say_sentence(d, S_HOST_CHARSET); drop say_sentence(d, S_TARGET_CHARSET); drop say_sentence(d, S_TARGET_WIDE_CHARSET); pass NIL; }
+    if (id == S_HOST_CHARSET || id == S_TARGET_CHARSET || id == S_TARGET_WIDE_CHARSET) {
+        drop say(d, is (id == S_HOST_CHARSET) : "The host character set is \"" : is (id == S_TARGET_CHARSET) : "The target character set is \"" : "The target wide character set is \"");
+        drop say(d, value);
+        if (raw same(value, "auto")) { drop say(d, "; currently "); drop say(d, is (id == S_TARGET_WIDE_CHARSET) : "UTF-32" : is (d.locale_utf8) : "UTF-8" : "ANSI_X3.4-1968"); }
+        drop say_line(d, "\".");
+        pass NIL;
+    }
+    if (id == S_RADIX) {
+        int64:in_ = raw number_of(d, S_INPUT_RADIX);
+        if (in_ == raw number_of(d, S_OUTPUT_RADIX)) { drop say_base(d, "Input and output radices set to ", in_); pass NIL; }
+        drop say_base(d, "Input radix set to ", in_);
+        drop say_base(d, "Output radix set to ", raw number_of(d, S_OUTPUT_RADIX));
+        pass NIL;
+    }
+    if (id == S_INPUT_RADIX || id == S_OUTPUT_RADIX) {
+        drop say(d, is (id == S_INPUT_RADIX) : "Default input radix for entering numbers is " : "Default output radix for printing of values is ");
+        drop say_number(d, raw number_of(d, id));
+        drop say_line(d, ".");
+        pass NIL;
+    }
     if (id == S_STYLE_EMOJI && (raw same(value, "auto"))) {
         drop say(d, "CLI emoji styling is automatic (currently ");
         drop say_line(d, is (raw shows_signs(d)) : "enabled)." : "disabled).");
@@ -337,12 +463,19 @@ pub func:say_sentence = NIL(Desk->:d, int64:id) never fails {
     while (at >= 0i64) decreases s.len - at {
         int64:sign = raw find_byte(s, 3u8, at);
         int64:next = raw find_byte(s, 2u8, at + 1i64);
-        if (raw same(raw part(s, at + 1i64, sign), value)) { drop say_line(d, raw part(s, sign + 1i64, is (next < 0i64) : s.len : next)); pass NIL; }
+        if (raw same(raw part(s, at + 1i64, sign), value)) {
+            string:own = raw part(s, sign + 1i64, is (next < 0i64) : s.len : next);
+            // That it doesn't fit the language is a warning
+            int64:more = raw find(own, "\nwarning: ", 0i64);
+            drop say_line(d, raw part(own, 0i64, is (more < 0i64) : own.len : more));
+            if (more >= 0i64) { drop warn(d, raw from(own, more + 10i64)); }
+            pass NIL;
+        }
         at = next;
     }
     int64:hole = raw find_byte(s, 1u8, 0i64);
     drop say(d, raw part(s, 0i64, hole));
-    drop say(d, value);
+    if ((raw has_escapes(id)) && id != S_STYLE_ERROR_PREFIX && id != S_STYLE_WARNING_PREFIX) { drop put_escaped(@d.out, value); } else { drop say(d, value); }
     drop say_line(d, raw part(s, hole + 1i64, ends));
     pass NIL;
 };
@@ -373,6 +506,38 @@ pub func:show_setting = bool(Desk->:d, string:words) never fails {
 };
 
 // `set WORDS`. False if there's no such setting: then it's an expression.
+// These are written like a text in C, without the quotes.
+func:has_escapes = bool(int64:id) pure never fails {
+    pass id == S_PROMPT || id == S_DEFAULT_COLLECT || id == S_DPRINTF_CHANNEL || id == S_DPRINTF_FUNCTION || id == S_STYLE_ERROR_PREFIX || id == S_STYLE_WARNING_PREFIX
+      || id == S_TRACE_NOTES || id == S_TRACE_STOP_NOTES || id == S_TRACE_USER;
+};
+func:set_by_hand = NIL(Desk->:d, int64:id, string:given) never fails {
+    if (!(raw has_escapes(id))) { drop set_value(d, id, given); pass NIL; }
+    Buf:o = raw buf_new();
+    int64:i = 0i64;
+    while (i < given.len) unbounded {                          // each round goes on by a byte or more
+        uint8:c = raw byte_at(given, i);
+        i = i + 1i64;
+        if (c != 92u8) { drop put_byte(@o, c); continue; }
+        if (i >= given.len) { break; }
+        int64:e = raw escaped(given, @i);
+        if (e == 0i64) { break; }
+        drop put_byte(@o, e =>! uint8);
+    }
+    string:own = raw buf_take(@o);
+    drop set_value(d, id, own);
+    pass NIL;
+};
+func:put_escaped = NIL(Buf->:o, string:s) never fails {
+    for (int64:i in 0i64...s.len) {
+        uint8:c = raw byte_at(s, i);
+        int64:known = raw find_byte("\x07\x08\t\n\x0c\r\x1b\\\"", c, 0i64);
+        if (known >= 0i64) { drop put_byte(o, 92u8); drop put_byte(o, raw byte_at("abtnfre\\\"", known)); }
+        else if (c < 32u8 || c == 127u8) { drop put_byte(o, 92u8); drop put_byte(o, 48u8 + (c >> 6u8)); drop put_byte(o, 48u8 + ((c >> 3u8) & 7u8)); drop put_byte(o, 48u8 + (c & 7u8)); }
+        else { drop put_byte(o, c); }
+    }
+    pass NIL;
+};
 pub func:change_setting = bool(Desk->:d, string:words) never fails {
     Buf:name = raw buf_new();
     defer { drop buf_free(@name); }
@@ -403,7 +568,10 @@ pub func:change_setting = bool(Desk->:d, string:words) never fails {
         drop put(@d.said, "\".");
         pass true;
     }
-    drop set_value(d, s.id, raw from(words, s.taken));
+    if ((raw is_for_a_start(s.id)) && (raw can_go(d))) { drop wrong(d, Code.CliWords, "Cannot change this setting while the inferior is running."); pass true; }
+    string:value = raw trim(raw from(words, s.taken));
+    if (s.id == S_RADIX && value.len == 0i64) { drop keep(d, s.id, "10", 10i64); } else { drop set_by_hand(d, s.id, raw from(words, s.taken)); }
+    if (!d.failed) { drop after_setting(d, s.id); }
     if (!d.failed && s.id == S_LANGUAGE && !d.language_warned) { if (raw is_other_language(d)) { d.language_warned = true; drop say_line(d, "Warning: the current language does not match this frame."); } }
     if (!d.failed && (s.id == S_LOGGING_OVERWRITE || s.id == S_LOGGING_REDIRECT || s.id == S_LOGGING_DEBUGREDIRECT)) { drop log_goes_on(d); }
     pass true;
@@ -413,7 +581,8 @@ pub func:change_setting = bool(Desk->:d, string:words) never fails {
 pub func:cmd_with = NIL(Desk->:d, string:words) never fails {
     int64:cut = raw find(words, "--", 0i64);
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Missing arguments."); pass NIL; }
-    string:setting = raw trim(raw part(words, 0i64, is (cut < 0i64) : words.len : cut));
+    // A blank at the end belongs to a text
+    string:setting = raw trim_front(raw part(words, 0i64, is (cut < 0i64) : words.len : cut));
     string:command = raw copy_of(raw trim(raw from(words, is (cut < 0i64) : words.len : cut + 2i64)));
     // Without a command, it's the one before that's done again
     if (command.len == 0i64) { command = raw copy_of(string_from_bytes(d.before.ptr, d.before.len)); }
@@ -427,7 +596,7 @@ pub func:cmd_with = NIL(Desk->:d, string:words) never fails {
         pass NIL;
     }
     string:before = raw copy_of(raw text_value(d, s.id));
-    drop set_value(d, s.id, raw from(setting, s.taken));
+    drop set_by_hand(d, s.id, raw from(setting, s.taken));
     if (d.failed) { pass NIL; }
     drop do_next(d, LineKind.Restore, before, "", s.id);
     drop do_next(d, LineKind.Command, command, "", 0i64);

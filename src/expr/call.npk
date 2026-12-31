@@ -39,6 +39,10 @@ use "../dwarf/index.npk".*;
 use "../lang/cpp_types.npk".*;
 use "../io/names.npk".*;
 use "../lang/cpp.npk".*;
+use "../io/calls.npk".*;
+use "../live/interrupts.npk".*;
+use "../run/forks.npk".*;
+use "../run/spaces.npk".*;
 
 // What an argument becomes for a parameter: of its type, or by C's rules if nobody knows the parameter.
 func:ready_argument = ValueId(Desk->:d, ValueId:given, TypeId:wanted) never fails {
@@ -275,6 +279,8 @@ func:called_plainly = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, 
         drop list_push(@ready_, v);
     }
     int64:level = d.s.frames[(raw chosen_frame(d)).i].level;
+    // Its arguments and where it comes back to are written before it begins
+    if ((raw memory_is_shut(d, (raw register_of(d, d.s.here_thread, RSP)) -% 8u64, 8i64)) || (raw register_is_shut(d, RSP))) { pass NO_VALUE; }
     int64:own = raw keep_registers(d);
     uint64:sp = (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first;
     // Behind the red zone of the function that stands still, and behind objects of ours
@@ -388,7 +394,13 @@ func:called_plainly = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, 
     // It may begin with a breakpoint
     d.run.fresh = true;
     d.run.in_call = d.run.in_call + 1i64;
+    // Not for ever, if somebody says so
+    int64:seconds = raw number_of(d, is (d.run.in_condition) : S_INDIRECT_CALL_TIMEOUT : S_DIRECT_CALL_TIMEOUT);
+    int64:left_of_other = is (seconds > 0i64) : raw k_alarm(seconds) : 0i64;
+    d.run.too_late = false;
     drop let_run(d, false, false);
+    if (seconds > 0i64) { discard(raw k_alarm(is (left_of_other > seconds) : left_of_other - seconds : left_of_other)); if ((raw asked_for(d.asked)) == ASKED_BY_THE_CLOCK) { drop nothing_asked(d.asked); if (raw runs(d)) { drop take_back(d, d.s.threads[who.i].process); } } }
+    bool:too_late = d.run.too_late;
     d.run.in_call = d.run.in_call - 1i64;
     // What it did to watched values is told with the next change, and until then it's nothing that the kernel has done
     for (int64:i in 0i64...d.run.watches.count) { if ((raw runs(d)) && d.run.watches[i].readable && d.run.watches[i].place_count == 1i64) { if (raw differs_now(d, i)) { d.run.watches[i].by_call = true; } } }
@@ -413,7 +425,33 @@ func:called_plainly = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, 
             drop put(@d.said, ") will be abandoned.\nWhen the function is done executing, GDB will silently stop.");
             pass NO_VALUE;
         }
+        if (too_late) {
+            bool:goes_back = raw is_on(d, S_UNWIND_ON_TIMEOUT);
+            drop come_to(d, who);
+            if (goes_back) {
+                drop end_call(d, own);
+                if (raw has_frame(d, level)) { d.s.here_frame = FrameId{ i: level + 1i64 }; }
+                d.run.too_late = false;
+                d.run.why = outer.why;
+            }
+            else { drop report_stop(d, who, false); }
+            drop wrong(d, Code.RunCall, "The program being debugged timed out while in a function called from GDB.\n");
+            drop put(@d.said, is (goes_back) : "GDB has restored the context to what it was before the call.\nTo change this behavior use \"set unwind-on-timeout off\".\n"
+                                             : "GDB remains in the frame where the timeout occurred.\nTo change this behavior use \"set unwind-on-timeout on\".\n");
+            drop put(@d.said, "Evaluation of the expression containing the function\n(");
+            drop put(@d.said, name);
+            drop put(@d.said, is (goes_back) : ") will be abandoned." : ") will be abandoned.\nWhen the function is done executing, GDB will silently stop.");
+            pass NO_VALUE;
+        }
         bool:by_signal = d.run.why == Why.Signal;
+        if (d.s.here_thread.i != who.i) {
+            drop report_stop(d, who, false);
+            drop wrong(d, Code.RunCall, is (by_signal) : "The program received a signal in another thread while\nmaking a function call from GDB.\n" : "The program stopped in another thread while making a function call from GDB.\n");
+            drop put(@d.said, "Evaluation of the expression containing the function\n(");
+            drop put(@d.said, name);
+            drop put(@d.said, ") will be abandoned.\nWhen the function is done executing, GDB will silently stop.");
+            pass NO_VALUE;
+        }
         if (by_signal && (raw is_on(d, S_UNWIND_ON_SIGNAL))) {
             int64:row = raw signal_row(d.run.signal);
             drop end_call(d, own);

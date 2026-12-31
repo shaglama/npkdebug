@@ -102,6 +102,11 @@ pub func:put_place = NIL(Desk->:d, uint64:at) never fails {
 pub func:memory = int64(Desk->:d, uint64:from_, Block:to, int64:at, int64:given) never fails {
     int64:n = raw allowed(d, from_, given, false);
     if (n <= 0i64) { pass 0i64; }
+    if (raw is_on(d, S_TRUST_READONLY_SECTIONS)) {
+        // What the program can't change is in its file as well
+        int64:c = raw section_at(@d.s, @d.f, from_);
+        if (c != 0i64) { if ((d.f.sections[c].flags & SHF_WRITE) == 0u64 && c == raw section_at(@d.s, @d.f, from_ +% ((n - 1i64) =>! uint64))) { pass raw read_still(@d.s, @d.f, from_, to, at, n); } }
+    }
     // The files of another program are looked at for a moment: then they're all that's there
     if ((raw runs(d)) && d.run.here_space == d.run.inferiors[raw inferior_here(d)].space) {
         int64:got = raw t_read(@d.s, @d.g, d.s.here_process, from_, to, at, n);

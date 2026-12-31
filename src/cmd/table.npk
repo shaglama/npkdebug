@@ -32,6 +32,7 @@ use "../lang/mangled_name.npk".*;
 use "../target/target.npk".*;
 use "./gdb_names.npk".*;
 use "./input.npk".*;
+use "./settings.npk".*;
 
 #[derive(Copy)]
 pub enum:LineKind = {
@@ -139,12 +140,15 @@ pub struct:Desk = {
     int64:page_width;
     int64:screen_columns;        // the terminal's size, when it was last looked at
     int64:screen_lines;
+    List<uint32>:letters;        // what each byte of a text is, if there's a table for that: value/charset.npk
+    bool:text_utf8;
     bool:locale_utf8;            // the environment says that characters are those of UTF-8
     bool:by_hand;                // the command that's done now was typed: Line.typed
     int64:wrap_width;            // so many characters go into a line, or 0 or less for any number
     int64:wrap_indent;           // so many blanks more, for values inside of something
     int64:column;                // how many of them the last line has already
     bool:reads_never;            // `file -readnever`
+    int64:child_code;            // what the last program ended with, or -1: --return-child-result
     int64:page_used;             // lines since the last key
     string:unfinished;           // the last output, if its line has no end yet
     bool:page_left;              // somebody has seen enough of this command
@@ -271,6 +275,7 @@ pub func:wants_out = bool(Desk->:d) never fails { if (d.asked.len == 0i64) { pas
 // Writes what was said. The program that we debug writes to the same place, so this comes before it goes on.
 pub func:write_out = NIL(Desk->:d) never fails {
     if (d.held > 0i64) { pass NIL; }
+    if (d.s.options.silent) { drop buf_clear(@d.out); pass NIL; }
     if (d.wrap_width > 0i64) { drop break_lines(d); }
     if (d.log >= 0i64) {
         discard(raw k_write_text(d.log, raw buf_view(@d.out)));
@@ -335,6 +340,27 @@ pub func:warn = NIL(Desk->:d, string:text) never fails {
     drop put_byte(@w, 10u8);
     drop write_wrong(d, @w);
     drop buf_free(@w);
+    pass NIL;
+};
+// `set suppress-cli-notifications`: where the program has stopped, and which frame, thread or program is chosen now, isn't said. What's
+// written between these two goes again.
+pub func:quiet_from = int64(Desk->:d) never fails { pass is (raw is_on(d, S_SUPPRESS_CLI_NOTIFICATIONS)) : d.out.len : 0i64 - 1i64; };
+pub func:quiet_to = NIL(Desk->:d, int64:from_) never fails { if (from_ >= 0i64 && from_ < d.out.len) { drop buf_truncate(@d.out, from_); } pass NIL; };
+// Which files are read for their names is told to whoever types, or with `set verbose on` always.
+pub func:tells_reading = bool(Desk->:d, bool:typed) never fails { pass ((typed && d.by_hand) || (raw is_on(d, S_VERBOSE))) && !(raw same(raw text_value(d, S_PRINT_SYMBOL_LOADING), "off")); };
+// Something to know, on standard error.
+pub func:remark = NIL(Desk->:d, string:text) never fails {
+    drop write_out(d);
+    Buf:w = raw buf_new();
+    drop put(@w, text);
+    drop put_byte(@w, 10u8);
+    drop write_wrong(d, @w);
+    drop buf_free(@w);
+    pass NIL;
+};
+pub func:say_error = NIL(Desk->:d) never fails {
+    drop write_out(d);
+    if (d.failed) { drop write_error(d); }
     pass NIL;
 };
 // What's wrong goes to standard error, and to the log.
@@ -542,7 +568,7 @@ pub func:desk_new = Desk() never fails {
                said: raw buf_new(), failed: false, code: Code.CliCommand, values: raw list_init::<string>(SETTING_COUNT),
                numbers: raw list_init::<int64>(SETTING_COUNT), lines: raw list_init::<Line>(16i64), quit: false, program: NO_IMAGE, program_path: "",
                environment: raw list_init::<string>(64i64), input: raw input_new(), own: raw list_init::<Own>(8i64), before: "", again: "", history: raw list_init::<string>(64i64), shown_history: 0i64, page: 0i64,
-               page_width: 80i64, screen_columns: 0i64, screen_lines: 0i64, locale_utf8: false, by_hand: false, wrap_width: 0i64, wrap_indent: 0i64, column: 0i64, reads_never: false, page_used: 0i64, unfinished: "", page_left: false,
+               page_width: 80i64, screen_columns: 0i64, screen_lines: 0i64, letters: raw list_init::<uint32>(1i64), text_utf8: false, locale_utf8: false, by_hand: false, wrap_width: 0i64, wrap_indent: 0i64, column: 0i64, reads_never: false, child_code: 0i64 - 1i64, page_used: 0i64, unfinished: "", page_left: false,
                goings: 0i64, after_stop: "", depth: 0i64, hooks: 0i64, held: 0i64, log: 0i64 - 1i64, log_name: "", log_only: false };
 };
 // The first row of each list that nobody means.

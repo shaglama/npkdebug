@@ -184,7 +184,7 @@ pub func:ended = NIL(Desk->:d, Status:how) never fails {
         if (how.code == 0i64) { drop put(@d.out, ") exited normally]\n"); }
         else { drop put(@d.out, ") exited with code 0"); drop put_base(@d.out, how.code =>! uint64, 8u64, 1i64); drop put(@d.out, "]\n"); }
         drop set_variable_int(d, "_exitcode", how.code);
-        d.s.last_result = how.code =>! int32;
+        d.child_code = how.code;
     } else {
         int64:row = raw signal_row(how.code);
         drop put(@d.out, "\nProgram terminated with signal ");
@@ -564,6 +564,16 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
         if (raw hit_at(d, pc)) { d.run.goal_met = true; d.run.goal_too = raw goal_reached(d, pc); d.run.why = Why.Place; pass Verdict.Stay; }
         if (raw goal_reached(d, pc)) { d.run.why = Why.Trap; pass Verdict.Stay; }
     }
+    if (s.code == SIGINT && d.run.in_call > 0i64 && (raw asked_for(d.asked)) == ASKED_BY_THE_CLOCK) {
+        // It's ours, and the program never knows of it
+        drop nothing_asked(d.asked);
+        discard(raw has_sent_one(d.asked));
+        drop give_signal(d, t, 0i64);
+        drop come_to(d, t);
+        d.run.too_late = true;
+        d.run.why = Why.Step;
+        pass Verdict.Stay;
+    }
     // A signal
     SignalWay:w = raw way_of(d, s.code);
     drop give_signal(d, t, is (w.passed) : s.code : 0i64);
@@ -751,6 +761,7 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
     d.run.entered = false;
     d.run.condition_failed = false;
     d.run.event_words = "";
+    d.run.library_event = false;
     drop list_clear(@d.run.hit_words);
     drop list_clear(@d.run.hits);
     drop list_clear(@d.run.hit_places);
@@ -767,6 +778,7 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
     d.run.goal_too = false;
     d.run.goal_met = false;
     d.run.no_reason = false;
+    d.run.told_already = false;
     // Conditions are read in the innermost function, also in one that wasn't shown
     if (d.run.hidden_folded > 0i64) { d.run.hidden_folded = 0i64; drop forget_frames(d); }
     bool:locked = raw alone(d, stepping || one);

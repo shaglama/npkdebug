@@ -47,6 +47,8 @@ use "../run/going.npk".*;
 use "../lang/cpp_names.npk".*;
 use "../lang/exceptions.npk".*;
 use "../lang/npk.npk".*;
+use "./input.npk".*;
+use "../run/forks.npk".*;
 
 // --- break -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -241,6 +243,54 @@ func:where_in_any = Where(Desk->:d, string:place) never fails {
     d.failed = false;
     pass raw read_where(d, place, 0i64, false);
 };
+// `set multiple-symbols`: a name that means several functions may be asked about, or refused. `choice` has the ones that were chosen, and
+// stays empty for all. False if nothing is to be made.
+func:choose_among = bool(Desk->:d, List<Spot>->:spots, List<string>->:choice) never fails {
+    string:how = raw copy_of(raw text_value(d, S_MULTIPLE_SYMBOLS));
+    if ((raw same(how, "all")) || (<-spots).count < 2i64) { pass true; }
+    // By their names, and each once
+    List<string>:names = raw list_init::<string>(4i64);
+    for (int64:i in 0i64...(<-spots).count) {
+        Spot:x = (<-spots)[i];
+        if (x.entry.of.i == 0i64) { pass true; }
+        string:own = string_concat(string_concat(raw shown_name(d, x.file), ":"), raw function_known_as(d, x.entry, false));
+        int64:k = 0i64;
+        while (k < names.count) decreases names.count - k { if ((raw less(own, names[k])) || (raw same(own, names[k]))) { break; } k = k + 1i64; }
+        if (k < names.count) { if (raw same(own, names[k])) { continue; } }
+        drop list_push(@names, raw copy_of(own));
+        int64:at = names.count - 1i64;
+        while (at > k) decreases at - k { string:above = raw copy_of(names[at - 1i64]); names[at] = move(above); at = at - 1i64; }
+        names[k] = raw copy_of(own);
+    }
+    if (names.count < 2i64) { pass true; }
+    if (raw same(how, "cancel")) { drop wrong(d, Code.CliWords, "canceled because the command is ambiguous\nSee set/show multiple-symbol."); pass false; }
+    drop say(d, "[0] cancel\n[1] all\n");
+    for (int64:i in 0i64...names.count) { drop say(d, "["); drop say_number(d, i + 2i64); drop say(d, "] "); drop say_line(d, names[i]); }
+    drop say(d, "> ");
+    drop write_out(d);
+    Buf:line = raw buf_new();
+    bool:some = raw read_line(@d.input, @line);
+    string:said_ = raw copy_of(raw trim(raw buf_view(@line)));
+    drop buf_free(@line);
+    d.unfinished = "";
+    if (!some && d.input.left_) { pass false; }
+    if (said_.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (one or more choice numbers)."); pass false; }
+    Numbers:l = raw numbers_new();
+    int64:n = 0i64;
+    bool:all = false;
+    List<bool>:chosen = raw list_init::<bool>(4i64);
+    for (int64:i in 0i64...names.count) { drop list_push(@chosen, false); }
+    while (raw next_number(d, said_, @l, @n)) unbounded {      // each round takes a number of the list
+        if (n == 0i64) { drop wrong(d, Code.CliWords, "canceled"); pass false; }
+        if (n == 1i64) { all = true; continue; }
+        if (n - 2i64 >= names.count) { drop remark(d, string_concat(raw numbered("No choice number ", n), ".")); l.now = l.last + 1i64; continue; }
+        chosen[n - 2i64] = true;
+    }
+    if (d.failed) { pass false; }
+    if (all) { pass true; }
+    for (int64:i in 0i64...names.count) { if (chosen[i]) { drop list_push(choice, raw copy_of(names[i])); } }
+    pass (<-choice).count > 0i64;
+};
 func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:temporary, bool:quiet) never fails {
     d.whole_names = false;
     defer { d.whole_names = false; d.place_front = raw copy_of(""); }
@@ -284,7 +334,24 @@ func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:tempor
                 int64:colon = raw find_byte(o.place, 58u8, 0i64);
                 if (colon > 0i64) { drop put(@d.said, " in file \""); drop put(@d.said, raw part(o.place, 0i64, colon)); drop put(@d.said, "\"."); } else { drop put(@d.said, " in the current file."); }
             }
-            else { place = raw whole_place(d, o.place, @places, w.line); }
+            else {
+                place = raw whole_place(d, o.place, @places, w.line);
+                List<string>:choice = raw list_init::<string>(1i64);
+                if (!(raw choose_among(d, @places, @choice))) { pass 0i64; }
+                if (choice.count > 0i64) {
+                    // One for each, as if somebody had written them out
+                    int64:at = raw find(words, o.place, 0i64);
+                    string:rest = is (at >= 0i64) : raw copy_of(raw from(words, at + o.place.len)) : is (o.condition.len > 0i64) : string_concat(" if ", o.condition) : "";
+                    string:front = string_concat(is (d.whole_names) : "-qualified " : "", is (o.force) : "-force-condition " : "");
+                    int64:last = 0i64;
+                    for (int64:i in 0i64...choice.count) {
+                        last = raw make_break_there(d, string_concat(string_concat(front, choice[i]), rest), kind, temporary, quiet);
+                        if (last == 0i64) { pass 0i64; }
+                    }
+                    if (choice.count > 1i64) { drop warn(d, "Multiple breakpoints were set.\nUse the \"delete\" command to delete unwanted breakpoints."); }
+                    pass last;
+                }
+            }
         }
         if (d.failed) {
             // Only what may come with a library can wait for one
@@ -485,7 +552,7 @@ func:has_stops = bool(Desk->:d) never fails { for (int64:i in 1i64...d.s.stops.c
 
 func:delete = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) {
-        if (raw has_stops(d)) { if (!(raw yes_if_typed(d, "Delete all breakpoints, watchpoints, tracepoints, and catchpoints? "))) { pass NIL; } }
+        if (raw has_stops(d)) { if (!(raw typed_or_else(d, "Delete all breakpoints, watchpoints, tracepoints, and catchpoints? ", ""))) { pass NIL; } }
         for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { drop delete_stop(d, i); } }
         pass NIL;
     }
@@ -1091,6 +1158,36 @@ func:info_breakpoints = NIL(Desk->:d, string:words, bool:only_watches) never fai
 
 // --- dprintf, rbreak, save -----------------------------------------------------------------------------------------------------------------------------------------------------
 
+fixed string:NO_AGENT = "Target cannot run dprintf commands, falling back to npkdebug's own printf";
+// What a dprintf does: `set dprintf-style` says whether npkdebug writes the text or a function of the program.
+func:tell_by = NIL(Desk->:d, int64:row, string:format) never fails {
+    Buf:o = raw buf_new();
+    if (raw same(raw text_value(d, S_DPRINTF_STYLE), "call")) {
+        drop put(@o, "call (void) ");
+        drop put(@o, raw text_value(d, S_DPRINTF_FUNCTION));
+        drop put(@o, " (");
+        string:channel = raw text_value(d, S_DPRINTF_CHANNEL);
+        if (channel.len > 0i64) { drop put(@o, channel); drop put_byte(@o, 44u8); }
+        drop put(@o, format);
+        drop put_byte(@o, 41u8);
+    }
+    else { drop put(@o, "printf "); drop put(@o, format); }
+    drop put_byte(@o, 10u8);
+    NameId:own = raw set_stop_text(d, raw buf_take(@o));
+    d.s.stops[row].commands = own;
+    pass NIL;
+};
+// After one of these settings has changed.
+pub func:renew_dprintfs = NIL(Desk->:d) never fails {
+    bool:some = false;
+    for (int64:i in 1i64...d.s.stops.count) {
+        if (d.s.stops[i].number <= 0i64 || d.s.stops[i].kind != StopKind.Print) { continue; }
+        some = true;
+        drop tell_by(d, i, raw format_of_print(raw stop_text(d, d.s.stops[i].commands)));
+    }
+    if (some && (raw same(raw text_value(d, S_DPRINTF_STYLE), "agent"))) { drop warn(d, NO_AGENT); }
+    pass NIL;
+};
 func:dprintf = NIL(Desk->:d, string:words) never fails {
     int64:comma = raw find_byte(words, 44u8, 0i64);
     string:place = raw copy_of(raw trim(raw part(words, 0i64, is (comma < 0i64) : words.len : comma)));
@@ -1106,8 +1203,8 @@ func:dprintf = NIL(Desk->:d, string:words) never fails {
         drop wrong(d, Code.CliWords, "Bad format string, missing '\"'.");
         pass NIL;
     }
-    NameId:own = raw set_stop_text(d, string_concat(string_concat("printf ", format), "\n"));
-    d.s.stops[row].commands = own;
+    drop tell_by(d, row, format);
+    if (raw same(raw text_value(d, S_DPRINTF_STYLE), "agent")) { drop warn(d, NO_AGENT); }
     drop say_stop(d, row);
     // This one shows at once that there's no memory for it
     d.run.beginning = true;
@@ -1119,6 +1216,11 @@ func:dprintf = NIL(Desk->:d, string:words) never fails {
 // What stands behind `printf ` in the first line.
 func:format_of_print = string(string:all) never fails {
     int64:ends = raw find_byte(all, 10u8, 0i64);
+    if (raw begins(all, "call (void) ")) {
+        int64:from_ = raw find_byte(all, 34u8, 0i64);
+        if (ends < 0i64) { ends = all.len; }
+        pass is (from_ < 0i64) : "" : raw copy_of(raw part(all, from_, ends - 1i64));
+    }
     pass raw copy_of(raw part(all, is (raw begins(all, "printf ")) : 7i64 : 0i64, is (ends < 0i64) : all.len : ends));
 };
 

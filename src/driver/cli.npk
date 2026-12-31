@@ -6,7 +6,7 @@ use "../contracts/session.npk".*;
 use "../io/text.npk".*;
 use "../live/start.npk".*;
 
-pub struct:Asked = { Options:options; bool:help; bool:version; string:wrong; };       // `wrong` says what is, or is empty
+pub struct:Asked = { Options:options; bool:help; bool:version; bool:configuration; string:wrong; };       // `wrong` says what is, or is empty
 
 func:word = string(cstring:c) never fails { pass string_from_bytes(c.ptr, c.len); };
 
@@ -14,7 +14,7 @@ func:own = NIL(List<string>->:l, string:s) never fails { string:c = raw copy_of(
 
 // Whether an option of gdb's that takes a value, or one that doesn't, is about its insides. They're taken and do nothing.
 func:is_ignored = bool(string:name) never fails {
-    pass (raw same(name, "readnow")) || (raw same(name, "r")) || (raw same(name, "readnever")) || (raw same(name, "statistics")) || (raw same(name, "nw"))
+    pass (raw same(name, "statistics")) || (raw same(name, "nw"))
          || (raw same(name, "nowindows")) || (raw same(name, "fullname")) || (raw same(name, "f")) || (raw same(name, "return-child-results"));
 };
 func:is_ignored_with_value = bool(string:name) never fails {
@@ -23,19 +23,23 @@ func:is_ignored_with_value = bool(string:name) never fails {
 
 pub func:read_command_line = Asked(cstring[]:argv) never fails {
     Options:o = raw options_default();
-    Asked:a = Asked{ options: move(o), help: false, version: false, wrong: "" };
+    Asked:a = Asked{ options: move(o), help: false, version: false, configuration: false, wrong: "" };
     int64:i = 1i64;
     int64:names = 0i64;                          // how many words that aren't options there were
     bool:only_words = false;
+    string:program = "";
     while (i < argv.len) decreases argv.len - i {
         string:w = raw word(argv[i]);
         i = i + 1i64;
         if (only_words || w.len < 2i64 || (raw byte_at(w, 0i64)) != 45u8) {
             if (a.options.has_arguments && names > 0i64) { drop own(@a.options.arguments, w); }
-            else if (names == 0i64) { a.options.program = raw copy_of(w); if (a.options.has_arguments) { only_words = true; } }
+            else if (names == 0i64) {
+                program = raw copy_of(w);
+                if (a.options.has_arguments) { only_words = true; }
+            }
             else if (names == 1i64) {
-                Number:n = raw digits(w, 0i64, 10u64);
-                if (n.good && n.len == w.len) { a.options.attach_to = n.value =>! int64; } else { a.options.core = raw copy_of(w); }
+                // A process, or a core file if it's none
+                if (raw is_digit(raw byte_at(w, 0i64))) { a.options.attach_to = raw copy_of(w); } else { a.options.core = raw copy_of(w); }
             } else { a.wrong = string_concat("too many words: ", w); pass a; }
             names = names + 1i64;
             continue;
@@ -56,6 +60,9 @@ pub func:read_command_line = Asked(cstring[]:argv) never fails {
         if (raw same(key, "nh")) { a.options.no_home_settings = true; continue; }
         if ((raw same(key, "w")) || (raw same(key, "write"))) { a.options.write = true; continue; }
         if (raw same(key, "return-child-result")) { a.options.child_result = true; continue; }
+        if ((raw same(key, "readnow")) || (raw same(key, "r"))) { a.options.reads_now = true; continue; }
+        if (raw same(key, "readnever")) { a.options.reads_never = true; continue; }
+        if (raw same(key, "configuration")) { a.configuration = true; continue; }
         if (raw same(key, "tui")) { a.options.interface = Interface.Screen; continue; }
         if (raw same(key, "report")) { a.options.interface = Interface.Report; a.options.json = raw same(value, "json"); continue; }
         if ((raw same(key, "help")) || (raw same(key, "h"))) { a.help = true; continue; }
@@ -64,7 +71,7 @@ pub func:read_command_line = Asked(cstring[]:argv) never fails {
 
         // The others have a value, behind = or as the next word
         if (!has_value) {
-            if (i >= argv.len) { a.wrong = string_concat(string_concat("option '", w), "' needs a value, or isn't known"); pass a; }
+            if (i >= argv.len) { a.wrong = string_concat(string_concat("option '", w), "' needs a value, or isn't known. `npkdebug --help` lists them"); pass a; }
             value = raw copy_of(raw word(argv[i]));
             i = i + 1i64;
         }
@@ -73,14 +80,13 @@ pub func:read_command_line = Asked(cstring[]:argv) never fails {
         } else if ((raw same(key, "x")) || (raw same(key, "command")) || (raw same(key, "ix")) || (raw same(key, "init-command"))) {
             drop list_push(@a.options.work, StartWork{ kind: AtStart.Source, early: raw begins(key, "i"), text: move(value) });
         }
-        else if ((raw same(key, "e")) || (raw same(key, "exec"))) { a.options.program = move(value); names = 1i64; }
-        else if ((raw same(key, "se"))) { a.options.symbols = raw copy_of(value); a.options.program = move(value); names = 1i64; }
+        else if ((raw same(key, "e")) || (raw same(key, "exec"))) { a.options.program = move(value); a.options.only_exec = true; }
+        else if ((raw same(key, "se"))) { a.options.program = move(value); a.options.only_exec = false; a.options.symbols = ""; }
         else if ((raw same(key, "s")) || (raw same(key, "symbols"))) { a.options.symbols = move(value); }
         else if ((raw same(key, "c")) || (raw same(key, "core"))) { a.options.core = move(value); }
         else if ((raw same(key, "p")) || (raw same(key, "pid"))) {
-            Number:n = raw digits(value, 0i64, 10u64);
-            if (!n.good || n.len != value.len) { a.wrong = string_concat("not the number of a process: ", value); pass a; }
-            a.options.attach_to = n.value =>! int64;
+            a.options.attach_to = move(value);
+            a.options.is_process = true;
         }
         else if ((raw same(key, "d")) || (raw same(key, "directory"))) { drop list_push(@a.options.source_folders, move(value)); }
         else if (raw same(key, "cd")) { a.options.folder = move(value); }
@@ -97,7 +103,12 @@ pub func:read_command_line = Asked(cstring[]:argv) never fails {
             else if (!(raw same(value, "console"))) { a.wrong = string_concat("no such interface: ", value); pass a; }
         }
         else if (raw is_ignored_with_value(key)) { }
-        else { a.wrong = string_concat(string_concat("no such option: '", w), "'"); pass a; }
+        else { a.wrong = string_concat(string_concat("no such option: '", w), "'. `npkdebug --help` lists them"); pass a; }
     }
+    // The word that isn't an option counts more than what -e, -s and -se name
+    if (program.len > 0i64) { a.options.program = move(program); a.options.only_exec = false; a.options.symbols = ""; }
     pass a;
 };
+
+pub fixed string:HELP =
+    "npkdebug: a debugger for Linux programs on x86-64\n\n  npkdebug [OPTION]... [PROGRAM [CORE | PID]]\n  npkdebug [OPTION]... --args PROGRAM [ARGUMENT]...\n\nWhat's debugged:\n  --args              what stands behind PROGRAM are its arguments\n  -p, --pid=PID       a process that runs already\n  -c, --core=FILE     a core file\n  -e, --exec=FILE     the program\n  -s, --symbols=FILE  the names, from another file\n  --se=FILE           both\n  -d, --directory=DIR look for source there too\n  --readnow, --readnever\n                      read all debug information at once, or none\n  --write             the program's file may be changed\n\nWhat's done:\n  -ex COMMAND         do a command, and behind it the next one\n  -x FILE             do the commands of a file\n  -iex, -ix           the same, before the program is loaded\n  --batch             end after that, and ask nothing\n  --batch-silent      the same, and say nothing\n  --return-child-result\n                      end with the program's exit code\n  --nh, --nx          read no file with settings in the home folder, or none at all\n\nWhere:\n  --cd=DIR            begin in another folder\n  --tty=NAME          the program has another terminal\n  -q, --quiet         no greeting\n  -i, --interpreter=NAME\n                      console, mi, dap or tui\n  -l SECONDS          how long to wait for the other side of `target remote`\n\n  --configuration, --version, --help\n                      say so, and end";

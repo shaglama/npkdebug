@@ -82,6 +82,27 @@ func:width = int64(string:s, int64:from_, int64:to) never fails {
     while (i < to) decreases to - i { w = w + (raw width_at(s, i)); i = i + 1i64; }
     pass w;
 };
+// A prompt may have colours, and marks around what isn't printed (`\\[` and `\\]`, bytes 1 and 2). They take no room.
+func:prompt_width = int64(string:p) never fails {
+    int64:w = 0i64;
+    int64:i = 0i64;
+    while (i < p.len) decreases p.len - i {
+        uint8:c = raw byte_at(p, i);
+        if (c == 1u8) { int64:to = raw find_byte(p, 2u8, i); i = is (to < 0i64) : p.len : to + 1i64; continue; }
+        if (c == 27u8 && (raw byte_at(p, i + 1i64)) == 91u8) {
+            i = i + 2i64;
+            while (i < p.len) decreases p.len - i { i = i + 1i64; if ((raw byte_at(p, i - 1i64)) >= 64u8) { break; } }
+            continue;
+        }
+        w = is (c == 13u8) : 0i64 : is (c == 2u8) : w : w + (raw width_at(p, i));
+        i = i + 1i64;
+    }
+    pass w;
+};
+func:put_prompt = NIL(Buf->:o, string:p) never fails {
+    for (int64:i in 0i64...p.len) { uint8:c = raw byte_at(p, i); if (c != 1u8 && c != 2u8) { drop put_byte(o, c); } }
+    pass NIL;
+};
 func:part_of_word = bool(uint8:c) pure never fails { pass raw is_word(c); };
 func:word_right = int64(string:s, int64:at) never fails {
     int64:i = at;
@@ -130,9 +151,9 @@ func:draw = NIL(Editor->:e) never fails {
     string:line = raw copy_of(e.line);
     drop move_by(@e.out, e.row, 65u8);
     drop put(@e.out, "\r\x1b[J");
-    drop put(@e.out, e.prompt);
+    drop put_prompt(@e.out, e.prompt);
     drop put_shown(@e.out, line);
-    int64:front = raw width(e.prompt, 0i64, e.prompt.len);
+    int64:front = raw prompt_width(e.prompt);
     int64:all = front + (raw width(line, 0i64, line.len));
     int64:here = front + (raw width(line, 0i64, e.at));
     // At the right edge the terminal waits with the next row until something comes
@@ -183,7 +204,7 @@ func:insert = NIL(Editor->:e, string:s) never fails {
     e.line = string_concat(front, raw from(e.line, e.at));
     e.at = e.at + s.len;
     uint8:c = raw byte_at(s, 0i64);
-    int64:now = (raw width(e.prompt, 0i64, e.prompt.len)) + (raw width(e.line, 0i64, e.line.len));
+    int64:now = (raw prompt_width(e.prompt)) + (raw width(e.line, 0i64, e.line.len));
     if (at_end && s.len == 1i64 && c >= 32u8 && c < 127u8 && (now % e.columns) != 0i64) { drop put(@e.out, s); drop show(e); pass NIL; }
     drop draw(e);
     pass NIL;
@@ -532,9 +553,17 @@ func:stop_ourselves = NIL(Editor->:e) never fails {
 };
 
 pub func:edit_line = Typed(Desk->:d, Editor->:e, string:prompt) never fails {
-    e.prompt = raw copy_of(prompt);
     drop hold_terminal(@e.t);
     defer { drop let_terminal(@e.t); }
+    // Only its last line is drawn again and again
+    int64:last_line = 0i64;
+    for (int64:i in 0i64...prompt.len) {
+        if ((raw byte_at(prompt, i)) != 10u8) { continue; }
+        drop put_prompt(@e.out, raw part(prompt, last_line, i));
+        drop put(@e.out, "\r\n");
+        last_line = i + 1i64;
+    }
+    e.prompt = raw copy_of(raw from(prompt, last_line));
     drop begin_line(d, e);
     int64:last = KEY_NONE;
     int64:k = raw next_key(@e.t, @d.input);
