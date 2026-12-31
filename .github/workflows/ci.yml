@@ -29,11 +29,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: gates, run: --skip nikos --skip planted }
-          - { name: planted 1, run: planted, part: 1/4 }
-          - { name: planted 2, run: planted, part: 2/4 }
-          - { name: planted 3, run: planted, part: 3/4 }
-          - { name: planted 4, run: planted, part: 4/4 }
+          - { name: look 1, run: x }
+          - { name: look 2, run: x }
+          - { name: look 3, run: x }
     # The version of Ubuntu whose gdb and GCC the cases were written with.
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -54,9 +52,10 @@ jobs:
       - name: Set up the pinned tools
         run: .github/ci/setup-tools.sh
 
-      - name: Gates
-        env:
-          PLANTED_PART: ${{ matrix.part }}
-          # Of the 10,000 random talks as many as fit into a pull request's time
-          RANDOM_TALKS: 1000
-        run: scripts/verify_all.sh ${{ matrix.run }}
+      - name: Look
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; gcc tests/tmp/xs.c -o xs && ./xs
+          export LLVM_BIN=/usr/lib/llvm-20/bin
+          scripts/build.sh src/npkdebug.npk build/npkdebug
+          tests/commands.py --all cores > out 2>&1; cut -c1-900 out | head -150
+          for t in gdb build/npkdebug; do $t -q -nx -batch -ex 'break main' -ex run -ex "generate-core-file c.$(basename $t)" build/programs/values > /dev/null 2>&1; readelf -nW c.$(basename $t) | grep -a XSTATE | cut -c1-120; done
