@@ -1,0 +1,226 @@
+// The names of a program that a word can go on to: its variables, functions, types and values, the members of what stands in front of a
+// dot, and its source files (plan doc 02 §2, WP-20 and WP-32).
+
+mod:complete_names;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../dwarf/lines.npk".*;
+use "../source/files.npk".*;
+use "../source/spots.npk".*;
+use "../stack/frames.npk".*;
+use "../value/value.npk".*;
+use "../value/print_type.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "../expr/helpers.npk".*;
+use "../lang/cpp_names.npk".*;
+use "../lang/cpp_types.npk".*;
+use "../lang/language.npk".*;
+use "./table.npk".*;
+use "./running.npk".*;
+use "./complete.npk".*;
+use "../dwarf/forms.npk".*;
+use "../lang/canonical.npk".*;
+use "../dwarf/units.npk".*;
+
+// --- what's visible here -------------------------------------------------------------------------------------------------------------------
+
+// The variables and parameters of the function where the program stands, and in a member function what its object has.
+func:add_locals = NIL(Desk->:d, Fits->:f, string:word) never fails {
+    if (!(raw runs(d))) { pass NIL; }
+    Scene:s = raw scene_here(d);
+    if (d.failed) { d.failed = false; pass NIL; }
+    List<DieRef>:blocks = raw blocks_of(d, @s);
+    for (int64:i in 0i64...blocks.count) {
+        List<DieRef>:names = raw list_init::<DieRef>(8i64);
+        drop all_of_block(d, blocks[i], @names);
+        for (int64:k in 0i64...names.count) { string:n = raw name_at(d, names[k]); if (n.len > 0i64 && !(raw same(n, "this"))) { drop add_if(f, n, word); } }
+    }
+    if (raw is_c_at(d, s.in_unit)) { pass NIL; }
+    Meaning:m = raw look_up_local(d, @s, "this");
+    if (m.kind != MeaningKind.Data) { pass NIL; }
+    TypeId:p = raw plain_type(d, raw type_of_entry(d, m.entry));
+    if (d.s.types[p.i].kind == TypeKind.Pointer) { drop add_members(d, f, raw plain_type(d, d.s.types[p.i].target), word, 0i64); }
+    pass NIL;
+};
+
+// --- members ----------------------------------------------------------------------------------------------------------------------------------
+
+func:add_members = NIL(Desk->:d, Fits->:f, TypeId:t, string:word, int64:depth) never fails {
+    TypeId:own = t;
+    if (d.s.types[own.i].declared_only) { own = raw definition_of(d, own); }
+    if (depth > 30i64 || !(raw is_struct_kind(d.s.types[own.i].kind))) { pass NIL; }
+    int64:n = raw part_count(d, own);
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, own, i);
+        string:name = raw copy_of(raw name_text(@d.s, p.name));
+        // What a base or a part without a name has belongs to the whole
+        if (p.base || name.len == 0i64) { drop add_members(d, f, raw plain_type(d, p.type), word, depth + 1i64); continue; }
+        drop add_if(f, name, word);
+    }
+    if (d.s.types[own.i].entry.of.i == 0i64) { pass NIL; }
+    if (raw is_c_unit(d, d.s.types[own.i].entry.of)) { pass NIL; }
+    List<Method>:all = raw methods_of(d, own);
+    for (int64:i in 0i64...all.count) { drop add_if(f, raw conversion_name(raw copy_of(raw name_text(@d.s, all[i].name))), word); }
+    pass NIL;
+};
+// Where an operand begins that ends in front of `ends`: names, brackets, and the signs that lead from one to a part of it.
+func:operand_begin = int64(string:t, int64:ends) never fails {
+    int64:i = ends;
+    while (i > 0i64) unbounded {                               // each round goes back
+        uint8:c = raw byte_at(t, i - 1i64);
+        if ((raw is_word(c)) || c == 36u8 || c == 46u8) { i = i - 1i64; continue; }
+        if (c == 58u8 && i > 1i64 && (raw byte_at(t, i - 2i64)) == 58u8) { i = i - 2i64; continue; }
+        if (c == 62u8 && i > 1i64 && (raw byte_at(t, i - 2i64)) == 45u8) { i = i - 2i64; continue; }
+        if (c == 41u8 || c == 93u8) {
+            int64:depth = 0i64;
+            int64:k = i;
+            while (k > 0i64) decreases k {
+                k = k - 1i64;
+                uint8:x = raw byte_at(t, k);
+                if (x == 41u8 || x == 93u8) { depth = depth + 1i64; }
+                if (x == 40u8 || x == 91u8) { depth = depth - 1i64; if (depth == 0i64) { break; } }
+            }
+            if (depth != 0i64) { break; }
+            i = k;
+            continue;
+        }
+        break;
+    }
+    pass i;
+};
+// Words such as `list.head->ne`: what the operand in front of the last dot has. False if it's no such place, or if nobody knows the operand.
+pub func:add_fields = bool(Desk->:d, Fits->:f, string:words, int64:cut) never fails {
+    uint8:last = raw byte_at(words, cut - 1i64);
+    bool:arrow = last == 62u8 && (raw byte_at(words, cut - 2i64)) == 45u8;
+    if (last != 46u8 && !arrow) { pass false; }
+    int64:ends = is (arrow) : cut - 2i64 : cut - 1i64;
+    int64:begins_ = raw operand_begin(words, ends);
+    if (begins_ >= ends) { pass false; }
+    // `values.c` is a file, and 1.5 a number
+    if (raw is_digit(raw byte_at(words, begins_))) { pass false; }
+    Scene:s = raw scene_here(d);
+    Tree:t = raw read_expression(d, raw copy_of(raw part(words, begins_, ends)), 0i64, s, true);
+    ValueId:v = is (d.failed) : NO_VALUE : raw worked(d, @t, t.root, true);
+    if (d.failed || v.i == 0i64) { d.failed = false; pass false; }
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    for (int64:turn in 0i64...2i64) { if (d.s.types[p.i].kind == TypeKind.Pointer || (raw is_reference_kind(d.s.types[p.i].kind))) { p = raw plain_type(d, d.s.types[p.i].target); } }
+    if (!(raw is_struct_kind(d.s.types[p.i].kind))) { pass false; }
+    drop add_members(d, f, p, raw copy_of(raw from(words, cut)), 0i64);
+    d.failed = false;
+    pass true;
+};
+
+// --- what debug information knows ----------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:NamesWanted = { All; Functions; Structs; Unions; Enums; };
+
+func:is_tag_of = bool(Desk->:d, DieRef:e, NamesWanted:wanted) never fails {
+    uint64:tag = raw tag_at(d, e);
+    pass is (wanted == NamesWanted.Structs) : (tag == TAG_STRUCTURE_TYPE || tag == TAG_CLASS_TYPE) : is (wanted == NamesWanted.Unions) : tag == TAG_UNION_TYPE : tag == TAG_ENUMERATION_TYPE;
+};
+// Whether a name or one of its last parts begins with a word: `shop::Item::cost(int) const` with `Item::co`.
+func:goes_on = bool(string:name, string:word) never fails {
+    if (raw begins(name, word)) { pass true; }
+    List<NamePart>:parts = raw name_parts(name);
+    for (int64:i in 1i64...parts.count) { if (raw begins(raw from(name, parts[i].from_), word)) { pass true; } }
+    pass false;
+};
+// With `units` only names of these.
+pub func:add_debug_names = NIL(Desk->:d, Fits->:f, string:word, NamesWanted:wanted, List<int64>->:units, bool:some_units) never fails {
+    for (int64:g in 1i64...d.dw.files.count) {
+        if (d.dw.files[g].unit_count == 0i64) { continue; }
+        NameIndex:x = raw index_of(@d.s, @d.dw, g);
+        for (int64:i in 0i64...x.count) {
+            NameRow:r = raw name_row(x, i);
+            if ((r.flags & NAME_DECLARED) != 0u64) { continue; }
+            bool:tag = r.kind == NameKind.Tag;
+            if (wanted == NamesWanted.Functions && r.kind != NameKind.Function) { continue; }
+            if (wanted != NamesWanted.All && wanted != NamesWanted.Functions && !tag) { continue; }
+            bool:plain = raw is_c(d.s.units[r.entry.of.i].language);
+            // In C a structure's name only counts behind `struct`
+            if (tag && plain && wanted == NamesWanted.All) { continue; }
+            if (some_units) { if (!(raw is_among(units, r.entry.of.i))) { continue; } }
+            string:name = "";
+            if (plain) {
+                // Numbers go by gdb's names for them
+                name = raw number_name(raw copy_of(raw said_text(raw entry_name(@d.s, @d.dw, r.entry))));
+                if (!(raw begins(name, word))) { continue; }
+            }
+            else {
+                if (r.kind == NameKind.Function) { name = raw signature_of(d, r.entry); }
+                else { Buf:o = raw buf_new(); drop put_whole_name(@d.s, @d.dw, x, i, @o); name = raw canonical_name(raw buf_take(@o)); }
+                if (name.len == 0i64) { continue; }
+                if (!(is (wanted == NamesWanted.Functions) : (raw goes_on(name, word)) : (raw begins(name, word)))) { continue; }
+            }
+            if (wanted != NamesWanted.All && wanted != NamesWanted.Functions) { if (!(raw is_tag_of(d, r.entry, wanted))) { continue; } }
+            drop add(f, name);
+            if (f.cut) { pass NIL; }
+        }
+    }
+    pass NIL;
+};
+// All that an expression may go on with.
+pub func:add_value_names = NIL(Desk->:d, Fits->:f, string:words, int64:cut, string:word) never fails {
+    List<int64>:none = raw list_init::<int64>(1i64);
+    string:front = raw copy_of(raw trim(raw part(words, 0i64, cut)));
+    for (int64:i in 0i64...4i64) {
+        string[4]:sorts = ["struct", "class", "union", "enum"];
+        string:own = string_from_bytes(sorts[i].ptr, sorts[i].len);
+        if (!(raw ends_in(front, own))) { continue; }
+        if (front.len > own.len) { if (raw is_word(raw byte_at(front, front.len - own.len - 1i64))) { continue; } }
+        drop add_debug_names(d, f, word, is (i <= 1i64) : NamesWanted.Structs : is (i == 2i64) : NamesWanted.Unions : NamesWanted.Enums, @none, false);
+        pass NIL;
+    }
+    drop add_locals(d, f, word);
+    drop add_debug_names(d, f, word, NamesWanted.All, @none, false);
+    pass NIL;
+};
+// Variables of the debugger: `$_exitcode`.
+pub func:add_variables = NIL(Desk->:d, Fits->:f, string:word) never fails {
+    for (int64:i in 0i64...WORKED_OUT.len) { drop add_if(f, string_concat("$", string_from_bytes(WORKED_OUT[i].ptr, WORKED_OUT[i].len)), word); }
+    for (int64:i in 0i64...HELPER_COUNT) { drop add_if(f, string_concat("$", string_from_bytes(HELPERS[i].ptr, HELPERS[i].len)), word); }
+    for (int64:i in 0i64...d.vals.variables.count) { drop add_if(f, string_concat("$", string_from_bytes(d.vals.variable_names[i].ptr, d.vals.variable_names[i].len)), word); }
+    pass NIL;
+};
+
+// --- places --------------------------------------------------------------------------------------------------------------------------------------------
+
+func:last_part = string(string:path) never fails {
+    int64:from_ = 0i64;
+    for (int64:i in 0i64...path.len) { if ((raw byte_at(path, i)) == 47u8) { from_ = i + 1i64; } }
+    pass raw copy_of(raw from(path, from_));
+};
+// The files that have code, by their names without folders.
+pub func:add_source_files = NIL(Desk->:d, Fits->:f, string:word) never fails {
+    if (word.len == 0i64) { pass NIL; }
+    for (int64:g in 1i64...d.dw.files.count) {
+        for (int64:u in d.dw.files[g].first_unit...(d.dw.files[g].first_unit + d.dw.files[g].unit_count)) { discard(raw files_of(@d.s, @d.names, @d.dw, @d.src, UnitId{ i: u })); }
+    }
+    for (int64:i in 1i64...d.src.files.count) { drop add_if(f, raw last_part(raw shown_name(d, i)), word); }
+    pass NIL;
+};
+// Functions in a file: `values.c:ma`.
+pub func:add_functions_of_file = NIL(Desk->:d, Fits->:f, string:file, string:word) never fails {
+    List<int64>:files = raw files_named(d, file);
+    List<int64>:units = raw units_with(d, @files);
+    drop add_debug_names(d, f, word, NamesWanted.Functions, @units, true);
+    pass NIL;
+};
+pub func:add_functions = NIL(Desk->:d, Fits->:f, string:word) never fails {
+    List<int64>:none = raw list_init::<int64>(1i64);
+    drop add_debug_names(d, f, word, NamesWanted.Functions, @none, false);
+    pass NIL;
+};

@@ -33,6 +33,7 @@ use "./signal_value.npk".*;
 use "../expr/parser.npk".*;
 use "./floats.npk".*;
 use "../run/run_store.npk".*;
+use "../lang/cpp.npk".*;
 
 // --- rows ----------------------------------------------------------------------------------------------------------------------------------
 
@@ -595,10 +596,18 @@ pub func:cast_to = ValueId(Desk->:d, TypeId:to, ValueId:given) never fails {
     TypeId:pv = raw plain_type(d, d.s.values[v.i].type);
     if ((raw is_reference_kind(d.s.types[pv.i].kind)) && !(raw is_reference_kind(t.kind))) { v = raw pointed_to(d, v); if (d.failed) { pass NO_VALUE; } pv = raw plain_type(d, d.s.values[v.i].type); }
     if (raw is_reference_kind(t.kind)) {
+        if (raw is_reference_kind(d.s.types[pv.i].kind)) { v = raw pointed_to(d, v); if (d.failed) { pass NO_VALUE; } pv = raw plain_type(d, d.s.values[v.i].type); }
+        if ((raw is_struct_kind(d.s.types[pv.i].kind)) && (raw is_struct_kind(d.s.types[(raw plain_type(d, t.target)).i].kind))) {
+            ValueId:other = raw as_related(d, v, t.target);
+            if (d.failed) { pass NO_VALUE; }
+            if (other.i != 0i64) { v = other; }
+        }
+        if (d.s.values[v.i].whereabouts != Whereabouts.Memory && (raw is_struct_kind(d.s.types[(raw plain_type(d, t.target)).i].kind)) && !(raw is_struct_kind(d.s.types[pv.i].kind))) { drop wrong(d, Code.ExprTypes, "Invalid cast."); pass NO_VALUE; }
         if (d.s.values[v.i].whereabouts != Whereabouts.Memory) { drop wrong(d, Code.ExprNoPlace, "Attempt to take address of value not located in memory."); pass NO_VALUE; }
         pass raw value_of_address(d, to, d.s.values[v.i].address);
     }
     Type:s = d.s.types[pv.i];
+    if ((raw is_struct_kind(s.kind)) && (raw is_struct_kind(t.kind)) && pt.i != pv.i) { ValueId:other = raw as_related(d, v, to); if (other.i != 0i64 || d.failed) { pass other; } }
     // The same number by another way to the same type, so nothing has to be known of it
     if (t.kind == s.kind && t.size == s.size && t.has_sign == s.has_sign && t.kind != TypeKind.Enumeration && (raw is_number_kind(t.kind))) { if (raw same(raw tag_of(d, pt), raw tag_of(d, pv))) { pass raw retyped(d, v, to); } }
     if (t.kind == TypeKind.Void) { ValueId:n = raw zero_value(d, to); pass n; }
@@ -637,7 +646,16 @@ pub func:cast_to = ValueId(Desk->:d, TypeId:to, ValueId:given) never fails {
     if (number_to && (number_from || (real_from_ && t.kind != TypeKind.Pointer && t.kind != TypeKind.MemberPointer))) {
         int128:n = raw number_in(d, v);
         if (d.failed) { pass NO_VALUE; }
-        if (t.kind == TypeKind.Pointer) { pass raw value_of_address(d, to, (n =>! uint128) =>! uint64); }
+        if (t.kind == TypeKind.Pointer) {
+            uint64:at = (n =>! uint128) =>! uint64;
+            // From one class to another that's related to it, the pointer moves to where that part is
+            if (s.kind == TypeKind.Pointer && at != 0u64 && (raw is_struct_kind(d.s.types[(raw plain_type(d, s.target)).i].kind)) && (raw is_struct_kind(d.s.types[(raw plain_type(d, t.target)).i].kind))) {
+                ValueId:other = raw as_related(d, raw value_at(d, s.target, at), t.target);
+                if (d.failed) { pass NO_VALUE; }
+                if (other.i != 0i64) { at = d.s.values[other.i].address; }
+            }
+            pass raw value_of_address(d, to, at);
+        }
         pass raw value_of(d, to, n);
     }
     if (t.kind == TypeKind.Complex && s.kind == TypeKind.Complex) {

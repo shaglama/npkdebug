@@ -27,6 +27,7 @@ use "../run/going.npk".*;
 use "./parser.npk".*;
 use "../live/libraries.npk".*;
 use "../run/spaces.npk".*;
+use "../lang/exceptions.npk".*;
 
 func:refuse = ValueId(Desk->:d, string:what) never fails { drop wrong(d, Code.ExprTypes, what); pass NO_VALUE; };
 
@@ -211,7 +212,8 @@ func:bytes_at = TextSaid(Desk->:d, ValueId:v, int64:n) never fails {
     pass TextSaid{ good: true, bytes: b, len: n };
 };
 
-pub fixed string[7]:WORKED_OUT = ["_gthread", "_inferior", "_inferior_thread_count", "_linker_namespace", "_linker_namespace_count", "_siginfo", "_thread"];
+pub fixed string[21]:WORKED_OUT = ["_exception", "_gthread", "_inferior", "_inferior_thread_count", "_linker_namespace", "_linker_namespace_count", "_probe_arg0", "_probe_arg1", "_probe_arg10", "_probe_arg11", "_probe_arg2", "_probe_arg3", "_probe_arg4", "_probe_arg5", "_probe_arg6",
+                                   "_probe_arg7", "_probe_arg8", "_probe_arg9", "_probe_argc", "_siginfo", "_thread"];
 // $name: what the debugger knows at this moment, one of its functions, or what somebody put there.
 pub func:convenience = ValueId(Desk->:d, string:name) never fails {
     ThreadId:t = d.s.here_thread;
@@ -222,6 +224,10 @@ pub func:convenience = ValueId(Desk->:d, string:name) never fails {
     if (raw same(name, "_linker_namespace")) { if (!(raw runs(d))) { pass raw refuse(d, "No registers."); } pass raw value_of_int(d, T_INT, raw space_of(d, d.s.frames[(raw chosen_frame(d)).i].pc)); }
     if (raw same(name, "_linker_namespace_count")) { pass raw value_of_int(d, T_INT, is (raw runs(d)) : d.run.spaces : 0i64); }
     if (raw same(name, "_siginfo")) { pass raw signal_value(d); }
+    if (raw same(name, "_exception")) { pass raw exception_value(d); }
+    bool:probe = false;
+    ValueId:own = raw probe_value(d, name, @probe);
+    if (probe) { pass own; }
     int64:helper = raw helper_number(name);
     if (helper >= 0i64) {
         if (d.vals.helper_type.i == 0i64) { d.vals.helper_type = raw made_type(d, TypeKind.Unknown, "<internal function>", 0i64, false); }

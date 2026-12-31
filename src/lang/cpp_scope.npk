@@ -1,0 +1,131 @@
+// What a name of C++ means at a place: first in the function's own scopes, from inside to outside, each with its `using`, and then for
+// everybody (plan doc 01 §6, WP-32). expr/scene.npk has looked at the variables of blocks before that.
+
+mod:cpp_scope;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/index.npk".*;
+use "../expr/scene.npk".*;
+use "../cmd/table.npk".*;
+use "./name_store.npk".*;
+use "./cpp_names.npk".*;
+use "../value/print_type.npk".*;
+use "../dwarf/types.npk".*;
+use "../value/value.npk".*;
+
+// The name of a scope with `::` behind it, or an empty text for the outermost one.
+func:scope_text = string(Desk->:d, UnitId:u, int64:row) never fails {
+    if (row < 0i64) { pass ""; }
+    ScopeRow:x = d.scopes.rows[row];
+    DieRef:own = DieRef{ of: u, at: x.at };
+    string:n = raw scoped_name(d, own);
+    // A namespace without a name is no part of what's looked for
+    if (n.len == 0i64) { pass raw scope_text(d, u, x.parent); }
+    pass string_concat(n, "::");
+};
+// What an entry is that somebody names by `using`.
+func:meaning_of_using = Meaning(Desk->:d, Scene->:s, DieRef:what, string:rest) never fails {
+    string:n = raw scoped_name(d, what);
+    if (n.len == 0i64) { pass NO_MEANING; }
+    if (rest.len > 0i64) { pass raw look_up_exactly(d, s, string_concat(n, rest)); }
+    Meaning:m = raw look_up_exactly(d, s, n);
+    pass m;
+};
+// One scope with what's used there. `name` may have several parts.
+func:look_up_at = Meaning(Desk->:d, Scene->:s, UnitId:u, int64:row, string:prefix, string:name) never fails {
+    if (prefix.len > 0i64 || row < 0i64) {
+        Meaning:m = raw look_up_exactly(d, s, string_concat(prefix, name));
+        if (m.kind != MeaningKind.Nothing) { pass m; }
+    }
+    if (u.i == 0i64) { pass NO_MEANING; }
+    UnitScopes:x = raw scopes_of(d, u);
+    int64:colon = raw find(name, "::", 0i64);
+    string:first = raw copy_of(raw part(name, 0i64, is (colon < 0i64) : name.len : colon));
+    string:rest = raw copy_of(raw from(name, first.len));
+    // A name of its own before all those of a namespace
+    for (int64:turn in 0i64...2i64) {
+        for (int64:i in 0i64...x.using_count) {
+            UsingRow:g = d.scopes.usings[x.first_using + i];
+            if (g.scope != row || g.all != (turn == 1i64)) { continue; }
+            Meaning:m = NO_MEANING;
+            if (g.all) { m = raw look_up_exactly(d, s, string_concat(string_concat(raw scoped_name(d, g.what), "::"), name)); }
+            else if (raw same(raw name_text(@d.s, g.name), first)) { m = raw meaning_of_using(d, s, g.what, rest); }
+            if (m.kind != MeaningKind.Nothing) { pass m; }
+        }
+    }
+    pass NO_MEANING;
+};
+// A name that isn't one of a block. `::name` is one of the outermost scope.
+pub func:look_up_scoped = Meaning(Desk->:d, Scene->:s, string:name) never fails { pass raw look_up_deeper(d, s, name, 0i64); };
+func:look_up_deeper = Meaning(Desk->:d, Scene->:s, string:name, int64:depth) never fails {
+    if (raw begins(name, "::")) { pass raw look_up_exactly(d, s, raw copy_of(raw from(name, 2i64))); }
+    if (s.function.of.i != 0i64) {
+        if (!(raw is_c_unit(d, s.function.of))) {
+            // What the function itself uses
+            UnitScopes:x = raw scopes_of(d, s.function.of);
+            for (int64:i in 0i64...x.count) {
+                if (d.scopes.rows[x.first + i].at != s.function.at) { continue; }
+                Meaning:m = raw look_up_at(d, s, s.function.of, x.first + i, "", name);
+                if (m.kind != MeaningKind.Nothing) { pass m; }
+            }
+            // Then all that it's declared in
+            DieRef:at = raw declared_by(d, s.function);
+            int64:row = raw scope_around(d, at);
+            while (row >= 0i64) unbounded {                    // each round goes one scope out
+                Meaning:m = raw look_up_at(d, s, at.of, row, raw scope_text(d, at.of, row), name);
+                if (m.kind != MeaningKind.Nothing) { pass m; }
+                int64:up = d.scopes.rows[row].parent;
+                if (up >= row) { break; }
+                row = up;
+            }
+        }
+    }
+    Meaning:own = raw look_up_at(d, s, s.in_unit, 0i64 - 1i64, "", name);
+    if (own.kind != MeaningKind.Nothing || depth > 8i64) { pass own; }
+    // What a class has by another name for it, or by one of its bases
+    List<NamePart>:parts = raw name_parts(name);
+    if (parts.count < 2i64) { pass own; }
+    Meaning:outer = raw look_up_deeper(d, s, raw copy_of(raw part(name, 0i64, parts[parts.count - 2i64].to)), depth + 1i64);
+    if (outer.kind != MeaningKind.TypeName) { pass own; }
+    pass raw look_up_in_class(d, s, raw plain_type(d, raw type_of(d, outer.entry)), raw copy_of(raw from(name, parts[parts.count - 1i64].from_)), 0i64);
+};
+func:look_up_in_class = Meaning(Desk->:d, Scene->:s, TypeId:class_, string:name, int64:depth) never fails {
+    if (depth > 20i64 || !(raw is_struct_kind(d.s.types[class_.i].kind))) { pass NO_MEANING; }
+    string:whole = raw type_name(d, class_);
+    if (whole.len == 0i64) { pass NO_MEANING; }
+    Meaning:m = raw look_up_exactly(d, s, string_concat(string_concat(whole, "::"), name));
+    if (m.kind != MeaningKind.Nothing) { pass m; }
+    int64:n = raw part_count(d, class_);
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, class_, i);
+        if (!p.base) { continue; }
+        Meaning:x = raw look_up_in_class(d, s, raw plain_type(d, p.type), name, depth + 1i64);
+        if (x.kind != MeaningKind.Nothing) { pass x; }
+    }
+    pass NO_MEANING;
+};
+
+// Whether the bytes of a name may have a blank between them, as in `unsigned int`.
+func:is_part_of_word = bool(uint8:c) pure never fails { pass (raw is_word(c)) || c >= 128u8; };
+// A template's arguments as the compiler writes them: `Pair<int,2>` is `Pair<int, 2>`.
+pub func:tidied = string(string:t) never fails {
+    Buf:o = raw buf_new();
+    bool:blank = false;
+    for (int64:i in 0i64...t.len) {
+        uint8:c = raw byte_at(t, i);
+        if (raw is_blank(c)) { blank = true; continue; }
+        uint8:last = is (o.len > 0i64) : raw byte_at(raw buf_view(@o), o.len - 1i64) : 0u8;
+        if (last == 44u8 || (last == 62u8 && c == 62u8) || (blank && (raw is_part_of_word(last)) && (raw is_part_of_word(c)))) { drop put_byte(@o, 32u8); }
+        blank = false;
+        drop put_byte(@o, c);
+    }
+    pass raw buf_take(@o);
+};

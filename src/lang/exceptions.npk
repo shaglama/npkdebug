@@ -1,0 +1,248 @@
+// Exceptions of C++: where they're thrown, thrown again and caught, and what they are (plan doc 01 §6, WP-32).
+//
+// The library marks these places with probes, and says at each where the exception and its type are.
+
+mod:exceptions;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../image/symbols.npk".*;
+use "../image/probes.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../stack/frames.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/register_value.npk".*;
+use "../value/print_type.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "./cpp_names.npk".*;
+use "../image/image.npk".*;
+use "../base/pattern.npk".*;
+
+// --- what a probe says --------------------------------------------------------------------------------------------------------------------------
+
+pub struct:ProbeHere = { bool:good; string:provider; string:name; string:arguments; int64:image; };
+
+// The probe at an address of the program, if there's one.
+pub func:probe_at = ProbeHere(Desk->:d, uint64:pc) never fails {
+    ImageId:i = raw image_at(@d.s, pc);
+    if (i.i != 0i64) {
+        Image:m = d.s.images[i.i];
+        if (m.file >= 0i64) {
+            List<Probe>:all = raw probes_of(@d.s, @d.f, i);
+            for (int64:k in 0i64...all.count) {
+                if (all[k].address +% m.bias != pc) { continue; }
+                pass ProbeHere{ good: true, provider: raw copy_of(string_from_bytes(all[k].provider.ptr, all[k].provider.len)), name: raw copy_of(string_from_bytes(all[k].name.ptr, all[k].name.len)),
+                                arguments: raw copy_of(string_from_bytes(all[k].arguments.ptr, all[k].arguments.len)), image: i.i };
+            }
+        }
+    }
+    pass ProbeHere{ good: false, provider: "", name: "", arguments: "", image: 0i64 };
+};
+func:refused = ValueId(Desk->:d, string:text) never fails { drop wrong(d, Code.RunRegister, text); pass NO_VALUE; };
+
+// `8@%rdi`, `-4@-20(%rbp)`, `8@$3` and `8@16+mp_(%rip)`, as the assembler writes them: a size, and an operand.
+pub func:argument_value = ValueId(Desk->:d, FrameId:f, string:words) never fails {
+    int64:sign = raw find_byte(words, 64u8, 0i64);
+    bool:has_sign = (raw byte_at(words, 0i64)) == 45u8;
+    Number:size = raw digits(words, is (has_sign) : 1i64 : 0i64, 10u64);
+    int64:len = is (size.good && sign > 0i64) : size.value =>! int64 : 8i64;
+    if (len != 1i64 && len != 2i64 && len != 4i64) { len = 8i64; }
+    string[4]:signed_names = ["int8_t", "int16_t", "int32_t", "int64_t"];
+    string[4]:names = ["uint8_t", "uint16_t", "uint32_t", "uint64_t"];
+    int64:k = is (len == 1i64) : 0i64 : is (len == 2i64) : 1i64 : is (len == 4i64) : 2i64 : 3i64;
+    string:type_name_ = raw copy_of(is (has_sign) : (string_from_bytes(signed_names[k].ptr, signed_names[k].len)) : string_from_bytes(names[k].ptr, names[k].len));
+    TypeId:t = raw made_type(d, is (len == 1i64) : TypeKind.Character : TypeKind.Integer, type_name_, len, has_sign);
+    // The operand is an expression: its registers, its number and the name in it
+    string:own = raw copy_of(raw from(words, sign + 1i64));
+    uint64:sum = 0u64;
+    bool:in_memory = false;
+    int64:at = 0i64;
+    bool:less_ = false;
+    int64:in_brackets = 0i64;
+    uint64:register_before = 0u64;
+    if ((raw byte_at(own, 0i64)) == 36u8) { at = 1i64; }
+    while (at < own.len) unbounded {                           // each round takes a byte or more
+        uint8:c = raw byte_at(own, at);
+        if (c == 43u8 || c == 45u8) { less_ = c == 45u8; at = at + 1i64; continue; }
+        if (c == 40u8) { in_memory = true; in_brackets = 1i64; at = at + 1i64; continue; }
+        if (c == 44u8) { in_brackets = in_brackets + 1i64; at = at + 1i64; continue; }
+        if (c == 37u8) {
+            int64:from_ = at + 1i64;
+            at = from_;
+            while (at < own.len) decreases own.len - at { if (!(raw is_word(raw byte_at(own, at)))) { break; } at = at + 1i64; }
+            string:reg = raw copy_of(raw part(own, from_, at));
+            // `(%rip)` only says that a name is meant from here
+            if (raw same(reg, "rip")) { continue; }
+            Face:face = raw face_of(reg);
+            ValueId:v = raw register_value(d, face, f, false);
+            if (d.failed || v.i == 0i64) { if (!d.failed) { drop wrong_name(d, Code.RunRegister, "Invalid register name `", reg, "' on expression"); } pass NO_VALUE; }
+            uint64:n = ((raw number_in(d, v)) =>! uint128) =>! uint64;
+            if (d.failed) { pass NO_VALUE; }
+            sum = sum +% n;
+            register_before = n;
+            continue;
+        }
+        if (raw is_digit(c)) {
+            int64:base = is (c == 48u8 && (raw byte_at(own, at + 1i64)) == 120u8) : 16i64 : 10i64;
+            Number:n = raw digits(own, is (base == 16i64) : at + 2i64 : at, base =>! uint64);
+            at = (is (base == 16i64) : at + 2i64 : at) + n.len;
+            if (n.len == 0i64) { break; }
+            // Behind two registers it says how often the second one counts
+            if (in_brackets == 3i64) { sum = sum +% (register_before *% (n.value -% 1u64)); }
+            else { sum = is (less_) : sum -% n.value : sum +% n.value; }
+            less_ = false;
+            continue;
+        }
+        if (raw starts_name(c)) {
+            int64:from_ = at;
+            while (at < own.len) decreases own.len - at { uint8:x = raw byte_at(own, at); if (!((raw is_word(x)) || x == 46u8 || x == 64u8)) { break; } at = at + 1i64; }
+            string:name = raw copy_of(raw part(own, from_, at));
+            Named:n = raw symbol_known_as(@d.s, @d.f, name);
+            if (n.symbol.i == 0i64) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", name, "\" in current context."); pass NO_VALUE; }
+            sum = sum +% n.address;
+            continue;
+        }
+        at = at + 1i64;
+    }
+    if (in_memory) { ValueId:v = raw value_at(d, t, sum); if (!(raw fetched(d, v))) { pass NO_VALUE; } pass raw value_of(d, t, raw number_in(d, v)); }
+    pass raw value_of(d, t, sum => int128);
+};
+// How many arguments a probe has.
+func:argument_count = int64(string:words) never fails {
+    int64:n = 0i64;
+    int64:at = 0i64;
+    while (at < words.len) unbounded { string:w = raw next_word(words, @at); if (w.len == 0i64) { break; } n = n + 1i64; }          // next_word goes on
+    pass n;
+};
+func:argument_words = string(string:words, int64:which) never fails {
+    int64:n = 0i64;
+    int64:at = 0i64;
+    while (at < words.len) unbounded {                         // next_word goes on
+        string:w = raw copy_of(raw next_word(words, @at));
+        if (w.len == 0i64) { break; }
+        if (n == which) { pass w; }
+        n = n + 1i64;
+    }
+    pass "";
+};
+func:address_words = string(uint64:n) never fails { Buf:o = raw buf_new(); drop put_address(@o, n); pass raw buf_take(@o); };
+
+// $_probe_argc and $_probe_arg0 up to $_probe_arg11. `known` says whether the name is one of these.
+pub func:probe_value = ValueId(Desk->:d, string:name, bool->:known) never fails {
+    if (!(raw begins(name, "_probe_arg"))) { pass NO_VALUE; }
+    string:rest = raw copy_of(raw from(name, 10i64));
+    Number:n = raw digits(rest, 0i64, 10u64);
+    bool:how_many = raw same(rest, "c");
+    if (!how_many && (!n.good || n.len != rest.len || n.value > 11u64)) { pass NO_VALUE; }
+    (<-known) = true;
+    if (!(raw runs(d))) { pass raw refused(d, "No frame selected"); }
+    FrameId:f = raw chosen_frame(d);
+    if (f.i == 0i64) { pass raw refused(d, "No frame selected"); }
+    uint64:pc = d.s.frames[f.i].pc;
+    ProbeHere:p = raw probe_at(d, pc);
+    if (!p.good) { drop wrong_name(d, Code.RunRegister, "No probe at PC ", raw address_words(pc), ""); pass NO_VALUE; }
+    int64:count = raw argument_count(p.arguments);
+    if (how_many) { pass raw value_of_int(d, T_INT, count); }
+    int64:which = n.value =>! int64;
+    if (which >= count) {
+        drop wrong(d, Code.RunRegister, "Invalid probe argument ");
+        drop put_signed(@d.said, which);
+        drop put(@d.said, " -- probe has ");
+        drop put_signed(@d.said, count);
+        drop put(@d.said, " arguments available");
+        pass NO_VALUE;
+    }
+    pass raw argument_value(d, f, raw argument_words(p.arguments, which));
+};
+
+// Where the library begins to catch an exception, at its probe or at the beginning of the function.
+pub func:find_catch_places = NIL(Desk->:d) never fails {
+    if (d.run.catch_images == d.s.images.count) { pass NIL; }
+    d.run.catch_images = d.s.images.count;
+    drop list_clear(@d.run.catch_places);
+    for (int64:i in 1i64...d.s.images.count) {
+        Image:m = d.s.images[i];
+        if (m.kind == ImageKind.Debug || m.file < 0i64) { continue; }
+        SymbolId:y = raw symbol_in(@d.s, @d.f, ImageId{ i: i }, "__cxa_begin_catch");
+        if (y.i == 0i64) { continue; }
+        if (d.s.symbols[y.i].address == 0u64) { continue; }
+        uint64:at = d.s.symbols[y.i].address;
+        List<Probe>:all = raw probes_of(@d.s, @d.f, ImageId{ i: i });
+        for (int64:k in 0i64...all.count) { if ((raw same(string_from_bytes(all[k].provider.ptr, all[k].provider.len), "libstdcxx")) && (raw same(string_from_bytes(all[k].name.ptr, all[k].name.len), "catch"))) { at = all[k].address; } }
+        drop list_push(@d.run.catch_places, at +% m.bias);
+    }
+    pass NIL;
+};
+
+// --- the exception ------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:is_thrown = bool(StopKind:k) pure never fails { pass k == StopKind.CatchThrow || k == StopKind.CatchCatch || k == StopKind.CatchRethrow; };
+// Where the program stands when one is thrown: a place like those that `break` takes.
+pub func:thrown_place = string(StopKind:k) pure never fails {
+    pass is (k == StopKind.CatchThrow) : "-probe-stap libstdcxx:throw" : is (k == StopKind.CatchCatch) : "-probe-stap libstdcxx:catch" : "-probe-stap libstdcxx:rethrow";
+};
+// The two that the library says at these places: where the exception is, and where its type is described.
+#[derive(Copy)]
+struct:Thrown = { bool:good; uint64:at; uint64:info; };
+func:thrown_now = Thrown(Desk->:d) never fails {
+    Thrown:none = Thrown{ good: false, at: 0u64, info: 0u64 };
+    if (!(raw runs(d))) { discard(raw refused(d, "No frame selected")); pass none; }
+    FrameId:f = raw chosen_frame(d);
+    if (f.i == 0i64) { discard(raw refused(d, "No frame selected")); pass none; }
+    ProbeHere:p = raw probe_at(d, d.s.frames[f.i].pc);
+    bool:fits = p.good && (raw same(p.provider, "libstdcxx")) && ((raw same(p.name, "throw")) || (raw same(p.name, "catch")) || (raw same(p.name, "rethrow")));
+    if (!fits) { discard(raw refused(d, "did not find exception probe (does libstdcxx have SDT probes?)")); pass none; }
+    ValueId:a = raw argument_value(d, f, raw argument_words(p.arguments, 0i64));
+    if (d.failed) { pass none; }
+    ValueId:b = raw argument_value(d, f, raw argument_words(p.arguments, 1i64));
+    if (d.failed) { pass none; }
+    pass Thrown{ good: true, at: ((raw number_in(d, a)) =>! uint128) =>! uint64, info: ((raw number_in(d, b)) =>! uint128) =>! uint64 };
+};
+// The type of the exception where the program stands, by its name, or an empty text.
+pub func:thrown_type = string(Desk->:d) never fails {
+    Thrown:t = raw thrown_now(d);
+    if (!t.good) { pass ""; }
+    Named:n = raw symbol_at(@d.s, @d.f, t.info, false);
+    if (n.symbol.i == 0i64) { pass ""; }
+    string:own = raw symbol_name(@d.s, @d.f, n.image, n.symbol);
+    int64:version = raw find_byte(own, 64u8, 0i64);
+    if (version > 0i64) { own = raw copy_of(raw part(own, 0i64, version)); }
+    string:said = raw readable(d, own, false);
+    string:front = "typeinfo for ";
+    if (!(raw begins(said, front))) { pass ""; }
+    pass raw copy_of(raw from(said, front.len));
+};
+pub func:exception_value = ValueId(Desk->:d) never fails {
+    Thrown:t = raw thrown_now(d);
+    if (!t.good) { pass NO_VALUE; }
+    string:name = raw thrown_type(d);
+    if (d.failed) { pass NO_VALUE; }
+    if (name.len == 0i64) { pass raw refused(d, "error computing probe argument at c++ exception catchpoint"); }
+    Scene:s = raw scene_here(d);
+    string:words = string_concat("sizeof(", string_concat(name, ")"));
+    Tree:tree = raw read_expression(d, words, 0i64, s, true);
+    if (d.failed) { pass NO_VALUE; }
+    TypeId:own = raw type_of_node(d, @tree, tree.nodes[tree.root].a);
+    if (d.failed || own.i == 0i64) { pass raw refused(d, "error computing probe argument at c++ exception catchpoint"); }
+    pass raw value_at(d, own, t.at);
+};
+
+// Whether an exception is one that a catchpoint is for: `catch throw std::` takes all whose type has that in it.
+pub func:is_wanted_exception = bool(Desk->:d, string:pattern) never fails {
+    if (pattern.len == 0i64) { pass true; }
+    string:name = raw thrown_type(d);
+    d.failed = false;
+    Pattern:p = raw pattern_of(pattern, false);
+    pass name.len > 0i64 && (raw fits(@p, name));
+};

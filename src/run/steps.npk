@@ -30,6 +30,7 @@ use "./prologue.npk".*;
 use "./going.npk".*;
 use "../dwarf/entries.npk".*;
 use "../dwarf/ranges.npk".*;
+use "../lang/exceptions.npk".*;
 
 // Where a step began, so that everybody knows whether it's still there.
 #[derive(Copy)]
@@ -105,6 +106,48 @@ pub func:run_to = bool(Desk->:d, uint64:address, uint64:cfa, bool:any_frame) nev
     drop list_push(@d.run.goals, is (any_frame) : raw goal_anywhere(address, NO_DIE) : raw goal_of_frame(address, cfa));
     drop let_run(d, false, false);
     pass d.run.why == Why.Trap && (raw rip(d)) == address;
+};
+
+// An exception may end a function too. Then what comes next is the handler, if that's in a frame above here.
+pub func:expect_handlers = NIL(Desk->:d, uint64:above) never fails {
+    d.run.caught = false;
+    drop find_catch_places(d);
+    for (int64:i in 0i64...d.run.catch_places.count) { drop list_push(@d.run.goals, raw goal_caught(d.run.catch_places[i], above)); }
+    pass NIL;
+};
+// Whether the next instruction is one that takes the exception from where the library says it is, in RAX, to the handler's variable: it
+// loads by RAX, or stores in the frame. The handler's own code begins with loads from the frame, or with something else.
+func:keeps_exception = bool(Desk->:d) never fails {
+    Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+    drop block_clear(b, 0i64, 16i64);
+    if ((raw memory(d, raw rip(d), b, 0i64, 16i64)) < 8i64) { pass false; }
+    int64:i = 0i64;
+    uint8:c = raw get8(b, i);
+    if (c == 102u8 || c == 242u8 || c == 243u8) { i = i + 1i64; c = raw get8(b, i); }
+    bool:far = false;
+    if (c >= 64u8 && c < 80u8) { far = (c & 1u8) == 1u8; i = i + 1i64; c = raw get8(b, i); }
+    bool:two = c == 15u8;
+    if (two) { i = i + 1i64; c = raw get8(b, i); }
+    bool:loads = is (two) : (c == 16u8 || c == 40u8 || c == 111u8 || c == 182u8 || c == 183u8 || c == 190u8 || c == 191u8) : (c == 138u8 || c == 139u8);
+    bool:stores = is (two) : (c == 17u8 || c == 41u8 || c == 127u8 || c == 214u8) : (c == 136u8 || c == 137u8);
+    uint8:how = raw get8(b, i + 1i64);
+    if (far || how >= 192u8) { pass false; }
+    uint8:base = how & 7u8;
+    if (loads) { pass base == 0u8; }
+    // By RBP with a distance, or by RSP
+    pass stores && ((base == 5u8 && how >= 64u8) || (base == 4u8 && (raw get8(b, i + 2i64)) == 36u8));
+};
+// From the library's code that begins to catch, to the handler that has called it.
+pub func:go_to_handler = bool(Desk->:d) never fails {
+    if (d.run.why != Why.Trap || !(raw has_frame(d, 1i64))) { pass false; }
+    int64:row = d.frames[1i64].physical + 1i64;
+    if (!(raw run_to(d, d.s.frames[row].pc, d.frames[d.frames[row].physical].cfa, false))) { pass false; }
+    d.run.why = Why.Step;
+    // The exception goes into its variable first
+    for (int64:n in 0i64...40i64) { if (!(raw keeps_exception(d))) { break; } if (!(raw one_insn(d, false, true))) { d.run.caught = false; pass false; } }
+    d.run.caught = true;
+    drop forget_frames(d);
+    pass true;
 };
 
 // Whether the thread has just gone into a function: its return address is on top of the stack, right behind where it was.
@@ -301,6 +344,7 @@ pub func:step_line = bool(Desk->:d, StepKind:kind, Begun_->:b, bool:until_) neve
             }
             // Over it: it's done when it has returned to this very frame
             if (!(raw run_back(d, home, above))) { pass false; }
+            if (d.run.caught) { pass true; }
             // A folded function may begin where it came back to, and the step has to see that
             d.run.hidden_folded = 0i64;
             now = raw rip(d);
@@ -415,7 +459,8 @@ pub func:step_line = bool(Desk->:d, StepKind:kind, Begun_->:b, bool:until_) neve
 func:run_back = bool(Desk->:d, uint64:back, uint64:above) never fails {
     // Each round comes back once
     while (true) unbounded {
-        if (!(raw run_to(d, back, 0u64, true))) { pass false; }
+        drop expect_handlers(d, above);
+        if (!(raw run_to(d, back, 0u64, true))) { if (!d.run.caught) { pass false; } pass raw go_to_handler(d); }
         if ((raw rsp(d)) >= above) { d.run.why = Why.Step; pass true; }
     }
     pass false;
@@ -433,6 +478,7 @@ pub func:step_insn = bool(Desk->:d, bool:over) never fails {
     if (!over || !(raw has_called(d, pc, sp))) { pass true; }
     uint64:back = raw word_at(d, raw rsp(d));
     if (!(raw run_back(d, back, (raw rsp(d)) +% 8u64))) { pass false; }
+    if (d.run.caught) { drop forget_frames(d); pass true; }
     // Who goes by single instructions sees all folded functions
     d.run.hidden_folded = 0i64;
     drop forget_frames(d);

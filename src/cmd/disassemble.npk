@@ -2,6 +2,7 @@
 
 mod:disassemble;
 
+use "../lang/cpp_names.npk".*;
 use "../contracts/handles.npk".*;
 use "../contracts/diag_catalog.npk".*;
 use "../contracts/rows.npk".*;
@@ -50,8 +51,8 @@ pub func:insn_at = Insn(Desk->:d, uint64:at) never fails {
 pub func:put_insn = NIL(Desk->:d, Buf->:o, Insn->:x, uint64:at) never fails {
     InsnText:t = raw text_of_insn(x, at, !(raw same(raw text_value(d, S_DISASSEMBLY_FLAVOR), "intel")));
     drop put(o, t.text);
-    if (t.has_target) { discard(raw put_symbol(d, o, t.target, true)); }
-    if (t.has_comment) { drop put(o, "        # "); drop put_hex(o, t.comment); discard(raw put_symbol(d, o, t.comment, true)); }
+    if (t.has_target) { discard(raw put_symbol(d, o, t.target, true, true)); }
+    if (t.has_comment) { drop put(o, "        # "); drop put_hex(o, t.comment); discard(raw put_symbol(d, o, t.comment, true, true)); }
     pass NIL;
 };
 // The place that the chosen frame stands at, or 0.
@@ -97,7 +98,7 @@ pub func:show_insns = uint64(Desk->:d, uint64:begins_, int64:given, uint64->:las
     for (int64:i in 0i64...count) {
         drop say(d, is (stands && at == pc) : "=> " : "   ");
         drop put_hex(@d.out, at);
-        discard(raw put_symbol(d, @d.out, at, true));
+        discard(raw put_symbol(d, @d.out, at, true, true));
         drop say(d, ":\t");
         (<-last) = at;
         Insn:x = raw insn_at(d, at);
@@ -136,7 +137,7 @@ func:one_line = int64(Desk->:d, uint64:at, uint64:start, Ways->:how, uint64:pc) 
     }
     else {
         // Here the distance is told also when there's none
-        if (raw put_symbol(d, @d.out, at, true)) {
+        if (raw put_symbol(d, @d.out, at, true, true)) {
             if ((raw symbol_at(@d.s, @d.f, at, false)).offset == 0u64) { d.out.len = d.out.len - 1i64; drop say(d, "+0>"); }
         }
     }
@@ -311,7 +312,7 @@ pub func:disassemble = NIL(Desk->:d, string:given) never fails {
     how.function = true;
     if (f.entry.of.i != 0i64) {
         uint64:bias = at -% h.address;
-        name = raw function_name(d, f);
+        name = raw function_known_as(d, f.entry, true);
         drop say(d, "Dump of assembler code for function ");
         drop say(d, name);
         drop say(d, ":\n");
@@ -334,7 +335,7 @@ pub func:disassemble = NIL(Desk->:d, string:given) never fails {
     uint64:start = at -% n.offset;
     uint64:high = is (size > 0u64) : start +% size : raw next_symbol(d, start);
     drop say(d, "Dump of assembler code for function ");
-    drop say(d, raw symbol_name(@d.s, @d.f, n.image, n.symbol));
+    drop say(d, raw known_as(d, n, true));
     drop say(d, ":\n");
     how.ends = high;
     drop show_range(d, start, high, start, @how);

@@ -1,0 +1,70 @@
+// Which language counts now: the one that `set language` says, or that of the function where the program stands, or of `main` (plan doc 01
+// §6, WP-32). Expressions, the names of types and `show language` go by it.
+
+mod:language;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../dwarf/index.npk".*;
+use "../stack/frames.npk".*;
+use "../value/print_type.npk".*;
+use "../source/spots.npk".*;
+use "../expr/scene.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/gdb_names.npk".*;
+
+// What gdb calls a language of DWARF.
+pub func:language_word = string(uint64:n) pure never fails {
+    if (n == 4u64 || n == 25u64 || n == 26u64 || n == 33u64 || n == 42u64 || n == 43u64 || n == 58u64) { pass "c++"; }
+    if (n == 28u64) { pass "rust"; }
+    if (n == 32769u64) { pass "asm"; }
+    if (raw is_c(n)) { pass "c"; }
+    pass "minimal";
+};
+
+// The unit of `main`, looked up again only if there are more files than before.
+pub func:main_unit = UnitId(Desk->:d) never fails {
+    if (d.main_files == d.dw.files.count) { pass d.main_unit; }
+    d.main_files = d.dw.files.count;
+    Scene:s = NO_SCENE;
+    Meaning:m = raw look_up_exactly(d, @s, "main");
+    d.main_unit = m.entry.of;
+    pass d.main_unit;
+};
+// The unit of the function where the chosen frame stands, or none.
+pub func:unit_of_frame = UnitId(Desk->:d) never fails {
+    UnitId:none = UnitId{ i: 0i64 };
+    if (!(raw runs(d))) { pass none; }
+    FrameId:f = raw chosen_frame(d);
+    if (f.i == 0i64) { pass none; }
+    pass (raw scene_of(d, f)).in_unit;
+};
+func:is_by_itself = bool(string:setting) never fails { pass (raw same(setting, "auto")) || (raw same(setting, "local")); };
+// The language that counts at a place, in gdb's word for it. Without a place it's where the program stands.
+pub func:language_at = string(Desk->:d, UnitId:place) never fails {
+    string:said = raw text_value(d, S_LANGUAGE);
+    if (!(raw is_by_itself(said))) { pass raw copy_of(said); }
+    UnitId:u = is (place.i != 0i64) : place : raw unit_of_frame(d);
+    if (u.i == 0i64) { u = raw main_unit(d); }
+    pass is (u.i == 0i64) : "c" : raw language_word(d.s.units[u.i].language);
+};
+// Whether names and numbers go by the rules of C there, and not by those of C++.
+pub func:is_c_at = bool(Desk->:d, UnitId:place) never fails {
+    string:said = raw text_value(d, S_LANGUAGE);
+    if (!(raw is_by_itself(said))) { pass !((raw same(said, "c++")) || (raw same(said, "rust"))); }
+    UnitId:u = is (place.i != 0i64) : place : raw unit_of_frame(d);
+    if (u.i == 0i64) { u = raw main_unit(d); }
+    pass u.i == 0i64 || (raw is_c_unit(d, u));
+};
+// Whether somebody asked for another language than that of the function where the program stands.
+pub func:is_other_language = bool(Desk->:d) never fails {
+    string:said = raw text_value(d, S_LANGUAGE);
+    if ((raw is_by_itself(said)) || !(raw is_on(d, S_WARN_LANGUAGE_FRAME_MISMATCH))) { pass false; }
+    UnitId:u = raw unit_of_frame(d);
+    if (u.i == 0i64) { pass false; }
+    pass !(raw same(raw language_word(d.s.units[u.i].language), said));
+};

@@ -88,7 +88,7 @@ def main():
         def one(program):
             commands = [f"info symbol {p:#x}" for p in places(program, a.each, random.Random(a.seed))] + ["info files"]
             with concurrent.futures.ThreadPoolExecutor(2) as two:
-                theirs, ours = two.map(lambda t: ask(t, program, commands), ([*run.GDB, "-iex", "set print demangle off"], [a.tool, *run.GDB[-2:]]))
+                theirs, ours = two.map(lambda t: ask(t, program, commands), ([*run.GDB, "-iex", "set print demangle off"], [a.tool, *run.GDB[-2:], "-iex", "set print demangle off"]))
             wrong = [(c, x, y) for c, x, y in zip(commands, theirs, ours) if x != y]
             if len(theirs) != len(ours) and not wrong:
                 wrong = [("the number of lines", str(len(theirs)), str(len(ours)))]

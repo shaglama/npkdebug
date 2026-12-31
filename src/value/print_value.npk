@@ -2,6 +2,9 @@
 
 mod:print_value;
 
+use "../lang/cpp.npk".*;
+use "../lang/cpp_types.npk".*;
+use "../lang/cpp_names.npk".*;
 use "../contracts/handles.npk".*;
 use "../contracts/diag_catalog.npk".*;
 use "../contracts/elf_spec.npk".*;
@@ -29,6 +32,7 @@ use "./floats.npk".*;
 use "./print_type.npk".*;
 use "../dwarf/scopes.npk".*;
 use "./printable.npk".*;
+use "../lang/cpp_casts.npk".*;
 
 // How something is to look: the settings of `set print`, and what the command said otherwise.
 #[derive(Copy)]
@@ -59,7 +63,7 @@ pub func:look_now = Look(Desk->:d) never fails {
 // --- addresses -------------------------------------------------------------------------------------------------------------------------------------
 
 // `<name+offset>` with a blank in front, if something with a name is there. False if not.
-pub func:put_symbol = bool(Desk->:d, Buf->:o, uint64:at, bool:blank) never fails {
+pub func:put_symbol = bool(Desk->:d, Buf->:o, uint64:at, bool:blank, bool:in_code) never fails {
     Named:n = raw symbol_at(@d.s, @d.f, at, false);
     if (n.symbol.i == 0i64) { pass false; }
     int64:c = raw section_at(@d.s, @d.f, at);
@@ -74,9 +78,9 @@ pub func:put_symbol = bool(Desk->:d, Buf->:o, uint64:at, bool:blank) never fails
     if ((d.f.sections[c].flags & SHF_EXECINSTR) != 0u64) {
         Here:h = raw here_at(d, at);
         FunctionRow:f = raw function_here(d, h);
-        if (f.entry.of.i != 0i64 && f.start == h.address -% n.offset) { if (raw is_c_unit(d, f.entry.of)) { own = raw function_name(d, f); } }
+        if (f.entry.of.i != 0i64 && f.start == h.address -% n.offset) { own = raw function_known_as(d, f.entry, in_code); }
     }
-    drop put(o, raw either(own.len > 0i64, own, raw symbol_name(@d.s, @d.f, n.image, n.symbol)));
+    drop put(o, raw either(own.len > 0i64, own, raw known_as(d, n, in_code)));
     if (n.offset != 0u64) { drop put_byte(o, 43u8); drop put_unsigned(o, n.offset); }
     if (raw is_on(d, S_PRINT_SYMBOL_FILENAME)) {
         Here:h = raw here_at(d, at);
@@ -87,7 +91,7 @@ pub func:put_symbol = bool(Desk->:d, Buf->:o, uint64:at, bool:blank) never fails
 };
 func:put_place_to = NIL(Desk->:d, Buf->:o, uint64:at, Look->:l) never fails {
     if (l.address) { drop put_hex(o, at); }
-    discard(raw put_symbol(d, o, at, l.address));
+    discard(raw put_symbol(d, o, at, l.address, false));
     pass NIL;
 };
 
@@ -432,7 +436,7 @@ pub func:put_formatted = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails
     else if (f == 116u8) { drop put_bits(o, cut, 1u128, is (l.size != 0u8) : width_bits : 0i64, l.nibbles); }           // t
     else if (f == 117u8) { drop put_big(o, cut); }                                                          // u
     else if (f == 100u8) { drop put_whole(o, raw signed_from(raw widened(bits, width_bits), 16i64, true), true); }            // d
-    else if (f == 97u8) { uint64:at = raw address_in(d, v); drop put_hex(o, at); discard(raw put_symbol(d, o, at, true)); }                   // a
+    else if (f == 97u8) { uint64:at = raw address_in(d, v); drop put_hex(o, at); discard(raw put_symbol(d, o, at, true, true)); }                   // a
     else if (f == 99u8) {                                                                                   // c
         int64:one = is (size > 1i64 && !(t.kind == TypeKind.Character)) : 1i64 : size;
         int128:n = raw signed_from(bits, one, sign);
@@ -525,7 +529,7 @@ func:put_pointer = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
     if (tk == TypeKind.Function) { drop put_place_to(d, o, a, l); pass NIL; }
     bool:said_ = false;
     if (l.address) { drop put_hex(o, a); said_ = true; }
-    if (l.symbol) { if (raw put_symbol(d, o, a, said_)) { said_ = true; } }
+    if (l.symbol) { if (raw put_symbol(d, o, a, said_, false)) { said_ = true; } }
     if (a != 0u64 && (raw is_text_type(d, to, l.format))) { if (said_) { drop put_byte(o, 32u8); } drop put_text_at(d, o, a, to, 0i64 - 1i64, l); }
     pass NIL;
 };
@@ -621,15 +625,29 @@ func:put_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never
     if (!(raw fetched(d, v))) { pass NIL; }
     drop put_byte(o, 123u8);
     int64:shown = 0i64;
+    if (depth == 0i64) { drop list_clear(@d.types.virtual_shown); }
+    int64:bases = 0i64;
+    int64:own = 0i64;
+    for (int64:i in 0i64...n) { TypePart:x = raw type_part(d, p, i); if (x.base) { bases = bases + 1i64; } else { own = own + 1i64; } }
+    bool:headed = false;
     for (int64:i in 0i64...n) {
         TypePart:x = raw type_part(d, p, i);
         string:name = raw copy_of(raw name_text(@d.s, x.name));
         if (x.shared && !l.static_members) { continue; }
+        // A virtual base is there only once
+        if (x.virtual_base) {
+            TypeId:which = raw plain_type(d, x.type);
+            bool:seen = false;
+            for (int64:q in 0i64...d.types.virtual_shown.count) { if (d.types.virtual_shown[q] == which.i) { seen = true; } }
+            if (seen) { continue; }
+            drop list_push(@d.types.virtual_shown, which.i);
+        }
         // A bit field without a name only takes up room
         if (name.len == 0i64 && x.bit_len > 0i32) { continue; }
-        if (shown > 0i64) { drop put_byte(o, 44u8); }
+        if (shown > 0i64) { drop put_byte(o, 44u8); if (l.pretty && bases > 0i64 && !headed) { drop put_byte(o, 32u8); } }
         if (l.pretty) { drop indent(o, 2i64 + (2i64 * depth)); }
-        else if (shown > 0i64) { drop put_byte(o, 32u8); }
+        if (l.pretty && bases > 0i64 && !x.base && !headed) { headed = true; drop put(o, "members of "); drop put(o, raw type_name(d, p)); drop put_byte(o, 58u8); drop indent(o, 2i64 + (2i64 * depth)); }
+        else if (!l.pretty && shown > 0i64) { drop put_byte(o, 32u8); }
         shown = shown + 1i64;
         Mark:m = raw values_mark(d);
         if (x.base) { drop put_byte(o, 60u8); drop put(o, raw type_name(d, raw plain_type(d, x.type))); drop put(o, "> = "); }
@@ -637,16 +655,21 @@ func:put_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never
             if (x.shared) { drop put(o, "static "); }
             if (name.len > 0i64) { drop put(o, name); drop put(o, " = "); }
         }
-        ValueId:e = is (x.shared) : raw gone_value(d, x.type) : raw field_value(d, v, x);
+        ValueId:e = is (x.shared) : raw shared_member(d, p, x) : is (x.base) : raw base_value(d, v, p, x) : raw field_value(d, v, x);
         // A member without a name is on the same level as those around it
         int64:most = l.max_depth;
         if (name.len == 0i64 && most >= 0i64) { l.max_depth = most + 1i64; }
+        // Where the table is says more than any letter
+        uint8:letter = l.format;
+        if (l.object && (raw begins(name, "_vptr"))) { l.format = 0u8; }
         if (!d.failed) { drop put_inner(d, o, e, l, depth + 1i64); }
+        l.format = letter;
         l.max_depth = most;
         if (d.failed) { drop put_trouble(d, o); }
         drop values_drop(d, m);
     }
-    if (shown == 0i64) { drop put(o, "<No data fields>"); }
+    if (own == 0i64) { if (shown > 0i64) { drop put(o, ", "); } drop put(o, "<No data fields>"); }
+    else if (shown == 0i64) { drop put(o, ""); }
     else if (l.pretty) { drop indent(o, 2i64 * depth); }
     drop put_byte(o, 125u8);
     pass NIL;
@@ -687,7 +710,10 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
     if (raw is_reference_kind(k)) {
         uint64:a = raw address_in(d, v);
         if (d.failed) { pass NIL; }
-        if (l.address) { drop put_byte(o, 64u8); drop put_hex(o, a); drop put(o, ": "); }
+        if (l.address) { drop put_byte(o, 64u8); drop put_hex(o, a); }
+        // In a structure the address is enough
+        if (depth > 0i64) { pass NIL; }
+        if (l.address) { drop put(o, ": "); }
         ValueId:e = raw value_at(d, d.s.types[p.i].target, a);
         drop put_inner(d, o, e, l, depth);
         if (d.failed) { drop put_trouble(d, o); }
@@ -707,7 +733,7 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
         pass NIL;
     }
     if (k == TypeKind.Pointer && !has_format) { drop put_pointer(d, o, v, l); pass NIL; }
-    if (k == TypeKind.MemberPointer && !has_format) { int64:at = (raw address_in(d, v)) =>! int64; if (at == 0i64 - 1i64) { drop put(o, "NULL"); } else { drop put_signed(o, at); } pass NIL; }
+    if (k == TypeKind.MemberPointer && !has_format) { drop put_member_pointer(d, o, v); pass NIL; }
     if (k == TypeKind.Unknown && p.i == d.vals.helper_type.i) {
         int64:n = d.vals.more[v.i].inside;
         drop put(o, "<internal function ");
@@ -722,8 +748,17 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
 };
 
 // A value as `print` shows it, with its type in front if it's a pointer.
-pub func:put_value = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
+pub func:put_value = NIL(Desk->:d, Buf->:o, ValueId:given, Look->:l) never fails {
+    ValueId:v = given;
     TypeId:t = raw value_type(d, v);
+    if (l.object && ((raw value_kind(d, v)) != TypeKind.Pointer || l.format == 0u8 || l.format == 115u8)) {
+        RealOne:own = raw real_one(d, v);
+        if (own.known) {
+            v = own.value;
+            t = raw value_type(d, v);
+            if (raw is_struct_kind(raw value_kind(d, v))) { drop put_byte(o, 40u8); drop put(o, raw type_text(d, t)); drop put(o, ") "); }
+        }
+    }
     TypeId:p = raw plain_type(d, t);
     TypeKind:k = d.s.types[p.i].kind;
     if (k == TypeKind.Void && l.format != 0u8) { drop put(o, "void"); pass NIL; }
@@ -736,9 +771,11 @@ pub func:put_value = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
     // A name for a pointer to characters is worth saying
     if (text) { TypeId:own = raw unqualified(d, t); if (d.s.types[own.i].kind == TypeKind.Named) { text = false; } }
     bool:wants = (k == TypeKind.Pointer && !text) || (raw is_reference_kind(k));
-    if (wants && (l.format == 0u8 || l.format == 115u8) && !l.quiet_address && d.s.values[v.i].whereabouts != Whereabouts.Gone) {
+    bool:lettered = l.format != 0u8 && l.format != 115u8;
+    if (lettered && (raw is_reference_kind(k))) { lettered = !(raw is_struct_kind(d.s.types[(raw plain_type(d, d.s.types[p.i].target)).i].kind)); }
+    if (wants && !lettered && !l.quiet_address && d.s.values[v.i].whereabouts != Whereabouts.Gone) {
         drop put_byte(o, 40u8);
-        drop put(o, raw type_text(d, t));
+        drop put(o, raw type_text(d, is (raw is_reference_kind(k)) : p : t));
         drop put(o, ") ");
     }
     drop put_inner(d, o, v, l, 0i64);

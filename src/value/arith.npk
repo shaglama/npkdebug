@@ -272,7 +272,7 @@ pub func:complex_of = ValueId(Desk->:d, TypeId:t, ValueId:r, ValueId:i) never fa
 // Only structures and classes can have operators of their own.
 pub func:has_operators = bool(TypeKind:k) pure never fails { pass k == TypeKind.Structure || k == TypeKind.Class; };
 
-pub func:user_operator = ValueId(Desk->:d, Op:op) never fails {
+pub func:sign_of = string(Op:op) never fails {
     string[22]:names = ["+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "==", "!=", "<", ">", "<=", ">=", "&&", "||", "-", "+", "~", "!"];
     int64:n = 0i64;
     pick (op) {
@@ -281,9 +281,12 @@ pub func:user_operator = ValueId(Desk->:d, Op:op) never fails {
         (Op.LessOrSame) { n = 14i64; }, (Op.MoreOrSame) { n = 15i64; }, (Op.Both) { n = 16i64; }, (Op.Either) { n = 17i64; }, (Op.Minus) { n = 18i64; }, (Op.Plus) { n = 19i64; }, (Op.Flip) { n = 20i64; },
         (Op.Not) { n = 21i64; }
     }
-    drop wrong(d, Code.ExprTypes, "Structure has no component named operator");
-    drop put(@d.said, string_from_bytes(names[n].ptr, names[n].len));
-    drop put(@d.said, ".");
+    pass raw copy_of(string_from_bytes(names[n].ptr, names[n].len));
+};
+pub func:user_operator = ValueId(Desk->:d, Op:op, bool:cpp) never fails {
+    drop wrong(d, Code.ExprTypes, is (cpp) : "No symbol \"operator" : "Structure has no component named operator");
+    drop put(@d.said, raw sign_of(op));
+    drop put(@d.said, is (cpp) : "\" in current context." : ".");
     pass NO_VALUE;
 };
 
@@ -294,7 +297,7 @@ pub func:binary = ValueId(Desk->:d, Op:op, ValueId:ga, ValueId:gb, bool:cpp) nev
     TypeKind:ka = raw value_kind(d, a);
     TypeKind:kb = raw value_kind(d, b);
     if (op == Op.Both || op == Op.Either) {
-        if ((raw has_operators(ka)) || (raw has_operators(kb))) { pass raw user_operator(d, op); }
+        if ((raw has_operators(ka)) || (raw has_operators(kb))) { pass raw user_operator(d, op, cpp); }
         bool:x = raw is_true(d, a);
         bool:y = raw is_true(d, b);
         if (d.failed) { pass NO_VALUE; }
@@ -302,7 +305,7 @@ pub func:binary = ValueId(Desk->:d, Op:op, ValueId:ga, ValueId:gb, bool:cpp) nev
     }
     if (raw has_operators(ka)) {
         if (d.s.values[a.i].whereabouts != Whereabouts.Memory) { pass raw not_these(d, "Attempt to take address of value not located in memory."); }
-        pass raw user_operator(d, op);
+        pass raw user_operator(d, op, cpp);
     }
     if (raw has_operators(kb)) { pass raw not_these(d, "Can't do that binary op on that type"); }
     bool:compares = raw is_comparison(op);
@@ -371,12 +374,12 @@ pub func:unary = ValueId(Desk->:d, Op:op, ValueId:g, bool:cpp) never fails {
     if (d.failed) { pass NO_VALUE; }
     TypeKind:k = raw value_kind(d, v);
     if (op == Op.Not) {
-        if (raw has_operators(k)) { pass is (d.s.values[v.i].whereabouts != Whereabouts.Memory) : raw not_these(d, "Attempt to take address of value not located in memory.") : raw user_operator(d, op); }
+        if (raw has_operators(k)) { pass is (d.s.values[v.i].whereabouts != Whereabouts.Memory) : raw not_these(d, "Attempt to take address of value not located in memory.") : raw user_operator(d, op, cpp); }
         bool:yes = raw is_true(d, v);
         if (d.failed) { pass NO_VALUE; }
         pass raw truth(d, !yes, cpp);
     }
-    if (raw has_operators(k)) { pass is (d.s.values[v.i].whereabouts != Whereabouts.Memory) : raw not_these(d, "Attempt to take address of value not located in memory.") : raw user_operator(d, op); }
+    if (raw has_operators(k)) { pass is (d.s.values[v.i].whereabouts != Whereabouts.Memory) : raw not_these(d, "Attempt to take address of value not located in memory.") : raw user_operator(d, op, cpp); }
     if (raw has_vector(d, v)) {
         TypeId:p = raw plain_type(d, raw value_type(d, v));
         ValueId:z = raw zero_value(d, raw value_type(d, v));

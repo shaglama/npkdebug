@@ -1,0 +1,294 @@
+// Which of several functions with one name is meant, by what it's given: functions, members of a class and operators (plan doc 01 §6,
+// WP-32).
+
+mod:overloads;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/print_type.npk".*;
+use "../source/spots.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/call.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "./cpp_names.npk".*;
+use "./cpp_types.npk".*;
+use "./cpp.npk".*;
+use "../cmd/running.npk".*;
+
+// A function that could be meant. A member that isn't static takes the object first.
+#[derive(Copy)]
+pub struct:Candidate = { DieRef:entry; TypeId:type; TypeId:owner; bool:has_object; bool:is_virtual; };
+
+// --- how well something fits -------------------------------------------------------------------------------------------------------
+
+// How far it is from what's given to what's taken: 0 is the same, and FAR can't be done.
+fixed int64:FAR = 100i64;
+func:distance = int64(Desk->:d, ValueId:v, TypeId:wanted) never fails {
+    TypeId:w = raw plain_type(d, wanted);
+    TypeKind:wk = d.s.types[w.i].kind;
+    bool:by_reference = raw is_reference_kind(wk);
+    bool:constant = false;
+    if (by_reference) {
+        TypeId:to = d.s.types[w.i].target;
+        TypeId:x = to;
+        for (int64:turn in 0i64...8i64) { if (!(raw is_quality(d.s.types[x.i].kind))) { break; } if (d.s.types[x.i].kind == TypeKind.Const) { constant = true; } x = d.s.types[x.i].target; }
+        w = raw plain_type(d, to);
+        wk = d.s.types[w.i].kind;
+    }
+    TypeId:h = raw plain_type(d, raw value_type(d, v));
+    if (raw is_reference_kind(d.s.types[h.i].kind)) { h = raw plain_type(d, d.s.types[h.i].target); }
+    TypeKind:hk = d.s.types[h.i].kind;
+    if (h.i == w.i || (hk == wk && (raw same(raw type_text(d, h), raw type_text(d, w))))) { pass 0i64; }
+    if (by_reference && !constant && !(raw is_struct_kind(wk))) { pass is ((raw is_number_kind(hk)) && (raw is_number_kind(wk))) : 5i64 : FAR; }
+    if ((raw is_struct_kind(wk)) || (raw is_struct_kind(hk))) { pass is ((raw is_struct_kind(wk)) && (raw is_struct_kind(hk)) && (raw is_derived(d, h, w, 0i64))) : 2i64 : FAR; }
+    bool:whole_h = raw is_number_kind(hk);
+    bool:whole_w = raw is_number_kind(wk);
+    if (wk == TypeKind.Pointer) {
+        TypeId:to = raw plain_type(d, d.s.types[w.i].target);
+        if (hk == TypeKind.Pointer || hk == TypeKind.Array || hk == TypeKind.Function) {
+            TypeId:of = is (hk == TypeKind.Function) : h : raw plain_type(d, d.s.types[h.i].target);
+            if (of.i == to.i || (raw same(raw type_text(d, of), raw type_text(d, to)))) { pass is (hk == TypeKind.Pointer) : 0i64 : 1i64; }
+            if (d.s.types[to.i].kind == TypeKind.Void) { pass 3i64; }
+            if ((raw is_struct_kind(d.s.types[to.i].kind)) && (raw is_derived(d, of, to, 0i64))) { pass 2i64; }
+            pass FAR;
+        }
+        if (whole_h && hk != TypeKind.Boolean) { pass is ((raw number_in(d, v)) == 0i128) : 4i64 : FAR; }
+        pass FAR;
+    }
+    if (whole_h && whole_w) {
+        if (d.s.types[w.i].kind == TypeKind.Enumeration) { pass FAR; }
+        // Small numbers grow by themselves
+        int64:hs = d.s.types[h.i].size;
+        if (d.s.types[w.i].size == 4i64 && d.s.types[w.i].has_sign && wk == TypeKind.Integer && (hs < 4i64 || hk == TypeKind.Enumeration)) { pass 1i64; }
+        pass 2i64;
+    }
+    bool:real_h = hk == TypeKind.Float;
+    bool:real_w = wk == TypeKind.Float;
+    if (real_h && real_w) { pass is (d.s.types[w.i].size == 8i64 && d.s.types[h.i].size == 4i64) : 1i64 : 2i64; }
+    if ((real_h && whole_w) || (whole_h && real_w)) { pass 2i64; }
+    if (wk == TypeKind.Boolean && (hk == TypeKind.Pointer || real_h)) { pass 3i64; }
+    pass FAR;
+};
+// The parameters that somebody writes: without the object and what the compiler adds.
+pub func:written_parameters = List<TypeId>(Desk->:d, TypeId:f) never fails {
+    List<TypeId>:out = raw list_init::<TypeId>(4i64);
+    int64:n = raw part_count(d, f);
+    for (int64:i in 0i64...n) { TypePart:p = raw type_part(d, f, i); if (!p.shared) { drop list_push(@out, p.type); } }
+    pass out;
+};
+// The best one for some values: none of its parameters is further away than those of the others. -1 if nothing fits.
+func:best_of = int64(Desk->:d, List<Candidate>->:all, List<ValueId>->:given) never fails {
+    // Without anything given there's nothing to compare
+    if ((<-given).count == 0i64 && (<-all).count > 0i64) { pass 0i64; }
+    // With too few for all of them the first one says so
+    bool:enough = false;
+    for (int64:i in 0i64...(<-all).count) { if ((raw written_parameters(d, (<-all)[i].type)).count <= (<-given).count) { enough = true; } }
+    if (!enough && (<-all).count > 0i64) { pass 0i64; }
+    int64:best = 0i64 - 1i64;
+    List<int64>:best_ranks = raw list_init::<int64>(4i64);
+    for (int64:i in 0i64...(<-all).count) {
+        List<TypeId>:takes = raw written_parameters(d, (<-all)[i].type);
+        if (takes.count > (<-given).count) { continue; }
+        TypeMore:m = d.types.more[(<-all)[i].type.i];
+        if (takes.count < (<-given).count && !m.more_words && !m.no_words) { continue; }
+        List<int64>:ranks = raw list_init::<int64>(4i64);
+        bool:fits = true;
+        for (int64:k in 0i64...(<-given).count) {
+            int64:r = is (k < takes.count) : raw distance(d, (<-given)[k], takes[k]) : 20i64;
+            if (d.failed) { d.failed = false; r = FAR; }
+            if (r >= FAR) { fits = false; break; }
+            drop list_push(@ranks, r);
+        }
+        if (!fits) { continue; }
+        bool:better = best < 0i64;
+        if (best >= 0i64) {
+            bool:nowhere_worse = true;
+            bool:somewhere = false;
+            for (int64:k in 0i64...ranks.count) { if (ranks[k] > best_ranks[k]) { nowhere_worse = false; } if (ranks[k] < best_ranks[k]) { somewhere = true; } }
+            better = nowhere_worse && somewhere;
+        }
+        if (better) { best = i; best_ranks = move(ranks); }
+    }
+    pass best;
+};
+
+// --- who could be meant --------------------------------------------------------------------------------------------------------------
+
+// All functions with a full name, those with code.
+pub func:functions_named = List<Candidate>(Desk->:d, string:name) never fails {
+    List<Candidate>:out = raw list_init::<Candidate>(4i64);
+    List<Found>:found = raw list_init::<Found>(4i64);
+    for (int64:f in 1i64...d.dw.files.count) { if (d.dw.files[f].unit_count > 0i64) { drop find_names_in(@d.s, @d.dw, f, name, true, @found); } }
+    for (int64:i in 0i64...found.count) {
+        Found:x = found[i];
+        if (x.kind != NameKind.Function || (x.flags & NAME_FOLDED) != 0u64) { continue; }
+        drop list_push(@out, Candidate{ entry: x.entry, type: raw type_of(d, x.entry), owner: NO_TYPE, has_object: false, is_virtual: false });
+    }
+    pass out;
+};
+// The members of a class with a name, or those of the nearest base that has some.
+pub func:members_named = List<Candidate>(Desk->:d, TypeId:class_, string:name, int64:depth) never fails {
+    for (int64:k in 0i64...30i64) {
+        bool:more = false;
+        List<Candidate>:out = raw members_at(d, class_, name, k, @more);
+        if (out.count > 0i64 || !more) { pass out; }
+    }
+    List<Candidate>:none = raw list_init::<Candidate>(1i64);
+    pass none;
+};
+// Those so many steps up from a class. `more` says whether there are classes as far up.
+func:members_at = List<Candidate>(Desk->:d, TypeId:class_, string:name, int64:up, bool->:more) never fails {
+    List<Candidate>:out = raw list_init::<Candidate>(4i64);
+    TypeId:own = raw plain_type(d, class_);
+    if (up > 0i64) {
+        int64:n = raw part_count(d, own);
+        for (int64:i in 0i64...n) {
+            TypePart:p = raw type_part(d, own, i);
+            if (!p.base) { continue; }
+            List<Candidate>:inner = raw members_at(d, p.type, name, up - 1i64, more);
+            if (inner.count > 0i64) { pass inner; }
+        }
+        pass out;
+    }
+    (<-more) = true;
+    List<Method>:all = raw methods_of(d, own);
+    for (int64:i in 0i64...all.count) {
+        Method:m = all[i];
+        string:n = raw copy_of(raw name_text(@d.s, m.name));
+        bool:fits = (raw same(n, name)) || ((raw begins(name, "operator ")) && (raw same(raw conversion_name(n), name)));
+        // `twice` is any `twice<...>`
+        if (!fits && (raw begins(n, name)) && (raw byte_at(n, name.len)) == 60u8) { fits = true; }
+        if (fits) { drop list_push(@out, Candidate{ entry: m.entry, type: raw type_of(d, m.entry), owner: own, has_object: !m.is_static, is_virtual: m.is_virtual }); }
+    }
+    pass out;
+};
+
+pub func:not_resolved = ValueId(Desk->:d, string:what, string:name) never fails {
+    drop wrong_name(d, Code.ExprTypes, what, name, " to any overloaded instance");
+    pass NO_VALUE;
+};
+
+// --- calls --------------------------------------------------------------------------------------------------------------------------------
+
+pub func:result_of = ValueId(Desk->:d, TypeId:f) never fails {
+    TypeId:back_ = d.s.types[f.i].target;
+    if (d.s.types[(raw plain_type(d, back_)).i].kind == TypeKind.Void) { pass raw nothing_value(d); }
+    ValueId:z = raw zero_value(d, back_);
+    pass z;
+};
+// Calls one of the functions with a full name. NO_VALUE without an error if there are none.
+pub func:call_named = ValueId(Desk->:d, string:name, List<ValueId>->:given, bool:quiet) never fails {
+    List<Candidate>:all = raw functions_named(d, name);
+    if (all.count == 0i64) { pass NO_VALUE; }
+    int64:k = is (raw is_on(d, S_OVERLOAD_RESOLUTION)) : raw best_of(d, @all, given) : 0i64;
+    if (k < 0i64) { pass raw not_resolved(d, "Cannot resolve function ", name); }
+    if (quiet) { pass raw result_of(d, all[k].type); }
+    Place:p = raw place_of(@d.s, @d.dw, all[k].entry);
+    Walk:w = p.walk;
+    uint64:at = (raw function_start(@d.dw, @w, p.entry)) +% (raw bias_of(d, raw file_of(@d.s, @d.dw, all[k].entry.of)));
+    ValueId:f = raw value_at(d, all[k].type, at);
+    pass raw called(d, f, d.s.types[all[k].type.i].target, given);
+};
+// Calls a member of an object. `straight` is for CLASS::NAME, where nobody else's version counts.
+pub func:call_member = ValueId(Desk->:d, ValueId:given_object, string:name, List<ValueId>->:given, bool:straight, bool:quiet) never fails {
+    ValueId:object = given_object;
+    TypeId:own = raw plain_type(d, raw value_type(d, object));
+    List<Candidate>:all = raw members_named(d, own, name, 0i64);
+    if (all.count == 0i64) {
+        drop wrong_name(d, Code.ExprTypes, "Couldn't find method ", string_concat(string_concat(raw type_name(d, own), "::"), name), "");
+        pass NO_VALUE;
+    }
+    int64:k = is (raw is_on(d, S_OVERLOAD_RESOLUTION)) : raw best_of(d, @all, given) : 0i64;
+    if (k < 0i64) { pass raw not_resolved(d, "Cannot resolve method ", string_concat(string_concat(raw type_name(d, own), "::"), name)); }
+    Candidate:c = all[k];
+    if (quiet) { pass raw result_of(d, c.type); }
+    List<ValueId>:words = raw list_init::<ValueId>(4i64);
+    uint64:at = 0u64;
+    int64:was = d.run.reserved;
+    defer { d.run.reserved = was; }
+    if (c.has_object) {
+        if (raw can_go(d)) { object = raw placed_object(d, object); if (d.failed) { pass NO_VALUE; } }
+        ValueId:part = raw as_base(d, object, c.owner, 0i64);
+        if (d.failed) { pass NO_VALUE; }
+        if (part.i == 0i64) { part = object; }
+        if (d.s.values[part.i].whereabouts != Whereabouts.Memory) { drop wrong(d, Code.ExprNoPlace, "Attempt to take address of value not located in memory."); pass NO_VALUE; }
+        uint64:me = d.s.values[part.i].address;
+        if (c.is_virtual && (!straight || (raw method_address(d, c.entry)) == 0u64)) {
+            // The table that this very part of the object points to
+            Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+            int64:slot = raw virtual_slot(d, c.entry);
+            if (slot >= 0i64) {
+                if ((raw memory(d, me, b, 0i64, 8i64)) != 8i64) { drop no_access(d, me); pass NO_VALUE; }
+                uint64:table = raw get64(b, 0i64);
+                if ((raw memory(d, table +% ((slot * 8i64) =>! uint64), b, 0i64, 8i64)) != 8i64) { drop no_access(d, table +% ((slot * 8i64) =>! uint64)); pass NO_VALUE; }
+                at = raw get64(b, 0i64);
+            }
+        }
+        drop list_push(@words, raw value_of_address(d, raw pointer_to(d, c.owner), me));
+    }
+    if (at == 0u64) { at = raw method_address(d, c.entry); }
+    if (at == 0u64 && (raw begins(name, "operator"))) { drop wrong_name(d, Code.ExprTypes, "Could not find ", name, "."); pass NO_VALUE; }
+    if (at == 0u64) { drop wrong(d, Code.ExprTypes, "Cannot evaluate function -- may be inlined"); pass NO_VALUE; }
+    for (int64:i in 0i64...(<-given).count) { drop list_push(@words, (<-given)[i]); }
+    ValueId:f = raw value_at(d, c.type, at);
+    pass raw called(d, f, d.s.types[c.type.i].target, @words);
+};
+
+// --- operators --------------------------------------------------------------------------------------------------------------------------------
+
+// `a OP b` where one of them is an object: a member of `a`, or else a function that takes both. NO_VALUE without an error if there's none.
+pub func:call_operator = ValueId(Desk->:d, string:sign, List<ValueId>->:given, bool:quiet) never fails {
+    bool:some = false;
+    ValueId:a = raw followed_reference(d, (<-given)[0i64]);
+    if (d.failed) { pass NO_VALUE; }
+    string:name = string_concat("operator", sign);
+    TypeId:own = raw plain_type(d, raw value_type(d, a));
+    List<ValueId>:rest = raw list_init::<ValueId>(2i64);
+    for (int64:i in 1i64...(<-given).count) { drop list_push(@rest, (<-given)[i]); }
+    if (raw is_struct_kind(d.s.types[own.i].kind)) {
+        List<Candidate>:all = raw members_named(d, own, name, 0i64);
+        if (all.count > 0i64) { if ((raw best_of(d, @all, @rest)) >= 0i64) { pass raw call_member(d, a, name, @rest, false, quiet); } }
+    }
+    // Where everybody sees it, and where the types of both sides are declared
+    for (int64:turn in 0i64...(<-given).count + 1i64) {
+        string:scope = "";
+        if (turn > 0i64) {
+            TypeId:t = raw plain_type(d, raw value_type(d, raw followed_reference(d, (<-given)[turn - 1i64])));
+            string:own_name = raw type_name(d, t);
+            List<NamePart>:parts = raw name_parts(own_name);
+            if (parts.count < 2i64) { continue; }
+            scope = raw copy_of(raw part(own_name, 0i64, parts[parts.count - 1i64].from_));
+        }
+        List<Candidate>:all = raw functions_named(d, string_concat(scope, name));
+        if (all.count > 0i64) { some = true; if ((raw best_of(d, @all, given)) >= 0i64) { pass raw call_named(d, string_concat(scope, name), given, quiet); } }
+    }
+    if (some) { pass raw not_resolved(d, "Cannot resolve function ", name); }
+    pass NO_VALUE;
+};
+
+// An object as a number or an address, by the function that its class has for it: `operator int`. NO_VALUE without an error if there's none.
+pub func:converted = ValueId(Desk->:d, ValueId:v, TypeId:to, bool:quiet) never fails {
+    string:wanted = string_concat("operator ", raw type_text(d, raw unqualified(d, to)));
+    List<Candidate>:all = raw members_named(d, raw value_type(d, v), wanted, 0i64);
+    if (all.count != 1i64 || !all[0i64].has_object) { pass NO_VALUE; }
+    List<ValueId>:none = raw list_init::<ValueId>(1i64);
+    pass raw call_member(d, v, wanted, @none, false, quiet);
+};

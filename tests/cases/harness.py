@@ -14,7 +14,7 @@ A file NAME.talk has any number of them:
     | print 5
     $2 = 5
 
-In an answer {addr} is a number such as 0x4011a6, {n} one such as 1234, {*} the rest of a word or line,
+In an answer {addr} is a number such as 0x4011a6, {far} a whole address in a library or on the stack, {n} one such as 1234, {*} the rest of a word or line,
 {dir} the folder of the sources, and a line {...} any number of lines. Empty lines around an answer don't count.
 In a line with a process's number, and in the head of a table of such lines, several blanks are as good as any other
 number of them: how wide a column is depends on the numbers in it. Everywhere else each blank counts.
@@ -67,6 +67,11 @@ PROGRAMS = {
     "pieces-clang4": ("pieces.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -gdwarf-4 -O2 -ffunction-sections -fdebug-ranges-base-address -no-pie -w {src} -o {out}"),
     "macros": ("macros.c", CC + " -g3 -O0 -no-pie {src} -o {out}"),
     "classes": ("classes.cc", CXX + " -g -O0 -no-pie {src} -o {out}"),
+    **{n: (f"{n}.cc", CXX + " -std=c++20 -g -O0 -no-pie {src} -o {out}") for n in ("objects", "shapes", "members", "tables", "thrown", "given", "overloads", "library")},
+    **{f"{n}-fast": (f"{n}.cc", CXX + " -std=c++20 -g -O2 -no-pie {src} -o {out}") for n in ("library", "references", "objects")},
+    "objects-clang": ("objects.cc", "/usr/lib/llvm-20/bin/clang++ -std=c++20 -march=x86-64 -g -O0 -no-pie {src} -o {out}"),
+    "tables-clang": ("tables.cc", "/usr/lib/llvm-20/bin/clang++ -std=c++20 -march=x86-64 -g -O0 -no-pie {src} -o {out}"),
+    "shapes-types": ("shapes.cc", CXX + " -std=c++20 -g -gdwarf-4 -fdebug-types-section -O0 -no-pie {src} -o {out}"),
     "bare": ("bare.S", CC + " -g -nostdlib -static {src} -o {out}"),
     "kinds": ("kinds.c", CC + " -std=gnu23 -g -O0 -no-pie {src} -o {out}"),
     "parts-again": ("parts.c", CC + " -g -O0 -no-pie {src} parts_one.c parts_two.c -o {out}"),
@@ -305,9 +310,9 @@ def split(text, count):
     return out
 
 
-HOLES = {"{addr}": r"0x[0-9a-f]+", "{n}": r"\d+", "{*}": r".*", "{dir}": re.escape(str(SOURCES)), "{built}": re.escape(str(BUILT))}
+HOLES = {"{addr}": r"0x[0-9a-f]+", "{far}": r"0x7[0-9a-f]{11}", "{n}": r"\d+", "{*}": r".*", "{dir}": re.escape(str(SOURCES)), "{built}": re.escape(str(BUILT))}
 
-PARTS = re.compile(r"(\{(?:addr|n|\*|dir|built)\}|(?<=\S)  +(?=\S))")
+PARTS = re.compile(r"(\{(?:addr|far|n|\*|dir|built)\}|(?<=\S)  +(?=\S))")
 
 
 TABLE = re.compile(r"\{n\}|^\s*(?:Id|Num) +(?:Active +)?(?:Target Id|Description) ")

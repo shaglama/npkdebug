@@ -4,6 +4,8 @@
 
 mod:parser;
 
+use "../lang/cpp_types.npk".*;
+use "../lang/cpp_scope.npk".*;
 use "../contracts/handles.npk".*;
 use "../contracts/diag_catalog.npk".*;
 use "../contracts/dwarf_spec.npk".*;
@@ -36,6 +38,7 @@ use "../value/register_value.npk".*;
 use "../value/arith.npk".*;
 use "./scene.npk".*;
 use "./tree.npk".*;
+use "../lang/language.npk".*;
 
 #[derive(Copy)]
 enum:Token = { Done; Number; Char; Text; Name; Quoted; Dollar; Sign; };
@@ -51,10 +54,11 @@ struct:Reading = {
     int64:from_;                 // the token
     int64:to;
     Tree:tree;
+    TypeId:seen_type;            // what `type_here` has found, up to in front of `seen_to`
+    int64:seen_to;
 };
 
 func:letter = uint8(Reading->:r, int64:at) never fails { if (at >= r.ends) { pass 0u8; } pass raw byte_at(r.t, at); };
-func:starts_name = bool(uint8:c) pure never fails { pass (raw is_letter(c)) || c == 95u8 || c >= 128u8; };
 
 // Goes to the next token.
 func:step = NIL(Reading->:r) never fails {
@@ -343,14 +347,130 @@ func:is_type_word = bool(string:w) never fails {
     for (int64:i in 0i64...20i64) { if (raw same(w, string_from_bytes(words[i].ptr, words[i].len))) { pass true; } }
     pass false;
 };
+// --- names with scopes and templates -------------------------------------------------------------------------------------------------------------------------------------
+
+// `zoo::Box<int, 3>::first`, part by part: each with all that's in front of it, and where it ends in the text.
+struct:Scoped = { List<string>:names; List<string>:lasts; List<int64>:ends; };
+func:skip_blanks = int64(Reading->:r, int64:at) never fails { int64:i = at; while (i < r.ends) decreases r.ends - i { if (!(raw is_blank(raw letter(r, i)))) { break; } i = i + 1i64; } pass i; };
+// Where a template's arguments end that begin with `<` at a place, or -1.
+func:arguments_end = int64(Reading->:r, int64:at) never fails {
+    int64:depth = 0i64;
+    int64:round = 0i64;
+    for (int64:i in at...r.ends) {
+        uint8:c = raw letter(r, i);
+        if (c == 40u8) { round = round + 1i64; }
+        if (c == 41u8) { round = round - 1i64; if (round < 0i64) { pass 0i64 - 1i64; } }
+        if (round > 0i64) { continue; }
+        if (c == 60u8) { depth = depth + 1i64; }
+        if (c == 62u8) { depth = depth - 1i64; if (depth == 0i64) { pass i + 1i64; } }
+        if (c == 34u8 || c == 59u8) { pass 0i64 - 1i64; }
+    }
+    pass 0i64 - 1i64;
+};
+// Where the sign behind `operator` ends: `operator+=`, `operator()`, `operator[]`.
+func:operator_end = int64(Reading->:r, int64:at) never fails {
+    uint8:c = raw letter(r, at);
+    uint8:n = raw letter(r, at + 1i64);
+    if ((c == 40u8 && n == 41u8) || (c == 91u8 && n == 93u8)) { pass at + 2i64; }
+    int64:i = at;
+    while (i < r.ends && i < at + 3i64) decreases r.ends - i { if ((raw find_byte("+-*/%^&|~!=<>,", raw letter(r, i), 0i64)) < 0i64) { break; } i = i + 1i64; }
+    pass i;
+};
+func:scoped_here = Scoped(Desk->:d, Reading->:r) never fails {
+    Scoped:q = Scoped{ names: raw list_init::<string>(2i64), lasts: raw list_init::<string>(2i64), ends: raw list_init::<int64>(2i64) };
+    int64:at = r.from_;
+    string:before = "";
+    if ((raw letter(r, at)) == 58u8 && (raw letter(r, at + 1i64)) == 58u8) { before = "::"; at = raw skip_blanks(r, at + 2i64); }
+    while (at < r.ends) unbounded {                            // each round takes a part
+        int64:from_ = at;
+        if ((raw letter(r, at)) == 126u8 && q.names.count > 0i64) { at = at + 1i64; }
+        if (!(raw starts_name(raw letter(r, at)))) { break; }
+        while (at < r.ends) decreases r.ends - at { uint8:x = raw letter(r, at); if (!((raw is_word(x)) || x == 36u8)) { break; } at = at + 1i64; }
+        string:one = raw copy_of(raw part(r.t, from_, at));
+        if (raw same(one, "operator")) {
+            int64:sign = raw skip_blanks(r, at);
+            int64:ends = raw operator_end(r, sign);
+            if (ends > sign) { one = string_concat("operator", raw copy_of(raw part(r.t, sign, ends))); at = ends; }
+        }
+        int64:next = raw skip_blanks(r, at);
+        if ((raw letter(r, next)) == 60u8) {
+            int64:closed = raw arguments_end(r, next);
+            if (closed > 0i64) {
+                // Only if there's such a template: it may as well be `a < b`
+                string:with_words = raw tidied(string_concat(one, raw copy_of(raw part(r.t, next, closed))));
+                Meaning:m = raw look_up_global(d, @r.scene, string_concat(before, with_words));
+                // A name that nobody knows can't be compared with anything
+                bool:counts = m.kind != MeaningKind.Nothing;
+                if (!counts) { counts = (raw look_up(d, @r.scene, string_concat(before, one))).kind == MeaningKind.Nothing && (raw template_named(d, one)); }
+                if (counts) { one = move(with_words); at = closed; next = raw skip_blanks(r, at); }
+            }
+        }
+        drop list_push(@q.names, string_concat(before, one));
+        drop list_push(@q.lasts, raw copy_of(one));
+        drop list_push(@q.ends, at);
+        if ((raw letter(r, next)) != 58u8 || (raw letter(r, next + 1i64)) != 58u8) { break; }
+        before = string_concat(string_concat(before, one), "::");
+        at = raw skip_blanks(r, next + 2i64);
+    }
+    pass q;
+};
+// The name of a member behind `.` or `->`: `~Item`, `twice<int>` in front of a bracket, and all others.
+func:member_here = Scoped(Desk->:d, Reading->:r) never fails {
+    if (raw is_sign(r, "~")) {
+        int64:at = raw skip_blanks(r, r.to);
+        int64:from_ = at;
+        while (at < r.ends) decreases r.ends - at { if (!(raw is_word(raw letter(r, at)))) { break; } at = at + 1i64; }
+        Scoped:q = Scoped{ names: raw list_init::<string>(1i64), lasts: raw list_init::<string>(1i64), ends: raw list_init::<int64>(1i64) };
+        if (at == from_) { pass q; }
+        string:own = string_concat("~", raw copy_of(raw part(r.t, from_, at)));
+        drop list_push(@q.names, raw copy_of(own));
+        drop list_push(@q.lasts, move(own));
+        drop list_push(@q.ends, at);
+        pass q;
+    }
+    Scoped:q = raw scoped_here(d, r);
+    if (q.names.count == 0i64) { pass q; }
+    int64:last = q.names.count - 1i64;
+    int64:next = raw skip_blanks(r, q.ends[last]);
+    if ((raw letter(r, next)) != 60u8) { pass q; }
+    int64:closed = raw arguments_end(r, next);
+    if (closed < 0i64) { pass q; }
+    if ((raw letter(r, raw skip_blanks(r, closed))) != 40u8) { pass q; }
+    string:whole = raw tidied(string_concat(string_from_bytes(q.names[last].ptr, q.names[last].len), raw copy_of(raw part(r.t, next, closed))));
+    drop list_push(@q.names, raw copy_of(whole));
+    drop list_push(@q.lasts, move(whole));
+    drop list_push(@q.ends, closed);
+    pass q;
+};
+// Whether some template has this name.
+func:template_named = bool(Desk->:d, string:name) never fails {
+    List<Found>:found = raw list_init::<Found>(4i64);
+    for (int64:f in 1i64...d.dw.files.count) { if (d.dw.files[f].unit_count > 0i64) { drop find_names(@d.s, @d.dw, f, name, @found); } }
+    pass found.count > 0i64;
+};
+func:go_behind = NIL(Reading->:r, int64:at) never fails { r.to = at; drop step(r); pass NIL; };
+
 func:type_here = bool(Desk->:d, Reading->:r) never fails {
+    if (r.cpp && (raw is_sign(r, "::"))) { pass raw scoped_type_here(d, r); }
     if (r.token != Token.Name) { pass false; }
     string:w = raw word_here(r);
     if (raw is_type_word(w)) { pass (r.cpp || !(raw same(w, "class"))); }
     if (r.cpp && ((raw same(w, "bool")) || (raw same(w, "wchar_t")) || (raw same(w, "char16_t")) || (raw same(w, "char32_t")))) { pass true; }
-    if (r.cpp && (raw letter(r, r.to)) == 58u8) { pass false; }                   // a::b is seen to elsewhere
     Meaning:m = raw look_up(d, @r.scene, w);
-    pass m.kind == MeaningKind.TypeName;
+    if (m.kind == MeaningKind.TypeName && !r.cpp) { pass true; }
+    if (r.cpp) { pass raw scoped_type_here(d, r); }
+    pass false;
+};
+func:scoped_type_here = bool(Desk->:d, Reading->:r) never fails {
+    Scoped:q = raw scoped_here(d, r);
+    if (q.names.count == 0i64) { pass false; }
+    int64:last = q.names.count - 1i64;
+    string:n = raw copy_of(string_from_bytes(q.names[last].ptr, q.names[last].len));
+    Meaning:m = is (last == 0i64) : (raw look_up(d, @r.scene, n)) : (raw look_up_global(d, @r.scene, n));
+    if (m.kind != MeaningKind.TypeName) { pass false; }
+    r.seen_type = raw type_of(d, m.entry);
+    r.seen_to = q.ends[last];
+    pass true;
 };
 
 func:kind_words = string(TypeKind:k) pure never fails { pass is (k == TypeKind.Union) : "union" : is (k == TypeKind.Enumeration) : "enum" : "struct"; };
@@ -368,7 +488,7 @@ func:base_type = TypeId(Desk->:d, Reading->:r) never fails {
     int64:base = 0i64 - 1i64;                                  // a T_ number
     TypeId:t = NO_TYPE;
     bool:some = false;
-    while (r.token == Token.Name) unbounded {                  // each round takes a word
+    while (r.token == Token.Name || (r.cpp && !some && t.i == 0i64 && (raw is_sign(r, "::")))) unbounded {                  // each round takes a word
         string:w = raw word_here(r);
         if (raw same(w, "const")) { is_const = true; }
         else if (raw same(w, "volatile")) { is_volatile = true; }
@@ -392,6 +512,7 @@ func:base_type = TypeId(Desk->:d, Reading->:r) never fails {
             drop step(r);
             if (r.token != Token.Name) { discard(raw syntax(d, r)); pass NO_TYPE; }
             string:name = raw word_here(r);
+            if (r.cpp) { if (raw scoped_type_here(d, r)) { t = r.seen_type; drop go_behind(r, r.seen_to); continue; } }
             t = raw look_up_tag(d, @r.scene, name, k);
             if (t.i == 0i64) {
                 drop wrong(d, Code.ExprTypes, "No ");
@@ -405,6 +526,7 @@ func:base_type = TypeId(Desk->:d, Reading->:r) never fails {
         else {
             if (some) { break; }
             if (r.cpp && (raw same(w, "bool"))) { base = T_BOOL; some = true; drop step(r); continue; }
+            if (r.cpp) { if (raw scoped_type_here(d, r)) { t = r.seen_type; drop go_behind(r, r.seen_to); continue; } }
             Meaning:m = raw look_up(d, @r.scene, w);
             if (m.kind == MeaningKind.TypeName) { t = raw type_of(d, m.entry); }
             else if (raw same(w, "_Bool")) { base = T_BOOL; some = true; }
@@ -525,7 +647,7 @@ func:behind_type = TypeId(Desk->:d, Reading->:r, TypeId:given) never fails {
         if (!(raw expect(d, r, ")"))) { pass NO_TYPE; }
         TypeId:to = raw behind_type(d, r, given);
         if (d.failed) { pass NO_TYPE; }
-        pass raw function_type(d, to, @takes, more, none);
+        pass raw function_type(d, to, @takes, more, none && !r.cpp);                  // in C++ empty brackets say that there's none
     }
     pass given;
 };
@@ -630,6 +752,83 @@ func:quoted_name = int64(Desk->:d, Reading->:r) never fails {
     pass raw meaning_node(d, r, name, m, r.scene.frame);
 };
 
+// `this`, or 0 if there's none here: the object that the function belongs to.
+func:this_node = int64(Desk->:d, Reading->:r) never fails {
+    int64:n = raw add_node(r, NodeKind.This, 0i64, 0i64);
+    r.tree.nodes[n].meaning = raw look_up_local(d, @r.scene, "this");
+    r.tree.nodes[n].frame = r.scene.frame;
+    NameId:own = raw name_id(@d.s, @d.names, "this");
+    r.tree.nodes[n].name = own;
+    pass n;
+};
+// Whether a class has a member with a name, also one of its bases.
+func:has_member = bool(Desk->:d, TypeId:t, string:name, int64:depth) never fails {
+    TypeId:own = raw plain_type(d, t);
+    if (depth > 30i64 || !(raw is_struct_kind(d.s.types[own.i].kind))) { pass false; }
+    int64:n = raw part_count(d, own);
+    for (int64:i in 0i64...n) { TypePart:p = raw type_part(d, own, i); if (!p.base && (raw same(raw name_text(@d.s, p.name), name))) { pass true; } }
+    List<Method>:all = raw methods_of(d, own);
+    for (int64:i in 0i64...all.count) { if (raw same(raw name_text(@d.s, all[i].name), name)) { pass true; } }
+    for (int64:i in 0i64...n) { TypePart:p = raw type_part(d, own, i); if (p.base || p.name.i == 0i64) { if (raw has_member(d, p.type, name, depth + 1i64)) { pass true; } } }
+    pass false;
+};
+// In a member function the names of its class stand alone: `legs` is `this->legs`. 0 if it's none of those.
+func:own_member = int64(Desk->:d, Reading->:r, string:name) never fails {
+    Meaning:m = raw look_up_local(d, @r.scene, name);
+    if (m.kind != MeaningKind.Nothing) { pass 0i64; }
+    Meaning:me = raw look_up_local(d, @r.scene, "this");
+    if (me.kind != MeaningKind.Data) { pass 0i64; }
+    TypeId:to = d.s.types[(raw plain_type(d, raw type_of_entry(d, me.entry))).i].target;
+    if (!(raw has_member(d, to, name, 0i64))) { pass 0i64; }
+    int64:n = raw add_node(r, NodeKind.Arrow, raw this_node(d, r), 0i64);
+    NameId:own = raw name_id(@d.s, @d.names, name);
+    r.tree.nodes[n].name = own;
+    pass n;
+};
+// A name with scopes or a template's arguments, or 0 without an error if it's a plain one.
+func:scoped_node = int64(Desk->:d, Reading->:r) never fails {
+    Scoped:q = raw scoped_here(d, r);
+    if (q.names.count == 0i64) { pass 0i64; }
+    int64:last = q.names.count - 1i64;
+    string:n = raw copy_of(string_from_bytes(q.names[last].ptr, q.names[last].len));
+    string:own = raw copy_of(string_from_bytes(q.lasts[last].ptr, q.lasts[last].len));
+    if (last == 0i64 && !(raw begins(n, "::")) && (raw is_word_here(r, n))) { pass 0i64; }
+    if (raw type_here(d, r)) {
+        TypeId:t = raw whole_type(d, r);
+        if (d.failed) { pass 0i64; }
+        pass raw add_type(r, NodeKind.TypeName, t, 0i64);
+    }
+    Meaning:m = raw look_up_global(d, @r.scene, n);
+    if (last > 0i64 && (m.kind == MeaningKind.Function || m.kind == MeaningKind.Data)) {
+        // Members are looked up in their class, which knows more of them
+        Meaning:c = raw look_up_global(d, @r.scene, raw copy_of(string_from_bytes(q.names[last - 1i64].ptr, q.names[last - 1i64].len)));
+        if (c.kind == MeaningKind.TypeName) { m.kind = MeaningKind.Nothing; }
+    }
+    if (m.kind != MeaningKind.Nothing && m.kind != MeaningKind.Space) { drop go_behind(r, q.ends[last]); pass raw meaning_node(d, r, n, m, r.scene.frame); }
+    if (last == 0i64) {
+        drop go_behind(r, q.ends[last]);
+        m = raw look_up_symbol(d, own);
+        if (m.kind == MeaningKind.Nothing) { pass raw not_known(d, own); }
+        pass raw meaning_node(d, r, own, m, r.scene.frame);
+    }
+    // Something of a class, or of a function or a file
+    string:outer = raw copy_of(string_from_bytes(q.names[last - 1i64].ptr, q.names[last - 1i64].len));
+    Meaning:o = raw look_up_global(d, @r.scene, outer);
+    if (o.kind == MeaningKind.TypeName) {
+        drop go_behind(r, q.ends[last]);
+        int64:x = raw add_type(r, NodeKind.Member, raw type_of(d, o.entry), 0i64);
+        NameId:id = raw name_id(@d.s, @d.names, own);
+        r.tree.nodes[x].name = id;
+        pass x;
+    }
+    if (o.kind == MeaningKind.Function) { drop go_behind(r, (raw find(raw copy_of(raw part(r.t, 0i64, q.ends[last])), "::", q.ends[last - 1i64])) + 2i64); pass raw name_within(d, r, outer); }
+    if (o.kind == MeaningKind.Nothing) { pass 0i64; }
+    drop wrong_name(d, Code.NameUnknown, "No symbol \"", own, "\" in namespace \"");
+    drop put(@d.said, outer);
+    drop put(@d.said, "\".");
+    pass 0i64;
+};
+
 func:name = int64(Desk->:d, Reading->:r) never fails {
     string:w = raw word_here(r);
     if ((raw same(w, "sizeof")) || (raw same(w, "_Alignof")) || (r.cpp && (raw same(w, "alignof")))) {
@@ -675,10 +874,25 @@ func:name = int64(Desk->:d, Reading->:r) never fails {
             int64:x = raw comma(d, r);
             if (d.failed) { pass 0i64; }
             if (!(raw expect(d, r, ")"))) { pass 0i64; }
-            pass raw add_type(r, is (raw same(w, "reinterpret_cast")) : NodeKind.Recast : NodeKind.Cast, t, x);
+            pass raw add_type(r, is (raw same(w, "reinterpret_cast")) : NodeKind.Recast : is (raw same(w, "dynamic_cast")) : NodeKind.DynamicCast : NodeKind.Cast, t, x);
+        }
+        if ((raw same(w, "new")) || (raw same(w, "delete"))) { pass raw syntax(d, r); }
+        if (raw same(w, "typeid")) {
+            drop step(r);
+            if (!(raw expect(d, r, "("))) { pass 0i64; }
+            if (raw type_here(d, r)) { TypeId:t = raw whole_type(d, r); if (d.failed || !(raw expect(d, r, ")"))) { pass 0i64; } pass raw add_type(r, NodeKind.TypeInfo, t, 0i64); }
+            int64:x = raw comma(d, r);
+            if (d.failed || !(raw expect(d, r, ")"))) { pass 0i64; }
+            pass raw add_node(r, NodeKind.TypeInfo, x, 0i64);
         }
         if ((raw same(w, "true")) || (raw same(w, "false"))) { drop step(r); pass raw add_value(r, raw value_of_int(d, T_BOOL, is (raw same(w, "true")) : 1i64 : 0i64)); }
-        if (raw same(w, "this")) { drop step(r); pass raw add_node(r, NodeKind.This, 0i64, 0i64); }
+        if (raw same(w, "this")) { drop step(r); pass raw this_node(d, r); }
+    }
+    if (r.cpp) {
+        int64:n = raw scoped_node(d, r);
+        if (n != 0i64 || d.failed) { pass n; }
+        n = raw own_member(d, r, w);
+        if (n != 0i64) { drop step(r); pass n; }
     }
     if (raw type_here(d, r)) {
         TypeId:t = raw whole_type(d, r);
@@ -791,6 +1005,7 @@ func:primary = int64(Desk->:d, Reading->:r) never fails {
         pass is (d.failed) : 0i64 : x;
     }
     if (raw is_sign(r, "::")) {
+        if (r.cpp) { int64:n = raw scoped_node(d, r); if (n != 0i64 || d.failed) { pass n; } }
         drop step(r);
         if (r.token != Token.Name) { pass raw syntax(d, r); }
         string:w = raw word_here(r);
@@ -818,10 +1033,12 @@ func:postfix = int64(Desk->:d, Reading->:r) never fails {
         if ((raw is_sign(r, ".")) || (raw is_sign(r, "->"))) {
             NodeKind:k = is (raw is_sign(r, ".")) : NodeKind.Field : NodeKind.Arrow;
             drop step(r);
-            if (r.token != Token.Name) { pass raw syntax(d, r); }
+            if (r.token != Token.Name && !(r.cpp && (raw is_sign(r, "~")))) { pass raw syntax(d, r); }
             string:w = raw word_here(r);
+            int64:behind = 0i64;
+            if (r.cpp) { Scoped:q = raw member_here(d, r); if (q.names.count > 0i64) { w = raw copy_of(string_from_bytes(q.names[q.names.count - 1i64].ptr, q.names[q.names.count - 1i64].len)); behind = q.ends[q.names.count - 1i64]; } }
             NameId:own = raw name_id(@d.s, @d.names, w);
-            drop step(r);
+            if (behind > 0i64) { drop go_behind(r, behind); } else { drop step(r); }
             x = raw add_node(r, k, x, 0i64);
             r.tree.nodes[x].name = own;
             continue;
@@ -906,7 +1123,7 @@ func:rank_here = Rank(Reading->:r) never fails {
     string:w = raw part(r.t, r.from_, r.to);
     uint8:c = raw byte_at(w, 0i64);
     if (w.len == 1i64) {
-        if (c == 42u8) { pass Rank{ n: 12i64, op: Op.Multiply }; }
+        if (c == 42u8) { pass Rank{ n: 12i64, op: Op.Multiply }; }                 // .* and ->* are 13
         if (c == 47u8) { pass Rank{ n: 12i64, op: Op.Divide }; }
         if (c == 37u8) { pass Rank{ n: 12i64, op: Op.Remainder }; }
         if (c == 43u8) { pass Rank{ n: 11i64, op: Op.Add }; }
@@ -919,6 +1136,8 @@ func:rank_here = Rank(Reading->:r) never fails {
         if (c == 124u8) { pass Rank{ n: 4i64, op: Op.Or }; }
         pass Rank{ n: 0i64, op: Op.Add };
     }
+    if (raw same(w, ".*")) { pass Rank{ n: 13i64, op: Op.Add }; }
+    if (raw same(w, "->*")) { pass Rank{ n: 13i64, op: Op.Subtract }; }
     if (raw same(w, "<<")) { pass Rank{ n: 9i64, op: Op.Left }; }
     if (raw same(w, ">>")) { pass Rank{ n: 9i64, op: Op.Right }; }
     if (raw same(w, "<=")) { pass Rank{ n: 8i64, op: Op.LessOrSame }; }
@@ -937,7 +1156,7 @@ func:infix = int64(Desk->:d, Reading->:r, int64:least) never fails {
         drop step(r);
         int64:y = raw infix(d, r, k.n + 1i64);
         if (d.failed) { pass 0i64; }
-        x = is (k.n == 10i64) : raw add_node(r, NodeKind.Many, x, y) : raw add_op(r, NodeKind.Binary, k.op, x, y);
+        x = is (k.n == 10i64) : raw add_node(r, NodeKind.Many, x, y) : raw add_op(r, is (k.n == 13i64) : NodeKind.ToMember : NodeKind.Binary, k.op, x, y);
     }
     pass is (d.failed) : 0i64 : x;
 };
@@ -986,10 +1205,10 @@ func:comma = int64(Desk->:d, Reading->:r) never fails {
 // Reads an expression from `at` on, with names as they're meant at `scene`. Without `commas` it ends at one, and `taken` says
 // where. An error is said by itself.
 pub func:read_expression = Tree(Desk->:d, string:t, int64:at, Scene:scene, bool:commas) never fails {
-    bool:cpp = scene.in_unit.i != 0i64 && !(raw is_c_unit(d, scene.in_unit));
-    string:own = raw text_value(d, S_LANGUAGE);
-    if (raw same(own, "c++")) { cpp = true; } else if (raw same(own, "c")) { cpp = false; }
-    Reading:r = Reading{ t: raw copy_of(raw from(t, at)), ends: t.len - at, scene: scene, cpp: cpp, commas: commas, depth: 0i64, token: Token.Done, from_: 0i64, to: 0i64, tree: raw tree_new() };
+    bool:cpp = !(raw is_c_at(d, scene.in_unit));
+    // Without a program that runs, names are meant as in the file of `main`
+    if (cpp && scene.in_unit.i == 0i64) { scene.in_unit = raw main_unit(d); }
+    Reading:r = Reading{ t: raw copy_of(raw from(t, at)), ends: t.len - at, scene: scene, cpp: cpp, commas: commas, depth: 0i64, token: Token.Done, from_: 0i64, to: 0i64, tree: raw tree_new(), seen_type: NO_TYPE, seen_to: 0i64 };
     drop list_push(@r.tree.nodes, Node{ kind: NodeKind.Constant, op: Op.Add, a: 0i64, b: 0i64, c: 0i64, next: 0i64, type: NO_TYPE, value: NO_VALUE, meaning: NO_MEANING, frame: NO_FRAME, name: NO_NAME, face: NO_FACE, number: 0i64, flag: false });
     drop step(@r);
     int64:x = raw comma(d, @r);
@@ -1000,6 +1219,7 @@ pub func:read_expression = Tree(Desk->:d, string:t, int64:at, Scene:scene, bool:
     }
     r.tree.root = x;
     r.tree.good = !d.failed;
+    r.tree.scoped = cpp;
     r.tree.taken = at + r.from_;
     pass move(r.tree);
 };

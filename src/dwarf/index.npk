@@ -17,6 +17,7 @@ use "./forms.npk".*;
 use "./units.npk".*;
 use "./entries.npk".*;
 use "./ranges.npk".*;
+use "../lang/canonical.npk".*;
 
 // --- addresses -----------------------------------------------------------------------------------------------------------------------
 
@@ -313,12 +314,22 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
             else { kind = NameKind.Space; counts = true; goes_in = true; }
             bool:elsewhere = what == What.Variable && declared && !has_place && is_global;
             if (elsewhere) { counts = true; }
+            // A class whose type unit has the rest of it: what's in it belongs to it all the same
+            bool:named_only = goes_in && !plain && declared && (what == What.Tag || what == What.Enum) && a.children;
+            if (named_only) { counts = true; elsewhere = true; }
             int64:row = 0i64 - 1i64;
             int64:in_row = here_.row;
             uint64:flags = base_flags | (is (is_global) : NAME_GLOBAL : 0u64) | (is (what == What.Function && !has_code) : NAME_FOLDED : 0u64) | (is (elsewhere) : NAME_DECLARED : 0u64);
             if (counts && name.what == Said.Text && name.len > 0i64) {
                 row = c.count;
                 drop add_row(c, raw hash_of_name(raw said_bytes(name)), kind, flags, at, in_row, i);
+                // `struct Outer::Inner { ... };` stands outside, and is declared inside
+                if (kind == NameKind.Tag && target >= 0i64) { drop list_push(@c.later, Later{ row: row, target: target }); }
+            }
+            else if (what == What.Space && name.what == Said.Nothing) {
+                // An unnamed namespace, whose names stand for themselves in their own file
+                row = c.count;
+                drop add_row(c, 0u64, kind, flags, at, in_row, i);
             }
             else if (counts && target >= 0i64 && name.what == Said.Nothing) {
                 row = c.count;
@@ -532,6 +543,7 @@ pub func:name_parts = List<NamePart>(string:n) never fails {
 pub func:is_called = bool(Saying:own, string:asked) never fails {
     string:n = raw said_text(own);
     if (raw same(n, asked)) { pass true; }
+    if ((raw find_byte(asked, 60u8, 0i64)) > 0i64 && (raw byte_at(n, 0i64)) == (raw byte_at(asked, 0i64)) && !(raw begins(asked, "operator"))) { pass raw same(raw canonical_name(n), raw canonical_name(asked)); }
     if (n.len <= asked.len || (raw byte_at(n, asked.len)) != 60u8 || (raw find_byte(asked, 60u8, 0i64)) >= 0i64) { pass false; }
     pass raw begins(n, asked);
 };
@@ -539,33 +551,56 @@ pub func:is_called = bool(Saying:own, string:asked) never fails {
 #[derive(Copy)]
 pub struct:Found = { DieRef:entry; NameKind:kind; uint64:flags; int64:file; int64:row; };
 
+// Whether a row is an `inline` namespace, whose names belong to what's around it as well.
+func:is_transparent = bool(Session->:s, DebugInfo->:g, NameRow:row) never fails {
+    if (row.kind != NameKind.Space) { pass false; }
+    Place:p = raw place_of(s, g, row.entry);
+    pass (raw says(@g.abbrevs, @p.walk, p.entry, AT_EXPORT_SYMBOLS)) || !(raw says(@g.abbrevs, @p.walk, p.entry, AT_NAME));
+};
 // Puts all entries of a file with this name into `out`. A name of several parts has to fit the namespaces and classes from
 // inside to outside; one of fewer parts fits in all of them.
-pub func:find_names = NIL(Session->:s, DebugInfo->:g, int64:file, string:name, List<Found>->:out) never fails {
+pub func:find_names = NIL(Session->:s, DebugInfo->:g, int64:file, string:name, List<Found>->:out) never fails { drop find_names_in(s, g, file, name, false, out); pass NIL; };
+// With `exactly` nothing may be around it that the name doesn't have.
+pub func:find_names_in = NIL(Session->:s, DebugInfo->:g, int64:file, string:name, bool:exactly, List<Found>->:out) never fails {
     NameIndex:x = raw index_of(s, g, file);
     List<NamePart>:parts = raw name_parts(name);
     if (parts.count == 0i64 || x.count == 0i64) { pass NIL; }
     bool:whole = raw begins(name, "::");
     string:last = raw copy_of(raw part(name, parts[parts.count - 1i64].from_, parts[parts.count - 1i64].to));
+    // A template is found by its name alone, and only then its arguments count
+    int64:words = raw find_byte(last, 60u8, 0i64);
     uint64:hash = raw hash_of_text(last);
+    if (words > 0i64 && !(raw begins(last, "operator"))) { hash = raw hash_of_text(raw part(last, 0i64, words)); }
     int64:slot = ((hash >> x.shift) =>! int64) * 4i64;
     int64:ends = (raw get32(x.starts, slot + 4i64)) => int64;
     for (int64:i in ((raw get32(x.starts, slot)) => int64)...ends) {
         if ((raw get64(x.rows, i * ROW_LEN)) != hash) { continue; }
         NameRow:row = raw name_row(x, i);
-        if (!(raw is_called(raw entry_name(s, g, row.entry), last))) { continue; }
+        if (row.kind == NameKind.Tag && (row.flags & NAME_DECLARED) != 0u64) { continue; }
+        Saying:own = raw entry_name(s, g, row.entry);
+        bool:is_it = raw is_called(own, last);
+        // Without its arguments a template isn't a type
+        if (is_it && exactly && words < 0i64) { is_it = raw same(raw said_text(own), last); }
+        if (!is_it) { continue; }
         int64:in_row = row.inside;
         bool:fits = true;
         int64:k = parts.count - 2i64;
-        while (k >= 0i64) decreases k + 1i64 {
+        while (k >= 0i64) unbounded {                          // each round goes to the row around, and that's one in front
             if (in_row < 0i64) { fits = false; break; }
             NameRow:o = raw name_row(x, in_row);
             string:want = raw copy_of(raw part(name, parts[k].from_, parts[k].to));
-            if (!(raw is_called(raw entry_name(s, g, o.entry), want))) { fits = false; break; }
             in_row = o.inside;
-            k = k - 1i64;
+            Saying:around = raw entry_name(s, g, o.entry);
+            // One without a name has this one for everybody who writes about it
+            bool:nameless = o.kind == NameKind.Space && (raw said_text(around)).len == 0i64;
+            if (is (nameless) : (raw same(want, "(anonymous namespace)")) : (raw is_called(around, want))) { k = k - 1i64; continue; }
+            if (!nameless && !(raw is_transparent(s, g, o))) { fits = false; break; }
         }
-        if (!fits || (whole && in_row >= 0i64)) { continue; }
+        if (!fits) { continue; }
+        if (whole || exactly) {
+            while (in_row >= 0i64) decreases in_row + 1i64 { NameRow:o = raw name_row(x, in_row); if (!(raw is_transparent(s, g, o)) || o.inside >= in_row) { break; } in_row = o.inside; }
+            if (in_row >= 0i64) { continue; }
+        }
         drop list_push(out, Found{ entry: row.entry, kind: row.kind, flags: row.flags, file: file, row: i });
     }
     pass NIL;
@@ -579,7 +614,9 @@ pub func:put_whole_name = NIL(Session->:s, DebugInfo->:g, NameIndex:x, int64:row
     int64:k = chain.count;
     while (k > 0i64) decreases k {
         k = k - 1i64;
-        drop put(o, raw said_text(raw entry_name(s, g, (raw name_row(x, chain[k])).entry)));
+        NameRow:one = raw name_row(x, chain[k]);
+        Saying:own = raw entry_name(s, g, one.entry);
+        if (one.kind == NameKind.Space && own.len == 0i64) { drop put(o, "(anonymous namespace)"); } else { drop put(o, raw said_text(own)); }
         if (k > 0i64) { drop put(o, "::"); }
     }
     pass NIL;

@@ -2,6 +2,7 @@
 
 mod:scene;
 
+use "../lang/cpp_scope.npk".*;
 use "../contracts/handles.npk".*;
 use "../contracts/dwarf_spec.npk".*;
 use "../contracts/diag_catalog.npk".*;
@@ -30,6 +31,7 @@ use "../cmd/settings.npk".*;
 use "../cmd/running.npk".*;
 use "../value/value_store.npk".*;
 use "../value/value.npk".*;
+use "../lang/signatures.npk".*;
 
 // Where names are looked up from.
 #[derive(Copy)]
@@ -284,13 +286,22 @@ pub func:look_up_local = Meaning(Desk->:d, Scene->:s, string:name) never fails {
 // A name that isn't local: the unit's own before one that everybody sees, and that before one of another file.
 // `tags`: only what stands behind `struct` and the like in C.
 pub func:look_up_global = Meaning(Desk->:d, Scene->:s, string:name) never fails {
+    bool:plain = s.in_unit.i == 0i64;
+    if (!plain) { plain = raw is_c(d.s.units[s.in_unit.i].language); }
+    if (plain) { pass raw look_up_exactly(d, s, name); }
+    Meaning:m = raw look_up_scoped(d, s, name);
+    if (m.kind != MeaningKind.Nothing || (raw find_byte(name, 60u8, 0i64)) < 0i64) { pass m; }
+    string:real_ = raw with_real_arguments(d, s, name);
+    pass is (real_.len == 0i64) : m : raw look_up_scoped(d, s, real_);
+};
+pub func:look_up_exactly = Meaning(Desk->:d, Scene->:s, string:name) never fails {
     Meaning:best = NO_MEANING;
     int64:best_rank = 100i64;
     List<Found>:found = raw list_init::<Found>(4i64);
     for (int64:f in 1i64...d.dw.files.count) {
         if (d.dw.files[f].unit_count == 0i64) { continue; }
         drop list_clear(@found);
-        drop find_names(@d.s, @d.dw, f, name, @found);
+        drop find_names_in(@d.s, @d.dw, f, name, true, @found);
         for (int64:i in 0i64...found.count) {
             Found:x = found[i];
             bool:c_unit = raw is_c(d.s.units[x.entry.of.i].language);
@@ -317,7 +328,16 @@ pub func:look_up_symbol = Meaning(Desk->:d, string:name) never fails {
 pub func:look_up = Meaning(Desk->:d, Scene->:s, string:name) never fails {
     Meaning:m = raw look_up_local(d, s, name);
     if (m.kind == MeaningKind.Nothing) { m = raw look_up_global(d, s, name); }
+    if (m.kind == MeaningKind.Nothing && (raw find_byte(name, 40u8, 0i64)) > 0i64) {
+        DieRef:e = raw function_meant(d, name);
+        if (e.of.i != 0i64) { m.kind = MeaningKind.Function; m.entry = e; pass m; }
+    }
     if (m.kind == MeaningKind.Nothing) { m = raw look_up_symbol(d, name); }
+    // The linker's name of a function that more is known of
+    if (m.kind == MeaningKind.Symbol && (raw begins(name, "_Z"))) {
+        FunctionRow:f = raw function_here(d, raw here_at(d, m.symbol.address));
+        if (f.entry.of.i != 0i64 && f.start +% (raw bias_of(d, raw file_of(@d.s, @d.dw, f.entry.of))) == m.symbol.address) { m = NO_MEANING; m.kind = MeaningKind.Function; m.entry = f.entry; }
+    }
     pass m;
 };
 // `struct NAME` and the like. NO_TYPE if there's none.
@@ -455,7 +475,11 @@ pub func:type_of_entry = TypeId(Desk->:d, DieRef:e) never fails {
 };
 
 // The value that a parameter had when its function was called, if it came in a register and the caller's code tells.
-pub func:value_at_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
+pub func:value_at_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails { DataThen:none = DataThen{ said: false, known: false, bits: 0u64 }; pass raw both_at_entry(d, e, f, @none); };
+// What a reference led to at that time: whether the caller's code speaks of it, and whether it can be worked out.
+#[derive(Copy)]
+pub struct:DataThen = { bool:said; bool:known; uint64:bits; };
+pub func:both_at_entry = ValueId(Desk->:d, DieRef:e, FrameId:f, DataThen->:then_) never fails {
     Place:p = raw place_of(@d.s, @d.dw, e);
     Walk:w = p.walk;
     Saying:where_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOCATION);
@@ -477,6 +501,12 @@ pub func:value_at_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
     if (!v.good) { pass NO_VALUE; }
     TypeId:t = raw type_of_entry(d, e);
     if ((raw type_size(d, t)) > 8i64) { pass NO_VALUE; }
+    TypeId:p_ = raw plain_type(d, t);
+    if (raw is_reference_kind(d.s.types[p_.i].kind)) {
+        RegSaid:data = raw entry_told(d, @a, Block{ at: b.at, len: 1i64 }, 0i64, true);
+        d.failed = was;
+        (<-then_) = DataThen{ said: data.good || data.value == 1u64, known: data.good, bits: data.value };
+    }
     pass raw value_of_bits(d, t, v.value => uint128);
 };
 

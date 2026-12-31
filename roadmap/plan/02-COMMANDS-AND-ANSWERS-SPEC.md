@@ -141,8 +141,20 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:a_watched_variable_may_get_its_value_later` | A | gdb takes a watchpoint on a variable that has no value yet, and deletes it when the variable gets one. `npkdebug` waits for the value, and shows it. |
 | `case:what_a_function_got_that_is_also_folded_in` | C | `n@entry` in a function that's called here and folded into its caller elsewhere: the call names a description of the function that has no address, so gdb says that no target is specified. `npkdebug` finds the function, and has the value that was given to it. |
 | `case:a_condition_has_the_variables_of_its_breakpoint` | C | `break outer if n > 5`, and the compiler has folded `inner` in right where `outer` begins: gdb looks for the `n` of `inner`, finds no frame for it and stops each time, and it doesn't know `outer`'s own variables. `npkdebug` takes those of the function that the breakpoint is of. |
+| `case:a_base_class_answers_for_itself` | A | `print gift.shop::Item::cost(2)` asks the base class. gdb calls the function of the derived one all the same, and leaves the object with the base's table: the program goes on with an object that has changed its class. `npkdebug` calls the one that was named, and changes nothing. |
+| `case:an_object_is_called_like_a_function` | B | A lambda is an object that can be called. gdb can't call one, and `print lambda(3)` ends it with a segmentation fault. |
+| `case:a_function_is_found_by_what_it_is_given` | C | gdb doesn't find a member template without its argument, `clerk.twice(4)`. For it `add(int, int)` is the last function called `add`, whatever it takes, and names of an `inline` namespace need that in front of them. |
+| `case:a_class_goes_by_its_last_name_in_an_object` | D | `gift.Item::id_`, as the program itself may write it, is a syntax error for gdb unless all scopes are there. |
+| `case:a_dynamic_cast_finds_the_whole_object` | A | gdb takes the address of the table for `dynamic_cast<void *>`, calls a virtual base ambiguous though there's only one, misses the way up over a base that isn't public, and refuses a reference. `npkdebug` finds what the program finds. |
+| `case:a_virtual_base_is_where_the_table_says` | A | gdb looks for the virtual base of a reference in the bytes that it has, and shows an error. A pointer to such a base that's cast to the derived class stays where it was, instead of moving to where that begins. |
+| `case:one_of_several_bases` | A | `deep.Virt::o`, and `o` belongs to a base of `Virt`: gdb shows what lies at that distance from the beginning of `Virt`, another member. |
+| `case:an_object_becomes_a_number_as_its_class_says` | A | With an `operator long`, gdb still takes the first bytes of the object. |
+| `case:a_number_stands_in_front_of_an_object` | D | `3 < with`, and there's an operator for it: gdb only looks at the left side. |
+| `case:an_argument_of_a_template_goes_by_another_name` | C | gdb knows `Cache<std::string, Point>` in `break`, but not in an expression. |
+| `case:a_step_ends_where_the_exception_is_caught` | A | `next` over a call that throws, and the exception is caught right here: gdb waits for the function to come back, and stops at another call of it, or never. `npkdebug` stops at the handler. |
+| `case:a_function_may_be_left_by_an_exception` | A | The same with `finish`, `until` and `advance`: the function is left all the same, and that's where they end. |
 
-**Small ones** that no case asks for are named in `ALLOWED` of `tests/talks.py`, each with its reason: gdb loses the sign of a `_Float16`, or a character in front of an incomplete one; it takes the bits around a bit field for its own when that's cast to a structure; it doesn't add up two `_Bool`. `print/a main` has the address of `main`, and gdb says that it can't be converted. In a core file it finds the wide registers only if their area has a size that it knows: on processors with AMX, and on some of AMD's, it leaves them out or has no values, while `npkdebug` reads and writes where each part lies. Of `rwatch` for more than the processor can look after, npkdebug says so at once, and gdb when the program starts, which then can't go on.
+**Small ones** that no case asks for are named in `ALLOWED` of `tests/talks.py`, each with its reason: gdb loses the sign of a `_Float16`, or a character in front of an incomplete one; it takes the bits around a bit field for its own when that's cast to a structure; it doesn't add up two `_Bool`. `print/a main` has the address of `main`, and gdb says that it can't be converted. In a core file it finds the wide registers only if their area has a size that it knows: on processors with AMX, and on some of AMD's, it leaves them out or has no values, while `npkdebug` reads and writes where each part lies. Of `rwatch` for more than the processor can look after, npkdebug says so at once, and gdb when the program starts, which then can't go on. Of several functions with one name, gdb goes over them in the order of its own memory, and `npkdebug` by their addresses. `print x@entry` of a reference is what it led to when the function was called. Behind `struct` Tab offers only structures and behind a `$` only variables and registers, where gdb lists the linker's names as well.
 
 **Letter E, without a case**, for the harness leaves these lines out or no case asks:
 
@@ -151,6 +163,8 @@ The number, the address unless the frame is at the start of a line, the function
 - Without a program, gdb takes the machine for one of 32 bits. Here a `long` has 64.
 - A comment behind blanks in `-ex '  # x'` is a comment; for gdb it's an empty command. Ctrl-C at the prompt begins a new line.
 - `show python` and what else is `out` in the ledger.
+- `demangle` leaves out the numbers that tell two crates of Rust with one name apart, and doesn't know the names of D.
+- A type that `std::type_identity_t` hides goes by its own name in `ptype`, and namespaces that are only another name aren't listed by `info types`.
 
 ## 10. Messages
 

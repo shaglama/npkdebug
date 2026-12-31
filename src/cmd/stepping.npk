@@ -203,8 +203,10 @@ func:finish = NIL(Desk->:d) never fails {
     uint64:back = d.s.frames[up.i].pc;
     uint64:cfa = d.frames[d.frames[up.i].physical].cfa;
     // Where it comes back to there may be a breakpoint as well
+    drop expect_handlers(d, d.frames[own].cfa);
     bool:there = raw run_to(d, back, cfa, false);
-    if (!there) { there = raw is_back(d, back); }
+    if (!there && d.run.caught) { if (raw go_to_handler(d)) { d.run.why = Why.Trap; } }
+    else if (!there) { there = raw is_back(d, back); }
     drop report_stop(d, before, false);
     if (!there || !(raw runs(d))) { pass NIL; }
     if (t.i != 0i64 && d.s.types[(raw plain_type(d, t)).i].kind != TypeKind.Void) {
@@ -248,7 +250,7 @@ func:until_place = NIL(Desk->:d, string:words, bool:anywhere) never fails {
     if (!(raw needs_process(d))) { pass NIL; }
     ThreadId:before = d.s.here_thread;
     FrameId:f = raw chosen_frame(d);
-    Where:w = raw read_where_shown(d, words);
+    Where:w = raw read_where_shown(d, words, false);
     // From here on nobody knows any more why it stopped before
     d.run.no_reason = true;
     if (!w.good) { pass NIL; }
@@ -267,8 +269,10 @@ func:until_place = NIL(Desk->:d, string:words, bool:anywhere) never fails {
     if (d.s.frames[f.i].kind != FrameKind.Called && (raw step_out(d, row, @up))) {
         RegSaid:back = raw kept_value(d, @up, RIP);
         if (back.good && back.value != 0u64 && d.frames[row].has_cfa) { behind = back.value; drop list_push(@d.run.goals, raw goal_behind(back.value, d.frames[row].cfa)); }
+        drop expect_handlers(d, d.frames[row].cfa);
     }
     drop let_run(d, false, false);
+    if (d.run.caught && d.run.why == Why.Trap) { if (raw go_to_handler(d)) { d.run.why = Why.Trap; } }
     if (d.run.why == Why.Trap && (raw runs(d))) {
         // If we called the function, everything is as it was in front of the call then
         int64:k = d.run.calls.count - 1i64;

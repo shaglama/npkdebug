@@ -14,6 +14,7 @@ use "../stack/frames.npk".*;
 use "./gdb_names.npk".*;
 use "./table.npk".*;
 use "./logging.npk".*;
+use "../lang/language.npk".*;
 
 pub fixed int64:NO_LIMIT = 0i64 - 1i64;
 
@@ -40,6 +41,14 @@ func:choice_of = int64(string:choices, string:value) never fails {
         n = n + 1i64;
     }
     pass found;
+};
+// Whether a word is one that a setting may have.
+pub func:is_choice_of = bool(int64:id, string:value) never fails {
+    string:r = raw row(id);
+    string:choices = raw between_bars(r, 3i64);
+    int64:at = 0i64;
+    while (at < choices.len) unbounded { string:w = raw next_word(choices, @at); if (raw same(w, value)) { pass true; } if (w.len == 0i64) { break; } }          // next_word goes on
+    pass false;
 };
 func:choice_named = string(string:choices, int64:n) never fails {
     int64:at = 0i64;
@@ -290,6 +299,15 @@ func:why_left_out = bool(Desk->:d, string:name) never fails {
 pub func:say_sentence = NIL(Desk->:d, int64:id) never fails {
     string:s = string_from_bytes(SENTENCES[id].ptr, SENTENCES[id].len);
     string:value = raw copy_of(raw text_value(d, id));
+    if (id == S_LANGUAGE) {
+        bool:chosen = (raw same(value, "auto")) || (raw same(value, "local"));
+        drop say(d, "The current source language is \"");
+        if (chosen) { drop say(d, "auto; currently "); }
+        drop say(d, raw language_at(d, UnitId{ i: 0i64 }));
+        drop say_line(d, "\".");
+        if (raw is_other_language(d)) { drop say_line(d, "Warning: the current language does not match this frame."); }
+        pass NIL;
+    }
     if (id == S_SCHEDULER_LOCKING) {
         // Asked without a program, gdb never says anything but "off"
         drop say(d, "Mode for locking scheduler during execution is \"");
@@ -361,6 +379,7 @@ pub func:change_setting = bool(Desk->:d, string:words) never fails {
         pass true;
     }
     drop set_value(d, s.id, raw from(words, s.taken));
+    if (!d.failed && s.id == S_LANGUAGE && !d.language_warned) { if (raw is_other_language(d)) { d.language_warned = true; drop say_line(d, "Warning: the current language does not match this frame."); } }
     if (!d.failed && (s.id == S_LOGGING_OVERWRITE || s.id == S_LOGGING_REDIRECT || s.id == S_LOGGING_DEBUGREDIRECT)) { drop log_goes_on(d); }
     pass true;
 };

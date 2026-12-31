@@ -5,6 +5,7 @@
 
 mod:types;
 
+use "../lang/cpp_names.npk".*;
 use "../contracts/handles.npk".*;
 use "../contracts/dwarf_spec.npk".*;
 use "../contracts/rows.npk".*;
@@ -151,6 +152,7 @@ pub func:array_of = TypeId(Desk->:d, TypeId:t, int64:n) never fails {
     pass id;
 };
 pub func:with_quality = TypeId(Desk->:d, TypeKind:kind, TypeId:t) never fails { Type:q = raw blank_type(kind); q.target = t; pass raw new_type(d, q); };
+pub func:reference_to = TypeId(Desk->:d, TypeId:t, TypeKind:kind) never fails { Type:r = raw blank_type(kind); r.size = 8i64; r.target = t; pass raw new_type(d, r); };
 pub func:function_type = TypeId(Desk->:d, TypeId:to, List<TypeId>->:takes, bool:more_words, bool:no_words) never fails {
     Type:f = raw blank_type(TypeKind.Function);
     f.size = 1i64;
@@ -196,8 +198,13 @@ func:remember_type = NIL(Desk->:d, DieRef:e, TypeId:t) never fails {
     pass NIL;
 };
 
+// What a function is called that makes a number of an object: `operator long int` is `operator long`.
+pub func:conversion_name = string(string:n) never fails {
+    if (!(raw begins(n, "operator ")) || n.len < 10i64) { pass raw copy_of(n); }
+    pass string_concat("operator ", raw copy_of(raw number_name(raw copy_of(raw from(n, 9i64)))));
+};
 // The names of numbers as gdb says them: `long unsigned int` is `unsigned long`.
-func:short_name = string(string:n) never fails {
+pub func:number_name = string(string:n) never fails {
     if (raw same(n, "long int")) { pass "long"; }
     if (raw same(n, "short int")) { pass "short"; }
     if (raw same(n, "long unsigned int")) { pass "unsigned long"; }
@@ -264,10 +271,27 @@ func:array_from = TypeId(Desk->:d, Walk->:w, Entry:e, DieRef:here_, TypeId:eleme
     pass inner;
 };
 
-func:said_name = NameId(Desk->:d, Walk->:w, Entry:e) never fails {
+// The name that an entry has by itself, for what's in a structure or a function.
+func:own_name = NameId(Desk->:d, Walk->:w, Entry:e) never fails {
     Saying:n = raw said_by(@d.dw.abbrevs, w, e, AT_NAME);
     if (n.what != Said.Text || n.len == 0i64) { pass NO_NAME; }
     string:own = raw copy_of(raw said_text(n));
+    pass raw name_id(@d.s, @d.names, own);
+};
+func:said_name = NameId(Desk->:d, Walk->:w, Entry:e) never fails {
+    Saying:n = raw said_by(@d.dw.abbrevs, w, e, AT_NAME);
+    if (n.what != Said.Text || n.len == 0i64) {
+        // `typedef struct { ... } Named;` gives a name for the linker: `5Named`
+        Saying:by_link = raw said_by(@d.dw.abbrevs, w, e, AT_LINKAGE_NAME);
+        if (by_link.what != Said.Text || by_link.len == 0i64) { pass NO_NAME; }
+        string:given = raw copy_of(raw said_text(by_link));
+        Number:len = raw digits(given, 0i64, 10u64);
+        if (!len.good || len.len + (len.value =>! int64) != given.len) { pass NO_NAME; }
+        pass raw name_id(@d.s, @d.names, raw copy_of(raw from(given, len.len)));
+    }
+    string:own = raw copy_of(raw said_text(n));
+    // Where names have scopes, a type is called by all of them
+    if (e.tag != TAG_BASE_TYPE && !(raw is_c(w.head.language))) { own = raw scoped_name(d, DieRef{ of: w.of, at: e.at }); }
     pass raw name_id(@d.s, @d.names, own);
 };
 
@@ -316,7 +340,7 @@ pub func:type_of = TypeId(Desk->:d, DieRef:e) never fails {
         string:n = raw copy_of(raw name_text(@d.s, t.name));
         // `wchar_t` is a number to the compiler
         if (raw same(n, "wchar_t")) { t.kind = TypeKind.Character; }
-        string:short_one = raw short_name(n);
+        string:short_one = raw number_name(n);
         t.name = raw name_id(@d.s, @d.names, short_one);
         m.parts_ready = true;
         if (t.kind == TypeKind.Complex) { t.target = raw known_type(d, is (t.size <= 8i64) : T_FLOAT : is (t.size == 16i64) : T_DOUBLE : is ((raw find(n, "128", 0i64)) >= 0i64) : T_QUAD : T_LDOUBLE); }
@@ -365,8 +389,9 @@ pub func:type_of = TypeId(Desk->:d, DieRef:e) never fails {
         }
     }
     // A type of a unit of its own is only named here
-    if (t.declared_only) {
-        DieRef:real = raw led_to(@d.s, @d.dw, @w, raw said_by(@d.dw.abbrevs, @w, x, AT_SIGNATURE));
+    Saying:by_signature = raw said_by(@d.dw.abbrevs, @w, x, AT_SIGNATURE);
+    if (by_signature.what == Said.Signature) {
+        DieRef:real = raw led_to(@d.s, @d.dw, @w, by_signature);
         if (real.of.i != 0i64) { TypeId:other = raw type_of(d, real); drop remember_type(d, e, other); pass other; }
     }
     // The row is there before the type that it leads to, for that one may lead back
@@ -374,10 +399,19 @@ pub func:type_of = TypeId(Desk->:d, DieRef:e) never fails {
     d.types.more[id.i] = m;
     drop remember_type(d, e, id);
     if (has_target) {
-        TypeId:to = raw type_said(d, @w, x);
+        // A member function that's written outside of its class says there what it returns
+        DieRef:declared = NO_DIE;
+        if (tag == TAG_SUBPROGRAM && !(raw says(@d.dw.abbrevs, @w, x, AT_TYPE))) { declared = raw led_to(@d.s, @d.dw, @w, raw said_by(@d.dw.abbrevs, @w, x, AT_SPECIFICATION)); }
+        TypeId:to = is (declared.of.i != 0i64) : d.s.types[(raw type_of(d, declared)).i].target : raw type_said(d, @w, x);
         Type:again = d.s.types[id.i];
         again.target = to;
         d.s.types[id.i] = again;
+        if (again.kind == TypeKind.MemberPointer) {
+            TypeMore:own_more = d.types.more[id.i];
+            own_more.owner = raw type_of(d, raw led_to(@d.s, @d.dw, @w, raw said_by(@d.dw.abbrevs, @w, x, AT_CONTAINING_TYPE)));
+            d.types.more[id.i] = own_more;
+            if (d.s.types[to.i].kind == TypeKind.Function) { again.size = 16i64; d.s.types[id.i] = again; }
+        }
         if (again.kind == TypeKind.Pointer && d.types.more[to.i].pointer.i == 0i64) { TypeMore:o = d.types.more[to.i]; o.pointer = id; d.types.more[to.i] = o; }
     }
     pass id;
@@ -469,7 +503,7 @@ func:field_place = int64(Saying:v) never fails {
 };
 
 func:field_of = TypePart(Desk->:d, Walk->:w, Entry:e) never fails {
-    TypePart:p = raw part_of(raw said_name(d, w, e), raw type_said(d, w, e), 0i64, 0i64);
+    TypePart:p = raw part_of(raw own_name(d, w, e), raw type_said(d, w, e), 0i64, 0i64);
     p.access = ((raw said_by(@d.dw.abbrevs, w, e, AT_ACCESSIBILITY)).number & 3u64) =>! uint8;
     p.base = e.tag == TAG_INHERITANCE;
     p.virtual_base = p.base && (raw said_by(@d.dw.abbrevs, w, e, AT_VIRTUALITY)).number != 0u64;
@@ -525,14 +559,16 @@ pub func:read_parts = NIL(Desk->:d, TypeId:t) never fails {
                 // One of a copy leads to where its name and type are said
                 DieRef:origin = raw led_to(@d.s, @d.dw, @w, raw said_by(@d.dw.abbrevs, @w, c, AT_ABSTRACT_ORIGIN));
                 if (origin.of.i != 0i64) { Place:o = raw place_of(@d.s, @d.dw, origin); named = o.entry; where_ = o.walk; }
-                drop list_push(@parts, raw part_of(raw said_name(d, @where_, named), raw type_said(d, @where_, named), 0i64, 0i64));
+                TypePart:given = raw part_of(raw own_name(d, @where_, named), raw type_said(d, @where_, named), 0i64, 0i64);
+                given.shared = raw is_so(@d.dw.abbrevs, @where_, named, AT_ARTIFICIAL);        // nobody wrote it: `this`, for example
+                drop list_push(@parts, given);
             }
             else if (c.tag == TAG_UNSPECIFIED_PARAMETERS) { m.more_words = true; }
         }
         else if (c.tag == TAG_MEMBER || c.tag == TAG_INHERITANCE || c.tag == TAG_VARIABLE) {
             TypePart:f = raw field_of(d, @w, c);
             f.shared = c.tag == TAG_VARIABLE || (raw is_so(@d.dw.abbrevs, @w, c, AT_DECLARATION)) || (raw is_so(@d.dw.abbrevs, @w, c, AT_EXTERNAL));
-            if (f.shared) { f.at = c.at; }                         // where a shared one is, its entry knows
+            if (f.shared || f.virtual_base) { f.at = c.at; }        // where a shared one is, or a virtual base, its entry knows
             drop list_push(@parts, f);
         }
         c = raw next_sibling(@d.dw.abbrevs, @w, c);

@@ -44,19 +44,27 @@ use "../live/syscall_names.npk".*;
 use "../run/spaces.npk".*;
 use "./threads.npk".*;
 use "../run/going.npk".*;
+use "../lang/cpp_names.npk".*;
+use "../lang/exceptions.npk".*;
 
 // --- break -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 // What the words behind `break` say, taken apart.
-struct:Order = { string:place; string:condition; int64:only_thread; int64:only_inferior; bool:force; bool:good; };
+struct:Order = { string:front; string:place; string:condition; int64:only_thread; int64:only_inferior; bool:force; bool:good; };
 
 func:is_option = bool(string:w) never fails {
     pass (raw byte_at(w, 0i64)) == 45u8 && w.len > 1i64 && !(raw is_digit(raw byte_at(w, 1i64)));
 };
 
+// How many round brackets are still open.
+func:round_brackets = int64(string:t) never fails {
+    int64:n = 0i64;
+    for (int64:i in 0i64...t.len) { uint8:c = raw byte_at(t, i); if (c == 40u8) { n = n + 1i64; } if (c == 41u8) { n = n - 1i64; } }
+    pass n;
+};
 // `-function leaf -line 9` and the like become the place that they mean.
 func:read_order = Order(Desk->:d, string:words) never fails {
-    Order:o = Order{ place: "", condition: "", only_thread: 0i64, only_inferior: 0i64, force: false, good: false };
+    Order:o = Order{ front: "", place: "", condition: "", only_thread: 0i64, only_inferior: 0i64, force: false, good: false };
     string:source = "";
     string:function = "";
     string:line = "";
@@ -69,14 +77,19 @@ func:read_order = Order(Desk->:d, string:words) never fails {
         if (!(raw is_option(w))) { break; }
         string:n = raw copy_of(raw from(w, 1i64));
         if (n.len >= 2i64 && (raw begins("force-condition", n))) { o.force = true; at = i; continue; }
-        if ((raw begins("qualified", n))) { at = i; continue; }
+        if ((raw begins("qualified", n))) { d.whole_names = true; o.front = string_concat("-qualified ", o.front); at = i; continue; }
         if ((raw same(n, "probe")) || (raw same(n, "probe-stap")) || (raw same(n, "probe-dtrace"))) { break; }
         bool:takes = (raw begins("source", n)) || (raw begins("function", n)) || (raw begins("line", n)) || (raw begins("label", n));
         if (!takes) { drop wrong_name(d, Code.NamePlace, "invalid explicit argument, \"", w, "\""); pass o; }
         string:v = raw copy_of(raw next_word(words, @i));
+        // `add(int, int)` has blanks in it
+        while (i < words.len) unbounded {                      // each round takes a word
+            if ((raw round_brackets(v)) <= 0i64) { break; }
+            v = string_concat(string_concat(v, " "), raw copy_of(raw next_word(words, @i)));
+        }
         if (v.len == 0i64) { drop wrong_name(d, Code.NamePlace, "missing argument for \"", w, "\""); pass o; }
         if (raw begins("source", n)) { source = raw copy_of(v); }
-        else if (raw begins("function", n)) { function = raw copy_of(v); }
+        else if (raw begins("function", n)) { function = raw copy_of(v); o.front = string_concat("-function ", o.front); }
         else if ((raw begins("line", n)) && n.len > 1i64) { line = raw copy_of(v); }
         else { label = raw copy_of(v); }
         at = i;
@@ -181,7 +194,7 @@ pub func:say_stop = NIL(Desk->:d, int64:row) never fails {
     drop say(d, is (raw is_resolver(d, t)) : " at gnu-indirect-function resolver at " : " at ");
     drop say_hex(d, l.address);
     if (t.location_count > 1i64 && l.line == 0i64) { drop say(d, " ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
-    if (t.location_count > 1i64) { drop say(d, ": "); drop say(d, raw stop_text(d, t.place)); drop say(d, ". ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
+    if (t.location_count > 1i64) { drop say(d, ": "); drop say(d, d.place_front); drop say(d, raw stop_text(d, t.place)); drop say(d, ". ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
     if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) { drop say(d, ": file "); drop say(d, raw name_text(@d.s, l.file)); drop say(d, ", line "); drop say_number(d, l.line); drop say(d, "."); }
     drop say_line(d, "");
     pass NIL;
@@ -228,7 +241,10 @@ func:where_in_any = Where(Desk->:d, string:place) never fails {
     pass raw read_where(d, place, 0i64, false);
 };
 func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:temporary, bool:quiet) never fails {
+    d.whole_names = false;
+    defer { d.whole_names = false; d.place_front = raw copy_of(""); }
     Order:o = raw read_order(d, words);
+    d.place_front = raw copy_of(o.front);
     if (!o.good) { pass 0i64; }
     List<Spot>:places = raw list_init::<Spot>(2i64);
     string:place = raw copy_of(o.place);
@@ -813,7 +829,7 @@ func:put_location = NIL(Desk->:d, Location:l, string:place) never fails {
 };
 func:put_spot = NIL(Desk->:d, Location:l, string:place) never fails {
     if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) {
-        string:name = is (l.function.of.i != 0i64) : raw name_at(d, l.function) : "";
+        string:name = is (l.function.of.i != 0i64) : raw function_known_as(d, l.function, false) : "";
         if (name.len > 0i64) { drop say(d, "in "); drop say(d, name); drop say(d, " at "); }
         drop say(d, raw name_text(@d.s, l.file));
         drop say(d, ":");
@@ -822,7 +838,7 @@ func:put_spot = NIL(Desk->:d, Location:l, string:place) never fails {
     }
     // A probe is known by its name
     if (raw begins(place, "-probe")) { drop say(d, place); pass NIL; }
-    discard(raw put_symbol(d, @d.out, l.address, false));
+    discard(raw put_symbol(d, @d.out, l.address, false, false));
     pass NIL;
 };
 // What a stop that has no address is about.
@@ -908,7 +924,15 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails 
     drop say(d, is (t.afterwards == Afterwards.Keep) : "keep " : is (t.afterwards == Afterwards.Delete) : "del  " : "dis  ");
     bool:on_ = t.enabled && (t.location_count != 1i64 || d.s.locations[t.first_location.i].enabled);
     drop say(d, is (on_) : "y   " : "n   ");
-    if (raw is_break(t.kind)) {
+    if (raw is_thrown(t.kind)) {
+        from_ = d.out.len;
+        drop pad(@d.out, from_, is (wide) : 19i64 : 11i64);
+        drop say(d, "exception ");
+        drop say(d, raw catch_word(t.kind));
+        string:only = raw stop_text(d, t.place);
+        if (only.len > 0i64) { drop say(d, "\n\tmatching: "); drop say(d, only); }
+    }
+    else if (raw is_break(t.kind)) {
         if (t.location_count == 0i64) { from_ = d.out.len; drop say(d, "<PENDING>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say(d, raw stop_text(d, t.place)); }
         else if (!(raw is_spread(d, t))) { drop put_location(d, d.s.locations[t.first_location.i], raw copy_of(raw stop_text(d, t.place))); }
         else { from_ = d.out.len; drop say(d, "<MULTIPLE>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); }
@@ -919,7 +943,7 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails 
     if (t.only_thread != 0i64) { drop say(d, "\tstop only in thread "); drop put_thread_number(d, @d.out, ThreadId{ i: t.only_thread }); drop say_line(d, ""); }
     if (t.only_inferior != 0i64) { drop say(d, "\tstop only in inferior "); drop say_number(d, t.only_inferior); drop say_line(d, ""); }
     if (t.hits > 0i64) {
-        drop say(d, is ((raw is_break(t.kind)) || (raw is_watch(t.kind))) : "\tbreakpoint" : "\tcatchpoint");
+        drop say(d, is (((raw is_break(t.kind)) && !(raw is_thrown(t.kind))) || (raw is_watch(t.kind))) : "\tbreakpoint" : "\tcatchpoint");
         drop say(d, " already hit ");
         drop say_number(d, t.hits);
         drop say_line(d, is (t.hits == 1i64) : " time" : " times");
@@ -927,7 +951,7 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails 
     if (t.ignore > 0i64) { drop say(d, "\tignore next "); drop say_number(d, t.ignore); drop say_line(d, " hits"); }
     if (t.enable_count > 1i64) { drop say(d, is (t.ignore > 0i64) : "\tdisable after additional " : "\tdisable after next "); drop say_number(d, t.enable_count); drop say_line(d, " hits"); }
     if (t.commands.i != 0i64) { drop say_lines(d, raw stop_text(d, t.commands), 8i64); }
-    if (raw is_spread(d, t)) {
+    if ((raw is_spread(d, t)) && !(raw is_thrown(t.kind))) {
         for (int64:i in 0i64...t.location_count) {
             Location:l = d.s.locations[t.first_location.i + i];
             from_ = d.out.len;
@@ -973,7 +997,7 @@ func:info_breakpoints = NIL(Desk->:d, string:words, bool:only_watches) never fai
     }
     bool:wide = false;
     for (int64:i in 0i64...rows.count) {
-        if (d.s.stops[rows[i]].location_count > 0i64) { wide = true; }
+        if (d.s.stops[rows[i]].location_count > 0i64 || (raw is_thrown(d.s.stops[rows[i]].kind))) { wide = true; }
         // What's watched lies somewhere too, if it's memory
         int64:w = raw watched_by(d, rows[i]);
         if (w >= 0i64 && (raw runs(d))) { if (d.run.watches[w].place_count > 0i64) { wide = true; } }
@@ -1032,6 +1056,9 @@ func:catch_word = string(StopKind:k) pure never fails {
     if (k == StopKind.CatchFork) { pass "fork"; }
     if (k == StopKind.CatchVfork) { pass "vfork"; }
     if (k == StopKind.CatchExec) { pass "exec"; }
+    if (k == StopKind.CatchThrow) { pass "throw"; }
+    if (k == StopKind.CatchCatch) { pass "catch"; }
+    if (k == StopKind.CatchRethrow) { pass "rethrow"; }
     pass is (k == StopKind.CatchLoad) : "load" : "unload";
 };
 func:save = NIL(Desk->:d, string:words) never fails {
@@ -1103,6 +1130,40 @@ pub func:catch_event = NIL(Desk->:d, string:words, StopKind:kind, bool:temporary
     int64:row = raw make_catch(d, kind, "", temporary);
     NameId:own = raw set_stop_text(d, condition);
     d.s.stops[row].condition = own;
+    drop say(d, raw catch_word(kind));
+    drop say_line(d, ")");
+    pass NIL;
+};
+
+// `catch throw`, `catch catch` and `catch rethrow`, with a pattern for the type of the exception and a condition, or without.
+pub func:catch_exception = NIL(Desk->:d, string:words, StopKind:kind, bool:temporary) never fails {
+    string:condition = "";
+    string:pattern = "";
+    int64:cut = 0i64 - 1i64;
+    if ((raw begins(words, "if ")) || (raw begins(words, "if("))) { cut = 0i64; }
+    else { int64:at = raw find(words, " if", 0i64); if (at > 0i64) { uint8:c = raw byte_at(words, at + 3i64); if (c == 32u8 || c == 40u8) { cut = at + 1i64; } } }
+    if (cut >= 0i64) {
+        condition = raw copy_of(raw trim(raw from(words, cut + 2i64)));
+        discard(raw read_expression(d, condition, 0i64, raw scene_here(d), false));
+        if (d.failed) { pass NIL; }
+    }
+    pattern = raw copy_of(raw trim(raw part(words, 0i64, is (cut < 0i64) : words.len : cut)));
+    if (pattern.len > 0i64) { Pattern:p = raw pattern_of(pattern, false); if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "invalid type-matching regexp: ", p.fault, ""); pass NIL; } }
+    // The library may be there already
+    bool:was = d.failed;
+    Where:w = raw read_where(d, raw copy_of(raw thrown_place(kind)), 0i64, false);
+    d.failed = was;
+    List<Spot>:places = raw list_init::<Spot>(1i64);
+    if (w.good) { places = raw stop_places(d, @w.spots, w.line); }
+    int64:row = raw new_stop(d, kind, pattern, @places);
+    Stop:t = d.s.stops[row];
+    if (temporary) { t.afterwards = Afterwards.Delete; }
+    d.s.stops[row] = t;
+    NameId:own = raw set_stop_text(d, condition);
+    d.s.stops[row].condition = own;
+    drop say(d, is (temporary) : "Temporary catchpoint  " : "Catchpoint ");
+    drop say_number(d, d.s.stops[row].number);
+    drop say(d, " (");
     drop say(d, raw catch_word(kind));
     drop say_line(d, ")");
     pass NIL;

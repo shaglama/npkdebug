@@ -1,0 +1,357 @@
+// How a class of C++ is written: what it's derived from, who may use its parts, its functions, and what stands for the parameters of a
+// template (plan doc 01 §6, WP-32). print_type.npk writes the rest.
+
+mod:cpp_types;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../value/print_type.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "./cpp_names.npk".*;
+use "./language.npk".*;
+use "../value/value.npk".*;
+use "./cpp.npk".*;
+use "./canonical.npk".*;
+
+// --- names for types in a class --------------------------------------------------------------------------------------------------
+
+// Within a class its template's parameters and its own names for types are written instead of what they stand for.
+pub func:begin_nicks = bool(Desk->:d, TypeId:b) never fails {
+    if (d.types.raw_ || d.types.nicks.count > 0i64) { pass false; }
+    DieRef:e = d.s.types[b.i].entry;
+    if (e.of.i == 0i64) { pass false; }
+    if (raw is_c_unit(d, e.of)) { pass false; }
+    List<Nick>:found = raw list_init::<Nick>(4i64);
+    drop gather_nicks(d, b, @found, 0i64);
+    d.types.nicks = move(found);
+    pass d.types.nicks.count > 0i64;
+};
+func:gather_nicks = NIL(Desk->:d, TypeId:b, List<Nick>->:found, int64:depth) never fails {
+    DieRef:e = d.s.types[b.i].entry;
+    if (e.of.i == 0i64 || depth > 20i64) { pass NIL; }
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    // The template's parameters go before its own names, and of those with the same meaning the first one counts
+    for (int64:turn in (is (depth == 0i64) : 0i64 : 1i64)...2i64) {
+        uint64:wanted = is (turn == 0i64) : TAG_TEMPLATE_TYPE_PARAMETER : TAG_TYPEDEF;
+        Entry:c = raw first_child(@d.dw.abbrevs, @w, p.entry);
+        while (c.tag != 0u64) unbounded {                      // entries only go on to higher places
+            if (c.tag == wanted) {
+                string:own = raw copy_of(raw said_text(raw said_by(@d.dw.abbrevs, @w, c, AT_NAME)));
+                if (own.len > 0i64) { TypeId:t = raw type_said(d, @w, c); drop list_push(found, Nick{ text: raw nick_key(d, t, 0i64), shown: raw type_text(d, t), name: move(own), typedef: turn == 1i64 }); }
+            }
+            c = raw next_sibling(@d.dw.abbrevs, @w, c);
+        }
+    }
+    // Then those of its bases
+    int64:n = raw part_count(d, b);
+    for (int64:i in 0i64...n) { TypePart:x = raw type_part(d, b, i); if (x.base) { drop gather_nicks(d, raw plain_type(d, x.type), found, depth + 1i64); } }
+    pass NIL;
+};
+// By what a type is known here: all typedefs give way to what they stand for, and it doesn't count whether something is constant that's
+// pointed to.
+pub func:nick_key = string(Desk->:d, TypeId:t, int64:depth) never fails {
+    TypeId:p = raw plain_type(d, t);
+    TypeKind:k = d.s.types[p.i].kind;
+    if (depth < 20i64 && (k == TypeKind.Pointer || (raw is_reference_kind(k)))) {
+        pass string_concat(raw nick_key(d, d.s.types[p.i].target, depth + 1i64), is (k == TypeKind.Pointer) : "*" : is (k == TypeKind.Reference) : "&" : "&&");
+    }
+    d.types.nicks_off = d.types.nicks_off + 1i64;
+    string:own = raw type_text(d, p);
+    d.types.nicks_off = d.types.nicks_off - 1i64;
+    pass raw canonical_name(own);
+};
+pub func:end_nicks = NIL(Desk->:d) never fails { drop list_clear(@d.types.nicks); pass NIL; };
+// What a type is called here, or an empty text if it has no other name.
+pub func:has_nicks = bool(Desk->:d) never fails { pass d.types.nicks.count > 0i64 && d.types.nicks_off == 0i64; };
+pub func:nick_of = string(Desk->:d, string:text) never fails {
+    if (!(raw has_nicks(d))) { pass ""; }
+    for (int64:i in 0i64...d.types.nicks.count) {
+        if (d.types.only_parameters && d.types.nicks[i].typedef) { continue; }
+        if (raw same(string_from_bytes(d.types.nicks[i].text.ptr, d.types.nicks[i].text.len), text)) { pass raw copy_of(string_from_bytes(d.types.nicks[i].name.ptr, d.types.nicks[i].name.len)); }
+    }
+    pass "";
+};
+// The same for a name that may be that of a template: `J<int, 3, char>` is `J<T, 3, U>`.
+pub func:with_nicks = string(Desk->:d, string:name) never fails {
+    if (!(raw has_nicks(d))) { pass raw copy_of(name); }
+    string:whole = raw nick_of(d, name);
+    if (whole.len > 0i64) { pass whole; }
+    pass raw args_with_nicks(d, name);
+};
+// One argument. A name for a pointer doesn't count there, only one for what it leads to: `int*` is `value_type*`.
+func:argument_with_nicks = string(Desk->:d, string:one) never fails {
+    int64:i = 0i64;
+    while (i < one.len) unbounded {                            // each round goes on, over whole brackets
+        uint8:c = raw byte_at(one, i);
+        if (c == 42u8 || c == 38u8 || c == 40u8) { break; }
+        int64:ends = is (c == 60u8) : raw bracket_end(one, i) : 0i64 - 1i64;
+        i = is (ends > i) : ends + 1i64 : i + 1i64;
+    }
+    string:base = raw copy_of(raw trim(raw part(one, 0i64, i)));
+    string:rest = raw copy_of(raw from(one, base.len));
+    if (raw ends_in(base, " const")) { base = raw copy_of(raw part(base, 0i64, base.len - 6i64)); rest = string_concat(" const", rest); }
+    pass string_concat(raw with_nicks(d, base), rest);
+};
+// Only the arguments, wherever they stand: `Outer<int>::Inner` is `Outer<T>::Inner`.
+pub func:args_with_nicks = string(Desk->:d, string:name) never fails {
+    if (!(raw has_nicks(d)) || (raw find_byte(name, 60u8, 0i64)) < 0i64) { pass raw copy_of(name); }
+    Buf:o = raw buf_new();
+    int64:i = 0i64;
+    while (i < name.len) unbounded {                           // each round goes on, over whole brackets
+        uint8:c = raw byte_at(name, i);
+        int64:ends = is (c == 60u8) : raw bracket_end(name, i) : 0i64 - 1i64;
+        drop put_byte(@o, c);
+        if (ends < 0i64) { i = i + 1i64; continue; }
+        // The arguments, one after the other
+        int64:from_ = i + 1i64;
+        int64:k = from_;
+        bool:first = true;
+        while (k <= ends) unbounded {                          // the same
+            uint8:x = raw byte_at(name, k);
+            if (k < ends && (x == 60u8 || x == 40u8 || x == 91u8)) { int64:behind = raw bracket_end(name, k); if (behind > k && behind < ends) { k = behind + 1i64; continue; } }
+            if (x == 44u8 || k == ends) {
+                string:one = raw copy_of(raw trim(raw part(name, from_, k)));
+                if (!first) { drop put(@o, ", "); }
+                first = false;
+                drop put(@o, raw argument_with_nicks(d, one));
+                from_ = k + 1i64;
+            }
+            k = k + 1i64;
+        }
+        if ((raw byte_at(raw buf_view(@o), o.len - 1i64)) == 62u8) { drop put_byte(@o, 32u8); }
+        drop put_byte(@o, 62u8);
+        i = ends + 1i64;
+    }
+    pass raw buf_take(@o);
+};
+// ` [with T = int, U = char]`
+pub func:put_template_words = NIL(Desk->:d, Buf->:o) never fails {
+    int64:n = 0i64;
+    for (int64:i in 0i64...d.types.nicks.count) {
+        if (d.types.nicks[i].typedef) { continue; }
+        drop put(o, is (n == 0i64) : "[with " : ", ");
+        drop put(o, string_from_bytes(d.types.nicks[i].name.ptr, d.types.nicks[i].name.len));
+        drop put(o, " = ");
+        drop put(o, string_from_bytes(d.types.nicks[i].shown.ptr, d.types.nicks[i].shown.len));
+        n = n + 1i64;
+    }
+    if (n > 0i64) { drop put(o, "] "); }
+    pass NIL;
+};
+
+// --- who may use it --------------------------------------------------------------------------------------------------------------
+
+pub fixed int64:PUBLIC = 1i64;
+fixed int64:PROTECTED = 2i64;
+fixed int64:PRIVATE = 3i64;
+// Whom parts are for if nobody says it.
+pub func:usual_access = int64(TypeKind:k) pure never fails { pass is (k == TypeKind.Class) : PRIVATE : PUBLIC; };
+pub func:access_word = string(int64:a) never fails { pass is (a == PUBLIC) : "public" : is (a == PROTECTED) : "protected" : "private"; };
+// Says it where it changes. `section` is what counted so far.
+pub func:put_access = NIL(Buf->:o, int64->:section, int64:said, int64:usual, int64:indent) never fails {
+    int64:a = is (said == 0i64) : usual : said;
+    if (a == (<-section)) { pass NIL; }
+    (<-section) = a;
+    drop put_times(o, 32u8, indent);
+    drop put(o, raw access_word(a));
+    drop put(o, ":\n");
+    pass NIL;
+};
+// ` : public Animal, protected virtual Base `
+pub func:put_bases = NIL(Desk->:d, Buf->:o, TypeId:b) never fails {
+    int64:n = raw part_count(d, b);
+    int64:shown = 0i64;
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, b, i);
+        if (!p.base) { continue; }
+        drop put(o, is (shown == 0i64) : ": " : ", ");
+        int64:a = p.access => int64;
+        drop put(o, raw access_word(is (a == 0i64) : raw usual_access(d.s.types[b.i].kind) : a));
+        drop put(o, is (p.virtual_base) : " virtual " : " ");
+        string:base = raw type_name(d, raw plain_type(d, p.type));
+        d.types.only_parameters = true;
+        string:short = raw nick_of(d, base);
+        d.types.only_parameters = false;
+        drop put(o, raw either(short.len > 0i64, short, raw args_with_nicks(d, base)));
+        shown = shown + 1i64;
+    }
+    if (shown > 0i64) { drop put_byte(o, 32u8); }
+    pass NIL;
+};
+
+// --- functions ---------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:Method = { DieRef:entry; NameId:name; int64:access; bool:is_static; bool:is_virtual; bool:is_made; };     // `is_made`: by the compiler
+// All functions of a class, those with the same name together.
+pub func:methods_of = List<Method>(Desk->:d, TypeId:b) never fails {
+    List<Method>:all = raw list_init::<Method>(8i64);
+    DieRef:e = d.s.types[b.i].entry;
+    if (e.of.i == 0i64) { pass all; }
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    Entry:c = raw first_child(@d.dw.abbrevs, @w, p.entry);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        if (c.tag == TAG_SUBPROGRAM) {
+            string:own = raw copy_of(raw said_text(raw said_by(@d.dw.abbrevs, @w, c, AT_NAME)));
+            Method:m = Method{ entry: DieRef{ of: w.of, at: c.at }, name: raw name_id(@d.s, @d.names, own), access: ((raw said_by(@d.dw.abbrevs, @w, c, AT_ACCESSIBILITY)).number & 3u64) =>! int64,
+                               is_static: !(raw says(@d.dw.abbrevs, @w, c, AT_OBJECT_POINTER)), is_virtual: (raw said_by(@d.dw.abbrevs, @w, c, AT_VIRTUALITY)).number != 0u64,
+                               is_made: raw is_so(@d.dw.abbrevs, @w, c, AT_ARTIFICIAL) };
+            // Behind the last one with this name
+            int64:at = all.count;
+            for (int64:i in 0i64...all.count) { if (all[i].name.i == m.name.i) { at = i + 1i64; } }
+            drop list_push(@all, m);
+            int64:k = all.count - 1i64;
+            while (k > at) decreases k { all[k] = all[k - 1i64]; k = k - 1i64; }
+            all[at] = m;
+        }
+        c = raw next_sibling(@d.dw.abbrevs, @w, c);
+    }
+    pass all;
+};
+// The name of a class without its scopes and its template's arguments, which is the name of its constructors.
+pub func:plain_class_name = string(Desk->:d, TypeId:b) never fails {
+    string:own = raw copy_of(raw said_text(raw entry_name(@d.s, @d.dw, d.s.types[b.i].entry)));
+    int64:open = raw find_byte(own, 60u8, 0i64);
+    pass raw copy_of(raw part(own, 0i64, is (open > 0i64) : open : own.len));
+};
+// A conversion has the type in its name: `operator int`.
+func:is_conversion_name = bool(string:n) never fails {
+    if (!(raw begins(n, "operator "))) { pass false; }
+    string:rest = raw copy_of(raw from(n, 9i64));
+    pass !(raw begins(rest, "new")) && !(raw begins(rest, "delete")) && !(raw begins(rest, "co_await")) && (raw byte_at(rest, 0i64)) != 34u8;
+};
+pub func:put_methods = NIL(Desk->:d, Buf->:o, TypeId:b, int64:indent, int64->:section) never fails {
+    List<Method>:all = raw methods_of(d, b);
+    int64:n = 0i64;
+    for (int64:i in 0i64...all.count) { if (!all[i].is_made) { n = n + 1i64; } }
+    if (n == 0i64) { pass NIL; }
+    string:class_ = raw plain_class_name(d, b);
+    // A template among the constructors has the class's own arguments in its name, if it gets no others
+    string:whole = raw canonical_name(raw copy_of(raw said_text(raw entry_name(@d.s, @d.dw, d.s.types[b.i].entry))));
+    int64:usual = raw usual_access(d.s.types[b.i].kind);
+    drop put_byte(o, 10u8);
+    for (int64:i in 0i64...all.count) {
+        Method:m = all[i];
+        if (m.is_made) { continue; }
+        string:name = raw canonical_name(raw conversion_name(raw copy_of(raw name_text(@d.s, m.name))));
+        drop put_access(o, section, m.access, usual, indent + 2i64);
+        drop put_times(o, 32u8, indent + 4i64);
+        bool:ends = (raw byte_at(name, 0i64)) == 126u8;
+        // gdb goes by the place in the table, and GCC doesn't say one for destructors
+        if (m.is_virtual && (!ends || (raw virtual_slot(d, m.entry)) >= 0i64)) { drop put(o, "virtual "); }
+        if (m.is_static) { drop put(o, "static "); }
+        TypeId:f = raw type_of(d, m.entry);
+        if (!ends && !(raw same(name, class_)) && !(raw same(name, whole)) && !(raw is_conversion_name(name))) { drop put(o, raw type_text(d, d.s.types[f.i].target)); drop put_byte(o, 32u8); }
+        drop put(o, name);
+        string:takes = raw parameters_from(d, f, false);
+        drop put(o, raw either((raw same(takes, "(void)")) && (raw is_c_at(d, UnitId{ i: 0i64 })), "()", takes));
+        if (!m.is_static) { drop put(o, raw object_words(d, f)); }
+        drop put(o, ";\n");
+    }
+    pass NIL;
+};
+// ` const` and the like of a function that has an object: they're those of the object.
+pub func:object_words = string(Desk->:d, TypeId:f) never fails {
+    if ((raw part_count(d, f)) == 0i64) { pass ""; }
+    TypeId:to = d.s.types[(raw unqualified(d, (raw type_part(d, f, 0i64)).type)).i].target;
+    TypeId:x = to;
+    bool:constant = false;
+    bool:volatile_ = false;
+    for (int64:turn in 0i64...8i64) {
+        TypeKind:k = d.s.types[x.i].kind;
+        if (!(raw is_quality(k))) { break; }
+        if (k == TypeKind.Const) { constant = true; }
+        if (k == TypeKind.Volatile) { volatile_ = true; }
+        x = d.s.types[x.i].target;
+    }
+    pass string_concat(is (constant) : " const" : "", is (volatile_) : " volatile" : "");
+};
+// The names that a class has for types, with what they really stand for.
+pub func:put_typedefs = NIL(Desk->:d, Buf->:o, TypeId:b, int64:indent, int64->:section) never fails {
+    DieRef:e = d.s.types[b.i].entry;
+    if (e.of.i == 0i64) { pass NIL; }
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    int64:n = 0i64;
+    Entry:c = raw first_child(@d.dw.abbrevs, @w, p.entry);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        if (c.tag == TAG_TYPEDEF) {
+            if (n == 0i64) { drop put_byte(o, 10u8); }
+            n = n + 1i64;
+            drop put_access(o, section, ((raw said_by(@d.dw.abbrevs, @w, c, AT_ACCESSIBILITY)).number & 3u64) =>! int64, raw usual_access(d.s.types[b.i].kind), indent + 2i64);
+            drop put_times(o, 32u8, indent + 4i64);
+            drop put(o, "typedef ");
+            d.types.only_parameters = true;                    // its own name is no name for what it stands for
+            drop put(o, raw type_text_of(d, raw type_said(d, @w, c), raw copy_of(raw said_text(raw said_by(@d.dw.abbrevs, @w, c, AT_NAME)))));
+            d.types.only_parameters = false;
+            drop put(o, ";\n");
+        }
+        c = raw next_sibling(@d.dw.abbrevs, @w, c);
+    }
+    pass NIL;
+};
+
+// Whether functions take and give back a class by its place, for it has a way of its own to be copied or to end (the C++ ABI, §3.1). The
+// compiler says it, or it's told by the functions that the class has.
+pub func:goes_by_place = bool(Desk->:d, TypeId:t, int64:depth) never fails {
+    TypeId:own = raw plain_type(d, t);
+    DieRef:e = d.s.types[own.i].entry;
+    if (depth > 30i64 || e.of.i == 0i64 || !(raw is_struct_kind(d.s.types[own.i].kind))) { pass false; }
+    if (raw is_c_unit(d, e.of)) { pass false; }
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    Saying:how = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CALLING_CONVENTION);
+    if (how.what != Said.Nothing) { if (how.number == 4u64) { pass true; } if (how.number == 5u64) { pass false; } }
+    int64:n = raw part_count(d, own);
+    for (int64:i in 0i64...n) {
+        TypePart:x = raw type_part(d, own, i);
+        if (x.virtual_base || (raw begins(raw name_text(@d.s, x.name), "_vptr"))) { pass true; }
+        if (!x.shared) { if (raw goes_by_place(d, x.type, depth + 1i64)) { pass true; } }
+    }
+    string:whole = raw type_name(d, own);
+    List<NamePart>:parts = raw name_parts(whole);
+    if (parts.count == 0i64) { pass false; }
+    string:name = raw copy_of(raw part(whole, parts[parts.count - 1i64].from_, parts[parts.count - 1i64].to));
+    int64:words = raw find_byte(name, 60u8, 0i64);
+    if (words > 0i64) { name = raw copy_of(raw part(name, 0i64, words)); }
+    List<Method>:all = raw methods_of(d, own);
+    for (int64:i in 0i64...all.count) {
+        if (all[i].is_made) { continue; }
+        string:own_name = raw copy_of(raw name_text(@d.s, all[i].name));
+        Place:q = raw place_of(@d.s, @d.dw, all[i].entry);
+        Walk:v = q.walk;
+        Saying:given = raw said_by(@d.dw.abbrevs, @v, q.entry, AT_DEFAULTED);
+        if (given.what != Said.Nothing && given.number == 1u64) { continue; }
+        if ((raw byte_at(own_name, 0i64)) == 126u8) { pass true; }
+        if ((raw same(own_name, name)) && (raw takes_own_class(d, all[i].entry, own))) { pass true; }
+    }
+    pass false;
+};
+// Whether a constructor makes an object from another one of the same class.
+pub func:takes_own_class = bool(Desk->:d, DieRef:constructor, TypeId:class_) never fails {
+    TypeId:f = raw type_of(d, constructor);
+    int64:n = raw part_count(d, f);
+    int64:seen = 0i64;
+    bool:own = false;
+    for (int64:i in 0i64...n) {
+        TypePart:p = raw type_part(d, f, i);
+        if (p.shared) { continue; }
+        seen = seen + 1i64;
+        TypeId:t = raw plain_type(d, p.type);
+        if (raw is_reference_kind(d.s.types[t.i].kind)) { TypeId:to = raw plain_type(d, d.s.types[t.i].target); own = to.i == class_.i || (raw same(raw type_name(d, to), raw type_name(d, class_))); }
+    }
+    pass seen == 1i64 && own;
+};

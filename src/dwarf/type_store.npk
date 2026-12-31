@@ -15,20 +15,31 @@ pub struct:TypeMore = {
     int64:encoding;              // ATE_, of a number
     DieRef:length;               // where the length of an array is said that only a running program knows
     TypeId:pointer;              // the type that points to it, once somebody has asked
+    TypeId:owner;                // the class of a pointer to a member
     TypeId:whole;                // for a declaration: the definition, once it's found
     bool:looked;                 // and whether it was looked for
 };
 pub fixed TypeMore:NO_MORE = TypeMore{ parts_ready: false, vector: false, bit_flags: false, no_words: false, more_words: false, splits: false, encoding: 0i64,
-                                       length: DieRef{ of: UnitId{ i: 0i64 }, at: 0i64 }, pointer: TypeId{ i: 0i64 }, whole: TypeId{ i: 0i64 }, looked: false };
+                                       length: DieRef{ of: UnitId{ i: 0i64 }, at: 0i64 }, pointer: TypeId{ i: 0i64 }, owner: TypeId{ i: 0i64 }, whole: TypeId{ i: 0i64 }, looked: false };
 
+// Another name for a type while a class is written: a template's parameter, or one of its own typedefs.
+pub struct:Nick = { string:text; string:shown; string:name; bool:typedef; };
 pub struct:TypeStore = {
     List<TypeMore>:more;         // a row for each of Session.types
     List<int64>:slots;           // the type of an entry, by a hash of its place
     int64:used;
     List<int64>:known;           // types that need no debug information, by their number in types.npk
+    List<Nick>:nicks;
+    int64:nicks_off;             // they don't count for a while
+    bool:raw_;                   // `ptype/r`: without them
+    List<int64>:virtual_shown;   // virtual bases of the object that's printed now
+    bool:no_methods;             // `ptype/m`
+    bool:no_typedefs;            // `ptype/t`
+    bool:only_parameters;        // names of a template's parameters count, and no others
+    TypeId:info;                 // what `typeid` gives, once it was asked for
 };
 pub func:types_new = TypeStore() never fails {
-    TypeStore:t = TypeStore{ more: raw list_init::<TypeMore>(256i64), slots: raw list_init::<int64>(512i64), used: 0i64, known: raw list_init::<int64>(32i64) };
+    TypeStore:t = TypeStore{ more: raw list_init::<TypeMore>(256i64), slots: raw list_init::<int64>(512i64), used: 0i64, known: raw list_init::<int64>(32i64), nicks: raw list_init::<Nick>(1i64), nicks_off: 0i64, raw_: false, virtual_shown: raw list_init::<int64>(2i64), no_methods: false, no_typedefs: false, only_parameters: false, info: NO_TYPE };
     drop list_push(@t.more, NO_MORE);
     for (int64:i in 0i64...512i64) { drop list_push(@t.slots, 0i64); }
     pass t;

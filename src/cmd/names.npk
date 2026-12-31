@@ -38,10 +38,12 @@ use "./running.npk".*;
 use "./stepping.npk".*;
 use "../run/stops.npk".*;
 use "./breaks.npk".*;
+use "../lang/cpp_names.npk".*;
+use "../lang/language.npk".*;
 
 // --- lists --------------------------------------------------------------------------------------------------------------------------------
 
-struct:Listing = { List<int64>:files; List<int64>:lines; List<bool>:global_; List<string>:names; List<string>:texts; };       // one row in all of them
+struct:Listing = { List<bool>:last; List<int64>:files; List<int64>:lines; List<bool>:global_; List<string>:names; List<string>:texts; };       // one row in all of them
 struct:Wanted = { NameKind:kind; bool:quiet; bool:only_debug; bool:has_type; string:type; string:words; };
 
 // -q -n -t TYPE in front of a pattern. What isn't one of these belongs to the pattern.
@@ -70,7 +72,7 @@ func:read_wanted = Wanted(Desk->:d, NameKind:kind, string:words) never fails {
 };
 
 func:is_listed_kind = bool(NameKind:want, NameRow:r) pure never fails {
-    if (want == NameKind.Type) { pass r.kind == NameKind.Type || r.kind == NameKind.Tag; }
+    if (want == NameKind.Type) { pass r.kind == NameKind.Type || (r.kind == NameKind.Tag && (r.flags & NAME_DECLARED) == 0u64) || r.kind == NameKind.Space; }
     pass r.kind == want && (r.flags & (NAME_FOLDED | NAME_DECLARED)) == 0u64;
 };
 func:text_of_row = string(Desk->:d, DieRef:e, NameKind:want, bool:global_, string:name) never fails {
@@ -127,8 +129,10 @@ func:gather_names = NIL(Desk->:d, Wanted->:w, Pattern->:p, Pattern->:q, Listing-
             drop put_whole_name(@d.s, @d.dw, x, i, @whole);
             string:name = raw buf_take(@whole);
             if (name.len == 0i64) { continue; }
+            bool:scoped = r.kind == NameKind.Function && !(raw is_c_unit(d, r.entry.of));
+            if (scoped) { name = raw function_known_as(d, r.entry, false); }
             // `long unsigned int` goes by gdb's shorter name
-            if (r.kind == NameKind.Type) { TypeId:base = raw type_of(d, r.entry); if (d.s.types[base.i].kind != TypeKind.Named) { name = raw copy_of(raw type_name(d, base)); } }
+            if (r.kind == NameKind.Type) { TypeId:t = raw type_of(d, r.entry); if (d.s.types[t.i].kind != TypeKind.Named) { name = raw copy_of(raw type_name(d, t)); } }
             if (w.words.len > 0i64) { if (!(raw fits(p, name))) { continue; } }
             if (w.has_type) { if (!(raw fits(q, raw type_text(d, raw type_of_entry(d, r.entry))))) { continue; } }
             DeclaredAt:at = raw declared_at(d, r.entry);
@@ -136,7 +140,12 @@ func:gather_names = NIL(Desk->:d, Wanted->:w, Pattern->:p, Pattern->:q, Listing-
             // What the language brings along belongs to the unit's own file
             if (file == 0i64) { UnitLines:l = raw files_of(@d.s, @d.names, @d.dw, @d.src, r.entry.of); file = raw file_number(@d.src, l, is (d.s.units[r.entry.of.i].version >= 5u8) : 0i64 : 1i64); }
             bool:global_ = (r.flags & NAME_GLOBAL) != 0u64 || (raw is_external(d, r.entry));
-            string:text = raw text_of_row(d, r.entry, w.kind, global_, name);
+            string:text = "";
+            if (r.kind == NameKind.Space) { text = raw copy_of(name); }
+            else if (scoped) { text = string_concat(string_concat(is (global_) : "" : "static ", raw type_text_of(d, d.s.types[(raw plain_type(d, raw type_of_entry(d, r.entry))).i].target, name)), ";"); }
+            else { text = raw text_of_row(d, r.entry, w.kind, global_, name); }
+            // In C++ classes are known everywhere, and other names for types only in their file
+            drop list_push(@out.last, r.kind == NameKind.Type && !(raw is_c_unit(d, r.entry.of)));
             drop list_push(@out.files, file);
             drop list_push(@out.lines, at.line);
             drop list_push(@out.global_, global_);
@@ -153,6 +162,7 @@ func:compared = int64(Desk->:d, Listing->:l, int64:a, int64:b) never fails {
         string:y = raw shown_name(d, l.files[b]);
         if (!(raw same(x, y))) { pass is (raw less(x, y)) : 0i64 - 1i64 : 1i64; }
     }
+    if (l.last[a] != l.last[b]) { pass is (l.last[a]) : 1i64 : 0i64 - 1i64; }
     if (l.global_[a] != l.global_[b]) { pass is (l.global_[a]) : 0i64 - 1i64 : 1i64; }
     if (raw same(l.names[a], l.names[b])) { pass 0i64; }
     pass is (raw less(l.names[a], l.names[b])) : 0i64 - 1i64 : 1i64;
@@ -221,10 +231,14 @@ func:other_symbols = NIL(Desk->:d, Wanted->:w, Pattern->:p, bool:collects, List<
                 if (code != (w.kind == NameKind.Function)) { continue; }
                 string:name = raw symbol_name(@d.s, @d.f, own, SymbolId{ i: k });
                 if (name.len == 0i64 || (raw ends_in(name, "@got.plt")) || (raw ends_in(name, "@got"))) { continue; }
-                if (w.words.len > 0i64) { if (!(raw fits(p, name))) { continue; } }
+                string:shown = "";
+                if ((raw begins(name, "_Z")) && (raw is_made_readable(d, false))) { shown = raw readable(d, name, true); }
+                if (shown.len == 0i64) { shown = raw copy_of(name); }
+                if (w.words.len > 0i64) { if (!(raw fits(p, shown))) { continue; } }
                 if (turn == 1i64) { if ((raw symbol_in(@d.s, @d.f, ImageId{ i: i }, name)).i != 0i64) { continue; } }
                 if (code) { Here:h = raw here_at(d, at); if (h.in_unit.i != 0i64) { continue; } }
-                else if (raw is_known_data(d, name)) { continue; }
+                else if (raw is_known_data(d, shown)) { continue; }
+                name = move(shown);
                 // They come nearly in order. A name with several versions may stand for one place several times
                 int64:n = places.count;
                 bool:twice = false;
@@ -259,7 +273,7 @@ func:is_known_data = bool(Desk->:d, string:name) never fails {
     List<Found>:found = raw list_init::<Found>(2i64);
     for (int64:f in 1i64...d.dw.files.count) {
         if (d.dw.files[f].unit_count == 0i64) { continue; }
-        drop find_names(@d.s, @d.dw, f, name, @found);
+        drop find_names_in(@d.s, @d.dw, f, name, true, @found);
         for (int64:i in 0i64...found.count) { if (found[i].kind == NameKind.Variable) { pass true; } }
         drop list_clear(@found);
     }
@@ -273,7 +287,7 @@ func:list_names = NIL(Desk->:d, NameKind:kind, string:words) never fails {
     Pattern:q = raw pattern_of(w.type, false);
     if (p.fault.len > 0i64 || q.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", raw either(p.fault.len > 0i64, p.fault, q.fault), ""); pass NIL; }
     if (!w.quiet) { drop put_heading(d, @w); }
-    Listing:l = Listing{ files: raw list_init::<int64>(16i64), lines: raw list_init::<int64>(16i64), global_: raw list_init::<bool>(16i64), names: raw list_init::<string>(16i64), texts: raw list_init::<string>(16i64) };
+    Listing:l = Listing{ last: raw list_init::<bool>(16i64), files: raw list_init::<int64>(16i64), lines: raw list_init::<int64>(16i64), global_: raw list_init::<bool>(16i64), names: raw list_init::<string>(16i64), texts: raw list_init::<string>(16i64) };
     drop gather_names(d, @w, @p, @q, @l);
     List<int64>:order = raw in_order(d, @l);
     string:file = "";
@@ -305,7 +319,7 @@ pub func:break_at_all = NIL(Desk->:d, string:words) never fails {
     Pattern:q = raw pattern_of("", false);
     if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; }
     Wanted:w = Wanted{ kind: NameKind.Function, quiet: true, only_debug: false, has_type: false, type: "", words: move(name_words) };
-    Listing:l = Listing{ files: raw list_init::<int64>(16i64), lines: raw list_init::<int64>(16i64), global_: raw list_init::<bool>(16i64), names: raw list_init::<string>(16i64), texts: raw list_init::<string>(16i64) };
+    Listing:l = Listing{ last: raw list_init::<bool>(16i64), files: raw list_init::<int64>(16i64), lines: raw list_init::<int64>(16i64), global_: raw list_init::<bool>(16i64), names: raw list_init::<string>(16i64), texts: raw list_init::<string>(16i64) };
     drop gather_names(d, @w, @p, @q, @l);
     List<int64>:order = raw in_order(d, @l);
     List<string>:others = raw list_init::<string>(4i64);
@@ -431,6 +445,8 @@ func:info_scope = NIL(Desk->:d, string:words) never fails {
     for (int64:k in 0i64...1i64) {
         int64:known = raw described(@w);
         Spot:x = places[is (known > 0i64 && known <= places.count && !w.spots[0i64].folded) : known - 1i64 : 0i64];
+        // Code without a name of its own may lie between them
+        if (known > 0i64 && !w.spots[0i64].folded) { for (int64:j in 0i64...places.count) { if (places[j].entry.of.i != 0i64) { x = places[j]; } } }
         Here:h = raw here_at(d, x.address);
         FunctionRow:f = raw function_here(d, h);
         if (f.entry.of.i == 0i64) { continue; }
@@ -479,7 +495,7 @@ func:info_address = NIL(Desk->:d, string:words) never fails {
     Meaning:m = raw look_up(d, @s, words);
     if (m.kind == MeaningKind.Nothing) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", words, "\" in current context."); pass NIL; }
     drop say(d, "Symbol \"");
-    drop say(d, words);
+    if (m.kind == MeaningKind.Function && m.entry.of.i != 0i64) { drop say(d, raw function_known_as(d, m.entry, false)); } else { drop say(d, words); }
     drop say(d, "\" is ");
     if (m.kind == MeaningKind.Symbol) { drop say(d, "at "); drop say_hex(d, m.symbol.address); drop say_line(d, " in a file compiled without debugging."); pass NIL; }
     Buf:o = raw buf_new();
@@ -491,12 +507,41 @@ func:info_address = NIL(Desk->:d, string:words) never fails {
     pass NIL;
 };
 
+// --- demangle ----------------------------------------------------------------------------------------------------------------------------------------
+
+func:demangle_command = NIL(Desk->:d, string:words) never fails {
+    string:language = raw language_at(d, UnitId{ i: 0i64 });
+    int64:at = 0i64;
+    bool:chosen = false;
+    while (at < words.len) unbounded {                         // each round takes a word
+        int64:next = at;
+        string:o = raw copy_of(raw next_word(words, @next));
+        if ((raw byte_at(o, 0i64)) != 45u8) { break; }
+        at = next;
+        if (raw same(o, "--")) { break; }
+        if (raw same(o, "-l")) { language = raw copy_of(raw next_word(words, @at)); chosen = true; continue; }
+        drop wrong_name(d, Code.CliWords, "Unrecognized option '", o, "' to demangle command.  Try \"help demangle\".");
+        pass NIL;
+    }
+    string:name = raw copy_of(raw trim(raw from(words, at)));
+    if (name.len == 0i64) { drop wrong(d, Code.CliWords, "Usage: demangle [-l LANGUAGE] [--] NAME"); pass NIL; }
+    bool:named = (raw is_choice_of(S_LANGUAGE, language)) && !(raw same(language, "auto")) && !(raw same(language, "local")) && !(raw same(language, "unknown"));
+    if (chosen && !named) { drop wrong_name(d, Code.CliWords, "Unknown language \"", language, "\""); pass NIL; }
+    bool:rust = raw begins(name, "_R");
+    bool:fits_ = is (raw same(language, "rust")) : rust || (raw begins(name, "_ZN")) : (raw same(language, "c++"));
+    string:said = is (fits_) : raw readable(d, name, true) : "";
+    if (said.len == 0i64) { drop wrong_name(d, Code.CliWords, "Can't demangle \"", name, "\""); pass NIL; }
+    drop say_line(d, said);
+    pass NIL;
+};
+
 pub func:names_command = bool(Desk->:d, int64:id, string:words) never fails {
     pick (id) {
         (C_RBREAK) { drop break_at_all(d, words); },
         (C_INFO_FUNCTIONS) { drop list_names(d, NameKind.Function, words); },
         (C_INFO_VARIABLES) { drop list_names(d, NameKind.Variable, words); },
         (C_INFO_TYPES) { drop list_names(d, NameKind.Type, words); },
+        (C_DEMANGLE) { drop demangle_command(d, words); },
         (C_INFO_SCOPE) { drop info_scope(d, words); },
         (C_INFO_ADDRESS) { drop info_address(d, words); },
         (*) { pass false; }
