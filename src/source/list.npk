@@ -26,6 +26,7 @@ use "./files.npk".*;
 use "./spots.npk".*;
 use "../value/value.npk".*;
 use "../dwarf/types.npk".*;
+use "../value/print_value.npk".*;
 
 // --- list ----------------------------------------------------------------------------------------------------------------------------------
 
@@ -38,7 +39,7 @@ pub func:show_lines = NIL(Desk->:d, int64:file, int64:first, int64:last) never f
     if (!(raw is_open(d, o))) {
         // Only the first of them, for there's nothing to see
         drop say_source_line(d, file, from_);
-        d.shown = Shown{ file: file, first: from_, last: last, at_end: true, line: from_, told: from_ };
+        d.shown = Shown{ file: file, first: from_, last: last, at_end: true, line: from_, told: from_, counts_in: 0i64 };
         pass NIL;
     }
     int64:count = raw line_count(d, o);
@@ -54,7 +55,7 @@ pub func:show_lines = NIL(Desk->:d, int64:file, int64:first, int64:last) never f
     }
     int64:to = is (last > count) : count : last;
     for (int64:i in from_...(to + 1i64)) { drop say_source_line(d, file, i); }
-    if (to >= from_) { d.shown = Shown{ file: file, first: from_, last: to, at_end: to == count, line: to + 1i64, told: to }; }
+    if (to >= from_) { d.shown = Shown{ file: file, first: from_, last: to, at_end: to == count, line: to + 1i64, told: to, counts_in: 0i64 }; }
     pass NIL;
 };
 
@@ -215,6 +216,8 @@ func:ends_well = bool(Desk->:d, string:words, int64:at, int64:ends) never fails 
     pass false;
 };
 
+// An address with the name that's there.
+func:say_place = NIL(Desk->:d, uint64:at) never fails { drop put_hex(@d.out, at); discard(raw put_symbol(d, @d.out, at, true)); pass NIL; };
 func:say_address = NIL(Desk->:d, uint64:at) never fails { drop put_hex(@d.out, at); pass NIL; };
 
 // --- info line --------------------------------------------------------------------------------------------------------------------------------
@@ -222,13 +225,13 @@ func:say_address = NIL(Desk->:d, uint64:at) never fails { drop put_hex(@d.out, a
 func:line_told = NIL(Desk->:d, Spot:x) never fails {
     if (x.by_address && x.file == 0i64) {
         drop say(d, "No line number information available for address ");
-        drop put_place(d, x.address);
+        drop say_place(d, x.address);
         drop say(d, "\n");
         pass NIL;
     }
     if (x.file == 0i64 || x.address == 0u64) {
         if (x.file != 0i64) { drop say(d, "Line number "); drop say_number(d, x.line); drop say(d, " is out of range for \""); drop say(d, raw shown_name(d, x.file)); drop say(d, "\".\n"); }
-        else { drop say(d, "No line number information available"); if (x.address != 0u64) { drop say(d, " for address "); drop put_place(d, x.address); } else { drop say(d, "."); } drop say(d, "\n"); }
+        else { drop say(d, "No line number information available"); if (x.address != 0u64) { drop say(d, " for address "); drop say_place(d, x.address); } else { drop say(d, "."); } drop say(d, "\n"); }
         pass NIL;
     }
     Here:h = raw here_at(d, x.address);
@@ -243,17 +246,16 @@ func:line_told = NIL(Desk->:d, Spot:x) never fails {
     // Another line may go on at the same address
     if (x.line != h.line.line && !x.by_address) {
         drop say(d, "\" is at address ");
-        drop put_place(d, low);
+        drop say_place(d, low);
         drop say(d, " but contains no code.\n");
     } else {
         drop say(d, "\" starts at address ");
-        drop put_place(d, low);
+        drop say_place(d, low);
         drop say(d, " and ends at ");
-        drop put_place(d, high);
+        drop say_place(d, high);
         drop say(d, ".\n");
     }
-    if (d.shown.file == 0i64) { d.shown.file = x.file; d.shown.line = line; }
-    d.shown.told = line + 1i64;
+    d.shown.told = line + 1i64;                                // for `info line` without words, also if no file is the default one yet
     // Now `x/i` shows what's there
     d.vals.next_address = low;
     d.vals.has_next = true;
@@ -269,10 +271,14 @@ func:info_line = NIL(Desk->:d, string:words) never fails {
         List<Spot>:l = raw list_init::<Spot>(2i64);
         int64:line = d.shown.told;
         drop places_of_line(d, @files, line, @l);
-        if (l.count > 0i64) { Spot:x = l[0i64]; x.line = line; drop line_told(d, x); }
+        Spot:x = NO_SPOT;
+        x.file = d.shown.file;
+        if (l.count > 0i64) { x = l[0i64]; }
+        x.line = line;
+        drop line_told(d, x);
         pass NIL;
     }
-    Where:w = raw read_where(d, words, 0i64, false);
+    Where:w = raw read_where_shown(d, words);
     if (!w.good) { pass NIL; }
     if (!(raw ends_well(d, words, w.next, 0i64 - 1i64))) { pass NIL; }
     Number:asked = raw digits(raw from(words, (raw find_byte(words, 58u8, 0i64)) + 1i64), 0i64, 10u64);

@@ -125,23 +125,20 @@ func:change_regions = NIL(Desk->:d, string:words, Doing_:what) never fails {
         for (int64:i in 0i64...d.run.regions.count) { Region_:r = d.run.regions[i]; r.enabled = what == Doing_.SwitchOn; d.run.regions[i] = r; }
         pass NIL;
     }
-    int64:at = 0i64;
-    while (at < words.len && !d.failed) unbounded {            // each round takes a word
-        Span:x = raw next_span(d, words, @at);
-        if (x.flaw != Flaw.None) { drop say_flaw_of(d, @x, "breakpoint"); if (x.flaw == Flaw.Empty) { break; } continue; }
-        for (int64:n in x.first...(x.last + 1i64)) {
-            int64:row = 0i64 - 1i64;
-            for (int64:i in 0i64...d.run.regions.count) { if (d.run.regions[i].number == n) { row = i; } }
-            if (row < 0i64) { drop say(d, "No memory region number "); drop say_number(d, n); drop say_line(d, "."); continue; }
-            if (what == Doing_.Remove) {
-                for (int64:k in (row + 1i64)...d.run.regions.count) { d.run.regions[k - 1i64] = d.run.regions[k]; }
-                drop list_truncate(@d.run.regions, d.run.regions.count - 1i64);
-                continue;
-            }
-            Region_:r = d.run.regions[row];
-            r.enabled = what == Doing_.SwitchOn;
-            d.run.regions[row] = r;
+    Numbers:l = raw numbers_new();
+    int64:n = 0i64;
+    while (raw next_number(d, words, @l, @n)) unbounded {      // each round takes a number
+        int64:row = 0i64 - 1i64;
+        for (int64:i in 0i64...d.run.regions.count) { if (d.run.regions[i].number == n) { row = i; } }
+        if (row < 0i64) { drop say(d, "No memory region number "); drop say_number(d, n); drop say_line(d, "."); continue; }
+        if (what == Doing_.Remove) {
+            for (int64:k in (row + 1i64)...d.run.regions.count) { d.run.regions[k - 1i64] = d.run.regions[k]; }
+            drop list_truncate(@d.run.regions, d.run.regions.count - 1i64);
+            continue;
         }
+        Region_:r = d.run.regions[row];
+        r.enabled = what == Doing_.SwitchOn;
+        d.run.regions[row] = r;
     }
     pass NIL;
 };

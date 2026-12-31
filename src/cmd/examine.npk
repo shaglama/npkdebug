@@ -20,6 +20,7 @@ use "./settings.npk".*;
 use "./values.npk".*;
 use "./running.npk".*;
 use "./disassemble.npk".*;
+use "../expr/scene.npk".*;
 
 func:bytes_of_size = int64(uint8:s) pure never fails { pass is (s == 98u8) : 1i64 : is (s == 104u8) : 2i64 : is (s == 103u8) : 8i64 : 4i64; };
 
@@ -42,7 +43,12 @@ func:note_last = NIL(Desk->:d, uint64:at, TypeId:t, bool:text) never fails {
 
 // The address that an expression means: that of an array or a function, or its value.
 pub func:place_to_look = uint64(Desk->:d, string:words) never fails {
-    ValueId:v = raw value_of_words(d, words);
+    Scene:s = raw scene_here(d);
+    if (d.failed) { pass 0u64; }
+    pass raw place_in_scene(d, words, s);
+};
+pub func:place_in_scene = uint64(Desk->:d, string:words, Scene:s) never fails {
+    ValueId:v = raw value_in_scene(d, words, s);
     if (d.failed) { pass 0u64; }
     v = raw followed_reference(d, v);
     if (d.failed) { pass 0u64; }

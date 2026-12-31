@@ -22,6 +22,7 @@ use "./dwarf/units.npk".*;
 use "./dwarf/index_threads.npk".*;
 use "./cmd/inferiors.npk".*;
 use "./run/forks.npk".*;
+use "./cmd/cores.npk".*;
 
 // Writes one text to standard output or standard error, and ends.
 func:say_and_end = NIL(string:text, int64:file) never fails {
@@ -85,6 +86,7 @@ async func:main = int32(cstring[]:argv) {
         words = string_concat(words, q);
     }
     if (words.len > 0i64) { drop set_value(@d, S_ARGS, words); }
+    if (d.s.options.core.len > 0i64 && !d.quit) { drop core_file(@d, raw copy_of(string_from_bytes(d.s.options.core.ptr, d.s.options.core.len))); drop say_error(@d); d.failed = false; }
     if (d.s.options.attach_to != 0i64 && !d.quit) { drop attach(@d, raw numbered("", d.s.options.attach_to)); drop say_error(@d); d.failed = false; }
     drop do_work(@d, false);
     if (!d.s.options.batch && !d.quit) { drop listen(@d); }

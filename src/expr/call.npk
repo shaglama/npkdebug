@@ -31,6 +31,9 @@ use "../live/signals.npk".*;
 use "../value/value_store.npk".*;
 use "../value/value.npk".*;
 use "../value/abi.npk".*;
+use "../run/watched.npk".*;
+use "../source/spots.npk".*;
+use "../dwarf/scopes.npk".*;
 
 // What an argument becomes for a parameter: of its type, or by C's rules if nobody knows the parameter.
 func:ready_argument = ValueId(Desk->:d, ValueId:given, TypeId:wanted) never fails {
@@ -147,7 +150,7 @@ pub func:called = ValueId(Desk->:d, ValueId:f, TypeId:back_, List<ValueId>->:giv
     pass raw called_at(d, f, target, back_, given);
 };
 func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<ValueId>->:given) never fails {
-    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass NO_VALUE; }
+    if (!(raw can_go(d))) { drop wrong(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass NO_VALUE; }
     if (!(raw is_on(d, S_MAY_CALL_FUNCTIONS))) { drop wrong(d, Code.RunCall, "Cannot call functions in the program: may-call-functions is off."); pass NO_VALUE; }
     TypeId:ft = raw plain_type(d, raw value_type(d, f));
     bool:unknown = (raw is_bare_code(d, ft)) || d.types.more[ft.i].no_words;
@@ -260,7 +263,18 @@ func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<
     string:name = "";
     Named:n = raw symbol_at(@d.s, @d.f, target, true);
     if (n.symbol.i != 0i64) { name = raw symbol_name(@d.s, @d.f, n.image, n.symbol); }
+    // As the source calls it, if that's known: the compiler may have changed the symbol
+    FunctionRow:own_name = raw function_here(d, raw here_at(d, target));
+    if (own_name.entry.of.i != 0i64) { name = raw function_name(d, own_name); }
+    // What was changed by hand is what the function finds
+    for (int64:i in 0i64...d.run.watches.count) { if (d.run.watches[i].is_old && (raw watches_here(d, i))) { drop learn_value(d, i); d.run.watches[i].is_old = false; } }
+    // It may begin with a breakpoint
+    d.run.fresh = true;
+    d.run.in_call = d.run.in_call + 1i64;
     drop let_run(d, false, false);
+    d.run.in_call = d.run.in_call - 1i64;
+    // What it did to watched values is told with the next change, and until then it's nothing that the kernel has done
+    for (int64:i in 0i64...d.run.watches.count) { if ((raw runs(d)) && d.run.watches[i].readable && d.run.watches[i].place_count == 1i64) { if (raw differs_now(d, i)) { d.run.watches[i].by_call = true; } } }
     Why:how = d.run.why;
     drop restore_going(d, @outer);
     d.run.why = how;

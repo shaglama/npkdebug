@@ -35,6 +35,9 @@ use "../run/watched.npk".*;
 use "../run/checkpoints.npk".*;
 
 pub func:runs = bool(Desk->:d) never fails { pass d.s.here_process.i != 0i64; };
+// Whether it's a core file that stands for the program, and whether the program can go on.
+pub func:is_core = bool(Desk->:d) never fails { pass d.s.processes[d.s.here_process.i].core != 0i64; };
+pub func:can_go = bool(Desk->:d) never fails { pass (raw runs(d)) && !(raw is_core(d)); };
 
 // The environment for programs that are started: ours, with the size of the terminal, or of a common one if there's none.
 pub func:environment_begin = NIL(Desk->:d) never fails { drop fresh_environment(@d.environment); pass NIL; };
@@ -122,7 +125,7 @@ pub func:nobody_here = NIL(Desk->:d) never fails { drop forget_frames(d); d.s.he
 
 // Ends the chosen process, and with it one that it has just made.
 pub func:kill_it = NIL(Desk->:d) never fails {
-    if (!(raw runs(d))) { pass NIL; }
+    if (!(raw can_go(d))) { pass NIL; }
     ProcId:p = d.s.here_process;
     if (d.run.made.id != 0i64 && d.s.threads[d.run.made.by.i].process.i == p.i) {
         discard(raw k_kill(d.run.made.id, SIGKILL));
@@ -146,6 +149,7 @@ pub func:leave_all = NIL(Desk->:d) never fails {
         drop choose_original(d, i);
         ProcId:p = d.run.inferiors[i].process;
         drop end_copies(d, d.run.inferiors[i].number);
+        if (d.s.processes[p.i].core != 0i64) { continue; }
         if (d.s.processes[p.i].ours) { drop enter_inferior(d, i); drop kill_it(d); continue; }
         drop detach_from(d, p);
     }
@@ -165,7 +169,7 @@ func:kill = NIL(Desk->:d) never fails {
 // --- commands ----------------------------------------------------------------------------------------------------------------------
 
 pub func:needs_process = bool(Desk->:d) never fails {
-    if (raw runs(d)) { pass true; }
+    if (raw can_go(d)) { pass true; }
     drop wrong(d, Code.RunNoProgram, "The program is not being run.");
     pass false;
 };
@@ -174,7 +178,8 @@ pub func:running_command = bool(Desk->:d, int64:id, string:words) never fails {
     pick (id) {
         (C_KILL) {
             if (words.len > 0i64) { drop wrong_name(d, Code.CliWords, "Undefined kill command: \"", words, "\".  Try \"help kill\"."); pass true; }
-            if (raw needs_process(d)) { drop kill(d); }
+            if (raw is_core(d)) { if (raw yes_to(d, "Kill the program being debugged? ")) { drop wrong(d, Code.RunNoProgram, "You can't do that without a process to debug."); } }
+            else if (raw needs_process(d)) { drop kill(d); }
         },
         (*) { pass false; }
     }

@@ -203,19 +203,6 @@ func:whole_place = string(Desk->:d, string:place, List<Spot>->:spots, int64:line
     pass raw copy_of(place);
 };
 
-// Whether a condition can be worked out at a place. If not, it's said why.
-func:condition_fits = bool(Desk->:d, string:condition, Spot:at) never fails {
-    if (condition.len == 0i64) { pass true; }
-    Here:h = raw here_at(d, at.address);
-    Scene:s = NO_SCENE;
-    s.in_unit = h.in_unit;
-    s.debug = h.debug;
-    s.address = h.address;
-    s.function = (raw function_here(d, h)).entry;
-    Tree:t = raw read_expression(d, condition, 0i64, s, true);
-    pass !d.failed;
-};
-
 // Makes a breakpoint. The answer is its row, or 0.
 pub func:make_break = int64(Desk->:d, string:words, StopKind:kind, bool:temporary, bool:quiet) never fails {
     int64:here_ = d.run.here_space;
@@ -282,8 +269,6 @@ func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:tempor
             }
             else { place = raw whole_place(d, o.place, @places, w.line); }
         }
-        // Only a program that runs has debug registers
-        if (!d.failed && kind == StopKind.HardBreak && !(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "No hardware breakpoint support in the target."); pass 0i64; }
         if (d.failed) {
             // Only what may come with a library can wait for one
             uint8:first = raw byte_at(o.place, 0i64);
@@ -306,19 +291,25 @@ func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:tempor
             drop list_clear(@places);
         }
     }
-    bool:doubtful = false;
-    if (o.condition.len > 0i64 && places.count > 0i64) {
-        if (!(raw condition_fits(d, o.condition, places[0i64]))) {
-            if (!o.force) { pass 0i64; }
+    // A condition has to mean something at one of the places, unless somebody insists on it
+    if (o.condition.len > 0i64 && places.count > 0i64 && !o.force) {
+        bool:good = false;
+        for (int64:i in 0i64...places.count) { if (raw condition_fits(d, o.condition, places[i].address, places[i].entry)) { good = true; } d.failed = false; }
+        // What the last place lacks is told
+        if (!good) { discard(raw condition_fits(d, o.condition, places[places.count - 1i64].address, places[places.count - 1i64].entry)); pass 0i64; }
+    }
+    // Only a program that runs has debug registers
+    if (kind == StopKind.HardBreak && !(raw can_go(d)) && places.count > 0i64) { drop wrong(d, Code.RunNoProgram, "No hardware breakpoint support in the target."); pass 0i64; }
+    if (o.condition.len > 0i64) {
+        for (int64:i in 0i64...places.count) {
+            if (raw condition_fits(d, o.condition, places[i].address, places[i].entry)) { continue; }
             d.failed = false;
-            doubtful = true;
-            drop write_out(d);
             Buf:e = raw buf_new();
-            drop put(@e, "warning: failed to validate condition at location 1, disabling:\n  ");
+            drop put(@e, "failed to validate condition at location ");
+            drop put_signed(@e, i + 1i64);
+            drop put(@e, ", disabling:\n  ");
             drop put(@e, raw buf_view(@d.said));
-            drop put_byte(@e, 10u8);
-            discard(raw flush_to(@e, 2i64));
-            drop buf_free(@e);
+            drop warn(d, raw buf_take(@e));
         }
     }
     d.run.for_thread = o.only_thread;
@@ -333,19 +324,77 @@ func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:tempor
     NameId:condition = raw set_stop_text(d, o.condition);
     t.condition = condition;
     d.s.stops[row] = t;
-    // Where the condition says nothing, the program doesn't stop
-    if (doubtful) { for (int64:i in 0i64...t.location_count) { d.s.locations[t.first_location.i + i].enabled = false; } }
+    if (o.condition.len > 0i64) { drop check_condition(d, row, false); }
     if (!quiet) { drop say_stop(d, row); }
     pass row;
 };
 
 // --- numbers of breakpoints ---------------------------------------------------------------------------------------------------------------------------------------------
 
+// --- lists of numbers ----------------------------------------------------------------------------------------------------------------------------
+
+// Goes through `1 3-5 $n`. Junk like `1x` counts as 0, and a word that doesn't begin like a number ends the list.
+pub struct:Numbers = { int64:at; int64:now; int64:last; string:word; };
+pub func:numbers_new = Numbers() never fails { pass Numbers{ at: 0i64, now: 1i64, last: 0i64, word: "" }; };
+func:is_name_byte = bool(uint8:c) pure never fails { pass (raw is_digit(c)) || c == 95u8 || c == 36u8 || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8); };
+func:one_number = int64(Desk->:d, string:words, int64->:at) never fails {
+    int64:i = <-at;
+    int64:from_ = i;
+    int64:n = 0i64;
+    if ((raw byte_at(words, i)) == 36u8) {
+        while (i < words.len) decreases words.len - i { if (!(raw is_name_byte(raw byte_at(words, i)))) { break; } i = i + 1i64; }
+        ValueId:v = raw value_of_words(d, raw copy_of(raw part(words, from_, i)));
+        if (d.failed) { pass 0i64; }
+        if (raw is_number_kind(raw value_kind(d, v))) { n = (((raw number_in(d, v)) =>! uint128) =>! int32) => int64; }
+        else { drop say_line(d, "Convenience variable must have integer value."); }
+    } else {
+        Number:x = raw digits(words, i, 10u64);
+        if (x.good) { n = (x.value =>! int32) => int64; }
+        while (i < words.len) decreases words.len - i { if (!(raw is_digit(raw byte_at(words, i)))) { break; } i = i + 1i64; }
+    }
+    // What hangs on to it makes it junk, up to a blank or the sign of a range
+    while (i < words.len) decreases words.len - i { uint8:c = raw byte_at(words, i); if ((raw is_blank(c)) || c == 45u8) { break; } n = 0i64; i = i + 1i64; }
+    (<-at) = i;
+    pass n;
+};
+// The next number, also 0 for junk. False at the end, or with an error.
+pub func:next_number = bool(Desk->:d, string:words, Numbers->:l, int64->:out) never fails {
+    if (d.failed) { pass false; }
+    if (l.now <= l.last) { (<-out) = l.now; l.now = l.now + 1i64; pass true; }
+    int64:at = l.at;
+    while (at < words.len) decreases words.len - at { if (!(raw is_blank(raw byte_at(words, at)))) { break; } at = at + 1i64; }
+    uint8:c = raw byte_at(words, at);
+    if (at >= words.len || !((raw is_digit(c)) || c == 36u8 || (c == 45u8 && (raw is_digit(raw byte_at(words, at + 1i64)))))) { l.at = words.len; pass false; }
+    if (c == 45u8) { drop wrong(d, Code.CliWords, "negative value"); pass false; }
+    int64:from_ = at;
+    int64:first = raw one_number(d, words, @at);
+    if (d.failed) { pass false; }
+    if (first < 0i64) { drop wrong(d, Code.CliWords, "negative value"); pass false; }
+    int64:last = first;
+    if ((raw byte_at(words, at)) == 45u8 && at < words.len) {
+        at = at + 1i64;
+        last = raw one_number(d, words, @at);
+        if (d.failed) { pass false; }
+        if (last < first) { drop wrong(d, Code.CliWords, is (last < 0i64) : "negative value" : "inverted range"); pass false; }
+        while (at < words.len) decreases words.len - at { if (raw is_blank(raw byte_at(words, at))) { break; } at = at + 1i64; }
+    }
+    l.word = raw copy_of(raw part(words, from_, at));
+    l.at = at;
+    l.now = first + 1i64;
+    l.last = last;
+    (<-out) = first;
+    pass true;
+};
+pub func:bad_number = NIL(Desk->:d, string:what, string:word) never fails {
+    drop warn(d, string_concat(string_concat(string_concat("bad ", what), " number at or near '"), string_concat(word, "'")));
+    pass NIL;
+};
+
 // Reads `3`, `2-5`, `2.1` and `$n` from a list. What isn't good says how: gdb has other words for that in each command.
 #[derive(Copy)]
 pub enum:Flaw = { None; Empty; Word; Zero; Variable; Backward; Negative; };
-pub struct:Span = { Flaw:flaw; int64:first; int64:last; int64:place; string:word; };        // `place` of 2.1, or 0
-func:flawed = Span(Flaw:f, string:word) never fails { pass Span{ flaw: f, first: 0i64, last: 0i64 - 1i64, place: 0i64, word: raw copy_of(word) }; };
+pub struct:Span = { Flaw:flaw; int64:first; int64:last; string:word; };
+func:flawed = Span(Flaw:f, string:word) never fails { pass Span{ flaw: f, first: 0i64, last: 0i64 - 1i64, word: raw copy_of(word) }; };
 pub func:next_span = Span(Desk->:d, string:words, int64->:at) never fails {
     string:w = raw copy_of(raw next_word(words, at));
     if (w.len == 0i64) { pass raw flawed(Flaw.Empty, w); }
@@ -354,29 +403,20 @@ pub func:next_span = Span(Desk->:d, string:words, int64->:at) never fails {
         if (d.failed) { pass raw flawed(Flaw.Word, w); }
         if (!(raw is_number_kind(raw value_kind(d, v)))) { drop say_line(d, "Convenience variable must have integer value."); pass raw flawed(Flaw.Variable, w); }
         int64:n = (raw number_in(d, v)) =>! int64;
-        pass is (n <= 0i64) : raw flawed(is (n < 0i64) : Flaw.Negative : Flaw.Zero, w) : Span{ flaw: Flaw.None, first: n, last: n, place: 0i64, word: raw copy_of(w) };
+        pass is (n <= 0i64) : raw flawed(is (n < 0i64) : Flaw.Negative : Flaw.Zero, w) : Span{ flaw: Flaw.None, first: n, last: n, word: raw copy_of(w) };
     }
     if ((raw byte_at(w, 0i64)) == 45u8) { pass raw flawed(Flaw.Negative, w); }
     Number:n = raw digits(w, 0i64, 10u64);
     if (!n.good) { pass raw flawed(Flaw.Word, w); }
     int64:first = n.value =>! int64;
-    if (n.len == w.len) { pass is (first == 0i64) : raw flawed(Flaw.Zero, w) : Span{ flaw: Flaw.None, first: first, last: first, place: 0i64, word: raw copy_of(w) }; }
+    if (n.len == w.len) { pass is (first == 0i64) : raw flawed(Flaw.Zero, w) : Span{ flaw: Flaw.None, first: first, last: first, word: raw copy_of(w) }; }
     uint8:c = raw byte_at(w, n.len);
     Number:m = raw digits(w, n.len + 1i64, 10u64);
     if (c == 45u8 && m.good && n.len + 1i64 + m.len == w.len) {
         if ((m.value =>! int64) < first) { pass raw flawed(Flaw.Backward, w); }
-        pass Span{ flaw: Flaw.None, first: first, last: m.value =>! int64, place: 0i64, word: raw copy_of(w) };
+        pass Span{ flaw: Flaw.None, first: first, last: m.value =>! int64, word: raw copy_of(w) };
     }
-    if (c == 46u8 && m.good) { pass Span{ flaw: Flaw.None, first: first, last: first, place: m.value =>! int64, word: raw copy_of(w) }; }
     pass raw flawed(Flaw.Zero, w);
-};
-// What a list of numbers says of a word that's no number.
-func:say_flaw = NIL(Desk->:d, Span->:x) never fails { drop say_flaw_of(d, x, "breakpoint"); pass NIL; };
-pub func:say_flaw_of = NIL(Desk->:d, Span->:x, string:what) never fails {
-    if (x.flaw == Flaw.Negative) { drop wrong(d, Code.CliWords, "negative value"); }
-    else if (x.flaw == Flaw.Backward) { drop wrong(d, Code.CliWords, "inverted range"); }
-    else if (x.flaw == Flaw.Zero || x.flaw == Flaw.Variable) { drop warn(d, string_concat(string_concat("bad ", what), string_concat(string_concat(" number at or near '", is (x.flaw == Flaw.Variable && !(raw same(what, "breakpoint"))) : raw copy_of(x.word) : "0"), "'"))); }
-    pass NIL;
 };
 func:no_such = NIL(Desk->:d, int64:n) never fails { drop say(d, "No breakpoint number "); drop say_number(d, n); drop say_line(d, "."); pass NIL; };
 func:has_stops = bool(Desk->:d) never fails { for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { pass true; } } pass false; };
@@ -387,11 +427,12 @@ func:delete = NIL(Desk->:d, string:words) never fails {
         for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { drop delete_stop(d, i); } }
         pass NIL;
     }
-    int64:at = 0i64;
-    while (at < words.len && !d.failed) unbounded {            // each round takes a word
-        Span:x = raw next_span(d, words, @at);
-        if (x.flaw != Flaw.None) { drop say_flaw(d, @x); if (x.flaw == Flaw.Empty) { break; } continue; }
-        for (int64:n in x.first...(x.last + 1i64)) { int64:row = raw stop_with(d, n); if (row == 0i64) { drop no_such(d, n); } else { drop delete_stop(d, row); } }
+    Numbers:l = raw numbers_new();
+    int64:n = 0i64;
+    while (raw next_number(d, words, @l, @n)) unbounded {      // each round takes a number
+        if (n == 0i64) { drop bad_number(d, "breakpoint", "0"); continue; }
+        int64:row = raw stop_with(d, n);
+        if (row == 0i64) { drop no_such(d, n); } else { drop delete_stop(d, row); }
     }
     pass NIL;
 };
@@ -401,46 +442,149 @@ enum:How = { On; Off; Once; ThenDelete; Counted; };
 func:switch_one = NIL(Desk->:d, int64:row, How:how, int64:count) never fails {
     Stop:t = d.s.stops[row];
     t.enabled = how != How.Off;
+    if (how != How.Off) { t.enable_count = 0i64; }
     if (how == How.Once) { t.afterwards = Afterwards.Disable; }
     if (how == How.ThenDelete) { t.afterwards = Afterwards.Delete; }
     if (how == How.Counted) { t.enable_count = count; t.afterwards = Afterwards.Disable; }
     d.s.stops[row] = t;
+    // What's compared from now on is the value that a watched expression has now
+    if (t.enabled && (raw is_watch(t.kind))) { int64:i = raw watched_by(d, row); if (i >= 0i64) { if (raw runs(d)) { drop learn_value(d, i); } } }
     pass NIL;
 };
 func:switch = NIL(Desk->:d, string:words, How:how) never fails {
     int64:at = 0i64;
     int64:count = 0i64;
     if (how == How.Counted) {
-        string:w = raw copy_of(raw next_word(words, @at));
-        if (w.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (hit count)."); pass NIL; }
-        Number:n = raw digits(w, 0i64, 10u64);
-        count = is (n.good) : n.value =>! int64 : 0i64;
+        if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (hit count)."); pass NIL; }
+        uint8:c = raw byte_at(words, 0i64);
+        if ((raw is_digit(c)) || c == 36u8) { count = raw one_number(d, words, @at); if (d.failed) { pass NIL; } }
+        at = 0i64;
+        discard(raw next_word(words, @at));
     }
     if (at >= words.len) {
         if (how == How.On || how == How.Off) {
-            for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { drop switch_one(d, i, how, 0i64); } }
+            for (int64:i in 1i64...d.s.stops.count) {
+                if (d.s.stops[i].number <= 0i64) { continue; }
+                if (raw lacks_process(d, i, how)) { pass NIL; }
+                drop switch_one(d, i, how, 0i64);
+            }
             pass NIL;
         }
         drop wrong(d, Code.CliWords, "Argument required (one or more breakpoint numbers).");
         pass NIL;
     }
-    while (at < words.len && !d.failed) unbounded {            // each round takes a word
-        Span:x = raw next_span(d, words, @at);
-        if (x.flaw == Flaw.Zero) { drop wrong_name(d, Code.CliWords, "Bad breakpoint number '", x.word, "'"); break; }
-        if (x.flaw != Flaw.None) { drop say_flaw(d, @x); if (x.flaw == Flaw.Empty) { break; } continue; }
-        for (int64:n in x.first...(x.last + 1i64)) {
+    if (how == How.On || how == How.Off) {
+        while (at < words.len && !d.failed) unbounded { drop switch_word(d, raw copy_of(raw next_word(words, @at)), how); }          // each round takes a word
+        pass NIL;
+    }
+    Numbers:l = raw numbers_new();
+    l.at = at;
+    int64:n = 0i64;
+    while (raw next_number(d, words, @l, @n)) unbounded {      // each round takes a number
+        if (n == 0i64) { drop bad_number(d, "breakpoint", "0"); continue; }
+        int64:row = raw stop_with(d, n);
+        if (row == 0i64) { drop no_such(d, n); continue; }
+        if (raw lacks_process(d, row, how)) { pass NIL; }
+        drop switch_one(d, row, how, count);
+    }
+    pass NIL;
+};
+// The processor's registers belong to a process, so without one nothing is switched on that needs them.
+func:lacks_process = bool(Desk->:d, int64:row, How:how) never fails {
+    if (how == How.Off || d.s.stops[row].kind != StopKind.HardBreak || (raw can_go(d))) { pass false; }
+    drop wrong(d, Code.RunNoProgram, "No hardware breakpoint support in the target.");
+    pass true;
+};
+
+// --- the words of `enable` and `disable`, which are exact about what's wrong with them ---
+
+func:bad_word = NIL(Desk->:d, string:front, bool:of_place, string:middle, string:word) never fails {
+    Buf:o = raw buf_new();
+    drop put(@o, front);
+    drop put(@o, is (of_place) : " breakpoint location " : " breakpoint ");
+    drop put(@o, middle);
+    drop put_byte(@o, 39u8);
+    drop put(@o, word);
+    drop put_byte(@o, 39u8);
+    drop wrong(d, Code.CliWords, raw buf_take(@o));
+    pass NIL;
+};
+func:all_digits = bool(string:w) never fails { for (int64:i in 0i64...w.len) { if (!(raw is_digit(raw byte_at(w, i)))) { pass false; } } pass w.len > 0i64; };
+// The number of a breakpoint or of one of its places, or 0 with an error. `shown` is what the error calls it.
+func:exact_number = int64(Desk->:d, string:w, bool:of_place, string:shown) never fails {
+    uint8:c = raw byte_at(w, 0i64);
+    if (c == 45u8) { drop bad_word(d, "Negative", of_place, "number ", shown); pass 0i64; }
+    int64:n = 0i64;
+    if (c == 36u8) {
+        ValueId:v = raw value_of_words(d, w);
+        if (d.failed) { pass 0i64; }
+        if (raw is_number_kind(raw value_kind(d, v))) { n = ((raw number_in(d, v)) & 4294967295i128) =>! int64; }
+        else { drop say_line(d, "Convenience variable must have integer value."); }
+    } else {
+        Number:x = raw digits(w, 0i64, 10u64);
+        if (x.good && x.len == w.len) { n = is (x.value > 2147483647u64) : 2147483648i64 : x.value =>! int64; }
+        else if (raw all_digits(w)) { n = 2147483648i64; }     // too long for any number
+    }
+    if (n > 2147483647i64) { drop bad_word(d, "Negative", of_place, "number ", shown); pass 0i64; }
+    if (n == 0i64) { drop bad_word(d, "Bad", of_place, "number ", shown); }
+    pass n;
+};
+#[derive(Copy)]
+struct:Reach = { int64:first; int64:last; };
+// `3` or `2-5`.
+func:exact_range = Reach(Desk->:d, string:w, bool:of_place) never fails {
+    Reach:none = Reach{ first: 1i64, last: 0i64 };
+    int64:dash = raw find_byte(w, 45u8, is (w.len > 1i64) : 1i64 : 0i64);
+    if ((raw byte_at(w, 0i64)) == 45u8 && w.len > 1i64) { dash = 0i64 - 1i64; }
+    if (dash < 0i64) { int64:n = raw exact_number(d, w, of_place, w); pass is (d.failed) : none : Reach{ first: n, last: n }; }
+    if (dash == w.len - 1i64) { drop bad_word(d, "Bad", of_place, "number at or near: ", w); pass none; }
+    string:left = raw copy_of(raw part(w, 0i64, dash));
+    string:right = raw copy_of(raw from(w, dash + 1i64));
+    int64:first = raw exact_number(d, left, of_place, left);
+    if (d.failed) { pass none; }
+    int64:last = raw exact_number(d, right, of_place, right);
+    if (d.failed) { pass none; }
+    if (last < first) { drop bad_word(d, "Inverted", of_place, "range at ", w); pass none; }
+    pass Reach{ first: first, last: last };
+};
+func:switch_word = NIL(Desk->:d, string:w, How:how) never fails {
+    int64:dot = raw find_byte(w, 46u8, 0i64);
+    if (dot < 0i64) {
+        Reach:r = raw exact_range(d, w, false);
+        for (int64:n in r.first...(r.last + 1i64)) {
             int64:row = raw stop_with(d, n);
             if (row == 0i64) { drop no_such(d, n); continue; }
-            if (x.place > 0i64) {
-                Stop:t = d.s.stops[row];
-                if (x.place > t.location_count) { drop wrong(d, Code.CliWords, "Bad breakpoint location number '"); drop put_signed(@d.said, x.place); drop put_byte(@d.said, 39u8); pass NIL; }
-                Location:l = d.s.locations[t.first_location.i + x.place - 1i64];
-                l.enabled = how != How.Off;
-                d.s.locations[t.first_location.i + x.place - 1i64] = l;
-                continue;
-            }
-            drop switch_one(d, row, how, count);
+            if (raw lacks_process(d, row, how)) { pass NIL; }
+            drop switch_one(d, row, how, 0i64);
         }
+        pass NIL;
+    }
+    if (dot == 0i64 || dot == w.len - 1i64) { drop bad_word(d, "Bad", false, "number at or near: ", w); pass NIL; }
+    int64:n = raw exact_number(d, raw copy_of(raw part(w, 0i64, dot)), false, w);
+    if (d.failed) { pass NIL; }
+    Reach:r = raw exact_range(d, raw copy_of(raw from(w, dot + 1i64)), true);
+    if (d.failed) { pass NIL; }
+    int64:row = raw stop_with(d, n);
+    if (row == 0i64) {
+        // As with gdb, the first place counts as the breakpoint itself
+        if (r.last == 1i64) { drop no_such(d, n); }
+        else { drop wrong(d, Code.CliWords, "Bad breakpoint number '"); drop put_signed(@d.said, n); drop put_byte(@d.said, 39u8); }
+        pass NIL;
+    }
+    Stop:t = d.s.stops[row];
+    for (int64:k in r.first...(r.last + 1i64)) {
+        if (k > t.location_count) { drop wrong(d, Code.CliWords, "Bad breakpoint location number '"); drop put_signed(@d.said, k); drop put_byte(@d.said, 39u8); pass NIL; }
+        Location:l = d.s.locations[t.first_location.i + k - 1i64];
+        if (l.unfit && how != How.Off && t.location_count > 1i64) {
+            drop wrong(d, Code.CliWords, "Breakpoint ");
+            drop put_signed(@d.said, n);
+            drop put(@d.said, "'s condition is invalid at location ");
+            drop put_signed(@d.said, k);
+            drop put(@d.said, ", cannot enable.");
+            pass NIL;
+        }
+        l.enabled = how != How.Off;
+        d.s.locations[t.first_location.i + k - 1i64] = l;
     }
     pass NIL;
 };
@@ -461,18 +605,25 @@ func:condition = NIL(Desk->:d, string:words) never fails {
     if (c.len == 0i64) {
         t.condition = NO_NAME;
         d.s.stops[row] = t;
+        drop check_condition(d, row, true);
         if (!d.s.options.batch) { drop say(d, "Breakpoint "); drop say_number(d, t.number); drop say_line(d, " now unconditional."); }
         pass NIL;
     }
-    if (t.location_count > 0i64) {
-        Spot:s = NO_SPOT;
-        s.address = d.s.locations[t.first_location.i].address;
-        if (!(raw condition_fits(d, c, s)) && !force) { pass NIL; }
-        d.failed = false;
+    if (raw is_watch(t.kind)) {
+        // What's watched has no place, so it's read where the user is
+        Scene:s = raw scene_here(d);
+        discard(raw read_expression(d, c, 0i64, s, true));
+        if (d.failed) { pass NIL; }
+    }
+    if (t.location_count > 0i64 && !force) {
+        bool:some = false;
+        for (int64:i in 0i64...t.location_count) { if (raw condition_fits(d, c, d.s.locations[t.first_location.i + i].address, d.s.locations[t.first_location.i + i].function)) { some = true; } d.failed = false; }
+        if (!some) { discard(raw condition_fits(d, c, d.s.locations[t.first_location.i + t.location_count - 1i64].address, d.s.locations[t.first_location.i + t.location_count - 1i64].function)); pass NIL; }
     }
     NameId:own = raw set_stop_text(d, c);
     t.condition = own;
     d.s.stops[row] = t;
+    drop check_condition(d, row, true);
     pass NIL;
 };
 
@@ -543,15 +694,6 @@ func:clear = NIL(Desk->:d, string:words) never fails {
 // --- info breakpoints ------------------------------------------------------------------------------------------------------------------------------------------------------
 
 // `info watchpoints`: the same with only these.
-func:info_watchpoints = NIL(Desk->:d, string:words) never fails {
-    Buf:o = raw buf_new();
-    if (words.len > 0i64) { drop put(@o, words); }
-    else { for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64 && (raw is_watch(d.s.stops[i].kind))) { if (o.len > 0i64) { drop put_byte(@o, 32u8); } drop put_signed(@o, d.s.stops[i].number); } } }
-    if (o.len == 0i64) { drop buf_free(@o); drop say_line(d, "No watchpoints."); pass NIL; }
-    drop info_breakpoints(d, raw buf_take(@o));
-    pass NIL;
-};
-
 // `watch`, `rwatch` and `awatch`
 func:watch = NIL(Desk->:d, string:words, StopKind:asked) never fails {
     int64:at = 0i64;
@@ -601,7 +743,9 @@ func:watch = NIL(Desk->:d, string:words, StopKind:asked) never fails {
     if (condition.len > 0i64) { discard(raw read_expression(d, condition, 0i64, raw scene_here(d), false)); if (d.failed) { pass NIL; } }
     else if (depth >= 0i64) { drop wrong(d, Code.CliWords, "Argument required (expression to compute)."); pass NIL; }
     StopKind:kind = asked;
-    if (how == WatchHow.BySteps || (raw number_of(d, S_CAN_USE_HW_WATCHPOINTS)) == 0i64) {
+    // Without a program that runs nobody asks how much the processor can look after. That's seen at its start
+    bool:too_long = how == WatchHow.TooLong && (asked != StopKind.Watch || (raw can_go(d)));
+    if (how == WatchHow.BySteps || too_long || (raw number_of(d, S_CAN_USE_HW_WATCHPOINTS)) == 0i64) {
         if (asked != StopKind.Watch) { drop wrong(d, Code.StopWatch, "Expression cannot be implemented with read/access watchpoint."); pass NIL; }
         kind = StopKind.WatchSteps;
     }
@@ -751,6 +895,8 @@ func:is_resolver = bool(Desk->:d, Stop:t) never fails {
     }
     pass is_one;
 };
+// Whether the places of a stop have rows of their own: several, or one that has something the matter with it.
+func:is_spread = bool(Desk->:d, Stop:t) never fails { if (t.location_count != 1i64) { pass t.location_count > 1i64; } pass d.s.locations[t.first_location.i].unfit; };
 func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails {
     Stop:t = d.s.stops[row];
     int64:from_ = d.out.len;
@@ -764,7 +910,7 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails 
     drop say(d, is (on_) : "y   " : "n   ");
     if (raw is_break(t.kind)) {
         if (t.location_count == 0i64) { from_ = d.out.len; drop say(d, "<PENDING>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say(d, raw stop_text(d, t.place)); }
-        else if (t.location_count == 1i64) { drop put_location(d, d.s.locations[t.first_location.i], raw copy_of(raw stop_text(d, t.place))); }
+        else if (!(raw is_spread(d, t))) { drop put_location(d, d.s.locations[t.first_location.i], raw copy_of(raw stop_text(d, t.place))); }
         else { from_ = d.out.len; drop say(d, "<MULTIPLE>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); }
     }
     else { from_ = d.out.len; drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say_what(d, t, row); }
@@ -778,10 +924,10 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails 
         drop say_number(d, t.hits);
         drop say_line(d, is (t.hits == 1i64) : " time" : " times");
     }
-    if (t.enable_count > 0i64) { drop say(d, "\tdisable after "); drop say_number(d, t.enable_count); drop say_line(d, is (t.enable_count == 1i64) : " more hit" : " more hits"); }
     if (t.ignore > 0i64) { drop say(d, "\tignore next "); drop say_number(d, t.ignore); drop say_line(d, " hits"); }
+    if (t.enable_count > 1i64) { drop say(d, is (t.ignore > 0i64) : "\tdisable after additional " : "\tdisable after next "); drop say_number(d, t.enable_count); drop say_line(d, " hits"); }
     if (t.commands.i != 0i64) { drop say_lines(d, raw stop_text(d, t.commands), 8i64); }
-    if (t.location_count > 1i64) {
+    if (raw is_spread(d, t)) {
         for (int64:i in 0i64...t.location_count) {
             Location:l = d.s.locations[t.first_location.i + i];
             from_ = d.out.len;
@@ -789,28 +935,40 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails 
             drop say(d, ".");
             drop say_number(d, i + 1i64);
             drop pad(@d.out, from_, 13i64 + kinds);
-            drop say(d, is (l.enabled) : "y   " : "n   ");
+            drop say(d, is (l.unfit) : "N*  " : is (!l.enabled) : "n   " : is (t.enabled) : "y   " : "y-  ");
             drop put_location(d, l, raw copy_of(raw stop_text(d, t.place)));
             drop say_line(d, "");
         }
     }
     pass NIL;
 };
-func:info_breakpoints = NIL(Desk->:d, string:words) never fails {
+// All numbers of a list that says what's to be shown. Junk isn't let pass there.
+pub func:asked_numbers = bool(Desk->:d, string:words, List<int64>->:out) never fails {
+    Numbers:l = raw numbers_new();
+    int64:n = 0i64;
+    while (raw next_number(d, words, @l, @n)) unbounded {      // each round takes a number
+        if (n == 0i64) { break; }
+        if (out.count < 1000000i64) { drop list_push(out, n); }
+    }
+    if (d.failed) { pass false; }
+    if (n == 0i64) { drop wrong(d, Code.CliWords, "Arguments must be numbers or '$' variables."); pass false; }
+    pass true;
+};
+pub func:is_asked = bool(List<int64>->:all, int64:n) never fails { for (int64:i in 0i64...all.count) { if ((<-all)[i] == n) { pass true; } } pass false; };
+func:info_breakpoints = NIL(Desk->:d, string:words, bool:only_watches) never fails {
     List<int64>:rows = raw list_init::<int64>(8i64);
-    if (words.len == 0i64) { for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { drop list_push(@rows, i); } } }
-    else {
-        int64:at = 0i64;
-        while (at < words.len && !d.failed) unbounded {        // each round takes a word
-            Span:x = raw next_span(d, words, @at);
-            if (x.flaw != Flaw.None || x.place != 0i64) { drop wrong(d, Code.CliWords, "Arguments must be numbers or '$' variables."); break; }
-            for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number >= x.first && d.s.stops[i].number <= x.last && d.s.stops[i].number > 0i64) { drop list_push(@rows, i); } }
-        }
-        if (d.failed) { pass NIL; }
+    List<int64>:asked = raw list_init::<int64>(8i64);
+    bool:has_some = false;
+    for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64 && (!only_watches || (raw is_watch(d.s.stops[i].kind)))) { has_some = true; } }
+    if (words.len > 0i64 && has_some) { if (!(raw asked_numbers(d, words, @asked))) { pass NIL; } }
+    for (int64:i in 1i64...d.s.stops.count) {
+        int64:n = d.s.stops[i].number;
+        if (n <= 0i64 || (only_watches && !(raw is_watch(d.s.stops[i].kind))) || (words.len > 0i64 && !(raw is_asked(@asked, n)))) { continue; }
+        drop list_push(@rows, i);
     }
     if (rows.count == 0i64) {
-        if (words.len > 0i64) { drop say(d, "No breakpoint, watchpoint, tracepoint, or catchpoint matching '"); drop say(d, words); drop say(d, "'.\n"); }
-        else { drop say(d, "No breakpoints, watchpoints, tracepoints, or catchpoints.\n"); }
+        if (words.len > 0i64) { drop say(d, is (only_watches) : "No watchpoint matching '" : "No breakpoint, watchpoint, tracepoint, or catchpoint matching '"); drop say(d, words); drop say(d, "'.\n"); }
+        else { drop say(d, is (only_watches) : "No watchpoints.\n" : "No breakpoints, watchpoints, tracepoints, or catchpoints.\n"); }
         pass NIL;
     }
     bool:wide = false;
@@ -829,11 +987,14 @@ func:info_breakpoints = NIL(Desk->:d, string:words) never fails {
     drop say_line(d, is (wide) : "Disp Enb Address            What" : "Disp Enb Address    What");
     uint64:last = 0u64;
     bool:some = false;
+    bool:unfit = false;
     for (int64:i in 0i64...rows.count) {
         drop row_of_stop(d, rows[i], wide, kinds);
         Stop:t = d.s.stops[rows[i]];
-        if (t.location_count > 0i64) { last = d.s.locations[t.first_location.i + t.location_count - 1i64].address; some = true; }
+        if (t.location_count > 0i64) { last = d.s.locations[t.first_location.i].address; some = true; }
+        for (int64:k in 0i64...t.location_count) { if (d.s.locations[t.first_location.i + k].unfit) { unfit = true; } }
     }
+    if (unfit) { drop say_line(d, "(*): Breakpoint condition is invalid at this location."); }
     // The last one's address is there for `x`
     if (some) { drop set_variable(d, "_", raw value_of_address(d, raw pointer_to(d, raw known_type(d, T_VOID)), last)); }
     pass NIL;
@@ -854,7 +1015,7 @@ func:dprintf = NIL(Desk->:d, string:words) never fails {
     drop say_stop(d, row);
     // This one shows at once that there's no memory for it
     d.run.beginning = true;
-    if (raw runs(d)) { discard(raw traps_fit(d)); }
+    if (raw can_go(d)) { discard(raw traps_fit(d)); }
     d.run.beginning = false;
     pass NIL;
 };
@@ -1039,10 +1200,10 @@ pub func:break_command = bool(Desk->:d, int64:id, string:words) never fails {
         (C_WATCH) { drop watch(d, words, StopKind.Watch); },
         (C_RWATCH) { drop watch(d, words, StopKind.WatchRead); },
         (C_AWATCH) { drop watch(d, words, StopKind.WatchAccess); },
-        (C_INFO_WATCHPOINTS) { drop info_watchpoints(d, words); },
+        (C_INFO_WATCHPOINTS) { drop info_breakpoints(d, words, true); },
         (C_DPRINTF) { drop dprintf(d, words); },
         (C_SAVE_BREAKPOINTS) { drop save(d, words); },
-        (C_INFO_BREAKPOINTS) { drop info_breakpoints(d, words); },
+        (C_INFO_BREAKPOINTS) { drop info_breakpoints(d, words, false); },
         (*) { pass false; }
     }
     pass true;

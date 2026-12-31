@@ -28,6 +28,7 @@ use "./arith.npk".*;
 use "./floats.npk".*;
 use "./print_type.npk".*;
 use "../dwarf/scopes.npk".*;
+use "./printable.npk".*;
 
 // How something is to look: the settings of `set print`, and what the command said otherwise.
 #[derive(Copy)]
@@ -121,7 +122,7 @@ func:read_sign = Sign(Block:b, int64:at, int64:ends, int64:width, bool:utf8) nev
     uint32:c = (raw get8(b, at)) => uint32;
     if (c < 128u32) { pass Sign{ how: Decoded.Good, code: c, len: 1i64 }; }
     if (!utf8) { pass Sign{ how: Decoded.Bad, code: c, len: 1i64 }; }
-    int64:n = is (c >= 194u32 && c < 224u32) : 2i64 : is (c >= 224u32 && c < 240u32) : 3i64 : is (c >= 240u32 && c < 245u32) : 4i64 : 0i64;
+    int64:n = is (c >= 194u32 && c < 224u32) : 2i64 : is (c >= 224u32 && c < 240u32) : 3i64 : is (c >= 240u32 && c < 248u32) : 4i64 : is (c >= 248u32 && c < 252u32) : 5i64 : is (c >= 252u32 && c < 254u32) : 6i64 : 0i64;
     if (n == 0i64) { pass Sign{ how: Decoded.Bad, code: c, len: 1i64 }; }
     uint32:v = c & (is (n == 2i64) : 31u32 : is (n == 3i64) : 15u32 : 7u32);
     for (int64:i in 1i64...n) {
@@ -130,13 +131,8 @@ func:read_sign = Sign(Block:b, int64:at, int64:ends, int64:width, bool:utf8) nev
         if ((x & 192u32) != 128u32) { pass Sign{ how: Decoded.Bad, code: c, len: 1i64 }; }
         v = (v << 6u32) | (x & 63u32);
     }
-    if ((n == 3i64 && v < 2048u32) || (n == 4i64 && (v < 65536u32 || v > 1114111u32)) || (v >= 55296u32 && v < 57344u32)) { pass Sign{ how: Decoded.Bad, code: c, len: 1i64 }; }
+    if ((n == 3i64 && v < 2048u32) || (n == 4i64 && (v < 65536u32 || v > 1114111u32)) || n > 4i64 || (v >= 55296u32 && v < 57344u32)) { pass Sign{ how: Decoded.Bad, code: c, len: 1i64 }; }
     pass Sign{ how: Decoded.Good, code: v, len: n };
-};
-func:can_be_shown = bool(uint32:c) pure never fails {
-    if (c < 32u32 || (c >= 127u32 && c < 160u32)) { pass false; }
-    if (c == 8232u32 || c == 8233u32 || (c & 65534u32) == 65534u32) { pass false; }
-    pass true;
 };
 pub func:put_code = NIL(Buf->:o, uint32:c) never fails {
     if (c < 128u32) { drop put_byte(o, c =>! uint8); }
@@ -574,7 +570,10 @@ func:put_array = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never 
         pass NIL;
     }
     bool:vector = d.types.more[p.i].vector;
-    if (!vector && (raw is_text_type(d, element, l.format))) { drop array_text(d, o, v, element, count, l); pass NIL; }
+    // Of characters that weren't all kept each one is said by itself
+    bool:broken = d.s.values[v.i].whereabouts == Whereabouts.Pieces;
+    if (broken) { broken = raw piece_gone(d, v, d.vals.more[v.i].inside, d.s.values[v.i].len); }
+    if (!vector && !broken && (raw is_text_type(d, element, l.format))) { drop array_text(d, o, v, element, count, l); pass NIL; }
     int64:most = is (l.elements < 0i64) : count : l.elements;
     int64:turn = is (l.repeats < 0i64) : 9223372036854775807i64 : l.repeats;
     if (!(raw fetched(d, v))) { pass NIL; }

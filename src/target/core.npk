@@ -1,0 +1,260 @@
+// A core file: the memory and the registers of a program that isn't there any more (PORT-04, plan doc 03 §10, WP-31).
+//
+// It's an ELF file whose segments are the memory, and whose notes say all else. Nothing in it is believed: each length is compared
+// with what's left. What a core leaves out because it's in a file is read from that file, if it's still the same one.
+
+mod:core;
+
+use "../contracts/handles.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/region.npk".*;
+use "../io/text.npk".*;
+
+#[derive(Copy)]
+pub struct:CoreLoad = { uint64:address; uint64:len; int64:at; int64:held; };          // `held` bytes at `at` of the file; the rest was left out
+#[derive(Copy)]
+pub struct:CoreThread = {
+    int64:task;
+    int64:signal;                // that ended it, or 0
+    int64:general_at;            // the registers as the kernel has them, 216 bytes
+    int64:float_at;              // the area of FXSAVE, 512 bytes, or 0
+    int64:wide_at;               // that of XSAVE, or 0
+    int64:wide_len;
+    int64:reason_at;             // siginfo, or 0
+};
+#[derive(Copy)]
+pub struct:CoreMap = { uint64:low; uint64:high; uint64:offset; int64:name_at; int64:name_len; int64:file; };      // what was mapped where. `file` is a row of `files`, or -1 as long as nobody has asked
+pub struct:CoreFile = {
+    string:path;
+    string:fault;                // why it can't be read, or empty
+    FileBytes:held;
+    List<CoreLoad>:loads;        // by address
+    List<CoreThread>:threads;    // the one that was the reason comes first
+    List<CoreMap>:maps;
+    List<FileBytes>:files;       // those of `maps` that were asked for. An empty one isn't there, or isn't the same any more
+    int64:process;
+    string:command;
+    int64:auxv_at;
+    int64:auxv_len;
+    XLayout:layout;              // where the parts of XSAVE stand on the machine that wrote it, if the file says so
+    bool:has_layout;
+};
+fixed int64:MOST_THREADS = 100000i64;
+
+pub func:no_core = CoreFile(string:path, string:fault) never fails {
+    pass CoreFile{ path: raw copy_of(path), fault: raw copy_of(fault), held: FileBytes{ fault: 0i64, held: NO_BLOCK, len: 0i64, mapped: false, changed: 0i64 }, loads: raw list_init::<CoreLoad>(32i64), threads: raw list_init::<CoreThread>(4i64),
+                   maps: raw list_init::<CoreMap>(32i64), files: raw list_init::<FileBytes>(4i64), process: 0i64, command: "", auxv_at: 0i64, auxv_len: 0i64, layout: X_OLD, has_layout: false };
+};
+pub func:is_empty_core = bool(CoreFile->:c) never fails { pass c.held.len == 0i64; };
+
+// Opens a file. `fault` has gdb's words if it's none, without the name in front.
+pub func:open_core = CoreFile(string:path) never fails {
+    FileBytes:f = raw file_bytes(path);
+    if (f.fault != 0i64) { CoreFile:c = raw no_core(path, ""); c.held = f; pass c; }
+    uint8[]:b = raw file_view(f);
+    // Of 64 bits, for x86-64, the lowest byte first, and of the kind of a core
+    bool:good = f.len >= 64i64;
+    if (good) { good = b[0i64] == 127u8 && b[1i64] == 69u8 && b[2i64] == 76u8 && b[3i64] == 70u8 && b[4i64] == 2u8 && b[5i64] == 1u8 && (raw u16_at(b, 16i64)) == 4u16 && (raw u16_at(b, 18i64)) == 62u16; }
+    if (!good) { drop file_free(@f); pass raw no_core(path, "not in the format of a core file"); }
+    CoreFile:c = raw no_core(path, "");
+    c.held = f;
+    int64:heads = raw bounded(raw u64_at(b, 32i64), f.len);
+    int64:size = (raw u16_at(b, 54i64)) =>! int64;
+    int64:count = (raw u16_at(b, 56i64)) =>! int64;
+    if (size < 56i64) { pass c; }
+    // With more than 65,534 of them their number stands in the first section
+    if (count == 65535i64) { int64:s = raw bounded(raw u64_at(b, 40i64), f.len); if (s > 0i64 && s + 64i64 <= f.len) { count = (raw u32_at(b, s + 44i64)) =>! int64; } }
+    for (int64:i in 0i64...count) {
+        int64:at = heads + (i * size);
+        if (heads <= 0i64 || at + 56i64 > f.len) { break; }
+        uint32:kind = raw u32_at(b, at);
+        int64:from_ = raw bounded(raw u64_at(b, at + 8i64), f.len);
+        int64:held = raw bounded(raw u64_at(b, at + 32i64), f.len);
+        if (held > f.len - from_) { held = f.len - from_; }          // the file was cut short
+        if (kind == 1u32) {
+            uint64:len = raw u64_at(b, at + 40i64);
+            drop list_push(@c.loads, CoreLoad{ address: raw u64_at(b, at + 16i64), len: len, at: from_, held: held });
+        }
+        if (kind == 4u32) { drop read_notes(@c, b, from_, held); }
+    }
+    pass c;
+};
+// A number from the file, or the file's length if it's larger than that.
+func:bounded = int64(uint64:n, int64:most) pure never fails { pass is (n > (most =>! uint64)) : most : n =>! int64; };
+
+func:read_notes = NIL(CoreFile->:c, uint8[]:b, int64:from_, int64:len) never fails {
+    int64:at = from_;
+    int64:ends = from_ + len;
+    while (ends - at >= 12i64) unbounded {                     // each round takes a note, and a head has 12 bytes
+        int64:name = (raw u32_at(b, at)) =>! int64;
+        int64:size = (raw u32_at(b, at + 4i64)) =>! int64;
+        uint64:kind = (raw u32_at(b, at + 8i64)) => uint64;
+        int64:body = at + 12i64 + ((name + 3i64) & ~3i64);
+        if (body > ends || size > ends - body) { break; }
+        drop read_note(c, b, kind, body, size);
+        at = body + ((size + 3i64) & ~3i64);
+    }
+    pass NIL;
+};
+func:read_note = NIL(CoreFile->:c, uint8[]:b, uint64:kind, int64:at, int64:size) never fails {
+    int64:last = c.threads.count - 1i64;
+    if (kind == NT_PRSTATUS && size >= 328i64 && last < MOST_THREADS) {
+        drop list_push(@c.threads, CoreThread{ task: (raw u32_at(b, at + 32i64)) =>! int64, signal: (raw u16_at(b, at + 12i64)) =>! int64, general_at: at + 112i64, float_at: 0i64, wide_at: 0i64, wide_len: 0i64, reason_at: 0i64 });
+        pass NIL;
+    }
+    if (kind == NT_PRPSINFO && size >= 136i64) {
+        c.process = (raw u32_at(b, at + 24i64)) =>! int64;
+        int64:n = 0i64;
+        while (n < 80i64) decreases 80i64 - n { if (b[at + 56i64 + n] == 0u8) { break; } n = n + 1i64; }
+        c.command = raw copy_of(raw trim(raw view(b, TextAt{ at: at + 56i64, len: n })));
+        pass NIL;
+    }
+    if (kind == NT_AUXV) { c.auxv_at = at; c.auxv_len = size; pass NIL; }
+    if (kind == NT_FILE) { drop read_maps(c, b, at, size); pass NIL; }
+    if (kind == NT_X86_XSAVE_LAYOUT) { drop read_layout(c, b, at, size); pass NIL; }
+    if (last < 0i64) { pass NIL; }
+    CoreThread:t = c.threads[last];
+    if (kind == NT_FPREGSET && size >= 512i64) { t.float_at = at; }
+    if (kind == NT_X86_XSTATE && size >= 576i64) { t.wide_at = at; t.wide_len = size; }
+    if (kind == NT_SIGINFO && size >= 128i64) { t.reason_at = at; }
+    c.threads[last] = t;
+    pass NIL;
+};
+// The files: their number, the unit of the offsets, for each a beginning, an end and an offset, and then the names, each with a zero behind it.
+func:read_maps = NIL(CoreFile->:c, uint8[]:b, int64:at, int64:size) never fails {
+    if (size < 16i64) { pass NIL; }
+    int64:count = raw bounded(raw u64_at(b, at), (size - 16i64) / 24i64);
+    uint64:unit_ = raw u64_at(b, at + 8i64);
+    int64:name = at + 16i64 + (count * 24i64);
+    int64:ends = at + size;
+    for (int64:i in 0i64...count) {
+        int64:row = at + 16i64 + (i * 24i64);
+        int64:n = 0i64;
+        while (name + n < ends) decreases ends - name - n { if (b[name + n] == 0u8) { break; } n = n + 1i64; }
+        drop list_push(@c.maps, CoreMap{ low: raw u64_at(b, row), high: raw u64_at(b, row + 8i64), offset: (raw u64_at(b, row + 16i64)) *% unit_, name_at: name, name_len: n, file: 0i64 - 1i64 });
+        name = is (name + n < ends) : name + n + 1i64 : ends;
+    }
+    pass NIL;
+};
+// Rows of (number, flags, offset, size), 4 bytes each.
+func:read_layout = NIL(CoreFile->:c, uint8[]:b, int64:at, int64:size) never fails {
+    for (int64:i in 0i64...(size / 16i64)) {
+        uint32:part = raw u32_at(b, at + (i * 16i64));
+        int64:where_ = (raw u32_at(b, at + (i * 16i64) + 8i64)) =>! int64;
+        if (where_ > 65536i64) { continue; }
+        if (part == 2u32) { c.layout.ymm = where_; }
+        if (part == 5u32) { c.layout.k = where_; }
+        if (part == 6u32) { c.layout.zmm_low = where_; }
+        if (part == 7u32) { c.layout.zmm_high = where_; }
+        if (part == 9u32) { c.layout.pkru = where_; }
+        c.has_layout = true;
+    }
+    pass NIL;
+};
+
+// --- memory --------------------------------------------------------------------------------------------------------------------------------
+
+// `n` bytes to place `to_at` of a block. The answer is how many there are from the first one on.
+pub func:core_read = int64(CoreFile->:c, uint64:from_, Block:to, int64:to_at, int64:n) never fails {
+    uint8[]:b = raw file_view(c.held);
+    int64:done = 0i64;
+    while (done < n) decreases n - done {
+        uint64:address = from_ +% (done =>! uint64);
+        int64:got = 0i64;
+        for (int64:i in 0i64...c.loads.count) {
+            CoreLoad:l = c.loads[i];
+            uint64:inside = address -% l.address;
+            if (inside >= (l.held =>! uint64)) { continue; }
+            got = l.held - (inside =>! int64);
+            if (got > n - done) { got = n - done; }
+            for (int64:k in 0i64...got) { drop put8(to, to_at + done + k, b[l.at + (inside =>! int64) + k]); }
+            break;
+        }
+        if (got == 0i64) { got = raw read_mapped(c, address, to, to_at + done, n - done); }
+        if (got == 0i64) { break; }
+        done = done + got;
+    }
+    pass done;
+};
+// The same from a file that was mapped there.
+func:read_mapped = int64(CoreFile->:c, uint64:address, Block:to, int64:to_at, int64:n) never fails {
+    for (int64:i in 0i64...c.maps.count) {
+        CoreMap:m = c.maps[i];
+        if (address < m.low || address >= m.high) { continue; }
+        int64:row = raw mapped_file(c, i);
+        FileBytes:f = c.files[row];
+        uint64:place = m.offset +% (address - m.low);
+        if (place >= (f.len =>! uint64)) { pass 0i64; }
+        int64:got = f.len - (place =>! int64);
+        if (got > n) { got = n; }
+        if ((got =>! uint64) > m.high - address) { got = (m.high - address) =>! int64; }
+        uint8[]:b = raw file_view(f);
+        for (int64:k in 0i64...got) { drop put8(to, to_at + k, b[(place =>! int64) + k]); }
+        pass got;
+    }
+    pass 0i64;
+};
+pub func:map_name = string(CoreFile->:c, int64:i) never fails { uint8[]:b = raw file_view(c.held); pass raw copy_of(raw view(b, TextAt{ at: c.maps[i].name_at, len: c.maps[i].name_len })); };
+// The row of the file that map `i` is of. It counts only if the beginning of it, as the core has it, is still the same: there's its build ID.
+func:mapped_file = int64(CoreFile->:c, int64:i) never fails {
+    if (c.maps[i].file >= 0i64) { pass c.maps[i].file; }
+    string:name = raw map_name(c, i);
+    FileBytes:f = raw file_bytes(name);
+    if (f.fault != 0i64) { f = FileBytes{ fault: 0i64, held: NO_BLOCK, len: 0i64, mapped: false, changed: 0i64 }; }
+    int64:row = c.files.count;
+    uint8[]:b = raw file_view(c.held);
+    for (int64:k in 0i64...c.maps.count) {
+        CoreMap:m = c.maps[k];
+        if (!(raw same(raw map_name(c, k), name))) { continue; }
+        m.file = row;
+        c.maps[k] = m;
+        if (m.offset != 0u64 || f.len == 0i64) { continue; }
+        for (int64:q in 0i64...c.loads.count) {
+            CoreLoad:l = c.loads[q];
+            if (l.address != m.low || l.held < 1024i64 || f.len < 1024i64) { continue; }
+            uint8[]:theirs = raw file_view(f);
+            bool:same_ = true;
+            for (int64:z in 0i64...1024i64) { if (theirs[z] != b[l.at + z]) { same_ = false; break; } }
+            if (!same_) { drop file_free(@f); f = FileBytes{ fault: 0i64, held: NO_BLOCK, len: 0i64, mapped: false, changed: 0i64 }; break; }
+        }
+    }
+    drop list_push(@c.files, f);
+    pass row;
+};
+
+// What the kernel told the program at its start: the number for a kind, or 0.
+pub func:core_auxiliary = uint64(CoreFile->:c, uint64:kind) never fails {
+    uint8[]:b = raw file_view(c.held);
+    for (int64:i in 0i64...(c.auxv_len / 16i64)) { if ((raw u64_at(b, c.auxv_at + (i * 16i64))) == kind) { pass raw u64_at(b, c.auxv_at + (i * 16i64) + 8i64); } }
+    pass 0u64;
+};
+// All of that as it is, up to the end of a block. How many bytes there are.
+pub func:core_words = int64(CoreFile->:c, Block:to) never fails {
+    int64:n = is (c.auxv_len < to.len) : c.auxv_len : to.len;
+    if (n > 0i64) { drop block_copy(to, 0i64, Block{ at: c.held.held.at + c.auxv_at, len: n }, 0i64, n); }
+    pass n;
+};
+// Where the siginfo of a thread is in our memory, or 0.
+pub func:core_reason = int64(CoreFile->:c, int64:task) never fails {
+    for (int64:i in 0i64...c.threads.count) { if (c.threads[i].task == task && c.threads[i].reason_at != 0i64) { pass c.held.held.at + c.threads[i].reason_at; } }
+    pass 0i64;
+};
+// The program that it's of: the file that has the address where it began.
+pub func:core_program = string(CoreFile->:c, uint64:entry) never fails {
+    for (int64:i in 0i64...c.maps.count) { if (entry >= c.maps[i].low && entry < c.maps[i].high) { pass raw map_name(c, i); } }
+    pass "";
+};
+pub func:close_core = NIL(CoreFile->:c) never fails {
+    for (int64:i in 0i64...c.files.count) { FileBytes:f = c.files[i]; if (f.len > 0i64) { drop file_free(@f); } }
+    drop list_clear(@c.files);
+    drop list_clear(@c.loads);
+    drop list_clear(@c.threads);
+    drop list_clear(@c.maps);
+    FileBytes:h = c.held;
+    if (h.len > 0i64) { drop file_free(@h); }
+    c.held = FileBytes{ fault: 0i64, held: NO_BLOCK, len: 0i64, mapped: false, changed: 0i64 };
+    pass NIL;
+};

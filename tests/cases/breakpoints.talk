@@ -454,3 +454,37 @@ Breakpoint 1, main (argc=1, argv={addr}) at calls.c:31
 > info breakpoints 2
 Num     Type           Disp Enb Address            What
 2       breakpoint     keep y   {addr} <puts>
+
+== enable_is_exact_about_its_words
+program: scopes
+>> break shared
+>> break nested
+>> disable
+> enable 1 x
+! Bad breakpoint number 'x'
+> enable 2-1
+! Inverted breakpoint range at '2-1'
+> enable 2.
+! Bad breakpoint number at or near: '2.'
+> enable 2.7
+! Bad breakpoint location number '7'
+> enable count 3 2
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in shared at scopes.c:3
+2       breakpoint     dis  y   {addr} in nested at scopes.c:10
+	disable after next 3 hits
+
+== a_condition_has_the_variables_of_its_breakpoint
+program: within
+differs: C another function is folded in right where this one begins, and gdb looks for the variables of that one
+> break outer if n > 5
+Breakpoint 1 at {addr}: file within.c, line 5.
+> run
+{...}
+Breakpoint 1, outer (n=n@entry=8) at within.c:11
+11	    return inner(100) ^ own;
+> break outer if own > 20
+Breakpoint 2 at {addr}: file within.c, line 5.
+> break inner if n == 100
+Breakpoint 3 at {addr}: file within.c, line 5.

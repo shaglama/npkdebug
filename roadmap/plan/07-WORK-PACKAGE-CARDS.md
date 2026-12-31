@@ -397,6 +397,12 @@ Without the processor, each instruction is a step. That takes 5 µs, about half 
 
 **Done when** gdb reads our core files and we read gdb's and the kernel's, and 10,000 random talks are the same.
 
+**As built.** A core file is a program that stands still: its registers and its memory come from `core.npk`, and all other code asks as if it ran. Nothing in the file is believed, and one that's cut short is read as far as it goes. What it leaves out because it's in a file is read from that file, as long as its first 1,024 bytes are the same. `generate-core-file` goes by `/proc/PID/smaps` and the filter that the kernel uses, writes the registers of all threads as the kernel would, and `gdb` shows the same of it as of the living program.
+
+`tests/diff_gdb.py` makes a program of functions, loops, structures, unions, arrays and pointers, has it compiled by GCC or Clang at one of four levels, and has eight talks about it. Of a talk that differs it looks for the shortest part that still does. Over 30,000 talks found what no list of questions had. Two of the faults would have cost a user hours: a breakpoint was passed by when the instruction in front of it wrote a watched value without changing it, and also when it stood right behind a stop while a value was watched step by step. Most others were about functions that the compiler has folded in: where they begin, which line that is, and what a condition's variables mean there. Talks that found something are had each time (`FOUND`), and what gdb does otherwise for a reason is named there with the reason.
+
+Which characters of a text are shown is for the C library to say, for gdb asks it too: `scripts/gen_printable.py` makes the table.
+
 **Checkpoint CP-5.** Follow doc 06 §5.5.
 
 ---

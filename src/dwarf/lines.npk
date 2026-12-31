@@ -242,6 +242,8 @@ pub func:lines_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources
     int64:line = 1i64;
     uint64:column = 0u64;
     bool:statement = h.statement;
+    uint64:marked_at = 0u64;                                    // where the last statement stands
+    bool:has_mark = false;
     bool:prologue = false;
     int64:op = 0i64;
     uint64:ways = 0u64;                                         // DWARF's discriminator
@@ -295,6 +297,9 @@ pub func:lines_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources
         if (!adds) { continue; }
         int64:shown = raw file_number(src, l, file);
         if (shown != 0i64 && !ends) { SourceFile:f = src.files[shown]; f.has_code = true; src.files[shown] = f; }
+        // Where a statement stands, a row of another file that's none doesn't count at all
+        if (!ends && !statement && address == marked_at && has_mark && shown != last_file) { continue; }
+        if (statement && !ends) { marked_at = address; has_mark = true; }
         // Code of no line, amid others, belongs to the line before it
         bool:joined = !ends && ((has_ways && line == last_line && shown == last_file) || (line == 0i64 && !statement && rows.count > from_));
         ways = 0u64;
@@ -345,6 +350,8 @@ func:row_behind = int64(Sources->:r, UnitLines:l, uint64:address) never fails {
 
 // The line that an address comes from. Of several rows at one address the last one counts, but one that's a statement goes
 // before others.
+// Whether a row begins right at an address.
+pub func:has_row = bool(Sources->:r, UnitLines:l, uint64:address) never fails { int64:next = raw row_behind(r, l, address); pass next > l.first && r.rows[next - 1i64].address == address; };
 pub func:line_at = LineAt(Sources->:r, UnitLines:l, uint64:address) never fails {
     int64:next = raw row_behind(r, l, address);
     if (next <= l.first) { pass NO_LINE; }

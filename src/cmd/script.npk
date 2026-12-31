@@ -554,14 +554,11 @@ func:commands = NIL(Desk->:d, string:words, Line->:l) never fails {
         if (d.s.last_stop_number == 0i64) { drop wrong(d, Code.CliWords, "No breakpoints specified."); }
     }
     else {
-        int64:at = 0i64;
-        uint8:c = raw byte_at(words, 0i64);
-        // As with gdb, words that are no numbers are passed over
-        if (!(raw is_digit(c)) && c != 36u8 && c != 45u8) { pass NIL; }
-        while (at < words.len && !d.failed) unbounded {        // each round takes a word
-            Span:x = raw next_span(d, words, @at);
-            if (x.flaw != Flaw.None) { drop say_flaw_of(d, @x, "breakpoint"); break; }
-            for (int64:n in x.first...(x.last + 1i64)) { drop find_stop(d, n, @rows); if (rows.count > 100000i64) { break; } }
+        Numbers:all = raw numbers_new();
+        int64:n = 0i64;
+        while (raw next_number(d, words, @all, @n)) unbounded {          // each round takes a number
+            if (n == 0i64) { drop bad_number(d, "breakpoint", "0"); continue; }
+            drop find_stop(d, n, @rows);
         }
     }
     if (d.failed || rows.count == 0i64) { pass NIL; }

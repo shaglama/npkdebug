@@ -1,0 +1,298 @@
+// Writes the program that stands still into a core file, as the kernel would when it ends one (plan doc 03 §10, WP-31). gdb and other
+// debuggers read it as well.
+//
+// The file begins with its head and the list of its segments, then come the notes, and then the memory, each part at a whole page.
+
+mod:core_out;
+
+use "../contracts/handles.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../live/memory.npk".*;
+use "../live/registers.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/proc.npk".*;
+use "../run/run_store.npk".*;
+use "../run/going.npk".*;
+use "../run/forks.npk".*;
+use "../run/spaces.npk".*;
+use "./target.npk".*;
+
+// A piece of the program's memory, as /proc/PID/smaps has it.
+#[derive(Copy)]
+struct:Piece_ = { uint64:low; uint64:high; uint64:offset; uint32:rights; bool:has_file; bool:is_shared; bool:is_private_dirty; bool:left_out; bool:is_huge; int64:name_at; int64:name_len; int64:held; int64:at; };
+fixed int64:PAGE = 4096i64;
+
+func:pieces_of = List<Piece_>(string:t) never fails {
+    List<Piece_>:all = raw list_init::<Piece_>(64i64);
+    int64:at = 0i64;
+    while (at < t.len) unbounded {                             // each round takes a line
+        int64:begins_at = at;
+        string:line = raw next_line(t, @at);
+        Number:low = raw digits(line, 0i64, 16u64);
+        if (low.good && (raw byte_at(line, low.len)) == 45u8) {
+            // `55e0-55e1 r-xp 00000000 103:02 1234   /bin/sh`
+            Number:high = raw digits(line, low.len + 1i64, 16u64);
+            int64:k = low.len + high.len + 2i64;
+            if (!high.good || k + 6i64 > line.len) { continue; }
+            uint32:rights = (is ((raw byte_at(line, k)) == 114u8) : 4u32 : 0u32) | (is ((raw byte_at(line, k + 1i64)) == 119u8) : 2u32 : 0u32) | (is ((raw byte_at(line, k + 2i64)) == 120u8) : 1u32 : 0u32);
+            bool:shared = (raw byte_at(line, k + 3i64)) == 115u8;
+            Number:offset = raw digits(line, k + 5i64, 16u64);
+            k = k + 6i64 + offset.len;
+            discard(raw copy_of(raw next_word(line, @k)));
+            string:node = raw copy_of(raw next_word(line, @k));
+            while (k < line.len) decreases line.len - k { if ((raw byte_at(line, k)) != 32u8) { break; } k = k + 1i64; }
+            drop list_push(@all, Piece_{ low: low.value, high: high.value, offset: offset.value, rights: rights, has_file: !(raw same(node, "0")), is_shared: shared, is_private_dirty: false, left_out: false, is_huge: false,
+                                         name_at: begins_at + k, name_len: line.len - k, held: 0i64, at: 0i64 });
+            continue;
+        }
+        if (all.count == 0i64) { continue; }
+        Piece_:p = all[all.count - 1i64];
+        // Whether anything in there isn't in its file any more
+        if ((raw begins(line, "Private_Dirty:")) || (raw begins(line, "Anonymous:")) || (raw begins(line, "Swap:"))) {
+            int64:k = 0i64;
+            discard(raw copy_of(raw next_word(line, @k)));
+            Number:n = raw digits(raw next_word(line, @k), 0i64, 10u64);
+            if (n.good && n.value > 0u64) { p.is_private_dirty = true; }
+        }
+        if (raw begins(line, "VmFlags:")) {
+            if ((raw find(line, " dd", 0i64)) >= 0i64) { p.left_out = true; }              // `madvise` with MADV_DONTDUMP
+            if ((raw find(line, " io", 0i64)) >= 0i64) { p.left_out = true; }              // a device's memory: reading may do something
+            if ((raw find(line, " ht", 0i64)) >= 0i64) { p.is_huge = true; }
+        }
+        all[all.count - 1i64] = p;
+    }
+    pass all;
+};
+// How much of a piece goes into the file. The bits of /proc/PID/coredump_filter say which kinds do.
+func:held_of = int64(Desk->:d, Piece_:p, string:name, uint64:filter, bool:is_first, bool:keeps_marked) never fails {
+    int64:len = (p.high - p.low) =>! int64;
+    if (p.left_out && !keeps_marked) { pass 0i64; }
+    if (raw same(name, "[vsyscall]")) { pass 0i64; }          // no program's memory, and it can't be read
+    if (raw same(name, "[vdso]")) { pass len; }
+    if (raw begins(name, "[vvar")) { pass 0i64; }
+    if ((p.rights & 4u32) == 0u32) { pass 0i64; }              // nobody may read it, and nothing is in there
+    bool:wanted = false;
+    if (p.is_huge) { wanted = (filter & (is (p.is_shared) : 64u64 : 32u64)) != 0u64; }
+    else if (p.is_shared) { wanted = (filter & (is (p.has_file) : 8u64 : 2u64)) != 0u64; }
+    else if (p.has_file && !p.is_private_dirty) { wanted = (filter & 4u64) != 0u64; }
+    else { wanted = (filter & 1u64) != 0u64; }
+    if (wanted) { pass len; }
+    // The head of a file that's a program says which one it was
+    if (p.has_file && p.offset == 0u64 && (filter & 16u64) != 0u64) {
+        Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+        drop put64(b, 0i64, 0u64);
+        discard(raw t_read(@d.s, @d.g, d.s.here_process, p.low, b, 0i64, 4i64));
+        if ((raw get32(b, 0i64)) == 1179403647u32) { pass is (len < PAGE) : len : PAGE; }       // 7f 45 4c 46
+    }
+    pass 0i64;
+};
+
+// --- notes -----------------------------------------------------------------------------------------------------------------------------------
+
+func:put_bytes = NIL(Buf->:o, Block:b, int64:at, int64:n) never fails { if (n > 0i64) { drop put(o, raw text_at(b, at, n)); } pass NIL; };
+func:put_number = NIL(Buf->:o, uint64:v, int64:bytes) never fails { for (int64:i in 0i64...bytes) { drop put_byte(o, ((v >> ((i * 8i64) =>! uint64)) & 255u64) =>! uint8); } pass NIL; };
+func:put_zeros = NIL(Buf->:o, int64:n) never fails { for (int64:i in 0i64...n) { drop put_byte(o, 0u8); } pass NIL; };
+func:put_note = NIL(Buf->:o, string:owner, uint64:kind, Buf->:body) never fails {
+    drop put_number(o, (owner.len + 1i64) =>! uint64, 4i64);
+    drop put_number(o, body.len =>! uint64, 4i64);
+    drop put_number(o, kind, 4i64);
+    drop put(o, owner);
+    drop put_zeros(o, 1i64 + ((4i64 - ((owner.len + 1i64) % 4i64)) % 4i64));
+    drop put(o, raw buf_view(body));
+    drop put_zeros(o, (4i64 - (body.len % 4i64)) % 4i64);
+    drop buf_clear(body);
+    pass NIL;
+};
+func:put_padded = NIL(Buf->:o, string:t, int64:room) never fails {
+    int64:n = is (t.len < room) : t.len : room - 1i64;
+    drop put(o, raw part(t, 0i64, n));
+    drop put_zeros(o, room - n);
+    pass NIL;
+};
+// What the kernel says of the process: struct elf_prpsinfo.
+func:put_process = NIL(Desk->:d, Buf->:o, int64:id) never fails {
+    string:stat = raw whole(raw in_proc(id, "/stat"));
+    Buf:b = raw buf_new();
+    drop put_number(@b, 0u64, 1i64);                              // it runs
+    drop put_byte(@b, 82u8);
+    drop put_number(@b, 0u64, 1i64);
+    drop put_number(@b, (raw stat_field(stat, 19i64)) =>! uint64, 1i64);
+    drop put_zeros(@b, 4i64);
+    drop put_number(@b, (raw stat_field(stat, 9i64)) =>! uint64, 8i64);
+    drop put_number(@b, (raw number_in_status(id, "Uid:")) =>! uint64, 4i64);
+    drop put_number(@b, (raw number_in_status(id, "Gid:")) =>! uint64, 4i64);
+    drop put_number(@b, id =>! uint64, 4i64);
+    for (int64:k in 4i64...7i64) { drop put_number(@b, (raw stat_field(stat, k)) =>! uint64, 4i64); }
+    drop put_padded(@b, raw comm_of(id), 16i64);
+    drop put_padded(@b, raw command_line(id), 80i64);
+    drop put_note(o, "CORE", NT_PRPSINFO, @b);
+    drop buf_free(@b);
+    pass NIL;
+};
+func:number_in_status = int64(int64:id, string:name) never fails {
+    string:t = raw whole(raw in_proc(id, "/status"));
+    int64:at = raw find(t, name, 0i64);
+    if (at < 0i64) { pass 0i64; }
+    int64:k = at + name.len;
+    while (k < t.len) decreases t.len - k { if (raw is_digit(raw byte_at(t, k))) { break; } k = k + 1i64; }
+    Number:n = raw digits(t, k, 10u64);
+    pass is (n.good) : (n.value & 4294967295u64) =>! int64 : 0i64;
+};
+// The notes of a thread: struct elf_prstatus with its registers, and with the signal that ended them all, and the areas of FXSAVE and XSAVE.
+func:put_thread_notes = NIL(Desk->:d, Buf->:o, int64:row, int64:signal, bool:is_reason) never fails {
+    ThreadId:t = ThreadId{ i: row };
+    int64:task = d.s.threads[row].task;
+    int64:id = d.s.processes[d.s.threads[row].process.i].id;
+    string:stat = raw whole(raw in_proc(id, "/stat"));
+    discard(raw t_register(@d.s, @d.g, t, RIP));
+    discard(raw t_register(@d.s, @d.g, t, XMM0));
+    RegStore:s = raw store_of(@d.g.live, t);
+    Buf:b = raw buf_new();
+    drop put_number(@b, signal =>! uint64, 4i64);                 // si_signo, si_code, si_errno
+    drop put_zeros(@b, 8i64);
+    drop put_number(@b, signal =>! uint64, 2i64);                 // pr_cursig
+    drop put_zeros(@b, 2i64 + 16i64);                            // and signals that wait or are kept away
+    drop put_number(@b, task =>! uint64, 4i64);
+    for (int64:k in 4i64...7i64) { drop put_number(@b, (raw stat_field(stat, k)) =>! uint64, 4i64); }
+    drop put_zeros(@b, 64i64);                                   // times
+    drop put_bytes(@b, s.held, 0i64, 216i64);
+    drop put_number(@b, 1u64, 4i64);                              // there are numbers with a point
+    drop put_zeros(@b, 4i64);
+    drop put_note(o, "CORE", NT_PRSTATUS, @b);
+    if (s.wide_len >= 512i64) { drop put_bytes(@b, s.held, 1024i64, 512i64); drop put_note(o, "CORE", NT_FPREGSET, @b); }
+    if (s.wide_len > 512i64) { drop put_bytes(@b, s.held, 1024i64, s.wide_len); drop put_note(o, "LINUX", NT_X86_XSTATE, @b); }
+    if (is_reason) {
+        if (d.run.last_signal_of.i == row) { drop put_bytes(@b, d.run.last_signal, 0i64, 128i64); drop put_note(o, "CORE", NT_SIGINFO, @b); }
+        else if (raw read_signal(@d.g.live, task)) { drop put_bytes(@b, d.g.live.words, W_SIGNAL, 128i64); drop put_note(o, "CORE", NT_SIGINFO, @b); }
+    }
+    drop buf_free(@b);
+    pass NIL;
+};
+func:put_files = NIL(Buf->:o, string:t, List<Piece_>->:all) never fails {
+    int64:count = 0i64;
+    for (int64:i in 0i64...(<-all).count) { if ((<-all)[i].has_file) { count = count + 1i64; } }
+    if (count == 0i64) { pass NIL; }
+    Buf:b = raw buf_new();
+    drop put_number(@b, count =>! uint64, 8i64);
+    drop put_number(@b, PAGE =>! uint64, 8i64);
+    for (int64:i in 0i64...(<-all).count) {
+        Piece_:p = (<-all)[i];
+        if (!p.has_file) { continue; }
+        drop put_number(@b, p.low, 8i64);
+        drop put_number(@b, p.high, 8i64);
+        drop put_number(@b, p.offset / (PAGE =>! uint64), 8i64);
+    }
+    for (int64:i in 0i64...(<-all).count) {
+        Piece_:p = (<-all)[i];
+        if (!p.has_file) { continue; }
+        string:name = raw copy_of(raw part(t, p.name_at, p.name_at + p.name_len));
+        if (raw ends_in(name, " (deleted)")) { name = raw copy_of(raw part(name, 0i64, name.len - 10i64)); }
+        drop put(@b, name);
+        drop put_byte(@b, 0u8);
+    }
+    drop put_note(o, "CORE", NT_FILE, @b);
+    drop buf_free(@b);
+    pass NIL;
+};
+
+// --- the file ----------------------------------------------------------------------------------------------------------------------------------
+
+// Writes it. 0, or the error.
+pub func:write_core = int64(Desk->:d, string:path) never fails {
+    int64:id = d.s.processes[d.s.here_process.i].id;
+    string:maps = raw whole(raw in_proc(id, "/smaps"));
+    List<Piece_>:all = raw pieces_of(maps);
+    uint64:filter = 51u64;                                     // what the kernel does if nobody has said otherwise
+    if (raw is_on(d, S_USE_COREDUMP_FILTER)) { string:f = raw whole(raw in_proc(id, "/coredump_filter")); Number:n = raw digits(f, 0i64, 16u64); if (n.good) { filter = n.value; } }
+    bool:keeps_marked = raw is_on(d, S_DUMP_EXCLUDED_MAPPINGS);
+    Buf:notes = raw buf_new();
+    defer { drop buf_free(@notes); }
+    int64:signal = is (d.run.why == Why.Signal) : d.run.signal : 0i64;
+    if (signal == 0i64 && d.run.why != Why.Nothing) { signal = SIGTRAP; }
+    drop put_process(d, @notes, id);
+    // The chosen thread is the reason, and comes first
+    drop put_thread_notes(d, @notes, d.s.here_thread.i, signal, true);
+    Buf:b = raw buf_new();
+    drop put(@b, raw whole(raw in_proc(id, "/auxv")));
+    drop put_note(@notes, "CORE", NT_AUXV, @b);
+    drop buf_free(@b);
+    drop put_files(@notes, maps, @all);
+    for (int64:i in 1i64...d.s.threads.count) { if (i != d.s.here_thread.i && d.s.threads[i].process.i == d.s.here_process.i && (raw lives(d, i))) { drop put_thread_notes(d, @notes, i, signal, false); } }
+    // Where everything stands
+    int64:heads = all.count + 1i64;
+    bool:many = heads >= 65535i64;
+    int64:notes_at = 64i64 + (heads * 56i64) + (is (many) : 64i64 : 0i64);
+    int64:at = ((notes_at + notes.len + PAGE - 1i64) / PAGE) * PAGE;
+    for (int64:i in 0i64...all.count) {
+        Piece_:p = all[i];
+        p.held = raw held_of(d, p, raw part(maps, p.name_at, p.name_at + p.name_len), filter, i == 0i64, keeps_marked);
+        p.at = at;
+        at = at + p.held;
+        all[i] = p;
+    }
+    Buf:o = raw buf_new();
+    defer { drop buf_free(@o); }
+    drop put_number(@o, 1179403647u64, 4i64);
+    drop put_number(@o, 65794u64, 4i64);                          // 64 bits, the lowest byte first, version 1
+    drop put_zeros(@o, 8i64);
+    drop put_number(@o, 4u64, 2i64);                              // a core
+    drop put_number(@o, 62u64, 2i64);                             // x86-64
+    drop put_number(@o, 1u64, 4i64);
+    drop put_zeros(@o, 8i64);
+    drop put_number(@o, 64u64, 8i64);
+    drop put_number(@o, is (many) : (64i64 + (heads * 56i64)) =>! uint64 : 0u64, 8i64);
+    drop put_zeros(@o, 4i64);
+    drop put_number(@o, 64u64, 2i64);
+    drop put_number(@o, 56u64, 2i64);
+    drop put_number(@o, is (many) : 65535u64 : heads =>! uint64, 2i64);
+    drop put_number(@o, is (many) : 64u64 : 0u64, 2i64);
+    drop put_number(@o, is (many) : 1u64 : 0u64, 2i64);
+    drop put_number(@o, 0u64, 2i64);
+    drop put_head(@o, 4u32, 0u32, notes_at =>! uint64, 0u64, notes.len =>! uint64, 0u64, 4u64);
+    for (int64:i in 0i64...all.count) { Piece_:p = all[i]; drop put_head(@o, 1u32, p.rights, p.at =>! uint64, p.low, p.held =>! uint64, p.high - p.low, PAGE =>! uint64); }
+    if (many) { drop put_zeros(@o, 44i64); drop put_number(@o, heads =>! uint64, 4i64); drop put_zeros(@o, 16i64); }
+    drop put(@o, raw buf_view(@notes));
+    drop put_zeros(@o, (PAGE - (o.len % PAGE)) % PAGE);
+    discard(raw k_unlink(path));
+    int64:f = raw k_open(path, OPEN_NEW);
+    if (f < 0i64) { pass f; }
+    defer { drop k_close(f); }
+    if (!(raw k_write_text(f, raw buf_view(@o)))) { pass 0i64 - EIO; }
+    int64:r = 0i64;
+    // The memory. What can't be read is left as a hole
+    Block:room = raw block_new(1048576i64);
+    defer { drop block_free(@room); }
+    for (int64:i in 0i64...all.count) {
+        Piece_:p = all[i];
+        int64:done = 0i64;
+        while (done < p.held) decreases p.held - done {
+            int64:n = is (p.held - done < 1048576i64) : p.held - done : 1048576i64;
+            int64:got = raw t_read(@d.s, @d.g, d.s.here_process, p.low +% (done =>! uint64), room, 0i64, n);
+            if (got > 0i64) { r = raw k_pwrite(f, room.at, got, p.at + done); if (r < 0i64) { pass r; } }
+            // Behind a page that isn't there others may be
+            done = done + (is (got == n) : n : (((is (got > 0i64) : got : 0i64) / PAGE) + 1i64) * PAGE);
+        }
+    }
+    pass raw k_truncate(f, at);
+};
+func:put_head = NIL(Buf->:o, uint32:kind, uint32:rights, uint64:at, uint64:address, uint64:held, uint64:len, uint64:whole_) never fails {
+    drop put_number(o, kind => uint64, 4i64);
+    drop put_number(o, rights => uint64, 4i64);
+    drop put_number(o, at, 8i64);
+    drop put_number(o, address, 8i64);
+    drop put_number(o, 0u64, 8i64);
+    drop put_number(o, held, 8i64);
+    drop put_number(o, len, 8i64);
+    drop put_number(o, whole_, 8i64);
+    pass NIL;
+};

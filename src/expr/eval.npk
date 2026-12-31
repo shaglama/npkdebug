@@ -30,6 +30,8 @@ use "./tree.npk".*;
 use "./parser.npk".*;
 use "./helpers.npk".*;
 use "./call.npk".*;
+use "../dwarf/describe.npk".*;
+use "../contracts/x64_spec.npk".*;
 
 func:trouble = ValueId(Desk->:d, string:what) never fails { drop wrong(d, Code.ExprTypes, what); pass NO_VALUE; };
 
@@ -59,6 +61,13 @@ func:is_code_symbol = bool(Desk->:d, Named:n) never fails {
     pass c != 0i64 && (d.f.sections[c].flags & 4u64) != 0u64;
 };
 
+// The same without a place.
+func:placeless = ValueId(Desk->:d, TypeId:t) never fails {
+    if ((raw type_size(d, t)) > 65536i64) { pass raw value_at(d, t, 0u64); }
+    ValueId:v = raw zero_value(d, t);
+    pass v;
+};
+
 func:name_value = ValueId(Desk->:d, Node:x, bool:quiet) never fails {
     if (x.meaning.kind == MeaningKind.Symbol) { pass raw symbol_value(d, x, quiet, false); }
     if (quiet && x.meaning.kind == MeaningKind.Data) {
@@ -66,8 +75,10 @@ func:name_value = ValueId(Desk->:d, Node:x, bool:quiet) never fails {
         ValueId:v = raw value_of_entry(d, x.meaning.entry, x.frame);
         TypeId:t = NO_TYPE;
         if (d.failed) { d.failed = was; t = raw type_of_entry(d, x.meaning.entry); } else { t = raw value_type(d, v); }
-        if (d.s.values[v.i].whereabouts == Whereabouts.Memory && v.i != 0i64) { ValueId:m = raw model_of(d, t); d.s.values[m.i].address = d.s.values[v.i].address; pass m; }
-        pass raw model_of(d, t);
+        if (v.i == 0i64) { pass raw model_of(d, t); }
+        if (d.s.values[v.i].whereabouts == Whereabouts.Memory) { ValueId:m = raw model_of(d, t); d.s.values[m.i].address = d.s.values[v.i].address; pass m; }
+        // What can't be read has no type once something is done with it
+        pass is (d.s.values[v.i].whereabouts == Whereabouts.Gone) : v : raw placeless(d, t);
     }
     ValueId:v = raw value_of_entry(d, x.meaning.entry, x.frame);
     if (d.failed && x.number == 1i64 && x.frame.i == 0i64) {
@@ -118,7 +129,8 @@ pub func:member_value = ValueId(Desk->:d, ValueId:given, string:name, bool:quiet
     if (!(raw is_struct_kind(k))) { pass raw trouble(d, is (arrow) : "Attempt to extract a component of a value that is not a structure pointer." : "Attempt to extract a component of a value that is not a structure."); }
     ValueId:out = NO_VALUE;
     if (!(raw member(d, v, name, @out, 0i64))) { drop wrong_name(d, Code.NameUnknown, "There is no member named ", name, "."); pass NO_VALUE; }
-    pass is (d.failed) : NO_VALUE : out;
+    if (d.failed) { pass NO_VALUE; }
+    pass is (quiet && d.s.values[out.i].whereabouts != Whereabouts.Memory) : raw placeless(d, raw value_type(d, out)) : out;
 };
 
 // --- the tree ------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -154,6 +166,30 @@ pub func:type_of_node = TypeId(Desk->:d, Tree->:t, int64:n) never fails {
 
 func:is_unknown_data = bool(Desk->:d, Tree->:t, int64:n) never fails { pass t.nodes[n].kind == NodeKind.Name && t.nodes[n].meaning.kind == MeaningKind.Symbol; };
 
+// Whether a node is a variable that lies in no memory.
+func:is_nowhere = bool(Desk->:d, Tree->:t, int64:n, ValueId:v) never fails {
+    pass t.nodes[n].kind == NodeKind.Name && t.nodes[n].meaning.kind == MeaningKind.Data && d.s.values[v.i].whereabouts != Whereabouts.Memory && !(raw is_reference_kind(raw value_kind(d, v)));
+};
+func:no_place = ValueId(Desk->:d, Node:x, ValueId:v) never fails {
+    string:name = raw copy_of(raw name_text(@d.s, x.name));
+    if (d.s.values[v.i].whereabouts != Whereabouts.Register) { drop wrong_name(d, Code.ExprNoPlace, "Can't take address of \"", name, "\" which isn't an lvalue."); pass NO_VALUE; }
+    Buf:b = raw buf_new();
+    drop put(@b, "\" which is in register ");
+    int64:r = d.s.values[v.i].address =>! int64;
+    bool:wide = false;
+    if (r >= XMM0 && r < XMM0 + 16i64) { ValueId:w = raw register_value(d, raw face_of("ymm0"), d.s.values[v.i].frame, true); wide = w.i != 0i64; }
+    if (wide) { drop put(@b, "$ymm"); drop put_signed(@b, r - XMM0); } else { drop put_register_name(@b, r); }
+    drop wrong_name(d, Code.ExprNoPlace, "Address requested for identifier \"", name, raw buf_take(@b));
+    pass NO_VALUE;
+};
+
+// The complaint about an operator that has another sign behind it, as += and ++.
+func:user_operator_with = ValueId(Desk->:d, Op:op, string:more) never fails {
+    discard(raw user_operator(d, op));
+    string:whole = raw copy_of(raw buf_view(@d.said));
+    pass raw trouble(d, string_concat(raw part(whole, 0i64, whole.len - 1i64), more));
+};
+
 func:changed = ValueId(Desk->:d, Tree->:t, int64:to, ValueId:left, ValueId:right, bool:quiet) never fails {
     if (quiet) { pass left; }
     if (t.nodes[to].kind == NodeKind.Convenience && d.vals.more[left.i].variable >= 0i64) {
@@ -169,12 +205,14 @@ func:changed = ValueId(Desk->:d, Tree->:t, int64:to, ValueId:left, ValueId:right
     pass raw assigned(d, left, right);
 };
 
-func:arguments_of = List<ValueId>(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
+// `of` is the type of the function that they're for, or NO_TYPE.
+func:arguments_of = List<ValueId>(Desk->:d, Tree->:t, int64:n, TypeId:of, bool:quiet) never fails {
     List<ValueId>:out = raw list_init::<ValueId>(4i64);
     int64:at = t.nodes[n].b;
+    int64:known = is (of.i == 0i64) : 0i64 : raw part_count(d, of);
     for (int64:i in 0i64...t.nodes[n].number) {
         if (at == 0i64 || d.failed) { break; }
-        ValueId:v = raw worked(d, t, t.nodes[at].a, quiet);
+        ValueId:v = raw worked_as(d, t, t.nodes[at].a, is (i < known) : (raw type_part(d, of, i)).type : NO_TYPE, quiet);
         if (d.failed) { break; }
         drop list_push(@out, v);
         at = t.nodes[at].next;
@@ -184,12 +222,18 @@ func:arguments_of = List<ValueId>(Desk->:d, Tree->:t, int64:n, bool:quiet) never
 
 func:no_function = ValueId(Desk->:d, bool:quiet) never fails {
     if (quiet) { pass raw trouble(d, "Expression of type other than \"Function returning ...\" used as function"); }
-    pass raw trouble(d, is (raw runs(d)) : "Invalid data type for function to be called." : "You can't do that without a process to debug.");
+    pass raw trouble(d, is (raw can_go(d)) : "Invalid data type for function to be called." : "You can't do that without a process to debug.");
 };
 // {1, 2, 3}: an array of values that are equally long. The first one says what they are.
 func:listed_value = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
-    List<ValueId>:parts = raw arguments_of(d, t, n, quiet);
+    List<ValueId>:parts = raw arguments_of(d, t, n, NO_TYPE, quiet);
     if (d.failed) { pass NO_VALUE; }
+    // An array of the program stands for its address here too
+    int64:at = t.nodes[n].b;
+    for (int64:i in 0i64...parts.count) {
+        if (t.nodes[t.nodes[at].a].kind == NodeKind.Name && !(raw has_vector(d, parts[i])) && (raw value_kind(d, parts[i])) == TypeKind.Array && !quiet) { parts[i] = raw decayed(d, parts[i]); if (d.failed) { pass NO_VALUE; } }
+        at = t.nodes[at].next;
+    }
     if (parts.count == 0i64) { pass raw trouble(d, "size of the array element must not be zero"); }
     TypeId:one = raw value_type(d, parts[0i64]);
     int64:each = raw type_size(d, one);
@@ -202,6 +246,71 @@ func:listed_value = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails
         drop block_copy(d.vals.room, d.s.values[v.i].bytes_at + (i * each), d.vals.room, d.s.values[parts[i].i].bytes_at, each);
     }
     pass v;
+};
+
+// The same where a value of type `goal` is wanted, as in (struct point){1, 2}: each part is of its member's or element's type, and what isn't
+// said is 0.
+func:made_of = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:goal, bool:quiet) never fails {
+    TypeId:p = raw plain_type(d, goal);
+    TypeKind:k = d.s.types[p.i].kind;
+    int64:given = t.nodes[n].number;
+    int64:at = t.nodes[n].b;
+    if (k == TypeKind.Array) {
+        TypeId:one = d.s.types[p.i].target;
+        int64:count = raw array_len(d, p);
+        ValueId:v = raw zero_value(d, is (count < 0i64) : raw array_of(d, one, given) : goal);
+        if (count >= 0i64 && given > count) { pass raw trouble(d, "Too many array elements"); }
+        TypePart:part = raw type_part(d, p, 0i64);
+        for (int64:i in 0i64...given) {
+            ValueId:x = raw cast_to(d, one, raw worked_as(d, t, t.nodes[at].a, one, quiet));
+            if (d.failed) { pass NO_VALUE; }
+            part.at = i * (raw type_size(d, one));
+            part.bit_len = 0i32;
+            if (!quiet) { drop put_part(d, v, part, x); }
+            if (d.failed) { pass NO_VALUE; }
+            at = t.nodes[at].next;
+        }
+        pass v;
+    }
+    if (raw is_struct_kind(k)) {
+        ValueId:v = raw zero_value(d, goal);
+        int64:parts = raw part_count(d, p);
+        int64:done = 0i64;
+        for (int64:i in 0i64...parts) {
+            TypePart:part = raw type_part(d, p, i);
+            if (done == given || (k == TypeKind.Union && done == 1i64)) { break; }
+            if (part.shared) { continue; }
+            ValueId:x = raw cast_to(d, part.type, raw worked_as(d, t, t.nodes[at].a, part.type, quiet));
+            if (d.failed) { pass NO_VALUE; }
+            if (!quiet) { drop put_part(d, v, part, x); }
+            if (d.failed) { pass NO_VALUE; }
+            at = t.nodes[at].next;
+            done = done + 1i64;
+        }
+        if (done < given) { pass raw trouble(d, "too many initializers"); }
+        pass v;
+    }
+    if (given > 1i64) { pass raw trouble(d, "too many initializers"); }
+    if (given == 0i64) { ValueId:v = raw zero_value(d, goal); pass v; }
+    pass raw cast_to(d, goal, raw worked_as(d, t, t.nodes[at].a, goal, quiet));
+};
+// What `n` gives where a value of type `goal` is wanted. Only of lists and texts that says anything.
+func:worked_as = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:goal, bool:quiet) never fails {
+    if (goal.i == 0i64 || n == 0i64) { pass raw worked(d, t, n, quiet); }
+    TypeId:p = raw plain_type(d, goal);
+    TypeKind:k = d.s.types[p.i].kind;
+    if (t.nodes[n].kind == NodeKind.Listed && k != TypeKind.Function && k != TypeKind.Void && !(raw is_reference_kind(k))) { pass raw made_of(d, t, n, goal, quiet); }
+    if (t.nodes[n].kind == NodeKind.Constant && k == TypeKind.Array && !d.types.more[p.i].vector && (raw array_len(d, p)) >= 0i64 && (raw value_kind(d, t.nodes[n].value)) == TypeKind.Array) {
+        // A text goes to the beginning, without its last 0 if that finds no room
+        ValueId:v = raw zero_value(d, goal);
+        Value:x = d.s.values[t.nodes[n].value.i];
+        TypeId:letter = d.s.types[(raw plain_type(d, x.type)).i].target;
+        int64:n_bytes = x.len - (raw type_size(d, letter));
+        if (n_bytes > d.s.values[v.i].len) { pass raw trouble(d, "Too many array elements"); }
+        if (n_bytes > 0i64) { drop block_copy(d.vals.room, d.s.values[v.i].bytes_at, d.vals.room, x.bytes_at, n_bytes); }
+        pass v;
+    }
+    pass raw worked(d, t, n, quiet);
 };
 
 // A call. `as_type` is what a cast around it says that it back_ back, or NO_TYPE.
@@ -232,7 +341,7 @@ func:call_value = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:as_type, bool:quie
         else { pass raw no_function(d, quiet); }
     }
     if (back_.i == 0i64) {
-        if (!quiet && !(raw runs(d))) { pass raw trouble(d, "You can't do that without a process to debug."); }
+        if (!quiet && !(raw can_go(d))) { pass raw trouble(d, "You can't do that without a process to debug."); }
         string:who = "";
         if (t.nodes[x.a].kind == NodeKind.Name) { who = raw copy_of(raw name_text(@d.s, t.nodes[x.a].name)); }
         if (who.len == 0i64 && d.s.values[f.i].whereabouts == Whereabouts.Memory) {
@@ -248,7 +357,7 @@ func:call_value = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:as_type, bool:quie
         ValueId:z = raw zero_value(d, back_);
         pass z;
     }
-    List<ValueId>:given = raw arguments_of(d, t, n, false);
+    List<ValueId>:given = raw arguments_of(d, t, n, ft, false);
     if (d.failed) { pass NO_VALUE; }
     pass raw called(d, f, back_, @given);
 };
@@ -283,20 +392,25 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
         (NodeKind.Binary) {
             ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
-            if ((x.op == Op.Both || x.op == Op.Either) && !quiet && !(raw is_struct_kind(raw value_kind(d, a)))) {
+            if ((x.op == Op.Both || x.op == Op.Either) && !(raw is_struct_kind(raw value_kind(d, a)))) {
                 bool:yes = raw is_true(d, a);
                 if (d.failed) { pass NO_VALUE; }
                 if (yes == (x.op == Op.Either)) { pass raw value_of_int(d, T_INT, is (yes) : 1i64 : 0i64); }
             }
-            ValueId:b = raw worked(d, t, x.b, quiet);
+            ValueId:b = raw worked_as(d, t, x.b, is (x.op == Op.Same || x.op == Op.Other) : raw value_type(d, a) : NO_TYPE, quiet);
             if (d.failed) { pass NO_VALUE; }
+            if (x.op == Op.Add || x.op == Op.Subtract) {
+                // An array would stand for its address there, and it has none
+                if ((raw value_kind(d, a)) == TypeKind.Array && (raw is_nowhere(d, t, x.a, a)) && !(raw has_vector(d, a))) { pass raw no_place(d, t.nodes[x.a], a); }
+                if ((raw value_kind(d, b)) == TypeKind.Array && (raw is_nowhere(d, t, x.b, b)) && !(raw has_vector(d, b))) { pass raw no_place(d, t.nodes[x.b], b); }
+            }
             if (quiet && (x.op == Op.Divide || x.op == Op.Remainder) && (raw is_number_kind(raw value_kind(d, b)))) { if (!(raw is_true(d, b))) { b = raw value_of(d, raw value_type(d, b), 1i128); } }
             pass raw binary(d, x.op, a, b, cpp);
         },
         (NodeKind.Assign) {
             ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
-            ValueId:b = raw worked(d, t, x.b, quiet);
+            ValueId:b = raw worked_as(d, t, x.b, is (t.nodes[x.a].kind == NodeKind.Convenience) : NO_TYPE : raw value_type(d, a), quiet);
             if (d.failed) { pass NO_VALUE; }
             pass raw changed(d, t, x.a, a, b, quiet);
         },
@@ -305,6 +419,9 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             if (d.failed) { pass NO_VALUE; }
             ValueId:b = raw worked(d, t, x.b, quiet);
             if (d.failed) { pass NO_VALUE; }
+            if (raw has_operators(raw value_kind(d, a))) {
+                pass raw user_operator_with(d, x.op, "=.");
+            }
             ValueId:v = is (raw is_void(d, a)) : b : raw binary(d, x.op, a, b, cpp);
             if (d.failed) { pass NO_VALUE; }
             pass raw changed(d, t, x.a, a, v, quiet);
@@ -313,6 +430,7 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
             if (raw is_void(d, a)) { pass raw trouble(d, "Not a numeric type."); }
+            if (raw has_operators(raw value_kind(d, a))) { pass raw user_operator_with(d, x.op, is (x.op == Op.Add) : "+." : "-."); }
             ValueId:v = raw binary(d, x.op, a, raw value_of_int(d, T_INT, 1i64), cpp);
             if (d.failed) { pass NO_VALUE; }
             pass raw changed(d, t, x.a, a, v, quiet);
@@ -326,6 +444,7 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             Value:was = d.s.values[a.i];
             ValueId:old_ = raw value_of_bytes(d, was.type, d.vals.room, was.bytes_at, was.len);
             if (raw is_void(d, a)) { pass raw trouble(d, "Not a numeric type."); }
+            if (raw has_operators(raw value_kind(d, a))) { pass raw user_operator_with(d, x.op, is (x.op == Op.Add) : "+." : "-."); }
             ValueId:v = raw binary(d, x.op, a, raw value_of_int(d, T_INT, 1i64), cpp);
             if (d.failed) { pass NO_VALUE; }
             discard(raw changed(d, t, x.a, a, v, quiet));
@@ -358,6 +477,7 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
         (NodeKind.Arrow) {
             ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
+            if (!quiet && d.s.values[a.i].whereabouts != Whereabouts.Memory && (raw is_struct_kind(raw value_kind(d, a)))) { pass raw trouble(d, "Attempt to take address of value not located in memory."); }
             pass raw member_value(d, a, raw copy_of(raw name_text(@d.s, x.name)), quiet, true);
         },
         (NodeKind.Call) { pass raw call_value(d, t, n, NO_TYPE, quiet); },
@@ -370,7 +490,7 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
                 if (k == TypeKind.Function) { pass raw cast_to(d, x.type, v); }
                 pass is (quiet) : raw model_of(d, x.type) : raw value_at(d, x.type, d.s.values[v.i].address);
             }
-            ValueId:v = is (t.nodes[x.a].kind == NodeKind.Call) : raw call_value(d, t, x.a, x.type, quiet) : raw worked(d, t, x.a, quiet);
+            ValueId:v = is (t.nodes[x.a].kind == NodeKind.Call) : raw call_value(d, t, x.a, x.type, quiet) : raw worked_as(d, t, x.a, x.type, quiet);
             if (d.failed) { pass NO_VALUE; }
             pass raw cast_to(d, x.type, v);
         },
@@ -456,12 +576,17 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             }
             ValueId:a = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
+            if (raw is_nowhere(d, t, x.a, a)) {
+                if (!quiet) { pass raw no_place(d, t.nodes[x.a], a); }
+                if (raw is_written_down(d, t.nodes[x.a].meaning.entry)) { pass raw trouble(d, "Attempt to take address of register or constant."); }
+                pass raw model_of(d, raw pointer_to(d, raw value_type(d, a)));
+            }
             // A text would have to go into the program for that
             if (quiet && (raw value_kind(d, a)) == TypeKind.Array && d.s.values[a.i].whereabouts == Whereabouts.Nowhere) { pass raw model_of(d, raw pointer_to(d, raw value_type(d, a))); }
             pass raw address_of(d, a);
         },
         (NodeKind.Helper) {
-            List<ValueId>:given = raw arguments_of(d, t, n, false);
+            List<ValueId>:given = raw arguments_of(d, t, n, NO_TYPE, false);
             if (d.failed) { pass NO_VALUE; }
             pass raw helped(d, raw copy_of(raw name_text(@d.s, x.name)), @given);
         },
@@ -483,7 +608,7 @@ func:indexed = ValueId(Desk->:d, ValueId:given, ValueId:by, bool:quiet) never fa
         drop wrong_name(d, Code.ExprTypes, "cannot subscript something of type `", name, "'");
         pass NO_VALUE;
     }
-    if (quiet) { pass raw model_of(d, d.s.types[p.i].target); }
+    if (quiet) { pass is (k == TypeKind.Array && d.s.values[a.i].whereabouts != Whereabouts.Memory) : raw placeless(d, d.s.types[p.i].target) : raw model_of(d, d.s.types[p.i].target); }
     if (raw has_operators(raw value_kind(d, by))) { pass raw trouble(d, "Value can't be converted to integer."); }
     int128:i = raw number_in(d, by);
     if (d.failed) { pass NO_VALUE; }
@@ -503,6 +628,10 @@ func:indexed = ValueId(Desk->:d, ValueId:given, ValueId:by, bool:quiet) never fa
 pub func:value_of_words = ValueId(Desk->:d, string:words) never fails {
     Scene:s = raw scene_here(d);
     if (d.failed) { pass NO_VALUE; }
+    pass raw value_in_scene(d, words, s);
+};
+// The same with the names as they are in another place.
+pub func:value_in_scene = ValueId(Desk->:d, string:words, Scene:s) never fails {
     Tree:t = raw read_expression(d, words, 0i64, s, true);
     if (d.failed) { pass NO_VALUE; }
     pass raw worked(d, @t, t.root, false);

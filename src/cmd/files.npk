@@ -27,6 +27,7 @@ use "./table.npk".*;
 use "./settings.npk".*;
 use "./typed.npk".*;
 use "../run/spaces.npk".*;
+use "../target/core.npk".*;
 
 pub func:has_symbols = bool(Desk->:d) never fails {
     for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].symbol_count > 0i64) { pass true; } }
@@ -296,6 +297,17 @@ func:say_sections = NIL(Desk->:d, ImageId:i, bool:with_name) never fails {
     pass NIL;
 };
 
+func:say_load = NIL(Desk->:d, uint64:at, uint64:len, int64:number, string:part_) never fails {
+    drop say(d, "\t");
+    drop put_address(@d.out, at);
+    drop say(d, " - ");
+    drop put_address(@d.out, at +% len);
+    drop say(d, " is load");
+    drop say_number(d, number);
+    drop say(d, part_);
+    drop say(d, "\n");
+    pass NIL;
+};
 func:info_files = NIL(Desk->:d) never fails {
     ImageId:with_symbols = d.program;
     if (d.s.images[d.program.i].symbol_count == 0i64) { with_symbols = d.s.images[d.program.i].debug; }
@@ -307,7 +319,21 @@ func:info_files = NIL(Desk->:d) never fails {
         drop say(d, raw name_text(@d.s, d.s.images[with_symbols.i].path));
         drop say(d, "\".\n");
     }
-    if (d.s.here_process.i != 0i64) {
+    if (raw is_core(d)) {
+        int64:row = d.s.processes[d.s.here_process.i].core;
+        drop say(d, "Local core dump file:\n\t`");
+        drop say(d, string_from_bytes(d.g.cores[row].path.ptr, d.g.cores[row].path.len));
+        drop say(d, "', file type elf64-x86-64.\n");
+        for (int64:i in 0i64...d.g.cores[row].loads.count) {
+            CoreLoad:l = d.g.cores[row].loads[i];
+            // One that's only partly there counts as two
+            uint64:held = l.held =>! uint64;
+            if (held > 0u64 && held < l.len) { drop say_load(d, l.address, held, i + 1i64, "a"); drop say_load(d, l.address +% held, l.len - held, i + 1i64, "b"); }
+            else { drop say_load(d, l.address, l.len, i + 1i64, ""); }
+        }
+        drop say(d, "\tWhile running this, npkdebug does not access memory from...\n");
+    }
+    else if (d.s.here_process.i != 0i64) {
         drop say(d, is (d.s.processes[d.s.here_process.i].ours) : "Native process:\n\tUsing the running image of child process " : "Native process:\n\tUsing the running image of attached process ");
         drop say_number(d, d.s.processes[d.s.here_process.i].id);
         drop say(d, ".\n\tWhile running this, npkdebug does not access memory from...\n");

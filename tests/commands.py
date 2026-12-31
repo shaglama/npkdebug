@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Asks gdb and npkdebug the same small things and compares every word, errors too (AT-08).
 
-    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|calls|threads]
+    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|calls|threads|cores]
 
 names      what each beginning of each command's name means, about three thousand of them, by `help`
 settings   what each setting says at the start, takes and refuses, and says then
@@ -9,6 +9,7 @@ lines      the rows of LINES below, each in one run
 talks      long talks about values, types, memory and places to stop (tests/talks.py), each in one run
 calls      540 functions with random parameters, called at -O0 and -O2 (tests/calls.py)
 threads    programs whose threads come and go, 80 times
+cores      core files that gdb, npkdebug and the kernel wrote, each read by both, and damaged ones
 
 With --only just those talks are had that have one of the WORDs in their names.
 
@@ -19,6 +20,7 @@ import argparse
 import concurrent.futures
 import os
 import pathlib
+import random
 import re
 import subprocess
 import sys
@@ -215,10 +217,6 @@ def talks(ours):
 
         theirs, mine = told(run.GDB), told(ours)
         bad = [i for i, c in enumerate(commands) if talks_.even(name, theirs[i]) != talks_.even(name, mine[i]) and not any(re.fullmatch(p, c) for p, _ in talks_.ALLOWED)]
-        # With some builds of the C library gdb loses its list of libraries when several of them go away at once, and shows the kernel's
-        # own, which has no file, as one that's missing. What it says of libraries from there on isn't of use
-        lost = next((i for i, t in enumerate(theirs) if "linux-vdso.so.1" in t), len(commands))
-        bad = [i for i in bad if i < lost or not re.fullmatch(r"info sharedlibrary|(print|info symbol) _dl_\w+", commands[i])]
         return len(commands), [(f"{name}: {commands[i]}", theirs[i], mine[i]) for i in bad]
 
     asked, wrong = 0, []
@@ -254,6 +252,86 @@ def threads(ours):
         return len(runs), [w for bad in pool.map(one, runs) for w in bad]
 
 
+# How each program comes to where it ends, and what's asked about its core file
+CORES = {
+    "signals fault": ["handle SIGUSR1 nostop noprint", "handle SIGUSR2 nostop noprint", "run"], "threads": ["break 16", "run", "continue"], "calls-pie": ["break leaf", "run"], "fast": ["break last", "run"],
+    "spaces": ["break look", "run"], "registers": ["break 60", "run"], "values": ["break main", "run"], "bare": ["starti", "stepi 3"], "calls-static": ["break leaf", "run"], "folded-2": ["break main", "run", "step 6"],
+}
+ASKED = ["info threads", "bt", "thread apply all bt", "info frame", "info registers", "info registers mxcsr st0 xmm1 ymm3 k1 fs_base", "info all-registers", "info locals", "info args", "x/8i $pc", "x/64xb $sp", "x/16xg $sp",
+         "info sharedlibrary", "info auxv", "info proc", "info proc mappings", "info proc stat", "info files", "print $_siginfo", "print $_", "info inferiors", "info program", "up", "info locals", "print $sp", "frame 0", "info symbol $pc",
+         "info line *$pc", "disassemble $pc,+30", "print $rip = 5", "set var *(char *)$sp = 1", "print *(char *)0", "stepi", "next", "continue", "finish", "until", "print getpid()", "call (int)getpid()", "checkpoint", "break main", "info breakpoints",
+         "generate-core-file x", "kill", "thread 2", "bt 1", "print/x $rsp", "x/2xg $sp", "detach", "bt", "info inferiors", "info registers rip"]
+
+
+def cores(ours):
+    ulimit = "ulimit -c unlimited; "
+
+    def written(row):
+        """The core files of one program, by who wrote them."""
+        folder, (what, way) = row
+        name, *args = what.split()
+        program = str(harness.build(name))
+        out = {}
+        for who, tool in (("gdb", run.GDB), ("npkdebug", ours)):
+            path = f"{folder}/{name}.{who}"
+            subprocess.run([*tool, "-q", "-nx", "-batch", *(w for c in [*way, f"generate-core-file {path}"] for w in ("-ex", c)), "--args", program, *args], stdin=subprocess.DEVNULL, capture_output=True, env=ENV, timeout=120)
+            out[who] = path
+        return program, what, out
+
+    def one(row):
+        program, what, who, path = row
+        said = [ask(tool, [f"core-file {path}", *ASKED], program=(program,), size=len(ASKED) + 1) for tool in (run.GDB, ours)]
+        rows = [(f"{what}, by {who}: {c}", *(talks_.plain(re.sub(rf"(?m)^(?:{harness.OF_ITSELF.pattern})\n", "", t)) for t in pair)) for c, *pair in zip(["core-file", *ASKED], *said)]
+        # gdb's own file lacks the stack of a thread (doc 02 §9). It takes the whole command line for the name of the program, and doesn't
+        # know a thread's address in a static program
+        def allowed(r):
+            theirs, mine = (re.sub(r"Thread 0x\w+ \(LWP N\)", "LWP N", re.sub(r" +", " ", x)) for x in r[1:])
+            return who == "gdb" and what == "threads" or r[0].endswith("info proc") and args_of(r[1]) == r[2] or name_of(what) == "calls-static" and theirs == mine
+        return len(rows), [r for r in rows if r[1] != r[2] and not allowed(r)]
+
+    def args_of(said):
+        return re.sub(r"^exe = '(\S+) [^']*'", r"exe = '\1'", said)
+
+    def name_of(what):
+        return what.split()[0]
+
+    def damaged(row):
+        """A file that's cut short, or has other bytes, is read as far as it goes, or refused."""
+        number, path = row
+        chance = random.Random(number)
+        data = bytearray(pathlib.Path(path).read_bytes()[:400000])
+        if number % 3 == 0:
+            del data[chance.randrange(len(data)):]
+        for _ in range(chance.randrange(1, 40) if data else 0):
+            at = chance.randrange(min(len(data), 20000 if number % 2 else 1200))
+            data[at] = chance.choice([0, 255, 127, 1, chance.randrange(256)])
+        bad = pathlib.Path(f"{path}.{number}")
+        bad.write_bytes(data)
+        try:
+            r = subprocess.run([*ours, "-q", "-nx", "-batch", *(w for c in [f"core-file {bad}", "info threads", "bt 20", "info registers", "info auxv", "info proc mappings", "info files", "x/40xb $sp", "print $_siginfo", "info sharedlibrary"] for w in ("-ex", c))],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=ENV, timeout=60)
+            said, ended = r.stdout, r.returncode
+        except subprocess.TimeoutExpired:
+            said, ended = "", "no end after 60 seconds"
+        bad.unlink()
+        return [] if ended in (0, 1) and "something is wrong in npkdebug itself" not in said else [(f"damaged file {number} of {path}", "an end", f"{ended}: {said[-300:]}")]
+
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as folder, concurrent.futures.ThreadPoolExecutor(6) as pool:
+        made = list(pool.map(written, [(folder, row) for row in CORES.items()]))
+        # The kernel writes one too, if this machine lets it, or its service keeps it
+        rows = [(program, what, who, path) for program, what, files in made for who, path in files.items()]
+        subprocess.run(["bash", "-c", ulimit + f"cd {folder}; {made[0][0]} fault"], stdin=subprocess.DEVNULL, capture_output=True)
+        rows += [(made[0][0], "signals fault", "the kernel", str(p)) for p in pathlib.Path(folder).glob("core*")]
+        asked, wrong = 0, []
+        for n, bad in pool.map(one, rows):
+            asked += n
+            wrong += bad
+        for bad in pool.map(damaged, [(i, made[i % 2][2]["npkdebug"]) for i in range(120)]):
+            asked += 1
+            wrong += bad
+    return asked, wrong
+
+
 def calls(ours):
     with tempfile.TemporaryDirectory() as folder:
         return calls_.run(ours, pathlib.Path(folder))
@@ -269,7 +347,7 @@ def main():
     if a.only:
         talks_.TALKS = {k: v for k, v in talks_.TALKS.items() if any(w in k for w in a.only.split(","))}
         assert talks_.TALKS, f"no talk has {a.only} in its name"
-    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "calls": calls, "threads": threads}
+    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "calls": calls, "threads": threads, "cores": cores}
     bad = 0
     chosen = a.parts or list(parts)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
