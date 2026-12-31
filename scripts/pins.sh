@@ -14,6 +14,19 @@ die() { echo "$0: $*" >&2; exit 1; }
 
 sha256_of() { sha256sum "$1" | cut -d ' ' -f 1; }
 
+# in_parts IR OUT LEVEL: OUT.part0.o to OUT.part7.o are what llc makes of eight parts of a program, side by
+# side. There are eight on every machine, so that the same program comes out.
+in_parts() {
+    rm -f "$2".part*
+    "$LLVM_BIN/llvm-split" -j 8 "$1" -o "$2.part"
+    running=
+    for i in 0 1 2 3 4 5 6 7; do
+        "$LLC" "$3" -filetype=obj -relocation-model=static "$2.part$i" -o "$2.part$i.o" &
+        running="$running $!"
+    done
+    for one in $running; do wait "$one" || die "llc can't translate a part of $1"; done
+}
+
 # Sets LLC, OPT, LLD and LLVM_AS to the programs in LLVM_BIN, each of the pinned version.
 want_llvm() {
     want=$(pin llvm version)
