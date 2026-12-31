@@ -685,7 +685,7 @@ def even(name, text):
         text = "\n".join(sorted(text.splitlines()))
     if name.startswith("programs"):
         # What the programs say themselves, whenever they come to it. A signal in between has gdb count a hit twice
-        text = re.sub(r"(?m)^(-3 \d+|3 8 2)\n", "", text)
+        text = re.sub(r"(-3 \d+|3 8 2)\n", "", text)
         text = re.sub(r"(?m)^(\t\w+ already hit) \d+ times?$", r"\1", text)
         # gdb names a command that isn't there
         text = text.replace('"set set detach-on-fork"', '"set detach-on-fork"')

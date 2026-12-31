@@ -41,6 +41,7 @@ GATES = {
     "threads": OURS + "tests/commands.py threads",
     "cases": OURS + "tests/cases/run.py --pending tests/cases/pending.txt",
     "cores": OURS + "tests/commands.py cores",
+    "strings": OURS + "tests/commands.py strings",
     "random": OURS + "tests/diff_gdb.py --count 0",
     "floats": "tests/units/run.py floats",
     "insns": OURS + "tests/insns.py",
@@ -322,6 +323,7 @@ PLANTED = [
     ("src/target/core_out.npk", "drop put_number(@b, task =>! uint64, 4i64);", "drop put_number(@b, id =>! uint64, 4i64);", "cores"),
     ("src/target/core_out.npk", "drop put_number(@b, p.offset / (PAGE =>! uint64), 8i64);", "drop put_number(@b, p.offset, 8i64);", "cores"),
     ("src/target/core.npk", "if (len == 2432i64 || len == 2440i64)", "if (len == 2432i64)", "cores"),
+    ("src/value/print_value.npk", "shown = shown + same_;", "shown = shown + turn;", "strings"),
     # What the random talks found
     ("src/value/value.npk", "if (!(raw same_bytes(d.vals.room, d.s.values[back.i].bytes_at, d.vals.room, d.s.values[v.i].bytes_at, d.s.values[v.i].len))) {", "if (false) {", "talks casts"),
     ("src/expr/eval.npk", "d.s.values[v.i].whereabouts != Whereabouts.Memory && !(raw is_reference_kind(raw value_kind(d, v)));", "false;", "talks placeless", FEW),

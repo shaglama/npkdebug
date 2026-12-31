@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Asks gdb and npkdebug the same small things and compares every word, errors too (AT-08).
 
-    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|calls|threads|cores]
+    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|calls|threads|cores|strings]
 
 names      what each beginning of each command's name means, about three thousand of them, by `help`
 settings   what each setting says at the start, takes and refuses, and says then
@@ -10,6 +10,7 @@ talks      long talks about values, types, memory and places to stop (tests/talk
 calls      540 functions with random parameters, called at -O0 and -O2 (tests/calls.py)
 threads    programs whose threads come and go, 80 times
 cores      core files that gdb, npkdebug and the kernel wrote, each read by both, and damaged ones
+strings    800 texts made at random, with runs, UTF-8 and bytes that are no characters
 
 With --only just those talks are had that have one of the WORDs in their names.
 
@@ -391,6 +392,50 @@ def cores(ours):
     return asked, wrong
 
 
+def strings(ours):
+    """Texts made at random: runs, characters of several bytes, bytes that are none, and an end at every place."""
+    chance, count = random.Random(5), 800
+
+    def one():
+        out = []
+        while len(out) < 300:
+            roll = chance.random()
+            if roll < 0.35:
+                out += [0] * chance.choice([1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 15, 16, 20])
+            elif roll < 0.6:
+                out += [chance.randrange(32, 127) for _ in range(chance.randrange(1, 12))]
+            elif roll < 0.7:
+                out += [chance.randrange(32, 127)] * chance.randrange(8, 20)
+            elif roll < 0.85:
+                out += list(chr(chance.choice([0xE4, 0x724, 0x20AC, 0x1F600, 0x378, 0x300, 0x85, 0xA0])).encode())
+            else:
+                out += [chance.randrange(128, 256) for _ in range(chance.randrange(1, 6))]
+        return out[:chance.choice([300, 250, 210, 202, 201, 200, 40, 7])]
+
+    def signs(text):
+        """One after the other, so that it doesn't matter how they're put together, and what comes behind them."""
+        front, sign, end = text.partition("<incomplete sequence")
+        out = []
+        for one, times, many in re.findall(r"""'(\\\d{3}|\\.|.)' <repeats (\d+) times>|"((?:\\\d{3}|\\.|[^"\\])*)\"""", front):
+            out += [one] * int(times) if times else re.findall(r"\\\d{3}|\\.|.", many)
+        return out, sign + end
+
+    def same(theirs, mine):
+        """gdb leaves out what stands in front of an incomplete character (doc 02 §9)."""
+        (x, end), (y, other) = signs(theirs), signs(mine)
+        more = y[len(x):]                              # one character, which may be shown as several bytes
+        return end != "" and end == other and x == y[:len(x)] and (len(more) == 1 or 1 < len(more) <= 4 and all(re.fullmatch(r"\\\d{3}", m) for m in more))
+
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as folder:
+        source = "".join(f"{chance.choice(['char', 'unsigned char'])} a{i}[] = {{{', '.join(f'(char){x}' for x in one())}}};\n" for i in range(count))
+        pathlib.Path(folder, "texts.c").write_text(source + "int main(void) { return 0; }\n")
+        subprocess.run(["gcc", "-w", "-g", "texts.c", "-o", "texts"], cwd=folder, check=True)
+        commands = [c for i in range(count) for c in ([f"print a{i}"] if i % 4 else ["set print elements 20", f"print a{i}", "set print elements 200"])]
+        theirs, mine = (ask(tool, commands, program=("texts",), folder=folder, size=len(commands)) for tool in (run.GDB, ours))
+    rows = [(c, talks_.plain(x), talks_.plain(y)) for c, x, y in zip(commands, theirs, mine)]
+    return len(rows), [r for r in rows if r[1] != r[2] and not same(*r[1:])]
+
+
 def calls(ours):
     with tempfile.TemporaryDirectory() as folder:
         return calls_.run(ours, pathlib.Path(folder))
@@ -418,7 +463,7 @@ def main():
     if a.only:
         talks_.TALKS = {k: v for k, v in talks_.TALKS.items() if any(w in k for w in a.only.split(","))}
         assert talks_.TALKS, f"no talk has {a.only} in its name"
-    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "calls": calls, "threads": threads, "cores": cores}
+    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
     bad = 0
     chosen = a.parts or list(parts)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
