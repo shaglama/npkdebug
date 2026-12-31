@@ -51,6 +51,8 @@ GATES = {
     "rust": OURS + "tests/cases/run.py rust.talk",
     "nitpick": OURS + "tests/cases/run.py nitpick.talk",
     "suite": OURS + "tests/suite.py",
+    "views": OURS + "tests/cases/run.py views.talk",
+    "libraries": OURS + "tests/commands.py libraries",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
 }
 FEW = True
@@ -58,7 +60,7 @@ FEW = True
 PLANTED = [
     # WP-01
     ("src/contracts/x64_spec.npk", "TRAP = 204u64", "TRAP = 205u64", "seed", FEW),
-    ("src/contracts/dwarf_spec.npk", "c < 2u8) { last = i; }", "c < 4u8) { last = i; }", "seed"),
+    ("src/contracts/dwarf_spec.npk", "c < 2u8 || c == 127u8) { last = i; }", "c < 4u8 || c == 127u8) { last = i; }", "seed"),
     ("src/contracts/x64_spec.npk", "if (len == 8u64) { code = 2u64; }", "", "contracts"),
     ("src/contracts/x64_spec.npk", "at: 32i64 + ((reg - ST0) * 16i64)", "at: 32i64 + ((reg - ST0) * 10i64)", "contracts"),
     ("src/contracts/linux_spec.npk", "SIGTRAP | 128i64", "SIGTRAP | 64i64", "contracts", FEW),
@@ -393,6 +395,22 @@ PLANTED = [
     ("src/cmd/stepping.npk", "bits = (bits & mask) |", "bits = bits |", "talks sizes"),
     ("src/source/spots.npk", "is (line == 0i64) : 15i64 : line", "is (line == 0i64) : 10i64 : line", "talks offsets"),
     ("src/expr/eval.npk", "if (quiet) { if (raw is_refused(d, t, x)) { pass NO_VALUE; } }", "", "suite elsewhere"),
+    # WP-36
+    ("src/contracts/dwarf_spec.npk", "c < 2u8 || c == 127u8) { last = i; }", "c < 2u8) { last = i; }", "io"),
+    ("src/view/show.npk", "if (bits == marked) {", "if (false) {", "views"),
+    ("src/view/parse.npk", "pass !inside;", "pass true;", "views"),
+    ("src/view/show.npk", "if (d.failed || !one) { pass false; }", "if (d.failed || one) { pass false; }", "views", FEW),
+    ("src/view/bound.npk", "if (q == 0u64 || (raw pointer_at(d, pointers, q, 0i64)) == at || d.failed) { break; }", "if (q == 0u64 || d.failed) { break; }", "libraries", FEW),
+    ("src/view/bound.npk", "if (raw has_member(d, x.type, \"_M_head_impl\", 0i64)) { pass", "if (false) { pass", "talks views values"),
+    ("src/view/built_in.npk", "weak count {c->_M_weak_count - 1}", "weak count {c->_M_weak_count}", "talks views values"),
+    ("src/cmd/exploring.npk", "if (text.len > 1i64 && (raw byte_at(text, 0i64)) == 48u8) { pass 0i64 - 1i64; }", "", "talks explored"),
+    ("src/cmd/exploring.npk", "if (closed == e.len - 1i64) { pass raw copy_of(e); }", "", "talks explored"),
+    ("src/lang/canonical.npk", "if (behind == 40u8 && (raw is_star(before))) { continue; }", "", "talks arguments"),
+    ("src/lang/short_names.npk", "(raw is_arg(a, 3i64, pair_))) : 2i64 : all", "(raw is_arg(a, 3i64, pair_))) : 3i64 : all", "talks views types"),
+    ("src/cmd/names.npk", "            d.types.words_of = r.entry.of;\n", "", "talks mixed"),
+    ("src/expr/eval.npk", "quiet && !(raw only_reads(d, t, asked))", "quiet", "talks named"),
+    ("src/lang/overloads.npk", "is (has == wants) : 0i64", "is (has != wants) : 0i64", "talks constness"),
+    ("src/value/arith.npk", "pass raw without_names(d, t); };", "pass t; };", "talks named"),
 ]
 
 

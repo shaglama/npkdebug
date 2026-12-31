@@ -1,0 +1,770 @@
+// Shows a value as its view says (plan doc 04 §7, WP-36): what's said in front of it, and its parts.
+
+mod:show;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/print_type.npk".*;
+use "../value/print_value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "../lang/cpp_names.npk".*;
+use "../cmd/table.npk".*;
+use "./view_store.npk".*;
+use "./parse.npk".*;
+use "./bound.npk".*;
+use "./built_in.npk".*;
+use "../cmd/running.npk".*;
+use "../lang/short_names.npk".*;
+
+fixed int64:MOST_DEEP = 60i64;                                 // views inside of each other
+
+// --- which view a type has ------------------------------------------------------------------------------------------------------------------
+
+func:whole_base = string(string:name) never fails { int64:open = raw find_byte(name, 60u8, 0i64); pass raw copy_of(raw part(name, 0i64, is (open < 0i64) : name.len : open)); };
+// `std::list` for `std::__cxx11::list<int>`: a library's own marks for its versions aren't part of the name.
+func:plain_base = string(string:name) never fails {
+    string:t = raw whole_base(name);
+    string[4]:marks = ["__cxx11::", "_V2::", "__1::", "__debug::"];
+    for (int64:i in 0i64...4i64) {
+        string:mark = raw copy_of(string_from_bytes(marks[i].ptr, marks[i].len));
+        int64:at = raw find(t, mark, 0i64);
+        if (at > 0i64) { t = string_concat(raw part(t, 0i64, at), raw from(t, at + mark.len)); }
+    }
+    pass t;
+};
+// The next argument of a pattern from `at` on, and `at` moves behind it. False at the end.
+func:next_argument = bool(string:t, int64->:at, string->:out) never fails {
+    if (<-at >= t.len) { pass false; }
+    int64:deep = 0i64;
+    int64:i = <-at;
+    while (i < t.len) decreases t.len - i {
+        uint8:c = raw byte_at(t, i);
+        if (c == 60u8) { deep = deep + 1i64; } else if (c == 62u8) { deep = deep - 1i64; if (deep < 0i64) { break; } }
+        else if (c == 44u8 && deep == 0i64) { break; }
+        i = i + 1i64;
+    }
+    (<-out) = raw copy_of(raw trim(raw part(t, <-at, i)));
+    (<-at) = i + 1i64;
+    pass true;
+};
+// Argument `n` in the name of a template.
+func:said_argument = string(string:name, int64:n) never fails {
+    int64:at = (raw find_byte(name, 60u8, 0i64)) + 1i64;
+    string:p = "";
+    if (at == 0i64) { pass p; }
+    for (int64:i in 0i64...(n + 1i64)) { if (!(raw next_argument(name, @at, @p))) { pass ""; } }
+    pass p;
+};
+func:is_capture = bool(string:t) never fails {
+    if (t.len == 0i64 || t.len > 12i64) { pass false; }
+    for (int64:i in 0i64...t.len) { uint8:c = raw byte_at(t, i); if (!((c >= 65u8 && c <= 90u8) || (i > 0i64 && (raw is_digit(c))))) { pass false; } }
+    pass true;
+};
+// Whether a type fits a pattern. With `keeps`, what stands for the pattern's big letters gets their names.
+func:fits_pattern = bool(Desk->:d, TypeId:given, string:pattern, bool:keeps, int64:depth) never fails {
+    TypeId:t = raw plain_type(d, given);
+    string:name = raw type_name(d, t);
+    int64:open = raw find_byte(pattern, 60u8, 0i64);
+    if (open < 0i64) { pass (raw same(name, pattern)) || ((raw find_byte(name, 60u8, 0i64)) < 0i64 && (raw same(raw plain_base(name), pattern))) || (raw same(raw type_text(d, t), pattern)); }
+    if (depth > 6i64 || !((raw same(raw plain_base(name), raw part(pattern, 0i64, open))) || (raw same(raw whole_base(name), raw part(pattern, 0i64, open))))) { pass false; }
+    List<Argument>:all = raw arguments_of_template(d, t);
+    int64:at = open + 1i64;
+    int64:n = 0i64;
+    string:p = "";
+    while (raw next_argument(pattern, @at, @p)) unbounded {    // each round goes behind an argument
+        if (raw same(p, "*")) { pass true; }
+        if (p.len == 0i64) { break; }                          // `std::tuple<>`
+        if (n >= all.count) { pass false; }
+        Argument:a = all[n];
+        n = n + 1i64;
+        if (raw is_capture(p)) { if (keeps) { drop bind(d, p, is (a.type.i == 0i64) : raw value_of_int(d, T_LONG, a.number) : NO_VALUE, a.type); } continue; }
+        // Rust says of `Rc<str>` that it was made for bytes. Its name knows better
+        if (raw same(p, raw said_argument(name, n - 1i64))) { continue; }
+        if (a.type.i != 0i64) { if (!(raw fits_pattern(d, a.type, p, keeps, depth + 1i64))) { pass false; } continue; }
+        Number:k = raw digits(p, 0i64, 10u64);
+        if (!k.good || (k.value =>! int64) != a.number) { pass false; }
+    }
+    pass n == all.count;
+};
+// Reads the built-in views, if nobody has done that so far.
+pub func:begin_views = NIL(Desk->:d) never fails {
+    if (d.views.ready) { pass NIL; }
+    d.views.ready = true;
+    discard(raw read_views(d, BUILT_IN_VIEWS, ""));
+    pass NIL;
+};
+// The row of the view for a type, or -1.
+pub func:view_of = int64(Desk->:d, TypeId:given) never fails {
+    int64:none = 0i64 - 1i64;
+    TypeId:t = raw plain_type(d, given);
+    if (!(raw is_struct_kind(d.s.types[t.i].kind))) { pass none; }
+    drop begin_views(d);
+    if (d.views.known_for != d.run.reloaded) { drop list_clear(@d.views.of_type); d.views.known_for = d.run.reloaded; }
+    while (d.views.of_type.count <= t.i) decreases (t.i - d.views.of_type.count) + 1i64 { drop list_push(@d.views.of_type, 0i32); }
+    int32:known = d.views.of_type[t.i];
+    if (known != 0i32) { pass is (known < 0i32) : none : (known => int64) - 1i64; }
+    string:base = raw plain_base(raw type_name(d, t));
+    // A view may also be for one of the versions only: `std::__1::list`
+    string:own_base = raw whole_base(raw type_name(d, t));
+    int64:found = none;
+    int64:i = d.views.views.count;
+    // Of one file the first view that fits counts, and of several files the one that was read last
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        if (found >= 0i64) { if (!(raw same(string_from_bytes(d.views.views[i].file.ptr, d.views.views[i].file.len), string_from_bytes(d.views.views[found].file.ptr, d.views.views[found].file.len)))) { break; } }
+        if (d.views.views[i].off) { continue; }
+        string:asked = raw copy_of(string_from_bytes(d.views.views[i].base.ptr, d.views.views[i].base.len));
+        if (!(raw same(asked, base)) && !(raw same(asked, own_base))) { continue; }
+        string:pattern = raw copy_of(string_from_bytes(d.views.views[i].pattern.ptr, d.views.views[i].pattern.len));
+        if (raw fits_pattern(d, t, pattern, false, 0i64)) { found = i; }
+    }
+    d.views.of_type[t.i] = is (found < 0i64) : 0i32 - 1i32 : (found + 1i64) =>! int32;
+    pass found;
+};
+
+// --- expressions ------------------------------------------------------------------------------------------------------------------------------
+
+// Gives a value or a type a name in the view that's at work. Its bytes are read now: what's read later is gone with the part that needed it.
+func:bind = NIL(Desk->:d, string:name, ValueId:v, TypeId:t) never fails {
+    if (v.i != 0i64) { discard(raw fetched(d, v)); d.failed = false; }
+    for (int64:i in (d.views.base + 1i64)...d.views.slots.count) {
+        if (raw same(string_from_bytes(d.views.slots[i].name.ptr, d.views.slots[i].name.len), name)) { d.views.slots[i].value = v; d.views.slots[i].type = t; pass NIL; }
+    }
+    drop list_push(@d.views.slots, BoundName{ name: raw copy_of(name), value: v, type: t });
+    pass NIL;
+};
+func:read_words = Tree(Desk->:d, string:words) never fails {
+    Scene:s = raw scene_here(d);
+    d.failed = false;
+    d.views.reading = true;
+    Tree:t = raw read_expression(d, words, 0i64, s, true);
+    d.views.reading = false;
+    pass t;
+};
+// `A or B` is B if A can't be worked out, for a library may have changed a name. It may stand in brackets too, and there may be more than two.
+struct:Alternatives = { bool:some; string:one; string:rest; };                    // with the first of them, and without it
+func:alternatives = Alternatives(string:words) never fails {
+    int64:at = raw find(words, " or ", 0i64);
+    if (at < 0i64) { pass Alternatives{ some: false, one: "", rest: "" }; }
+    // The brackets around it, or all of the words
+    int64:open = 0i64;
+    int64:deep = 0i64;
+    int64:i = at;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        uint8:c = raw byte_at(words, i);
+        if (c == 41u8) { deep = deep + 1i64; }
+        if (c == 40u8) { if (deep == 0i64) { open = i + 1i64; break; } deep = deep - 1i64; }
+    }
+    int64:ends = words.len;
+    deep = 0i64;
+    i = at;
+    while (i < words.len) decreases words.len - i {
+        uint8:c = raw byte_at(words, i);
+        if (c == 40u8) { deep = deep + 1i64; }
+        if (c == 41u8) { if (deep == 0i64) { ends = i; break; } deep = deep - 1i64; }
+        i = i + 1i64;
+    }
+    string:front = raw copy_of(raw part(words, 0i64, open));
+    string:behind = raw copy_of(raw from(words, ends));
+    pass Alternatives{ some: true, one: string_concat(string_concat(front, raw part(words, open, at)), behind), rest: string_concat(string_concat(front, raw part(words, at + 4i64, ends)), behind) };
+};
+func:work_words = ValueId(Desk->:d, string:words) never fails {
+    Alternatives:a = raw alternatives(words);
+    if (a.some) {
+        Mark:m = raw values_mark(d);
+        ValueId:v = raw work_words(d, a.one);
+        if (!d.failed) { pass v; }
+        d.failed = false;
+        drop values_drop(d, m);
+        pass raw work_words(d, a.rest);
+    }
+    Tree:t = raw read_words(d, words);
+    if (d.failed) { pass NO_VALUE; }
+    pass raw worked(d, @t, t.root, false);
+};
+// The same words with only those alternatives that the types allow. What's worked out again and again is decided once.
+func:decided = string(Desk->:d, string:words) never fails {
+    Alternatives:a = raw alternatives(words);
+    if (!a.some) { pass raw copy_of(words); }
+    string:one = raw decided(d, a.one);
+    Mark:m = raw values_mark(d);
+    Tree:t = raw read_words(d, one);
+    if (!d.failed) { discard(raw worked(d, @t, t.root, true)); }
+    drop values_drop(d, m);
+    if (!d.failed) { pass one; }
+    d.failed = false;
+    pass raw decided(d, a.rest);
+};
+// Whether a condition is so. `has NAME` asks for a member, `!` turns it round, and `symbol EXPRESSION has WORD` asks for the name of a function.
+func:holds_here = bool(Desk->:d, string:given) never fails {
+    string:words = raw copy_of(raw trim(given));
+    int64:and_ = raw find(words, " && ", 0i64);
+    if (and_ > 0i64 && ((raw find(words, "bound ", 0i64)) >= 0i64 || (raw find(words, "has ", 0i64)) >= 0i64 || (raw find(words, "labelled ", 0i64)) >= 0i64)) {
+        bool:one = raw holds_here(d, raw copy_of(raw part(words, 0i64, and_)));
+        if (d.failed || !one) { pass false; }
+        pass raw holds_here(d, raw copy_of(raw from(words, and_ + 4i64)));
+    }
+    if (raw begins(words, "not ")) { bool:other = raw holds_here(d, raw copy_of(raw from(words, 4i64))); pass !other; }
+    if (raw begins(words, "labelled ")) {
+        // What it holds has a view that says something in front of its parts
+        string:own = raw copy_of(raw trim(raw from(words, 9i64)));
+        int64:i = raw slot_named(d, own);
+        if (i < 0i64) { pass false; }
+        int64:row = raw view_of(d, raw value_type(d, d.views.slots[i].value));
+        if (row < 0i64) { pass false; }
+        int64:first = d.views.views[row].first_line;
+        for (int64:k in first...(first + d.views.views[row].line_count)) { if (d.views.lines[k].kind == ViewKind.Label) { pass true; } }
+        pass false;
+    }
+    if (raw begins(words, "bound ")) { pass (raw slot_named(d, raw trim(raw from(words, 6i64)))) >= 0i64; }
+    if (raw begins(words, "has ")) { pass raw has_member(d, raw value_type(d, d.views.slots[d.views.base].value), raw trim(raw from(words, 4i64)), 0i64); }
+    if (raw begins(words, "symbol ")) {
+        int64:at = raw find(words, " has ", 7i64);
+        if (at < 0i64) { pass false; }
+        string:name = raw symbol_said(d, raw copy_of(raw part(words, 7i64, at)));
+        pass (raw find(name, raw trim(raw from(words, at + 5i64)), 0i64)) >= 0i64;
+    }
+    ValueId:v = raw work_words(d, words);
+    if (d.failed) { pass false; }
+    pass raw is_true(d, v);
+};
+// The readable name of the function that a pointer leads to.
+func:symbol_said = string(Desk->:d, string:words) never fails {
+    ValueId:v = raw work_words(d, words);
+    if (d.failed) { pass ""; }
+    Named:n = raw symbol_at(@d.s, @d.f, raw address_in(d, v), true);
+    if (n.symbol.i == 0i64) { pass ""; }
+    pass raw readable(d, raw symbol_name(@d.s, @d.f, n.image, n.symbol), false);
+};
+// The words of `type NAME = …`: `value_type`, `argument 2`, `symbol EXPRESSION between A and B`, or any type.
+func:type_of_words = TypeId(Desk->:d, string:words) never fails {
+    TypeId:own = raw value_type(d, d.views.slots[d.views.base].value);
+    if (raw begins(words, "argument ")) {
+        // `argument 0 of table` asks another value than the one that's shown
+        int64:whose = raw find(words, " of ", 9i64);
+        ValueId:v = raw work_words(d, raw copy_of(raw part(words, 9i64, is (whose < 0i64) : words.len : whose)));
+        if (d.failed) { pass NO_TYPE; }
+        int128:n = raw number_in(d, v);
+        if (whose > 0i64) { ValueId:o = raw work_words(d, raw copy_of(raw from(words, whose + 4i64))); if (d.failed) { pass NO_TYPE; } own = raw value_type(d, o); }
+        List<Argument>:all = raw arguments_of_template(d, own);
+        if (n < 0i128 || n >= (all.count => int128)) { drop wrong(d, Code.ExprTypes, "The template has no such argument."); pass NO_TYPE; }
+        pass all[n =>! int64].type;
+    }
+    if (raw begins(words, "symbol ")) {
+        int64:at = raw find(words, " between ", 7i64);
+        int64:and_ = raw find(words, " and ", is (at < 0i64) : words.len : at);
+        if (at < 0i64 || and_ < 0i64) { drop wrong(d, Code.ExprSyntax, "A view needs `between A and B` there."); pass NO_TYPE; }
+        string:name = raw symbol_said(d, raw copy_of(raw part(words, 7i64, at)));
+        if (d.failed) { pass NO_TYPE; }
+        string:front = raw copy_of(raw trim(raw part(words, at + 9i64, and_)));
+        string:behind = raw copy_of(raw trim(raw from(words, and_ + 5i64)));
+        int64:a = raw find(name, front, 0i64);
+        int64:b = raw find(name, behind, is (a < 0i64) : name.len : a);
+        if (a < 0i64 || b < 0i64) { drop wrong_name(d, Code.ExprTypes, "No type is named in \"", name, "\"."); pass NO_TYPE; }
+        pass raw type_from_text(d, raw copy_of(raw part(name, a + front.len, b)));
+    }
+    // `key_type of tree`: what the class of another value calls a type
+    int64:whose = raw find(words, " of ", 1i64);
+    if (whose > 0i64) {
+        ValueId:o = raw work_words(d, raw copy_of(raw from(words, whose + 4i64)));
+        if (d.failed) { pass NO_TYPE; }
+        TypeId:there = raw type_in_class(d, raw value_type(d, o), raw copy_of(raw trim(raw part(words, 0i64, whose))), 0i64);
+        if (there.i == 0i64) { drop wrong_name(d, Code.ExprTypes, "There is no type \"", words, "\"."); }
+        pass there;
+    }
+    TypeId:t = raw type_in_class(d, own, words, 0i64);
+    if (t.i != 0i64) { pass t; }
+    pass raw type_from_text(d, words);
+};
+func:type_from_text = TypeId(Desk->:d, string:words) never fails {
+    Tree:t = raw read_words(d, string_concat("sizeof(", string_concat(words, ")")));
+    if (d.failed) { pass NO_TYPE; }
+    TypeId:own = raw type_of_node(d, @t, t.nodes[t.root].a);
+    if (!d.failed && own.i == 0i64) { drop wrong_name(d, Code.ExprTypes, "There is no type \"", words, "\"."); }
+    pass own;
+};
+
+// --- what's said in front of the parts --------------------------------------------------------------------------------------------------------
+
+fixed string[12]:MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+fixed string[7]:DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+// `2023-11-14 22:13:20` of the seconds since 1970, by the calendar that has 97 leap years in 400.
+func:put_time = NIL(Buf->:o, int64:seconds) never fails {
+    int64:rest = seconds % 86400i64;
+    int64:days = seconds / 86400i64;
+    if (rest < 0i64) { rest = rest + 86400i64; days = days - 1i64; }
+    // Counted from the first of March of the year 0
+    int64:z = days + 719468i64;
+    int64:era = (is (z >= 0i64) : z : z - 146096i64) / 146097i64;
+    int64:doe = z - (era * 146097i64);
+    int64:yoe = (((doe - (doe / 1460i64)) + (doe / 36524i64)) - (doe / 146096i64)) / 365i64;
+    int64:doy = doe - (((365i64 * yoe) + (yoe / 4i64)) - (yoe / 100i64));
+    int64:mp = ((5i64 * doy) + 2i64) / 153i64;
+    int64:month = is (mp < 10i64) : mp + 3i64 : mp - 9i64;
+    int64:year = yoe + (era * 400i64) + (is (month <= 2i64) : 1i64 : 0i64);
+    drop put_base(o, year =>! uint64, 10u64, 4i64);
+    drop put_byte(o, 45u8);
+    drop put_base(o, month =>! uint64, 10u64, 2i64);
+    drop put_byte(o, 45u8);
+    drop put_base(o, ((doy - (((153i64 * mp) + 2i64) / 5i64)) + 1i64) =>! uint64, 10u64, 2i64);
+    drop put_byte(o, 32u8);
+    drop put_base(o, (rest / 3600i64) =>! uint64, 10u64, 2i64);
+    drop put_byte(o, 58u8);
+    drop put_base(o, ((rest / 60i64) % 60i64) =>! uint64, 10u64, 2i64);
+    drop put_byte(o, 58u8);
+    drop put_base(o, (rest % 60i64) =>! uint64, 10u64, 2i64);
+    pass NIL;
+};
+// One that stands in braces: `{n}` is a number without any letter, `{n!}` a value as `print` shows it, `{n~one~several}` a choice, and
+// `{n!month}`, `{n!weekday}` and `{n!time}` are what they say. `{n!04}` has four digits at least.
+func:put_inserted = NIL(Desk->:d, Buf->:o, string:given, Look->:l, int64:depth) never fails {
+    if (raw same(given, "template")) {
+        string:name = raw type_name(d, raw plain_type(d, raw value_type(d, d.views.slots[d.views.base].value)));
+        int64:open = raw find_byte(name, 60u8, 0i64);
+        drop put(o, raw part(name, 0i64, is (open < 0i64) : name.len : open));
+        pass NIL;
+    }
+    bool:short_ = raw ends_in(given, "!short");
+    TypeId:t = raw bound_type(d, raw part(given, 0i64, is (short_) : given.len - 6i64 : given.len));
+    if (t.i != 0i64) {
+        // A typedef gives way to what it stands for, but `const` stays
+        for (int64:turn in 0i64...20i64) { if (d.s.types[t.i].kind != TypeKind.Named) { break; } t = d.s.types[t.i].target; }
+        string:name = raw type_text(d, t);
+        // gdb writes most of these names in full. LLVM's library it doesn't know
+        if ((raw find(name, "std::__1::", 0i64)) >= 0i64) { name = raw short_text(name, 0i64); }
+        if (short_ && (raw begins(name, "std::__cxx11::basic_string<char, std::char_traits<char>"))) { drop put(o, "std::string"); } else { drop put(o, name); }
+        pass NIL;
+    }
+    int64:how = raw find_byte(given, 33u8, 0i64);
+    if (how >= 0i64 && (raw byte_at(given, how + 1i64)) == 61u8) { how = 0i64 - 1i64; }
+    int64:choice = raw find_byte(given, 126u8, 1i64);
+    int64:ends = is (how >= 0i64) : how : is (choice > 0i64) : choice : given.len;
+    ValueId:v = raw work_words(d, raw copy_of(raw part(given, 0i64, ends)));
+    if (d.failed) { pass NIL; }
+    if (how >= 0i64) {
+        string:word = raw copy_of(raw from(given, how + 1i64));
+        if (word.len == 0i64) { drop put_inner(d, o, v, l, depth); pass NIL; }
+        if (raw same(word, "number")) { Look:own = <-l; if ((raw value_kind(d, v)) == TypeKind.Float) { own.format = 0u8; } drop put_inner(d, o, v, @own, depth); pass NIL; }
+        if (raw same(word, "type")) { drop put(o, raw type_name(d, raw plain_type(d, raw value_type(d, v)))); pass NIL; }
+        int64:n = (raw number_in(d, v)) =>! int64;
+        if (d.failed) { pass NIL; }
+        if (raw same(word, "time")) { drop put_time(o, n); }
+        else if ((raw byte_at(word, 0i64)) == 48u8 && n >= 0i64) { Number:digits_ = raw digits(word, 0i64, 10u64); drop put_base(o, n =>! uint64, 10u64, is (digits_.good && digits_.value <= 40u64) : (digits_.value =>! int64) : 1i64); }
+        else if ((raw same(word, "month")) && n >= 1i64 && n <= 12i64) { drop put(o, string_from_bytes(MONTHS[n - 1i64].ptr, MONTHS[n - 1i64].len)); }
+        else if ((raw same(word, "weekday")) && n >= 0i64 && n <= 6i64) { drop put(o, string_from_bytes(DAYS[n].ptr, DAYS[n].len)); }
+        else { drop put_signed(o, n); }
+        pass NIL;
+    }
+    TypeKind:k = raw value_kind(d, v);
+    if (choice > 0i64) {
+        string:words = raw copy_of(raw from(given, choice + 1i64));
+        int64:cut = raw find_byte(words, 126u8, 0i64);
+        if (cut < 0i64) { cut = words.len; }
+        bool:one = (raw number_in(d, v)) == 1i128;
+        if (!d.failed) { drop put(o, raw either(one, raw part(words, 0i64, cut), raw from(words, cut + 1i64))); }
+        pass NIL;
+    }
+    drop put_plainly(d, o, v, l, depth);
+    pass NIL;
+};
+// A text without its quotes, a number without any letter, or anything else as it is.
+func:put_plainly = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never fails {
+    TypeKind:k = raw value_kind(d, v);
+    if (k == TypeKind.Array) {
+        if (!(raw fetched(d, v))) { pass NIL; }
+        int64:len = d.s.values[v.i].len;
+        while (len > 0i64) decreases len { if ((raw get8(d.vals.room, d.s.values[v.i].bytes_at + len - 1i64)) != 0u8) { break; } len = len - 1i64; }
+        drop put(o, raw text_at(d.vals.room, d.s.values[v.i].bytes_at, len));
+        pass NIL;
+    }
+    if (!(raw is_number_kind(k))) { Look:own = <-l; own.format = 0u8; drop put_inner(d, o, v, @own, depth); pass NIL; }
+    int128:n = raw number_in(d, v);
+    if (!d.failed) { drop put_whole(o, n, true); }
+    pass NIL;
+};
+func:put_label = NIL(Desk->:d, Buf->:o, string:t, Look->:l, int64:depth) never fails {
+    int64:i = 0i64;
+    while (i < t.len) unbounded {                              // each round goes on
+        uint8:c = raw byte_at(t, i);
+        if ((c == 123u8 || c == 125u8) && (raw byte_at(t, i + 1i64)) == c) { drop put_byte(o, c); i = i + 2i64; continue; }
+        if (c == 123u8) {
+            int64:ends = raw find_byte(t, 125u8, i);
+            if (ends < 0i64) { ends = t.len; }
+            drop put_inserted(d, o, raw copy_of(raw part(t, i + 1i64, ends)), l, depth);
+            if (d.failed) { pass NIL; }
+            i = ends + 1i64;
+            continue;
+        }
+        drop put_byte(o, c);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- parts ----------------------------------------------------------------------------------------------------------------------------------
+
+// Where the writing of parts stands.
+struct:Parts = {
+    bool:labelled;               // something was said in front of them
+    bool:open;                   // the bracket is there
+    bool:named;                  // they have names, so each can have a line for itself
+    bool:full;                   // no more are shown
+    int64:shown;
+};
+// What goes in front of the next part. False if there's no room for it any more.
+func:next_part = bool(Buf->:o, Parts->:s, Look->:l, int64:depth, bool:named) never fails {
+    if (s.full) { pass false; }
+    if (!s.open) {
+        if (s.labelled) { drop put(o, " = "); }
+        drop put_byte(o, 123u8);
+        s.open = true;
+        s.named = named;
+        if (l.max_depth >= 0i64 && depth >= l.max_depth || l.plain_only) { drop put(o, "..."); s.full = true; pass false; }
+    }
+    bool:in_lines = is (s.named) : l.pretty : l.array_lines;
+    if (s.shown > 0i64) { drop put_byte(o, 44u8); if (!in_lines) { drop put_byte(o, 32u8); } }
+    if (in_lines) { drop indent(o, 2i64 + (2i64 * depth)); }
+    s.shown = s.shown + 1i64;
+    pass true;
+};
+// After as many parts as are wanted, dots say that there may be more. As in gdb, nobody looks whether there are.
+func:behind_part = NIL(Buf->:o, Parts->:s, Look->:l, int64:depth) never fails {
+    if (s.full || l.elements < 0i64 || s.shown < l.elements) { pass NIL; }
+    if (is (s.named) : l.pretty : l.array_lines) { drop indent(o, 2i64 + (2i64 * depth)); }
+    drop put(o, "...");
+    s.full = true;
+    pass NIL;
+};
+func:close_parts = NIL(Buf->:o, Parts->:s, Look->:l, int64:depth) never fails {
+    if (!s.open) { pass NIL; }
+    bool:in_lines = is (s.named) : l.pretty : l.array_lines;
+    if (in_lines && s.shown > 0i64) { drop indent(o, 2i64 * depth); }
+    drop put_byte(o, 125u8);
+    pass NIL;
+};
+func:put_failure = NIL(Desk->:d, Buf->:o) never fails {
+    d.failed = false;
+    drop put(o, "<error reading variable: ");
+    drop put(o, raw buf_view(@d.said));
+    drop put_byte(o, 62u8);
+    pass NIL;
+};
+func:put_one_part = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never fails {
+    drop put_inner(d, o, v, l, depth + 1i64);
+    if (d.failed) { drop put_failure(d, o); }
+    pass NIL;
+};
+
+// All parts that one line of a view speaks of. False if something is wrong, before a part of it was written.
+func:put_parts = bool(Desk->:d, Buf->:o, int64:line, Parts->:s, Look->:l, int64:depth) never fails {
+    ViewKind:kind = d.views.lines[line].kind;
+    string:words = raw copy_of(string_from_bytes(d.views.lines[line].words.ptr, d.views.lines[line].words.len));
+    string:second = raw copy_of(string_from_bytes(d.views.lines[line].second.ptr, d.views.lines[line].second.len));
+    string:first = raw copy_of(string_from_bytes(d.views.lines[line].first.ptr, d.views.lines[line].first.len));
+    string:count = raw copy_of(string_from_bytes(d.views.lines[line].count.ptr, d.views.lines[line].count.len));
+    string:only = raw copy_of(string_from_bytes(d.views.lines[line].only.ptr, d.views.lines[line].only.len));
+    int64:n = 9223372036854775807i64;
+    if (count.len > 0i64) {
+        ValueId:c = raw work_words(d, count);
+        if (d.failed) { pass false; }
+        int128:said = raw number_in(d, c);
+        if (d.failed) { pass false; }
+        n = is (said < 0i128) : 0i64 : is (said > 9223372036854775807i128) : 9223372036854775807i64 : said =>! int64;
+    }
+    if (n == 0i64) { pass true; }
+    drop bind(d, "i", raw value_of_int(d, T_LONG, 0i64), NO_TYPE);
+    int64:i_slot = raw slot_named(d, "i");
+    int64:p_slot = 0i64;
+    Tree:next = raw tree_new();
+    Tree:until = raw tree_new();
+    TypeId:pt = NO_TYPE;
+    uint128:bits = 0u128;
+    uint128:after = 0u128;
+    uint128:marked = 0u128;                                    // a chain that comes back to itself has an end here
+    int64:turn = 1i64;
+    int64:since = 0i64;
+    bool:chained = first.len > 0i64;
+    if (chained) {
+        ValueId:p = raw work_words(d, first);
+        if (d.failed) { pass false; }
+        pt = raw value_type(d, p);
+        bits = (raw number_in(d, p)) =>! uint128;
+        if (d.failed) { pass false; }
+        marked = bits;
+        drop bind(d, "p", p, NO_TYPE);
+        p_slot = raw slot_named(d, "p");
+        next = raw read_words(d, raw decided(d, raw copy_of(string_from_bytes(d.views.lines[line].next.ptr, d.views.lines[line].next.len))));
+        if (d.failed) { pass false; }
+        if (d.views.lines[line].until.len > 0i64) {
+            until = raw read_words(d, raw decided(d, raw copy_of(string_from_bytes(d.views.lines[line].until.ptr, d.views.lines[line].until.len))));
+            if (d.failed) { pass false; }
+        }
+    }
+    Tree:value = raw read_words(d, raw decided(d, words));
+    if (d.failed) { pass false; }
+    Tree:other = raw tree_new();
+    if (second.len > 0i64) { other = raw read_words(d, raw decided(d, second)); if (d.failed) { pass false; } }
+    Tree:wanted = raw tree_new();
+    if (only.len > 0i64) { wanted = raw read_words(d, raw decided(d, only)); if (d.failed) { pass false; } }
+    Tree:called = raw tree_new();
+    if (d.views.lines[line].named.len > 0i64) { called = raw read_words(d, raw decided(d, raw copy_of(string_from_bytes(d.views.lines[line].named.ptr, d.views.lines[line].named.len)))); if (d.failed) { pass false; } }
+    int64:i = 0i64;
+    int64:number = 0i64;                                       // of the part, for its name
+    while (i < n && !s.full) unbounded {                       // up to `n`, or to the end of the chain
+        Mark:m = raw values_mark(d);
+        ValueId:turn_value = raw value_of_int(d, T_LONG, i);
+        d.views.slots[i_slot].value = turn_value;
+        if (chained) { ValueId:node = raw value_of_bits(d, pt, bits); d.views.slots[p_slot].value = node; }
+        if (chained && until.root != 0i64) {
+            ValueId:e = raw worked(d, @until, until.root, false);
+            bool:ends = false;
+            if (!d.failed) { ends = raw is_true(d, e); }
+            if (d.failed) { drop values_drop(d, m); pass false; }
+            if (ends) { drop values_drop(d, m); break; }
+        }
+        // Where it goes on is asked first: a part that leads nowhere may be none
+        if (chained) {
+            ValueId:q = raw worked(d, @next, next.root, false);
+            uint128:to = 0u128;
+            if (!d.failed) { to = (raw number_in(d, q)) =>! uint128; }
+            if (d.failed) {
+                drop values_drop(d, m);
+                if (!s.open) { pass false; }
+                drop put_failure(d, o);
+                drop put(o, "...");
+                s.full = true;
+                break;
+            }
+            after = to;
+        }
+        bool:takes = true;
+        if (wanted.root != 0i64) { ValueId:e = raw worked(d, @wanted, wanted.root, false); if (!d.failed) { takes = raw is_true(d, e); } if (d.failed) { drop values_drop(d, m); pass false; } }
+        if (takes) {
+            ValueId:v = raw worked(d, @value, value.root, false);
+            // Whether the first one can be read shows whether there are any
+            if (!d.failed && !s.open) { Mark:own = raw values_mark(d); discard(raw fetched(d, v)); }
+            if (d.failed && !s.open) { drop values_drop(d, m); pass false; }
+            if (!(raw next_part(o, s, l, depth, kind != ViewKind.Array))) { d.failed = false; drop values_drop(d, m); break; }
+            if (called.root != 0i64) {
+                ValueId:c = raw worked(d, @called, called.root, false);
+                drop put_byte(o, 91u8);
+                if (d.failed) { drop put_failure(d, o); } else { drop put_plainly(d, o, c, l, depth); }
+                drop put(o, "] = ");
+            }
+            else if (kind == ViewKind.Listed || (kind == ViewKind.Array && l.array_indexes)) { drop put_byte(o, 91u8); drop put_signed(o, is (only.len > 0i64) : i : number); drop put(o, "] = "); }
+            if (kind == ViewKind.Map) { drop put_byte(o, 91u8); }
+            if (d.failed) { drop put_failure(d, o); } else { drop put_one_part(d, o, v, l, depth); }
+            if (kind == ViewKind.Map) {
+                drop put(o, "] = ");
+                // A value counts by itself
+                if (l.elements >= 0i64 && s.shown >= l.elements) { drop behind_part(o, s, l, depth); }
+                else {
+                    s.shown = s.shown + 1i64;
+                    ValueId:w = raw worked(d, @other, other.root, false);
+                    if (d.failed) { drop put_failure(d, o); } else { drop put_one_part(d, o, w, l, depth); }
+                }
+            }
+            number = number + 1i64;
+            drop behind_part(o, s, l, depth);
+        }
+        if (chained) {
+            bits = after;
+            since = since + 1i64;
+            if (bits == marked) {
+                // It would go on for ever
+                drop values_drop(d, m);
+                if (raw next_part(o, s, l, depth, true)) { drop put(o, "<it comes back to a part from before>"); }
+                s.full = true;
+                break;
+            }
+            if (since == turn) { marked = bits; turn = turn * 2i64; since = 0i64; }
+        }
+        drop values_drop(d, m);
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// Characters at an address, as many as the view says. Without a number they end with a zero.
+func:put_view_text = NIL(Desk->:d, Buf->:o, string:place, string:length, Look->:l) never fails {
+    ValueId:p = raw work_words(d, place);
+    if (d.failed) { pass NIL; }
+    p = raw decayed(d, p);
+    if (d.failed) { pass NIL; }
+    TypeId:element = d.s.types[(raw plain_type(d, raw value_type(d, p))).i].target;
+    uint64:at = raw address_in(d, p);
+    if (d.failed) { pass NIL; }
+    Look:own = <-l;
+    own.format = 0u8;
+    if (length.len == 0i64) { drop put_text_at(d, o, at, element, 0i64 - 1i64, @own); pass NIL; }
+    ValueId:c = raw work_words(d, length);
+    if (d.failed) { pass NIL; }
+    int128:said = raw number_in(d, c);
+    if (d.failed) { pass NIL; }
+    if (said > 1099511627776i128 || said < 0i128) {
+        // Nobody has given the text its value yet, or it's gone
+        drop put(o, "<error: a length of ");
+        drop put_whole(o, said, true);
+        drop put(o, " can't be right>");
+        pass NIL;
+    }
+    int64:width = raw type_size(d, element);
+    if (width != 2i64 && width != 4i64) { width = 1i64; }
+    int64:most = is (l.characters < 0i64) : 1048576i64 : l.characters;
+    bool:more = said > (most => int128);
+    int64:n = is (more) : most : is (said < 0i128) : 0i64 : said =>! int64;
+    if (n == 0i64 && more) { drop put(o, "..."); pass NIL; }
+    if (at == 0u64 && n > 0i64) { drop wrong(d, Code.RunMemory, "Cannot create a lazy string with address 0x0, and a non-zero length."); pass NIL; }
+    Block:b = raw block_new(((n + 1i64) * width) + 64i64);
+    defer { drop block_free(@b); }
+    int64:got = raw memory(d, at, b, 0i64, n * width);
+    if (got < n * width) {
+        drop put(o, "<error: Cannot access memory at address ");
+        drop put_hex(o, at +% ((got - (got % width)) =>! uint64));
+        drop put_byte(o, 62u8);
+        pass NIL;
+    }
+    drop put_text_of(d, o, b, 0i64, n, width, raw prefix_of(d, element), more, @own);
+    pass NIL;
+};
+
+// Shows a value by its view. False if it has none.
+pub func:put_view = bool(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never fails {
+    if (l.raw_values || d.views.deep >= MOST_DEEP) { pass false; }
+    int64:row = raw view_of(d, raw value_type(d, v));
+    if (row < 0i64) { pass false; }
+    if (d.s.values[v.i].whereabouts == Whereabouts.Gone || !d.views.views[row].shows) { pass false; }
+    int64:base = d.views.base;
+    int64:slots = d.views.slots.count;
+    d.views.base = slots;
+    d.views.deep = d.views.deep + 1i64;
+    discard(raw fetched(d, v));
+    d.failed = false;
+    drop list_push(@d.views.slots, BoundName{ name: "", value: v, type: NO_TYPE });
+    int64:from_ = o.len;
+    drop put_by_view(d, o, row, v, l, depth);
+    drop list_truncate(@d.views.slots, slots);
+    d.views.base = base;
+    d.views.deep = d.views.deep - 1i64;
+    pass true;
+};
+func:put_by_view = NIL(Desk->:d, Buf->:o, int64:row, ValueId:v, Look->:l, int64:depth) never fails {
+    string:pattern = raw copy_of(string_from_bytes(d.views.views[row].pattern.ptr, d.views.views[row].pattern.len));
+    discard(raw fits_pattern(d, raw value_type(d, v), pattern, true, 0i64));
+    Parts:s = Parts{ labelled: false, open: false, named: false, full: false, shown: 0i64 };
+    int64:first = d.views.views[row].first_line;
+    for (int64:i in first...(first + d.views.views[row].line_count)) {
+        ViewKind:kind = d.views.lines[i].kind;
+        if (kind == ViewKind.Method) { continue; }
+        string:condition = raw copy_of(string_from_bytes(d.views.lines[i].condition.ptr, d.views.lines[i].condition.len));
+        string:words = raw copy_of(string_from_bytes(d.views.lines[i].words.ptr, d.views.lines[i].words.len));
+        string:name = raw copy_of(string_from_bytes(d.views.lines[i].name.ptr, d.views.lines[i].name.len));
+        bool:counts = true;
+        if (condition.len > 0i64) { counts = raw holds_here(d, condition); }
+        if (!d.failed && counts) {
+            pick (kind) {
+                (ViewKind.Let) { ValueId:x = raw work_words(d, words); if (!d.failed) { drop bind(d, name, x, NO_TYPE); } },
+                (ViewKind.TypeIs) { TypeId:t = raw type_of_words(d, words); if (!d.failed) { drop bind(d, name, NO_VALUE, t); } },
+                (ViewKind.Label) { drop put_label(d, o, words, l, depth); s.labelled = true; },
+                (ViewKind.Text) { drop put_view_text(d, o, words, raw copy_of(string_from_bytes(d.views.lines[i].second.ptr, d.views.lines[i].second.len)), l); },
+                (ViewKind.Instead) {
+                    ValueId:x = raw work_words(d, words);
+                    if (!d.failed) { drop put_inner(d, o, x, l, depth); }
+                    if (!d.failed) { pass NIL; }
+                },
+                (ViewKind.Array, ViewKind.Listed, ViewKind.Map) { discard(raw put_parts(d, o, i, @s, l, depth)); },
+                (ViewKind.Child) {
+                    ValueId:x = raw work_words(d, words);
+                    if (!d.failed) { if (raw next_part(o, @s, l, depth, true)) { drop put(o, name); drop put(o, " = "); drop put_one_part(d, o, x, l, depth); drop behind_part(o, @s, l, depth); } }
+                },
+                (*) { }
+            }
+        }
+        if (d.failed) {
+            drop close_parts(o, @s, l, depth);
+            drop put_failure(d, o);
+            pass NIL;
+        }
+    }
+    drop close_parts(o, @s, l, depth);
+    pass NIL;
+};
+pub func:has_view = bool(Desk->:d, TypeId:t, Look->:l) never fails {
+    if (l.raw_values) { pass false; }
+    int64:row = raw view_of(d, t);
+    pass is (row < 0i64) : false : d.views.views[row].shows;
+};
+
+// The line of a view that says what a function gives, or -1.
+func:method_line = int64(Desk->:d, int64:row, string:name) never fails {
+    string:wanted = raw either(raw begins(name, "operator"), raw from(name, 8i64), name);
+    int64:first = d.views.views[row].first_line;
+    int64:line = 0i64 - 1i64;
+    for (int64:i in first...(first + d.views.views[row].line_count)) { if (d.views.lines[i].kind == ViewKind.Method && (raw same(string_from_bytes(d.views.lines[i].name.ptr, d.views.lines[i].name.len), wanted))) { line = i; } }
+    pass line;
+};
+pub func:view_has_method = bool(Desk->:d, TypeId:t, string:name) never fails {
+    int64:row = raw view_of(d, t);
+    if (row < 0i64) { pass false; }
+    pass (raw method_line(d, row, name)) >= 0i64;
+};
+// What a function of a class gives by the view of its type, without calling it: `size` says how, and the program may not even have the
+// function. False if the view says nothing of it.
+pub func:view_method = bool(Desk->:d, ValueId:v, string:name, List<ValueId>->:given, ValueId->:out) never fails {
+    if (d.views.deep >= MOST_DEEP || (<-given).count > 1i64 || d.s.values[v.i].whereabouts == Whereabouts.Gone) { pass false; }
+    int64:row = raw view_of(d, raw value_type(d, v));
+    if (row < 0i64) { pass false; }
+    string:wanted = raw either(raw begins(name, "operator"), raw from(name, 8i64), name);
+    int64:first = d.views.views[row].first_line;
+    int64:line = raw method_line(d, row, name);
+    if (line < 0i64) { pass false; }
+    // Those that need something get it by the name `a`
+    string:words = raw copy_of(string_from_bytes(d.views.lines[line].words.ptr, d.views.lines[line].words.len));
+    bool:needs = (raw same(wanted, "[]")) || (raw same(wanted, "at"));
+    if (needs != ((<-given).count == 1i64)) { pass false; }
+    int64:base = d.views.base;
+    int64:slots = d.views.slots.count;
+    d.views.base = slots;
+    d.views.deep = d.views.deep + 1i64;
+    discard(raw fetched(d, v));
+    d.failed = false;
+    drop list_push(@d.views.slots, BoundName{ name: "", value: v, type: NO_TYPE });
+    string:pattern = raw copy_of(string_from_bytes(d.views.views[row].pattern.ptr, d.views.views[row].pattern.len));
+    discard(raw fits_pattern(d, raw value_type(d, v), pattern, true, 0i64));
+    for (int64:i in first...line) {
+        ViewKind:kind = d.views.lines[i].kind;
+        if (d.failed || (kind != ViewKind.Let && kind != ViewKind.TypeIs)) { continue; }
+        string:condition = raw copy_of(string_from_bytes(d.views.lines[i].condition.ptr, d.views.lines[i].condition.len));
+        if (condition.len > 0i64) { if (!(raw holds_here(d, condition))) { continue; } }
+        string:own = raw copy_of(string_from_bytes(d.views.lines[i].name.ptr, d.views.lines[i].name.len));
+        string:says = raw copy_of(string_from_bytes(d.views.lines[i].words.ptr, d.views.lines[i].words.len));
+        if (kind == ViewKind.Let) { ValueId:x = raw work_words(d, says); if (!d.failed) { drop bind(d, own, x, NO_TYPE); } }
+        else { TypeId:t = raw type_of_words(d, says); if (!d.failed) { drop bind(d, own, NO_VALUE, t); } }
+    }
+    if (needs) { drop bind(d, "a", (<-given)[0i64], NO_TYPE); }
+    if (!d.failed) { (<-out) = raw work_words(d, words); }
+    drop list_truncate(@d.views.slots, slots);
+    d.views.base = base;
+    d.views.deep = d.views.deep - 1i64;
+    pass true;
+};
+// Whether the built-in view of `std::string` is on: who switches it off wants to see everything as it's made.
+pub func:shows_texts = bool(Desk->:d) never fails {
+    drop begin_views(d);
+    for (int64:i in 0i64...d.views.views.count) { if (d.views.views[i].file.len == 0i64 && (raw same(string_from_bytes(d.views.views[i].base.ptr, d.views.views[i].base.len), "std::basic_string"))) { pass !d.views.views[i].off; } }
+    pass false;
+};

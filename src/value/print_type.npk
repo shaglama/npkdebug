@@ -32,8 +32,9 @@ func:quality_bits = int64(Desk->:d, TypeId:t) never fails {
     pass bits;
 };
 // In the order in which they're said, each with a blank behind it, or in front of it if they belong to a pointer.
-func:qualities = string(int64:bits, bool:of_pointer) never fails {
+func:qualities = string(Desk->:d, int64:bits, bool:of_pointer) never fails {
     string[4]:words = ["const", "volatile", "restrict", "_Atomic"];
+    if (!(raw is_c_at(d, d.types.words_of))) { words[2i64] = "__restrict__"; }
     Buf:o = raw buf_new();
     for (int64:i in 0i64...4i64) {
         if (((bits >> i) & 1i64) == 0i64) { continue; }
@@ -67,7 +68,7 @@ pub func:declared = Declared(Desk->:d, TypeId:t, string:name, bool:opened) never
         bool:to_member = k.kind == TypeKind.MemberPointer;
         bool:is_one = to_member || k.kind == TypeKind.Pointer || k.kind == TypeKind.Reference || k.kind == TypeKind.RvalueReference;
         if (is_one) {
-            string:q = raw qualities(carried | (raw quality_bits(d, x)), true);
+            string:q = raw qualities(d, carried | (raw quality_bits(d, x)), true);
             carried = 0i64;
             string:star = raw copy_of(is (k.kind == TypeKind.Pointer || to_member) : "*" : is (k.kind == TypeKind.Reference) : "&" : "&&");
             if (to_member) { star = string_concat(raw type_name(d, d.types.more[own.i].owner), "::*"); }
@@ -103,7 +104,7 @@ pub func:declared = Declared(Desk->:d, TypeId:t, string:name, bool:opened) never
         if (k.kind == TypeKind.Named && opened) { carried = carried | (raw quality_bits(d, x)); x = k.target; continue; }
         break;
     }
-    pass Declared{ base: raw unqualified(d, x), front: raw qualities(carried | (raw quality_bits(d, x)), false), around: move(inner), nick: move(nick) };
+    pass Declared{ base: raw unqualified(d, x), front: raw qualities(d, carried | (raw quality_bits(d, x)), false), around: move(inner), nick: move(nick) };
 };
 pub func:parameters_of = string(Desk->:d, TypeId:f) never fails { pass raw parameters_from(d, f, false); };
 func:parameters = string(Desk->:d, TypeId:f) never fails { pass raw parameters_from(d, f, true); };
@@ -145,7 +146,7 @@ pub func:base_name = string(Desk->:d, TypeId:t) never fails {
 };
 pub func:names_need_words = bool(Desk->:d, TypeId:t) never fails {
     if (t.i == d.types.info.i) { pass false; }
-    pass raw is_c_at(d, UnitId{ i: 0i64 });
+    pass raw is_c_at(d, d.types.words_of);
 };
 pub func:is_c_unit = bool(Desk->:d, UnitId:u) never fails {
     uint64:l = d.s.units[u.i].language;
@@ -204,7 +205,7 @@ pub func:put_opened = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:indent
     drop put(o, is (k.kind == TypeKind.Flags) : "flag " : raw sort_of(k.kind));
     if (scoped && k.kind == TypeKind.Enumeration) { if (raw is_enum_class(d, b)) { drop put(o, "class "); } }
     if (k.name.i != 0i64) { drop put(o, raw args_with_nicks(d, raw name_text(@d.s, k.name))); drop put_byte(o, 32u8); }
-    if (scoped && k.kind == TypeKind.Enumeration && k.target.i != 0i64 && !(raw is_rust_unit(d, k.entry.of)) && k.target.i != (raw known_type(d, T_VOID)).i) { drop put(o, ": "); drop put(o, raw type_text(d, k.target)); drop put_byte(o, 32u8); }
+    if (scoped && !(raw names_need_words(d, b)) && k.kind == TypeKind.Enumeration && k.target.i != 0i64 && !(raw is_rust_unit(d, k.entry.of)) && k.target.i != (raw known_type(d, T_VOID)).i) { drop put(o, ": "); drop put(o, raw type_text(d, k.target)); drop put_byte(o, 32u8); }
     bool:made_nicks = false;
     int64:section = raw usual_access(k.kind);
     bool:is_class = scoped && (k.kind == TypeKind.Structure || k.kind == TypeKind.Class || k.kind == TypeKind.Union);

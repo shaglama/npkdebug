@@ -147,7 +147,7 @@ pub func:is_derived = bool(Desk->:d, TypeId:t, TypeId:from_, int64:depth) never 
 // --- which one of several ------------------------------------------------------------------------------------------------------------------
 
 // A member that an object has by one of its bases: where, and the way there.
-struct:Heir = { uint64:address; string:said; };
+struct:Heir = { uint64:address; int64:class_; string:said; };
 func:heirs_of = NIL(Desk->:d, ValueId:v, string:name, string:way, int64:depth, List<Heir>->:out) never fails {
     TypeId:own = raw plain_type(d, raw value_type(d, v));
     int64:n = raw part_count(d, own);
@@ -157,10 +157,13 @@ func:heirs_of = NIL(Desk->:d, ValueId:v, string:name, string:way, int64:depth, L
         TypePart:p = raw type_part(d, own, i);
         if (p.base || !(raw same(raw name_text(@d.s, p.name), name))) { continue; }
         uint64:at = is (p.shared) : (p.at =>! uint64) : d.s.values[v.i].address +% (p.at =>! uint64);
-        for (int64:k in 0i64...(<-out).count) { if ((<-out)[k].address == at) { pass NIL; } }
-        string:said_ = string_concat("  '", raw type_text_of(d, p.type, string_concat(string_concat(own_name, "::"), name)));
+        for (int64:k in 0i64...(<-out).count) { if ((<-out)[k].address == at && (<-out)[k].class_ == own.i) { pass NIL; } }
+        // gdb says the name of its type, and a pointer has none
+        string:type_ = raw type_name(d, p.type);
+        if (type_.len == 0i64) { type_ = "<unnamed type>"; }
+        string:said_ = string_concat(string_concat(string_concat("  '", type_), " "), string_concat(string_concat(own_name, "::"), name));
         said_ = string_concat(string_concat(said_, "' ("), string_concat(here_, ")"));
-        drop list_push(out, Heir{ address: at, said: move(said_) });
+        drop list_push(out, Heir{ address: at, class_: own.i, said: move(said_) });
         pass NIL;
     }
     if (depth > 30i64) { pass NIL; }

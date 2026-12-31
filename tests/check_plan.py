@@ -397,7 +397,7 @@ if faults:
     sys.exit(1)
 if "--self-test" in sys.argv:
     # These take a while and ask gdb a lot, so they're done once, and not in each copy
-    for words in (["scripts/gen_commands.py", "--check"], ["scripts/gen_printable.py", "--check"], ["scripts/gen_signals.py", "--check"], ["scripts/gen_npk_errors.py", "--check"], ["tests/views.py", "--self-test"]):
+    for words in (["scripts/gen_commands.py", "--check"], ["scripts/gen_printable.py", "--check"], ["scripts/gen_signals.py", "--check"], ["scripts/gen_npk_errors.py", "--check"], ["scripts/gen_views.py", "--check"], ["tests/views.py", "--self-test"]):
         r = subprocess.run([sys.executable, *words], cwd=ROOT, capture_output=True, text=True)
         if r.returncode:
             print(r.stdout + r.stderr)

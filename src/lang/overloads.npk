@@ -32,6 +32,7 @@ use "./cpp_names.npk".*;
 use "./cpp_types.npk".*;
 use "./cpp.npk".*;
 use "../cmd/running.npk".*;
+use "../view/show.npk".*;
 
 // A function that could be meant. A member that isn't static takes the object first.
 #[derive(Copy)]
@@ -94,10 +95,32 @@ pub func:written_parameters = List<TypeId>(Desk->:d, TypeId:f) never fails {
     for (int64:i in 0i64...n) { TypePart:p = raw type_part(d, f, i); if (!p.shared) { drop list_push(@out, p.type); } }
     pass out;
 };
+// Whether something is `const` or `volatile`: 1 and 2.
+func:marks_of = int64(Desk->:d, TypeId:given) never fails {
+    int64:marks = 0i64;
+    TypeId:t = given;
+    for (int64:turn in 0i64...20i64) {
+        TypeKind:k = d.s.types[t.i].kind;
+        if (k == TypeKind.Const) { marks = marks | 1i64; } else if (k == TypeKind.Volatile) { marks = marks | 2i64; } else if (k != TypeKind.Named && !(raw is_quality(k))) { break; }
+        t = d.s.types[t.i].target;
+    }
+    pass marks;
+};
+// How far an object is from what a function of its class expects: the same marks are nearest, then more of them, and then fewer.
+func:object_distance = int64(Desk->:d, TypeId:object, Candidate:c) never fails {
+    if (!c.has_object) { pass 0i64; }
+    int64:n = raw part_count(d, c.type);
+    if (n == 0i64) { pass 0i64; }
+    TypeId:me = raw plain_type(d, (raw type_part(d, c.type, 0i64)).type);
+    if (d.s.types[me.i].kind != TypeKind.Pointer) { pass 0i64; }
+    int64:has = raw marks_of(d, object);
+    int64:wants = raw marks_of(d, d.s.types[me.i].target);
+    pass is (has == wants) : 0i64 : is ((has & ~wants) == 0i64) : 1i64 : 2i64;
+};
 // The best one for some values: none of its parameters is further away than those of the others. -1 if nothing fits.
-func:best_of = int64(Desk->:d, List<Candidate>->:all, List<ValueId>->:given) never fails {
+func:best_of = int64(Desk->:d, List<Candidate>->:all, List<ValueId>->:given, TypeId:object) never fails {
     // Without anything given there's nothing to compare
-    if ((<-given).count == 0i64 && (<-all).count > 0i64) { pass 0i64; }
+    if ((<-given).count == 0i64 && (<-all).count > 0i64 && object.i == 0i64) { pass 0i64; }
     // With too few for all of them the first one says so
     bool:enough = false;
     for (int64:i in 0i64...(<-all).count) { if ((raw written_parameters(d, (<-all)[i].type)).count <= (<-given).count) { enough = true; } }
@@ -118,6 +141,7 @@ func:best_of = int64(Desk->:d, List<Candidate>->:all, List<ValueId>->:given) nev
             drop list_push(@ranks, r);
         }
         if (!fits) { continue; }
+        if (object.i != 0i64) { drop list_push(@ranks, raw object_distance(d, object, (<-all)[i])); }
         bool:better = best < 0i64;
         if (best >= 0i64) {
             bool:nowhere_worse = true;
@@ -198,7 +222,7 @@ pub func:result_of = ValueId(Desk->:d, TypeId:f) never fails {
 pub func:call_named = ValueId(Desk->:d, string:name, List<ValueId>->:given, bool:quiet) never fails {
     List<Candidate>:all = raw functions_named(d, name);
     if (all.count == 0i64) { pass NO_VALUE; }
-    int64:k = is (raw is_on(d, S_OVERLOAD_RESOLUTION)) : raw best_of(d, @all, given) : 0i64;
+    int64:k = is (raw is_on(d, S_OVERLOAD_RESOLUTION)) : raw best_of(d, @all, given, NO_TYPE) : 0i64;
     if (k < 0i64) { pass raw not_resolved(d, "Cannot resolve function ", name); }
     if (quiet) { pass raw result_of(d, all[k].type); }
     Place:p = raw place_of(@d.s, @d.dw, all[k].entry);
@@ -211,12 +235,17 @@ pub func:call_named = ValueId(Desk->:d, string:name, List<ValueId>->:given, bool
 pub func:call_member = ValueId(Desk->:d, ValueId:given_object, string:name, List<ValueId>->:given, bool:straight, bool:quiet) never fails {
     ValueId:object = given_object;
     TypeId:own = raw plain_type(d, raw value_type(d, object));
+    // A view may know what it gives. That works without a program that runs, and when the compiler has left the function out
+    if (!straight && (!quiet || d.s.values[object.i].whereabouts == Whereabouts.Memory)) {
+        ValueId:known = NO_VALUE;
+        if (raw view_method(d, object, name, given, @known)) { pass is (d.failed) : NO_VALUE : known; }
+    }
     List<Candidate>:all = raw members_named(d, own, name, 0i64);
     if (all.count == 0i64) {
         drop wrong_name(d, Code.ExprTypes, "Couldn't find method ", string_concat(string_concat(raw type_name(d, own), "::"), name), "");
         pass NO_VALUE;
     }
-    int64:k = is (raw is_on(d, S_OVERLOAD_RESOLUTION)) : raw best_of(d, @all, given) : 0i64;
+    int64:k = is (raw is_on(d, S_OVERLOAD_RESOLUTION)) : raw best_of(d, @all, given, raw value_type(d, object)) : 0i64;
     if (k < 0i64) { pass raw not_resolved(d, "Cannot resolve method ", string_concat(string_concat(raw type_name(d, own), "::"), name)); }
     Candidate:c = all[k];
     if (quiet) { pass raw result_of(d, c.type); }
@@ -265,7 +294,7 @@ pub func:call_operator = ValueId(Desk->:d, string:sign, List<ValueId>->:given, b
     for (int64:i in 1i64...(<-given).count) { drop list_push(@rest, (<-given)[i]); }
     if (raw is_struct_kind(d.s.types[own.i].kind)) {
         List<Candidate>:all = raw members_named(d, own, name, 0i64);
-        if (all.count > 0i64) { if ((raw best_of(d, @all, @rest)) >= 0i64) { pass raw call_member(d, a, name, @rest, false, quiet); } }
+        if (all.count > 0i64) { if ((raw best_of(d, @all, @rest, raw value_type(d, a))) >= 0i64) { pass raw call_member(d, a, name, @rest, false, quiet); } }
     }
     // Where everybody sees it, and where the types of both sides are declared
     for (int64:turn in 0i64...(<-given).count + 1i64) {
@@ -278,7 +307,7 @@ pub func:call_operator = ValueId(Desk->:d, string:sign, List<ValueId>->:given, b
             scope = raw copy_of(raw part(own_name, 0i64, parts[parts.count - 1i64].from_));
         }
         List<Candidate>:all = raw functions_named(d, string_concat(scope, name));
-        if (all.count > 0i64) { some = true; if ((raw best_of(d, @all, given)) >= 0i64) { pass raw call_named(d, string_concat(scope, name), given, quiet); } }
+        if (all.count > 0i64) { some = true; if ((raw best_of(d, @all, given, NO_TYPE)) >= 0i64) { pass raw call_named(d, string_concat(scope, name), given, quiet); } }
     }
     if (some) { pass raw not_resolved(d, "Cannot resolve function ", name); }
     pass NO_VALUE;

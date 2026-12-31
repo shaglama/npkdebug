@@ -44,6 +44,7 @@ use "./running.npk".*;
 use "../run/prologue.npk".*;
 use "./disassemble.npk".*;
 use "../lang/language.npk".*;
+use "../view/show.npk".*;
 
 // --- where a frame is ------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -121,6 +122,11 @@ func:put_shown = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, string:name) never 
     pass NIL;
 };
 
+// Whether a view says something short of a value, or of what a reference leads to.
+func:is_viewed = bool(Desk->:d, TypeId:t, Look->:l) never fails {
+    TypeId:p = raw plain_type(d, t);
+    pass raw has_view(d, is (d.s.types[p.i].kind == TypeKind.Reference) : d.s.types[p.i].target : p, l);
+};
 func:is_scalar = bool(Desk->:d, TypeId:t) never fails {
     TypeId:p = raw plain_type(d, t);
     TypeKind:k = d.s.types[p.i].kind;
@@ -212,7 +218,7 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
             if (both_names) { drop put_byte(o, 61u8); drop put(o, name); drop put(o, "@entry"); }
             drop put_byte(o, 61u8);
             if (bad) { d.failed = true; drop buf_clear(@d.said); drop put(@d.said, said_); }
-            if (!bad && l.plain_only && !(raw is_scalar(d, raw value_type(d, v)))) { drop put(o, "..."); }
+            if (!bad && l.plain_only && !(raw is_scalar(d, raw value_type(d, v))) && !(raw is_viewed(d, raw value_type(d, v), @l))) { drop put(o, "..."); }
             else { drop put_shown(d, o, v, @l, ""); }
         }
         if (shows_entry) {

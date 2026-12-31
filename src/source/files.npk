@@ -53,7 +53,7 @@ pub func:source_path = string(Desk->:d) never fails {
 func:is_file = bool(Desk->:d, string:path) never fails { pass raw is_regular(raw k_facts(path, d.b)); };
 
 // Where a source file is, or an empty text.
-func:whereabouts = string(Desk->:d, int64:file) never fails {
+pub func:whereabouts = string(Desk->:d, int64:file) never fails {
     string:shown = raw substituted(d, raw shown_name(d, file));
     string:folder = raw substituted(d, raw copy_of(raw name_text(@d.s, d.src.files[file].folder)));
     if ((raw is_absolute(shown)) && (raw is_file(d, shown))) { pass shown; }
@@ -76,6 +76,14 @@ func:whereabouts = string(Desk->:d, int64:file) never fails {
     pass "";
 };
 
+// When the program or the library was made that has a unit, in seconds, or 0 if nobody knows.
+func:made_at = int64(Desk->:d, UnitId:u) never fails {
+    if (u.i == 0i64) { pass 0i64; }
+    ImageId:i = d.s.units[u.i].image;
+    if (i.i == 0i64) { pass 0i64; }
+    int64:f = d.s.images[i.i].file;
+    pass is (f < 0i64) : 0i64 : d.f.maps[f].changed;
+};
 // The row in `opened` of a source file. It's read now if nobody has asked before.
 pub func:open_source = int64(Desk->:d, int64:file) never fails {
     for (int64:i in 0i64...d.opened.count) { if (d.opened[i].file == file) { pass i; } }
@@ -90,6 +98,9 @@ pub func:open_source = int64(Desk->:d, int64:file) never fails {
             for (int64:i in 0i64...o.bytes.len) { if ((raw get8(o.bytes.held, i)) == 10u8) { drop list_push(@o.starts, i + 1i64); } }
             // The last line may have no end
             if (o.starts[o.starts.count - 1i64] != o.bytes.len) { drop list_push(@o.starts, o.bytes.len + 1i64); }
+            // Its lines may be others than those that the compiler saw
+            int64:made = raw made_at(d, d.src.files[file].unit_);
+            if (made != 0i64 && o.bytes.changed > made) { drop warn(d, "Source file is more recent than executable."); }
         }
     }
     drop list_push(@d.opened, move(o));

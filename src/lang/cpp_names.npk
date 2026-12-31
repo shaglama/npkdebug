@@ -189,8 +189,12 @@ pub func:signature_of = string(Desk->:d, DieRef:e) never fails {
     if (said.len > 0i64) { pass said; }
     Buf:o = raw buf_new();
     drop put(@o, raw scoped_name(d, e));
-    // As the linker's names have it: `char const*`
-    if (o.len > 0i64) { drop put(@o, raw canonical_words(raw parameters_of(d, raw type_of(d, e)))); }
+    // As the linker's names have it: `char const*`. A name with a lambda in it can't be put in order, so it stays as it is
+    if (o.len > 0i64) {
+        string:takes = raw parameters_of(d, raw type_of(d, e));
+        bool:odd = (raw find(raw buf_view(@o), "<lambda(", 0i64)) >= 0i64;
+        if (odd) { drop put(@o, takes); } else { drop put(@o, raw canonical_words(takes)); }
+    }
     pass raw buf_take(@o);
 };
 

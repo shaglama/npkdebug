@@ -1,0 +1,481 @@
+# Values of the types of C++'s and Rust's libraries, shown by what they hold, views of one's own, and `explore` (WP-36). More of it
+# is asked in the talks `views …` and `explored` (tests/talks.py).
+
+== containers_are_shown_by_what_they_hold
+program: containers
+>> break stop
+>> run
+> backtrace
+#0  stop () at containers.cc:55
+#1  {addr} in with (list=std::initializer_list of length 3 = {...}, reference=std::vector of length 3, capacity 8 = {...}, pointer={addr}) at containers.cc:57
+#2  {addr} in main () at containers.cc:167
+>> continue
+>> up
+> print numbers
+$1 = std::vector of length 3, capacity 8 = {1, 2, 3}
+> print ages
+$2 = std::map with 3 elements = {[1] = "one", [2] = "two", [3] = "three"}
+> print -pretty -- holder
+$3 = {
+  inner = std::vector of length 2, capacity 2 = {1, 2},
+  title = "t",
+  index = std::map with 1 element = {
+    [1] = 2
+  }
+}
+> print unique_
+$4 = std::set with 3 elements = {[0] = 1, [1] = 2, [2] = 3}
+> print/x triple
+$5 = std::tuple containing = {[0] = 0x1, [1] = 0x4004000000000000, [2] = "three"}
+> print maybe_text
+$6 = std::optional = {[contained value] = "yes"}
+> print shared
+$7 = std::shared_ptr<int> (use count 3, weak count 1) = {get() = {addr}}
+> print path
+$8 = filesystem::path "/usr/include/stdio.h" = {[root-directory] = "/", [1] = "usr", [2] = "include", [3] = "stdio.h"}
+> print queue_.size()
+$9 = 303
+> print ages.size()
+$10 = 3
+> print numbers[1] + 1
+$11 = 3
+> whatis words
+type = std::vector<std::string>
+> print -raw-values -elements 3 -- numbers
+$12 = {<std::_Vector_base<int, std::allocator<int> >> = {_M_impl = {<std::allocator<int>> = {<std::__new_allocator<int>> = {<No data fields>}, <No data fields>}, <std::_Vector_base<int, std::allocator<int> >::_Vector_impl_data> = {_M_start = {addr}, _M_finish = {addr}, _M_end_of_storage = {addr}}, <No data fields>}}, <No data fields>}
+
+== a_view_of_ones_own
+program: containers
+differs: D gdb needs a program in Python for that
+>> break stop
+>> run
+>> continue
+>> up
+> print points
+$1 = std::vector of length 2, capacity 2 = {{x = 1, y = 2}, {x = 3, y = 4}}
+> source {dir}/containers.view
+> print points
+$2 = std::vector of length 2, capacity 2 = {(1, 2), (3, 4)}
+> print *(Circle *) shape.get()
+$3 = circle of radius 2, about 12 large = {name = "shape"}
+> print ((Circle *) shape.get())->area() * 2
+$4 = 24
+> print holder
+$5 = holder "t" with one entry = {1, 2}
+> print -raw-values -- points[0]
+$6 = {x = 1, y = 2}
+> info pretty-printer Point
+views of {dir}/containers.view:
+  Point
+> disable pretty-printer Point
+1 printer disabled
+{n} of {n} printers enabled
+> print points
+$7 = std::vector of length 2, capacity 2 = {{x = 1, y = 2}, {x = 3, y = 4}}
+> enable pretty-printer Point
+1 printer enabled
+{n} of {n} printers enabled
+> print point_set
+$8 = std::set with 1 element = {[0] = (5, 6)}
+
+== a_file_of_views_counts_as_a_whole
+program: containers
+>> break stop
+>> run
+>> continue
+>> up
+> source {dir}/broken.view
+! {dir}/broken.view:7: the brackets of the label don't belong together
+> print points
+$1 = std::vector of length 2, capacity 2 = {{x = 1, y = 2}, {x = 3, y = 4}}
+> source {dir}/nosuch.view
+! warning: {dir}/nosuch.view: No such file or directory
+
+== a_damaged_container_ends
+program: containers
+differs: C gdb goes on up to the limit, or takes a part of a length for all of it
+>> break stop
+>> run
+>> continue
+>> up
+>> set var chain._M_impl._M_node._M_next->_M_next = chain._M_impl._M_node._M_next
+> print chain
+$1 = std::__cxx11::list = {[0] = 7, <it comes back to a part from before>}
+>> set var text._M_string_length = 0x7ffffffffffffff0
+> print text
+$2 = <error: a length of 9223372036854775792 can't be right>
+>> set var ages._M_t._M_impl._M_node_count = 100
+>> set var ages._M_t._M_impl._M_header._M_left->_M_right = ages._M_t._M_impl._M_header._M_left
+> print ages
+$3 = std::map with 100 elements = {[1] = "one", <it comes back to a part from before>}
+>> set var anything._M_manager = 5
+> print anything
+$4 = std::any with an unknown type
+
+== what_an_any_holds
+program: wrapped
+differs: B its printer fails for a pair
+>> break stop
+>> run
+>> up
+> print d
+$1 = std::any containing std::pair<int, int> = {[contained value] = {first = 1, second = 2}}
+> info locals ^d$
+d = std::any containing std::pair<int, int> = {[contained value] = {first = 1, second = 2}}
+
+== a_pair_in_an_optional
+program: wrapped
+differs: A its printer takes a pair for None
+>> break paths
+>> run
+>> next 9
+> print op
+$1 = std::optional = {[contained value] = {first = 1, second = 2}}
+
+== a_class_of_the_library_is_opened
+program: containers
+differs: C `ptype` shows only its name, as `whatis` does
+>> break stop
+>> run
+>> continue
+>> up
+> ptype numbers
+type = class std::vector<int> [with _Tp = int, _Alloc = std::allocator<int>] : protected std::_Vector_base<_Tp, _Alloc> {
+{...}
+    std::vector<_Tp, _Alloc> & operator=(const std::vector<_Tp, _Alloc> &);
+{...}
+}
+> whatis numbers
+type = std::vector<int>
+
+== types_of_the_library_may_be_named_as_they_are_shown
+program: wrapped
+differs: C it says `std::vector<int>`, and finds it only as `std::vector<int, std::allocator<int> >`
+>> break stop
+>> run
+>> up
+> whatis std::vector<int>
+type = std::vector<int>
+> whatis Box<std::vector<int>>
+type = Box<std::vector<int> >
+> print *(std::map<int, std::map<int, int>> *) &mm
+$1 = std::map with 1 element = {[1] = std::map with 1 element = {[2] = 3}}
+> print sizeof(std::map<std::string, std::vector<std::string>>)
+$2 = 48
+> whatis std::vector<fs::path>
+type = std::vector<std::filesystem::__cxx11::path>
+> break std::vector<std::string>::~vector
+Breakpoint 2 at {addr}: file {*}/stl_vector.h, line {n}.
+
+== a_span_has_methods
+program: containers
+differs: D its printers have no methods for it
+>> break stop
+>> run
+>> continue
+>> up
+> print window
+$1 = std::span of length 2 = {1, 2}
+> print window.size()
+$2 = 2
+> print window[1]
+$3 = 2
+
+== the_method_for_what_is_not_constant
+program: constness
+differs: A it takes the method for constant objects
+>> break printf
+>> run
+>> up
+> print d
+$1 = {<S> = {v = 9}, own = 0}
+> print d.get()
+$2 = 2
+> print cd.get()
+$3 = 1
+
+== containers_of_rust
+program: holds
+differs: C it comes without printers for Rust, and shows how they're made
+>> break holds::stop
+>> run
+> backtrace 1
+#0  holds::stop (list={addr}, text=..., own="own") at holds.rs:24
+>> up
+> print text
+$1 = "hello"
+> print no_text
+$2 = ""
+> print long_text
+$3 = 'x' <repeats 200 times>...
+> print numbers
+$4 = Vec(size=3) = {1, 2, 3}
+> print no_numbers
+$5 = Vec(size=0)
+> print words
+$6 = Vec(size=2) = {"one", "two"}
+> print points
+$7 = Vec(size=2) = {holds::Point {x: 1, y: 2}, holds::Point {x: 3, y: 4}}
+> print nested
+$8 = Vec(size=3) = {Vec(size=1) = {1}, Vec(size=2) = {2, 3}, Vec(size=0)}
+> print units
+$9 = Vec(size=2) = {(), ()}
+> print queue
+$10 = VecDeque(size=7) = {2, 3, 4, 5, 6, 7, 8}
+> print ages
+$11 = HashMap(size=1) = {["one"] = 1}
+> print single
+$12 = HashSet(size=1) = {42}
+> print sorted
+$13 = BTreeMap(size=3) = {[0] = "v0", [1] = "v1", [2] = "v2"}
+> print deep
+$14 = BTreeMap(size=40) = {[0] = 0, [1] = 1, [2] = 4, [3] = 9, [4] = 16, [5] = 25, [6] = 36, [7] = 49, [8] = 64, [9] = 81, [10] = 100, [11] = 121, [12] = 144, [13] = 169, [14] = 196, [15] = 225, [16] = 256, [17] = 289, [18] = 324, [19] = 361, [20] = 400, [21] = 441, [22] = 484, [23] = 529, [24] = 576, [25] = 625, [26] = 676, [27] = 729, [28] = 784, [29] = 841, [30] = 900, [31] = 961, [32] = 1024, [33] = 1089, [34] = 1156, [35] = 1225, [36] = 1296, [37] = 1369, [38] = 1444, [39] = 1521}
+> print set
+$15 = BTreeSet(size=3) = {1, 2, 3}
+> print linked
+$16 = LinkedList(size=2) = {1, 2}
+> print heap
+$17 = BinaryHeap(size=3) = {5, 1, 2}
+> print boxed
+$18 = (*mut i32) {addr}
+> print boxed_point
+$19 = (*mut holds::Point) {addr}
+> print boxed_slice
+$20 = alloc::boxed::Box<[i32], alloc::alloc::Global> [1, 2]
+> print boxed_text
+$21 = "boxed"
+> print shared
+$22 = Rc(strong=2, weak=1) = {value = 6, strong = 2, weak = 1}
+> print weak
+$23 = Weak(strong=2, weak=1)
+> print shared_text
+$24 = Rc(strong=1, weak=0) = {value = "rc", strong = 1, weak = 0}
+> print cell
+$25 = Cell = {value = 9}
+> print ref_cell
+$26 = RefCell(borrow=0) = {value = Vec(size=1) = {1}, borrow = 0}
+> print borrowed
+$27 = RefCell(borrow=1) = {value = 10, borrow = 1}
+> print no_weak
+$28 = Weak(dangling)
+> print mutex
+$29 = Mutex = {value = 11}
+> print held
+$30 = Mutex(locked) = {value = "held"}
+> print lock
+$31 = RwLock = {value = 12}
+> print read
+$32 = RwLock(readers=2) = {value = Vec(size=2) = {1, 2}}
+> print atomic
+$33 = 13
+> print flag
+$34 = true
+> print counters
+$35 = (1099511627776, 7, 0x0)
+> print non_zero
+$36 = 14
+> print wait
+$37 = 1.500000000s
+> print nap
+$38 = 3.000000070s
+> print maybe
+$39 = core::option::Option<alloc::string::String>::Some("some")
+> print nothing
+$40 = core::option::Option<alloc::string::String>::None
+> print wrong
+$41 = core::result::Result<i32, alloc::string::String>::Err("bad")
+> print maybe_box
+$42 = core::option::Option<alloc::boxed::Box<i32, alloc::alloc::Global>>::Some({addr})
+> print os
+$43 = "os"
+> print path
+$44 = "/usr/lib"
+> print path_view
+$45 = "/usr/lib"
+> print c_text
+$46 = "c"
+> print c_view
+$47 = "c"
+> print slice
+$48 = &[i32] [2, 3]
+> print holder
+$49 = holds::Holder {name: "h", list: Vec(size=2) = {1, 2}, map: HashMap(size=1) = {[1] = "a"}}
+> print reference
+$50 = (*mut alloc::vec::Vec<i32, alloc::alloc::Global>) {addr}
+> print *reference
+$51 = Vec(size=3) = {1, 2, 3}
+> print -raw-values -- shared
+$52 = alloc::rc::Rc<i32, alloc::alloc::Global> {ptr: core::ptr::non_null::NonNull<alloc::rc::RcInner<i32>> {pointer: {addr}}, phantom: core::marker::PhantomData<alloc::rc::RcInner<i32>>, alloc: alloc::alloc::Global}
+
+== a_value_is_explored
+program: explored
+>> break stop
+>> run
+>> up
+> explore k
+The value of 'k' is of type 'whole' which is a typedef of type 'int'
+'k' is a scalar value of type 'int'.
+k = 6
+> explore a.p
+The value of 'a.p' is of type 'pair' which is a typedef of type 'struct {...}'
+The value of 'a.p' is a struct/class of type 'struct {...}' with the following fields:
+
+  a = 1 .. (Value of type 'int')
+  b = 2 .. (Value of type 'int')
+> explore z
+The value of 'z' is a struct/class of type 'struct none' with no fields.
+> explore enum e
+'enum e' is an enumerated type.
+> explore type whole
+The type 'whole' is a typedef of type 'int'.
+'whole' is a scalar type.
+> explore type a.ps[0].a
+'a.ps[0].a' is of type 'int'.
+'int' is a scalar type.
+> explore value a.e
+'a.e' is a scalar value of type 'enum e'.
+a.e = Y
+> explore
+! ERROR: 'explore' requires an argument.
+> explore value
+! ERROR: 'explore value' requires an argument.
+> explore nosuch
+! 'nosuch' neither evaluates to a value nor is a type in the current context.
+> explore value int
+!  'int' does not evaluate to a value in the current context.
+> explore type nosuch
+! 'nosuch' is not a type or value in the current context.
+
+== members_without_a_name_are_explored
+program: containers
+differs: B gdb wants to join its name, and there's none
+>> break stop
+>> run
+> explore type std::string::_Alloc_hider
+'std::string::_Alloc_hider' is a struct/class with the following fields:
+
+  std::allocator<char> = <Enter 0 to explore this base class of type 'std::allocator<char>'>
+                  _M_p = <Enter 1 to explore this field of type 'std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >::pointer'>
+
+Enter the field number of choice:
+> explore std::string
+The type 'std::string' is a typedef of type 'std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >'.
+'std::string' is a struct/class with the following fields:
+
+       _M_dataplus = <Enter 0 to explore this field of type 'std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >::_Alloc_hider'>
+  _M_string_length = <Enter 1 to explore this field of type 'std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >::size_type'>
+         <no name> = <Enter 2 to explore this field of type 'union {...}'>
+
+Enter the field number of choice:
+
+== containers_of_llvms_library
+program: containers-libcxx
+differs: C it comes without printers for libc++, and shows how they're made
+>> break stop
+>> run
+> backtrace
+#0  stop () at containers.cc:55
+#1  {addr} in with (list=std::initializer_list of length 3 = {...}, reference=std::vector of length 3, capacity 8 = {...}, pointer={addr}) at containers.cc:57
+#2  {addr} in main () at containers.cc:167
+>> continue
+>> up
+> print text
+$1 = "hello"
+> print longer
+$2 = 'x' <repeats 200 times>...
+> print view
+$3 = "a view"
+> print numbers
+$4 = std::vector of length 3, capacity 8 = {1, 2, 3}
+> print flags
+$5 = std::vector<bool> of length 4, capacity 64 = {true, false, true, true}
+> print queue_
+$6 = std::deque with 303 elements = {1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196...}
+> print chain
+$7 = std::list = {[0] = 7, [1] = 8, [2] = 9}
+> print no_chain
+$8 = empty std::list
+> print forward
+$9 = std::forward_list = {[0] = 1, [1] = 2}
+> print ages
+$10 = std::map with 3 elements = {[1] = "one", [2] = "two", [3] = "three"}
+> print no_ages
+$11 = std::map with 0 elements
+> print unique_
+$12 = std::set with 3 elements = {[0] = 1, [1] = 2, [2] = 3}
+> print hashed_words
+$13 = std::unordered_map with 1 element = {["k"] = 1}
+> print hashed_set
+$14 = std::unordered_set with 1 element = {[0] = 42}
+> print pile
+$15 = std::stack wrapping: std::deque with 2 elements = {1, 2}
+> print couple
+$16 = {first = 1, second = "pair"}
+> print triple
+$17 = std::tuple containing = {[0] = 1, [1] = 2.5, [2] = "three"}
+> print no_tuple
+$18 = empty std::tuple
+> print maybe_text
+$19 = std::optional = {[contained value] = "yes"}
+> print not_at_all
+$20 = std::optional [no contained value]
+> print either
+$21 = std::variant [index 1] = {"text"}
+> print anything
+$22 = std::any containing int = {[contained value] = 42}
+> print any_text
+$23 = std::any containing std::string = {[contained value] = "s"}
+> print owner
+$24 = std::unique_ptr<int> = {get() = {addr}}
+> print shared
+$25 = std::shared_ptr<int> (use count 3, weak count 1) = {get() = {addr}}
+> print no_shared
+$26 = std::shared_ptr<int> (empty) = {get() = 0x0}
+> print weak
+$27 = std::weak_ptr<int> (use count 3, weak count 1) = {get() = {addr}}
+> print bits
+$28 = std::bitset = {[1] = 1, [2] = 1, [4] = 1, [7] = 1}
+> print counter
+$29 = std::atomic<int> = { 3 }
+> print it
+$30 = 1
+> print map_it
+$31 = {first = 1, second = "one"}
+> print seconds
+$32 = std::chrono::duration = { 90s }
+> print moment
+$33 = std::chrono::sys_time = { 1700000000s [2023-11-14 22:13:20] }
+> print window
+$34 = std::span of length 2 = {1, 2}
+> print path
+$35 = filesystem::path "/usr/include/stdio.h"
+> print error
+$36 = std::error_code = {std::__1::error_category: 2}
+> print order
+$37 = std::strong_ordering::less
+> print holder
+$38 = {inner = std::vector of length 2, capacity 2 = {1, 2}, title = "t", index = std::map with 1 element = {[1] = 2}}
+> print deep
+$39 = std::map with 2 elements = {[1] = std::vector of length 2, capacity 2 = {"a", "b"}, [2] = std::vector of length 0, capacity 0}
+> print pointers
+$40 = std::vector of length 2, capacity 2 = {std::shared_ptr<int> (use count 3, weak count 1) = {get() = {addr}}, std::shared_ptr<int> (empty) = {get() = 0x0}}
+> print numbers.size()
+$41 = 3
+> print ages.size()
+$42 = 3
+> print words[1]
+$43 = "two"
+> print *owner
+$44 = 11
+> whatis ages
+type = std::map<int, std::string>
+> whatis std::vector<int>
+type = std::vector<int>
+> ptype holder
+type = struct Holder {
+    std::vector<int> inner;
+    std::string title;
+    std::map<int, int> index;
+}
+> print -raw-values -- numbers
+$45 = {__begin_ = {addr}, __end_ = {addr}, __cap_ = {addr}, __padding1_550_ = {<No data fields>}, __alloc_ = {<std::__1::__non_trivial_if<true, std::__1::allocator<int> >> = {<No data fields>}, <No data fields>}, __padding2_550_ = {<No data fields>}}

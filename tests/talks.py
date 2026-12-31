@@ -3,6 +3,7 @@
 A talk is a program and what's said to the debugger, one command after the other, so that an answer may depend on those
 before it. The number in front of a value isn't compared, for gdb uses one up for an answer that it then can't give.
 """
+import os
 import re
 import subprocess
 
@@ -512,6 +513,17 @@ def no_memory():
     yield from ("break leaf", "run", f"break *{at}", "info breakpoints", "continue", "run", "info breakpoints", "continue", "kill", "starti", "info breakpoints", "continue")
 
 
+def newer():
+    """A source that has changed since the program was made. That's said once, when it's read."""
+    folder = harness.ROOT / "build/tmp/newer"
+    folder.mkdir(parents=True, exist_ok=True)
+    made = harness.build("calls").stat().st_mtime
+    for name, later in (("calls.c", 10), ("parts.c", -10)):
+        (folder / name).write_bytes((harness.SOURCES / name).read_bytes())
+        os.utime(folder / name, (made + later, made + later))
+    yield from [f"set substitute-path {harness.SOURCES} {folder}", "info line 5", "info source", "break leaf", "list 1", "list", "run", "frame", "next", "directory", "list 1", "list", "bt", "kill", f"file {harness.build('parts')}", "list main", "list"]
+
+
 def questions(name):
     """The lines of tests/questions/NAME.txt, one after the other. Each part begins without breakpoints and without a program that runs."""
     def talk():
@@ -610,7 +622,7 @@ def odd_signs():
 
 TALKS = {
     **{f"script {n}": ("resting" if n == "threads" else "calls", script(n)) for n in ("own", "loops", "hooks", "stops", "pipes", "frames", "threads")},
-    "stubs": ("calls", stubs), "chosen": ("chosen", chosen), "spaces": ("spaces", spaces), "probes": ("calls", probes), "patterns": ("calls", patterns), "logging": ("calls", logging), "odd signs": ("calls", odd_signs),
+    "stubs": ("calls", stubs), "chosen": ("chosen", chosen), "spaces": ("spaces", spaces), "probes": ("calls", probes), "patterns": ("calls", patterns), "logging": ("calls", logging), "newer": ("calls", newer), "odd signs": ("calls", odd_signs),
     **{f"lists {p}": (p, lists(p)) for p in ("calls", "values", "values-clang", "kinds", "scopes", "scopes-fast", "scopes-clang", "fast", "pieces", "pieces-clang", "parts", "folded-2", "folded-clang", "threads", "values-dwarf4", "values-dwarf3", "calls-symbols", "registers")},
     "instructions": ("calls", instructions), **{f"disassembled {p}": (p, disassembled(p)) for p in ("calls", "values-clang", "fast", "folded-2", "folded-clang", "pieces", "pieces-clang", "scopes-fast", "parts", "bare", "beginnings")},
     **{f"watching {p}": (p, questions(f"watching-{p}")) for p in ("watched", "pointed", "calls", "fast", "folded-2", "values", "signals")},
@@ -624,6 +636,11 @@ TALKS = {
     "library types": ("library", questions("library-types")), **{f"{p} walk": (p, questions("library-walk")) for p in ("library", "library-fast")},
     **{f"objects-clang {w}": ("objects-clang", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names")},
     **alone("letters", "values", "letters"), **alone("large", "large", "large"), "left out": ("left-out", questions("left-out")), "sizes": ("sizes", questions("sizes")), **alone("offsets", "calls", "offsets"),
+    **{f"views {w}": ("containers", questions(f"views-{w}")) for w in ("values", "settings", "methods", "types", "arguments", "damaged", "names")}, "views inside": ("wrapped", questions("views-inside")),
+    "LLVM's library": ("containers-libcxx", questions("llvm-library")),
+    **{p: (p, questions(p)) for p in ("constness", "named", "explored", "explored-too")},
+    **{p: (p, questions("arguments")) for p in ("arguments", "arguments-clang")},
+    **alone("mixed", "mixed", "mixed"),
     # Rust
     **{f"rusty {w}": ("rusty", questions(f"rust-{w}")) for w in ("values", "expressions", "more", "functions")},
     **{f"step {p}": (p, by_lines("rusty::main", n, "step")) for p, n in (("rusty", 110), ("rusty-fast", 100))}, "next rusty-v0": ("rusty-v0", by_lines("rusty::borrowed", 30, "next", "step", "next")),
@@ -649,7 +666,7 @@ TALKS = {
     **{f"places {program}": (program, places(last)) for program, last in {"calls": 45, "values": 60, "fast": 30, "pieces": 45, "pieces-clang": 45, "values-clang": 60, "threads": 40,
                                                                          "signals": 30, "kinds": 60, "parts": 40, "values-dwarf4": 60}.items()},
 }
-SETUP = ["set width 0", "set height 0", "set confirm off", "set environment LINES 24", "set environment COLUMNS 80"]
+SETUP = ["set width 0", "set height 0", "set confirm off", "set environment LINES 24", "set environment COLUMNS 80", "disable pretty-printer"]
 
 # Where npkdebug says something else, and why
 ALLOWED = [
@@ -674,8 +691,24 @@ ALLOWED = [
     (r"print \(char \[8\]\)ld", "gdb leaves out the character in front of an incomplete one"),
     # Of the talks about C++
     (r"set auto-load off", "it's about Python, which gdb would show these types with"),
+    (r"(disable|enable|info) pretty-printer.*", "npkdebug has views of its own, and other numbers of them"),
     (r"print \(shop::(Left|Right) \*\)base", "a virtual base lies elsewhere, and gdb leaves the pointer where it was"),
+    (r"explore \*0", "what an int points to is an int in gdb's Python, and a long everywhere else"),
 ]
+# And in one talk only
+ALLOWED_IN = {
+    "library types": [(r"(whatis|break) std::(vector|map)<.*", "gdb knows these only with all that the library fills in"), (r"info breakpoints", "one of them only npkdebug has found")],
+    **{n: [(r"ptype va", "gdb says that a function with any parameters has none"), (r"whatis (Ch<'a'>|L<-5l?>)", "gdb knows the first only as Ch<(char)97>, and has other words for what isn't there")] for n in ("arguments", "arguments-clang")},
+    "LLVM's library": [(r"ptype (flags|hashed)", "npkdebug also says a class's own name for a type where gdb doesn't find it"), (r"ptype call", "gdb writes out the class of a lambda among the parameters")],
+    "views methods": [(r"print window(\[1\]|\.size\(\))", "gdb has no method for std::span")],
+    "views types": [(r"ptype (numbers|words|ages|texts|std::vector<.*)", "gdb shows only the name of a class of the library. For that there's `whatis`"),
+                    (r"whatis (ages\.begin\(\)|map_it)", "gdb doesn't shorten the map's name if there's text in it")],
+    "views damaged": [(r"print (text|ages|chain|numbers|no_queue|anything)", "npkdebug says that a length can't be right, and that a list comes back to itself, where gdb shows what lies there")],
+    "views names": [(r"print &std::_Function_handler<.*", "gdb can't read the name that it says itself")],
+    "views inside": [(r"print d", "gdb's printer for std::any fails for a pair")],
+    "constness": [(r"print d\.get\(\)", "gdb takes the method for constant objects, and this one isn't"), (r"print s\.(two|S::get)\(\)", "C++ takes the one that isn't constant, and gdb the other one or none")],
+    "named": [(r"(print|whatis) ?(b ?\+ ?b|b<<b|5>>b)", "in C these are numbers"), (r"print sizeof\(\*\(long\)&l\)", "gdb knows its type, and not its size")],
+}
 
 
 def plain(text):
@@ -683,6 +716,8 @@ def plain(text):
     text = re.sub(r"(?m)^\$\d+ = ", "$ = ", text)
     # What gdb says of itself, npkdebug says of itself
     text = re.sub(r"\b(process|LWP) \d+", r"\1 N", text).replace("GDB", "npkdebug")
+    # What it does in Python says so when it goes wrong
+    text = re.sub(r"Python Exception <class '[\w.]+'>: [^\n]*\nError occurred in Python: ", "", text)
     # It wonders about the tables of functions that Rust has
     text = re.sub(r"warning: \((Internal error|Error): pc [^\n]*\n", "", text)
     # A table is as wide as those numbers are long
@@ -727,6 +762,12 @@ def even(name, text):
         text = re.sub(r"(\.llvm)\.\d+>", r"\1>", text)
         # Before a pointer to an enum is in its place, gdb wants to see the enum, and says what stands in the way
         text = re.sub(r"\bself=(<error reading variable[^>]*>|0x\w+( <[^>]*>)?)", "self=?", text)
+    if name.startswith("views"):
+        # Its printer for streams fails, and then it shows what it would without one
+        text = re.sub(r"(?m)(^ *stream = |^\$ = )(Python Exception [^\n]*\n)+<incomplete type>", r"\1<incomplete type>", text)
+        # That for std::any fails for a pair, and that for std::optional takes a pair for None
+        text = re.sub(r"(?m)^d = (Python Exception [^\n]*\n|std::any containing std::pair<int, int> = \{\[contained value\] = \{first = 1, second = 2\}\}$)", "d = ?", text)
+        text = re.sub(r"(?m)^(\$|op) = std::optional(?: containing None = (\{first = 1, second = 2\})| = \{\[contained value\] = (\{first = 1, second = 2\})\})", r"\1 = std::optional: \2\3", text)
     if name.endswith("pieces"):
         # The value at the entry, when it's asked for from a call further in
         text = re.sub(r"\bvalue ?= ?(\d+|<optimized out>)", "value=?", text)

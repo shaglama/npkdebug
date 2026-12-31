@@ -1,0 +1,319 @@
+// The names in the expressions of a view (plan doc 04 §7, WP-36): what the view itself has named comes first, then the members of the
+// value, and then all else.
+
+mod:bound;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "../cmd/table.npk".*;
+use "./view_store.npk".*;
+use "../lang/cpp.npk".*;
+use "../lang/language.npk".*;
+use "../cmd/running.npk".*;
+use "../io/block.npk".*;
+use "../lang/rust.npk".*;
+
+// --- names ------------------------------------------------------------------------------------------------------------------------------
+
+pub func:slot_named = int64(Desk->:d, string:name) never fails {
+    int64:i = d.views.slots.count;
+    while (i > d.views.base) decreases i { i = i - 1i64; if (raw same(string_from_bytes(d.views.slots[i].name.ptr, d.views.slots[i].name.len), name)) { pass i; } }
+    pass 0i64 - 1i64;
+};
+// A type that the view has named, or none.
+pub func:bound_type = TypeId(Desk->:d, string:name) never fails {
+    int64:i = raw slot_named(d, name);
+    if (i < 0i64 && (raw same(name, "size_t"))) {
+        // As the program calls it, if it does
+        d.views.reading = false;
+        Scene:s = NO_SCENE;
+        s.in_unit = raw main_unit(d);
+        Meaning:m = raw look_up_exactly(d, @s, "std::size_t");
+        d.views.reading = true;
+        pass is (m.kind == MeaningKind.TypeName) : raw type_of(d, m.entry) : raw known_type(d, T_ULONG);
+    }
+    pass is (i < 0i64) : NO_TYPE : d.views.slots[i].type;
+};
+// Whether a name means a value of the view, or a member of what it's about, and so no type.
+pub func:is_bound_value = bool(Desk->:d, string:name) never fails {
+    int64:i = raw slot_named(d, name);
+    if (i >= 0i64) { pass d.views.slots[i].value.i != 0i64; }
+    pass raw has_member(d, raw value_type(d, d.views.slots[d.views.base].value), name, 0i64);
+};
+// The node of such a name, or 0 if it's none.
+pub func:bound_node = int64(Desk->:d, Reading->:r, string:name) never fails {
+    int64:i = raw slot_named(d, name);
+    if (i >= 0i64) {
+        if (d.views.slots[i].value.i == 0i64) { pass 0i64; }
+        drop step(r);
+        int64:n = raw add_node(r, NodeKind.Bound, 0i64, 0i64);
+        r.tree.nodes[n].number = i;
+        pass n;
+    }
+    if (raw same(name, "self")) { drop step(r); int64:n = raw add_node(r, NodeKind.Bound, 0i64, 0i64); r.tree.nodes[n].number = d.views.base; pass n; }
+    if (raw same(name, "arguments")) { drop step(r); List<Argument>:all = raw arguments_of_template(d, raw value_type(d, d.views.slots[d.views.base].value)); pass raw add_value(r, raw value_of_int(d, T_LONG, all.count)); }
+    if (raw same(name, "elements")) {
+        // GCC doesn't say what a tuple's template got, so its parts are counted
+        drop step(r);
+        int64:n = 0i64;
+        while (n < 1000i64) decreases 1000i64 - n { ValueId:e = raw tuple_element(d, d.views.slots[d.views.base].value, n, 0i64); if (d.failed) { pass 0i64; } if (e.i == 0i64) { break; } n = n + 1i64; }
+        pass raw add_value(r, raw value_of_int(d, T_LONG, n));
+    }
+    // What a view can do beside C
+    int64:which = is (raw same(name, "successor")) : 1i64 : is (raw same(name, "element")) : 2i64 : is (raw same(name, "btree_key")) : 3i64 : is (raw same(name, "btree_value")) : 4i64 : 0i64;
+    if (which != 0i64) {
+        drop step(r);
+        if (!(raw expect(d, r, "("))) { pass 0i64; }
+        int64:a = raw assignment(d, r);
+        if (d.failed) { pass 0i64; }
+        int64:b = 0i64;
+        if (which != 1i64) { if (!(raw expect(d, r, ","))) { pass 0i64; } b = raw assignment(d, r); if (d.failed) { pass 0i64; } }
+        if (!(raw expect(d, r, ")"))) { pass 0i64; }
+        int64:n = raw add_node(r, NodeKind.ViewHelp, a, b);
+        r.tree.nodes[n].number = which;
+        pass n;
+    }
+    if (!(raw has_member(d, raw value_type(d, d.views.slots[d.views.base].value), name, 0i64))) { pass 0i64; }
+    drop step(r);
+    int64:me = raw add_node(r, NodeKind.Bound, 0i64, 0i64);
+    r.tree.nodes[me].number = d.views.base;
+    int64:n = raw add_node(r, NodeKind.Field, me, 0i64);
+    NameId:own = raw name_id(@d.s, @d.names, name);
+    r.tree.nodes[n].name = own;
+    pass n;
+};
+
+// --- what only views can do -----------------------------------------------------------------------------------------------------------------
+
+func:pointer_field = ValueId(Desk->:d, ValueId:p, string:name) never fails { pass raw member_value(d, p, name, false, true); };
+// The next node of a tree in its order. The library's trees have _M_left, _M_right and _M_parent in each node, and the root's parent is the head.
+func:successor = ValueId(Desk->:d, ValueId:given) never fails {
+    if (raw has_member(d, d.s.types[(raw plain_type(d, raw value_type(d, given))).i].target, "__left_", 0i64)) { pass raw successor_of_llvm(d, given); }
+    ValueId:p = given;
+    ValueId:q = raw pointer_field(d, p, "_M_right");
+    if (d.failed) { pass NO_VALUE; }
+    if ((raw address_in(d, q)) != 0u64) {
+        for (int64:n in 0i64...200i64) {
+            ValueId:l = raw pointer_field(d, q, "_M_left");
+            if (d.failed) { pass NO_VALUE; }
+            if ((raw address_in(d, l)) == 0u64) { break; }
+            q = l;
+        }
+        pass q;
+    }
+    for (int64:n in 0i64...200i64) {
+        q = raw pointer_field(d, p, "_M_parent");
+        if (d.failed) { pass NO_VALUE; }
+        if ((raw address_in(d, q)) == 0u64) { pass q; }
+        ValueId:r = raw pointer_field(d, q, "_M_right");
+        if (d.failed) { pass NO_VALUE; }
+        if ((raw address_in(d, r)) != (raw address_in(d, p))) {
+            // From the last node up to the root one comes to the head, whose right one is the last node
+            ValueId:own = raw pointer_field(d, p, "_M_right");
+            if (d.failed) { pass NO_VALUE; }
+            pass is ((raw address_in(d, own)) == (raw address_in(d, q))) : p : q;
+        }
+        p = q;
+    }
+    pass q;
+};
+// The same in LLVM's library. Its head has only a left one, the root, so a node is cast to the kind that has them all.
+func:successor_of_llvm = ValueId(Desk->:d, ValueId:given) never fails {
+    // Three pointers: left, right, and up
+    uint64:at = raw address_in(d, given);
+    TypeId:pointers = raw array_of(d, raw pointer_to(d, raw known_type(d, T_VOID)), 3i64);
+    uint64:q = raw pointer_at(d, pointers, at, 1i64);
+    if (d.failed) { pass NO_VALUE; }
+    if (q != 0u64) {
+        for (int64:n in 0i64...200i64) { uint64:l = raw pointer_at(d, pointers, q, 0i64); if (d.failed) { pass NO_VALUE; } if (l == 0u64) { break; } q = l; }
+        pass raw value_of_address(d, raw value_type(d, given), q);
+    }
+    for (int64:n in 0i64...200i64) {
+        q = raw pointer_at(d, pointers, at, 2i64);
+        if (d.failed) { pass NO_VALUE; }
+        // One that's to the left of what's above comes in front of it
+        if (q == 0u64 || (raw pointer_at(d, pointers, q, 0i64)) == at || d.failed) { break; }
+        at = q;
+    }
+    if (d.failed) { pass NO_VALUE; }
+    pass raw value_of_address(d, raw value_type(d, given), q);
+};
+func:pointer_at = uint64(Desk->:d, TypeId:pointers, uint64:node, int64:n) never fails {
+    Mark:m = raw values_mark(d);
+    ValueId:e = raw element_value(d, raw value_at(d, pointers, node), n => int128);
+    uint64:at = 0u64;
+    if (!d.failed) { at = raw address_in(d, e); }
+    drop values_drop(d, m);
+    pass at;
+};
+// Part `n` of a tuple: each part is a base class of its own, `_Head_base<n, T>` or `__tuple_leaf<n, T, …>`, which holds it or is it.
+func:tuple_element = ValueId(Desk->:d, ValueId:v, int64:n, int64:depth) never fails {
+    if (depth > 200i64) { pass NO_VALUE; }
+    TypeId:t = raw plain_type(d, raw value_type(d, v));
+    Buf:o = raw buf_new();
+    drop put(@o, "std::_Head_base<");
+    drop put_signed(@o, n);
+    drop put_byte(@o, 44u8);
+    string:front = raw buf_take(@o);
+    // In LLVM's library they hang below a member
+    drop put(@o, "std::__1::__tuple_leaf<");
+    drop put_signed(@o, n);
+    string:leaf = raw buf_take(@o);
+    if (depth == 0i64 && (raw has_member(d, t, "__base_", 0i64))) { ValueId:inner = raw member_value(d, v, "__base_", false, false); if (d.failed) { pass NO_VALUE; } pass raw tuple_element(d, inner, n, 1i64); }
+    int64:count = raw part_count(d, t);
+    for (int64:i in 0i64...count) {
+        TypePart:x = raw type_part(d, t, i);
+        if (!x.base) { continue; }
+        ValueId:e = raw base_value(d, v, t, x);
+        if (d.failed) { pass NO_VALUE; }
+        if (raw begins(raw type_name(d, raw plain_type(d, x.type)), front)) {
+            if (raw has_member(d, x.type, "_M_head_impl", 0i64)) { pass raw member_value(d, e, "_M_head_impl", false, false); }
+            pass e;
+        }
+        string:own = raw type_name(d, raw plain_type(d, x.type));
+        if ((raw begins(own, leaf)) && !(raw is_digit(raw byte_at(own, leaf.len)))) {
+            if (raw has_member(d, x.type, "__value_", 0i64)) { pass raw member_value(d, e, "__value_", false, false); }
+            // A part without data is the base itself
+            TypeId:leaf_type = raw plain_type(d, x.type);
+            for (int64:k in 0i64...(raw part_count(d, leaf_type))) { TypePart:y = raw type_part(d, leaf_type, k); if (y.base) { pass raw base_value(d, e, leaf_type, y); } }
+            pass e;
+        }
+        ValueId:deeper = raw tuple_element(d, e, n, depth + 1i64);
+        if (d.failed || deeper.i != 0i64) { pass deeper; }
+    }
+    pass NO_VALUE;
+};
+// --- Rust's BTreeMap ---------------------------------------------------------------------------------------------------------------------------
+//
+// A node has up to eleven keys and as many values, and one that isn't at the bottom has a child in front of each key and one behind the last.
+
+// The field of a structure with a name, also deeper in, as an address.
+func:field_place = ValueId(Desk->:d, ValueId:v, string:name) never fails { pass raw member_value(d, v, name, false, false); };
+// Goes to key number `n` in the order of the keys. How many keys lie below a child nobody says, so all in front of it are counted.
+func:btree_find = bool(Desk->:d, TypeId:leaf, uint64:node, int64:height, int64->:n, uint64->:at, int64->:index, int64:depth) never fails {
+    if (depth > 20i64 || height < 0i64) { pass false; }
+    ValueId:v = raw value_at(d, leaf, node);
+    ValueId:len = raw field_place(d, v, "len");
+    if (d.failed) { pass false; }
+    int64:count = (raw number_in(d, len)) =>! int64;
+    if (d.failed || count < 0i64 || count > 11i64) { pass false; }
+    uint64:edges = node +% ((raw type_size(d, leaf)) =>! uint64);
+    for (int64:i in 0i64...(count + 1i64)) {
+        if (height > 0i64) {
+            Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+            uint64:from_ = edges +% ((i * 8i64) =>! uint64);
+            if ((raw memory(d, from_, b, 0i64, 8i64)) != 8i64) { drop no_access(d, from_); pass false; }
+            Mark:m = raw values_mark(d);
+            bool:found = raw btree_find(d, leaf, raw get64(b, 0i64), height - 1i64, n, at, index, depth + 1i64);
+            drop values_drop(d, m);
+            if (found || d.failed) { pass found; }
+        }
+        if (i == count) { break; }
+        if (<-n == 0i64) { (<-at) = node; (<-index) = i; pass true; }
+        (<-n) = (<-n) - 1i64;
+    }
+    pass false;
+};
+// The address of a key or of its value, by the root of the map, an `Option` of a node with its height.
+func:btree_slot = ValueId(Desk->:d, ValueId:root, int64:n, bool:value) never fails {
+    // The one variant that there is has the node
+    ValueId:own = raw variant_content(d, root);
+    if (d.failed) { pass NO_VALUE; }
+    ValueId:height = raw field_place(d, own, "height");
+    if (d.failed) { pass NO_VALUE; }
+    ValueId:node = raw field_place(d, raw field_place(d, own, "node"), "pointer");
+    if (d.failed) { pass NO_VALUE; }
+    TypeId:leaf = d.s.types[(raw plain_type(d, raw value_type(d, node))).i].target;
+    int64:rest = n;
+    uint64:at = 0u64;
+    int64:index = 0i64;
+    if (!(raw btree_find(d, leaf, raw address_in(d, node), (raw number_in(d, height)) =>! int64, @rest, @at, @index, 0i64))) {
+        if (!d.failed) { drop wrong(d, Code.ExprTypes, "The tree has no such part."); }
+        pass NO_VALUE;
+    }
+    ValueId:row = raw field_place(d, raw value_at(d, leaf, at), is (value) : "vals" : "keys");
+    if (d.failed) { pass NO_VALUE; }
+    ValueId:slot = raw element_value(d, row, index => int128);
+    if (d.failed) { pass NO_VALUE; }
+    pass raw value_of_address(d, raw pointer_to(d, raw known_type(d, T_VOID)), d.s.values[slot.i].address);
+};
+// What's in the variant that an enum of Rust has now.
+func:variant_content = ValueId(Desk->:d, ValueId:v) never fails {
+    TypeId:t = raw plain_type(d, raw value_type(d, v));
+    if (d.s.types[t.i].kind != TypeKind.Variant) { pass v; }
+    int64:k = raw variant_of(d, v);
+    if (d.failed) { pass NO_VALUE; }
+    if (k < 0i64) { drop wrong(d, Code.ExprTypes, "The enum has no variant that fits."); pass NO_VALUE; }
+    ValueId:own = raw field_value(d, v, raw type_part(d, t, k));
+    if (d.failed) { pass NO_VALUE; }
+    pass raw member_value(d, own, "__0", false, false);
+};
+
+pub func:view_help = ValueId(Desk->:d, int64:which, ValueId:a, ValueId:b) never fails {
+    if (which == 1i64) { pass raw successor(d, a); }
+    int64:n = (raw number_in(d, b)) =>! int64;
+    if (d.failed) { pass NO_VALUE; }
+    if (which != 2i64) { pass raw btree_slot(d, a, n, which == 4i64); }
+    ValueId:v = raw tuple_element(d, a, n, 0i64);
+    if (!d.failed && v.i == 0i64) { drop wrong(d, Code.ExprTypes, "There is no such element in the tuple."); }
+    pass v;
+};
+
+// --- the arguments of a template ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:Argument = { TypeId:type; int64:number; };          // a type, or a number if there's none
+func:add_argument = NIL(Desk->:d, Walk->:w, Entry:c, List<Argument>->:out, int64:depth) never fails {
+    if (c.tag == TAG_TEMPLATE_TYPE_PARAMETER) { drop list_push(out, Argument{ type: raw type_said(d, w, c), number: 0i64 }); }
+    else if (c.tag == TAG_TEMPLATE_VALUE_PARAMETER) {
+        Saying:v = raw said_by(@d.dw.abbrevs, w, c, AT_CONST_VALUE);
+        drop list_push(out, Argument{ type: NO_TYPE, number: is (v.what == Said.Nothing || v.what == Said.Bytes) : 0i64 : v.number =>! int64 });
+    }
+    else if (c.tag == TAG_GNU_TEMPLATE_PARAMETER_PACK && depth < 3i64) {
+        Entry:e = raw first_child(@d.dw.abbrevs, w, c);
+        while (e.tag != 0u64) unbounded { drop add_argument(d, w, e, out, depth + 1i64); e = raw next_sibling(@d.dw.abbrevs, w, e); }          // entries only go on
+    }
+    pass NIL;
+};
+pub func:arguments_of_template = List<Argument>(Desk->:d, TypeId:t) never fails {
+    List<Argument>:out = raw list_init::<Argument>(4i64);
+    DieRef:e = d.s.types[(raw plain_type(d, t)).i].entry;
+    if (e.of.i == 0i64) { pass out; }
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    Entry:c = raw first_child(@d.dw.abbrevs, @w, p.entry);
+    while (c.tag != 0u64) unbounded { drop add_argument(d, @w, c, @out, 0i64); c = raw next_sibling(@d.dw.abbrevs, @w, c); }          // entries only go on
+    pass out;
+};
+// A type that a class or one of its bases has a name for, such as `value_type`.
+pub func:type_in_class = TypeId(Desk->:d, TypeId:given, string:name, int64:depth) never fails {
+    TypeId:t = raw plain_type(d, given);
+    DieRef:e = d.s.types[t.i].entry;
+    if (e.of.i == 0i64 || depth > 20i64) { pass NO_TYPE; }
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    Entry:c = raw first_child(@d.dw.abbrevs, @w, p.entry);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        if (c.tag == TAG_TYPEDEF) { if (raw same(raw said_text(raw said_by(@d.dw.abbrevs, @w, c, AT_NAME)), name)) { pass raw type_said(d, @w, c); } }
+        c = raw next_sibling(@d.dw.abbrevs, @w, c);
+    }
+    int64:n = raw part_count(d, t);
+    for (int64:i in 0i64...n) { TypePart:x = raw type_part(d, t, i); if (x.base) { TypeId:b = raw type_in_class(d, x.type, name, depth + 1i64); if (b.i != 0i64) { pass b; } } }
+    pass NO_TYPE;
+};

@@ -31,6 +31,8 @@ use "./table.npk".*;
 use "./settings.npk".*;
 use "./running.npk".*;
 use "../lang/cpp_casts.npk".*;
+use "../view/show.npk".*;
+use "../lang/short_names.npk".*;
 
 // --- options and formats ------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -218,6 +220,16 @@ func:init_if_undefined = NIL(Desk->:d, string:words) never fails {
 // --- types -------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 func:show_type = NIL(Desk->:d, string:given, bool:opened) never fails {
+    int64:from_ = d.out.len;
+    drop write_type(d, given, opened);
+    // As long as the library's types are shown in short, their names are too
+    if (d.failed || d.types.raw_ || !(raw shows_texts(d))) { pass NIL; }
+    string:all = raw copy_of(raw from(raw buf_view(@d.out), from_));
+    drop buf_truncate(@d.out, from_);
+    drop put(@d.out, raw short_text(all, 0i64));
+    pass NIL;
+};
+func:write_type = NIL(Desk->:d, string:given, bool:opened) never fails {
     string:words = raw copy_of(given);
     d.types.raw_ = false;
     d.types.no_methods = !(raw is_on(d, S_PRINT_TYPE_METHODS));

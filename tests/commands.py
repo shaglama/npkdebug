@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Asks gdb and npkdebug the same small things and compares every word, errors too (AT-08).
 
-    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|calls|threads|cores|strings]
+    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|libraries|calls|threads|cores|strings]
 
 names      what each beginning of each command's name means, about three thousand of them, by `help`
 settings   what each setting says at the start, takes and refuses, and says then
 lines      the rows of LINES below, each in one run
 talks      long talks about values, types, memory and places to stop (tests/talks.py), each in one run
+libraries  what npkdebug says of containers, with the C++ library of GCC and with that of LLVM
 calls      540 functions with random parameters, called at -O0 and -O2 (tests/calls.py)
 threads    programs whose threads come and go, 80 times
 cores      core files that gdb, npkdebug and the kernel wrote, each read by both, and damaged ones
@@ -46,12 +47,14 @@ def table(name):
 
 
 def ask(tool, commands, program=(), folder="/", size=250):
-    """What's said to each of the commands."""
+    """What's said to each of the commands. What stands behind <<< are the answers to what a command asks, with a | between them."""
     def some(part):
+        part, answers = zip(*((c.split(" <<< ") + [None])[:2] for c in part))
+        typed = "".join(a.replace("|", "\n") + "\n" for a in answers if a is not None)
         words = [*tool, "-q", "-nx", "-batch"]
         for i, c in enumerate(part):
             words += ["-ex", f"echo @@{i}@@\\n", "-ex", c]
-        said = subprocess.run([*words, *program], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+        said = subprocess.run([*words, *program], input=typed, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                               env=ENV, cwd=folder, timeout=120).stdout
         parts = re.split(r"@@(\d+)@@\n", said)
         out = dict(zip(parts[1::2], parts[2::2]))
@@ -209,6 +212,9 @@ def lines(ours):
     return asked, wrong
 
 
+QUESTION = r"\[y/n\]: |field number of choice: |you want to explore in '.*?': |Press enter to return to \w+ \w+: "
+
+
 def talks(ours):
     def one(name):
         program, talk = talks_.TALKS[name]
@@ -218,7 +224,12 @@ def talks(ours):
             return [talks_.plain(re.sub(rf"(?m)^(?:{harness.OF_ITSELF.pattern})\n", "", t)) for t in answers]
 
         theirs, mine = told(run.GDB), told(ours)
-        bad = [i for i, c in enumerate(commands) if talks_.even(name, theirs[i]) != talks_.even(name, mine[i]) and not any(re.fullmatch(p, c) for p, _ in talks_.ALLOWED)]
+        allowed = [p for p, _ in [*talks_.ALLOWED, *talks_.ALLOWED_IN.get(name, [])]]
+        bad = [i for i, c in enumerate(commands) if talks_.even(name, theirs[i]) != talks_.even(name, mine[i]) and not any(re.fullmatch(p, c) for p in allowed)]
+        # Who gives too many answers or too few gives the wrong ones to all questions behind them
+        for i, c in enumerate(commands):
+            if c.startswith("explore") and len(re.findall(QUESTION, theirs[i])) != (len(c.split(" <<< ")[1].split("|")) if " <<< " in c else 0):
+                raise SystemExit(f"tests/questions: in the talk {name}, gdb asks for another number of answers to {c!r}")
         return len(commands), [(f"{name}: {commands[i]}", theirs[i], mine[i]) for i in bad]
 
     asked, wrong = 0, []
@@ -226,6 +237,32 @@ def talks(ours):
         for n, bad in pool.map(one, talks_.TALKS):
             asked += n
             wrong += bad
+    return asked, wrong
+
+
+# What's made otherwise in LLVM's library, or has more to say in GCC's
+OTHERWISE = {
+    "containers": "fixed fixed_words nothing complex_ call no_call wrapped no_exception type no_thread hash_it".split()         # shown as they're made
+    + "chain no_chain chain_words tick error no_error condition text_pointer".split()                                            # their names are said
+    + ["path"],                                                                                                                  # GCC's keeps its parts
+    "wrapped": "us ss pi l lr vr st rr ps pvs".split() + "at_root two slash dots host dir deep several opath".split() + ["now"],  # a clock that counts microseconds
+}
+
+
+def libraries(ours):
+    """The same programs with the C++ libraries of GCC and of LLVM: npkdebug has to show the same for both. What it says of GCC's is compared with gdb in the talks."""
+    asked, wrong = 0, []
+    for program, questions in ("containers", "views-values"), ("wrapped", "views-inside"):
+        commands = [line for line in (harness.ROOT / f"tests/questions/{questions}.txt").read_text().splitlines() if line != "info locals"]
+        def told(name):
+            answers = ask(ours, ["set width 0", *commands], program=(str(harness.build(name)),), folder=str(harness.SOURCES))[1:]
+            return [re.sub(r"0x[0-9a-f]+", "0x?", talks_.plain(t)) for t in answers]
+
+        for command, x, y in zip(commands, told(program), told(program + "-libcxx")):
+            if command.startswith("print "):
+                asked += 1
+                if (x == y) == (command.split()[1] in OTHERWISE[program]):
+                    wrong.append((f"libraries: {command}", x, y))
     return asked, wrong
 
 
@@ -463,11 +500,11 @@ def main():
     if a.only:
         talks_.TALKS = {k: v for k, v in talks_.TALKS.items() if any(w in k for w in a.only.split(","))}
         assert talks_.TALKS, f"no talk has {a.only} in its name"
-    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
+    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "libraries": libraries, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
     bad = 0
     chosen = a.parts or list(parts)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
-        for part, (asked, wrong) in zip(chosen, pool.map(lambda p: parts[p]([a.tool, *run.GDB[-2:]]), chosen)):
+        for part, (asked, wrong) in zip(chosen, pool.map(lambda p: parts[p]([os.path.abspath(a.tool) if "/" in a.tool else a.tool, *run.GDB[-2:]]), chosen)):
             bad += len(wrong)
             for command, theirs, ours in wrong if a.all else wrong[:12]:
                 x, y = apart(theirs, ours)

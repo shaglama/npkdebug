@@ -38,7 +38,8 @@ Linux on x86-64 with the tools of [`tests/tools.toml`](../tests/tools.toml). Ubu
 | LLVM 20.1.8: `llc`, `opt`, `ld.lld`, `llvm-as`, `clang`, `llvm-dwarfdump`, `llvm-objdump` | the compiler, some of the programs, `contracts`, `insns` | `LLVM_BIN`, else `/usr/lib/llvm-20/bin` |
 | gdb 17.1 | `cases-gdb`, `cases-dirty`, `self-test`, `plan`, `contracts`, `commands`, `terminal`, `symbols`, `insns` | `PATH` |
 | GCC 15.2 with C++ (`g++`), binutils and `xz` | the programs that are debugged | `PATH` |
-| Rust 1.93.1 | the program in Rust that's debugged | `.tools/`, where `scripts/rustc.sh` puts Ubuntu's packages the first time |
+| Rust 1.93.1 | the programs in Rust that are debugged | `.tools/`, where `scripts/rustc.sh` puts Ubuntu's packages the first time |
+| libc++ 20.1.8 | the same containers with the C++ library of LLVM | `.tools/`, where `scripts/clangxx.sh` puts them |
 | [npkcee](https://github.com/shaglama/npkcee), [npkasm](https://github.com/shaglama/npkasm), [npkld](https://github.com/shaglama/npkld) | the gate `suite` | `.tools/suite/`, where `scripts/suite.sh` builds them the first time |
 | Python 3.12 or later | all | `PATH` |
 | Z3 4.16.0 | `proofs` | `Z3_BIN`, else `.tools/`, where `scripts/z3.sh` puts it the first time |
@@ -60,7 +61,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 | `cases-dirty` | AT-03 | The same with junk on the stack: no answer shows a variable that has no value yet. |
 | `self-test` | AT-03 | The cases notice 15 debuggers that do something wrong. |
 | `cases`, `cases-O0` | AT-08 | npkdebug, built at `-O2` and at `-O0`, passes the cases that it has to by now, and fails those of `tests/cases/pending.txt`. |
-| `commands` | AT-08 | npkdebug answers in gdb's words, errors too, over 51,000 times: to each beginning of a command's name, to each setting with each of its values, and in [long talks](#the-long-talks) about values, types, the stack, breakpoints and steps. It also calls 540 functions with random parameters, and runs a program with threads 80 times. |
+| `commands` | AT-08 | npkdebug answers in gdb's words, errors too, over 54,000 times: to each beginning of a command's name, to each setting with each of its values, and in [long talks](#the-long-talks) about values, types, the stack, breakpoints and steps. It also calls 540 functions with random parameters, and runs a program with threads 80 times. What it shows of containers has to be the same with the C++ library of LLVM as with GCC's. |
 | `terminal` | AT-08 | Whoever types the same keys to npkdebug and to gdb, sees the same screen: editing, old lines, search, completion, long lines. |
 | `insns` | AT-13 | Each instruction has the length and the text that gdb gives it, in both ways of writing: over 13,000 forms, random bytes, and the code of the C library, gdb and Clang, where `llvm-objdump` finds the same ones. |
 | `talks` | AT-15 | A program made at random, and up to 40 commands made to fit it, get the same answers from both debuggers: 10,000 such talks, 1,000 on GitHub, or 300 with `--quick`. `tests/diff_gdb.py --show N` has talk `N`, and shows the shortest part of it that differs. |
@@ -76,7 +77,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 
 ## The cases
 
-A case is a small talk with a debugger, with every answer known: 294 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
+A case is a small talk with a debugger, with every answer known: 308 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
 
 Where gdb does something else than the case says, the case has a line `differs`, with a letter and a reason. It then **has to** fail with gdb. So a reason can't stay when it no longer holds, and npkdebug can't be given an expectation that nobody else shares without a word about it.
 
@@ -134,11 +135,11 @@ tests/commands.py talks                    # all of them, the first twelve diffe
 tests/commands.py --all talks calls        # these two parts, with every difference
 ```
 
-A talk that needs no loop is a file in [`tests/questions`](../tests/questions): a command on each line, and a line of dashes where the next part begins without breakpoints and without a program.
+A talk that needs no loop is a file in [`tests/questions`](../tests/questions): a command on each line, and a line of dashes where the next part begins without breakpoints and without a program. What stands behind `<<<` are the answers to what the command asks, with a `|` between them: `explore pair <<< 0||`.
 
 Scripts are tested with files: [`tests/scripts`](../tests/scripts) has one for each part of the language, in pieces with a line of dashes between them. Both debuggers read piece after piece in one run, so an error ends only the piece that it's in.
 
-`ALLOWED` lists the few answers that differ on purpose, each with its reason, and `even()` takes gdb's own mistakes out. What a new talk finds is repaired, or gets a reason there.
+`ALLOWED` lists the few answers that differ on purpose, each with its reason, `ALLOWED_IN` those of one talk only, and `even()` takes gdb's own mistakes out. What a new talk finds is repaired, or gets a reason there.
 
 ## On GitHub
 

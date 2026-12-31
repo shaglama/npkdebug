@@ -46,6 +46,8 @@ use "../dwarf/scopes.npk".*;
 use "../source/spots.npk".*;
 use "../dwarf/units.npk".*;
 use "../dwarf/places.npk".*;
+use "../view/bound.npk".*;
+use "../view/show.npk".*;
 
 func:trouble = ValueId(Desk->:d, string:what) never fails { drop wrong(d, Code.ExprTypes, what); pass NO_VALUE; };
 
@@ -451,7 +453,7 @@ func:call_by_name = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet, bool->:done
             straight = true;
         }
         List<Candidate>:all = raw members_named(d, raw value_type(d, v), name, 0i64);
-        if (all.count == 0i64) {
+        if (all.count == 0i64 && !(raw view_has_method(d, raw value_type(d, v), name))) {
             // It may be a pointer to a function
             ValueId:field = NO_VALUE;
             if (raw member(d, v, name, @field, 0i64)) { pass NO_VALUE; }
@@ -666,6 +668,26 @@ func:say_no_entry = NIL(Desk->:d, FrameId:f) never fails {
     if (!called) { drop put(@d.said, ")"); }
     pass NIL;
 };
+// Whether an expression changes nothing and calls nothing. An operator of an object is a function.
+func:is_object = bool(Desk->:d, Tree->:t, int64:n) never fails {
+    if (n <= 0i64) { pass false; }
+    ValueId:v = raw worked(d, t, n, true);
+    if (d.failed) { d.failed = false; pass true; }
+    pass raw is_struct_kind(raw value_kind(d, raw followed_reference(d, v)));
+};
+func:only_reads = bool(Desk->:d, Tree->:t, int64:n) never fails {
+    if (n <= 0i64) { pass true; }
+    Node:x = t.nodes[n];
+    pick (x.kind) {
+        (NodeKind.Constant, NodeKind.Name, NodeKind.Convenience, NodeKind.Register, NodeKind.History) { pass true; },
+        (NodeKind.Field) { pass raw only_reads(d, t, x.a); },
+        (NodeKind.Unary, NodeKind.Binary, NodeKind.Arrow, NodeKind.Index, NodeKind.Contents) {
+            pass (raw only_reads(d, t, x.a)) && (raw only_reads(d, t, x.b)) && !(raw is_object(d, t, x.a)) && !(raw is_object(d, t, x.b));
+        },
+        (*) { pass false; }
+    }
+    pass false;
+};
 pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
     if (d.failed || n == 0i64) { pass NO_VALUE; }
     if (t.rust) { d.cpp_now = false; bool:done = false; ValueId:own = raw rust_worked(d, t, n, quiet, @done); if (done || d.failed) { pass own; } }
@@ -675,6 +697,14 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
     if (quiet) { if (raw is_refused(d, t, x)) { pass NO_VALUE; } }
     pick (x.kind) {
         (NodeKind.Constant) { pass x.value; },
+        (NodeKind.Bound) { pass d.views.slots[x.number].value; },
+        (NodeKind.ViewHelp) {
+            ValueId:a = raw worked(d, t, x.a, false);
+            if (d.failed) { pass NO_VALUE; }
+            ValueId:b = is (x.b == 0i64) : NO_VALUE : raw worked(d, t, x.b, false);
+            if (d.failed) { pass NO_VALUE; }
+            pass raw view_help(d, x.number, a, b);
+        },
         (NodeKind.Name) { pass raw name_value(d, x, quiet); },
         (NodeKind.AtEntry) {
             DataThen:data = DataThen{ said: false, known: false, bits: 0u64 };
@@ -768,7 +798,9 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             pass is (d.failed) : NO_VALUE : old_;
         },
         (NodeKind.Choice) {
-            ValueId:a = raw worked(d, t, x.a, quiet);
+            // Which of the two it is depends on a value, also where only the type is asked for. Nothing is changed for that
+            int64:asked = is (quiet && t.nodes[x.a].kind == NodeKind.Assign) : t.nodes[x.a].a : x.a;
+            ValueId:a = raw worked(d, t, asked, quiet && !(raw only_reads(d, t, asked)));
             if (d.failed) { pass NO_VALUE; }
             bool:yes = raw is_true(d, a);
             if (d.failed) { pass NO_VALUE; }
@@ -804,7 +836,10 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             if (!quiet && d.s.values[a.i].whereabouts != Whereabouts.Memory && (raw is_struct_kind(raw value_kind(d, a)))) { pass raw trouble(d, "Attempt to take address of value not located in memory."); }
             pass raw member_value(d, a, raw copy_of(raw name_text(@d.s, x.name)), quiet, true);
         },
-        (NodeKind.Call) { pass raw call_value(d, t, n, NO_TYPE, quiet); },
+        (NodeKind.Call) {
+            if (d.views.deep > 0i64) { pass raw trouble(d, "A view can't call functions."); }
+            pass raw call_value(d, t, n, NO_TYPE, quiet);
+        },
         (NodeKind.Listed) { pass raw listed_value(d, t, n, quiet); },
         (NodeKind.Cast) {
             if (raw is_unknown_data(d, t, x.a)) {
@@ -908,7 +943,7 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
                     if (d.s.types[(raw plain_type(d, to)).i].kind == TypeKind.Void) { pass raw trouble(d, "Attempt to take contents of a non-pointer value."); }
                     pass raw model_of(d, to);
                 }
-                if (raw is_number_kind(k)) { pass raw model_of(d, raw known_type(d, T_LONG)); }
+                if (k == TypeKind.Integer || k == TypeKind.Character) { pass raw model_of(d, raw known_type(d, T_INT)); }
                 if (k == TypeKind.Function) { pass raw trouble(d, "Attempt to take contents of a non-pointer value."); }
             }
             ValueMore:m = d.vals.more[a.i];

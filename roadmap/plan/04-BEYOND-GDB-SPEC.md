@@ -103,18 +103,25 @@ The rest of the suite's programs, npkcee's and npkasm's, have DWARF, and `WP-35`
 
 ## 7. Views
 
-How a type is shown can be said in a file, without a program:
+How a type is shown can be said in a file, without a program (`case:a_view_of_ones_own`):
 
 ```
-view std::vector<*>
-  let   n = _M_impl._M_finish - _M_impl._M_start
+view std::vector<T, *>
+  let n = _M_impl._M_finish - _M_impl._M_start
   label "std::vector of length {n}, capacity {_M_impl._M_end_of_storage - _M_impl._M_start}"
-  items n at _M_impl._M_start[i]
+  array n: _M_impl._M_start[i]
+  method size = (size_t) n
 ```
 
-A view has a pattern for the type's name, `let` for values, `label` for the line, `text` for a string, `items` for a list, `pairs` for a map, `next` for linked things, and `if`. Expressions are those of doc 02 §3, without assignments and calls. A list has a limit, and a chain that comes back to itself ends there.
+[docs/VIEWS.md](../../docs/VIEWS.md) describes the language. A view has a pattern for the type's name, whose big letters stand for the template's arguments, and statements: `let` and `type` for names, `label` for what stands in front, `value` for another value in its place, `text` for a string, `child`, `array`, `list` and `map` for parts, also for those that hang on each other, `method` for what a function of the class would give, and `if` in front of each. Expressions are those of doc 02 §3, without assignments and calls. A chain that comes back to itself ends there, and a length that can't be right is said to be so (`case:a_damaged_container_ends`).
 
-Built in are views for libstdc++ and libc++ (strings, vectors, lists, maps, sets, smart pointers, `optional`, `variant`, `pair`, `tuple`) that say what gdb's Python says (`case:objects_and_their_bases`), for Rust's own types, and for Nitpick's `List` and `string`. `print/r` shows the bare structure. `info pretty-printer` lists them, `source FILE.view` adds more.
+Built in are views for the C++ libraries of GCC and LLVM (`case:containers_are_shown_by_what_they_hold`, `case:containers_of_llvms_library`): strings, containers and their iterators, smart pointers, `optional`, `variant`, `any`, `tuple`, times, paths, errors and orders. They say what gdb says with the Python of GCC's library, word for word. Those for Rust (`case:containers_of_rust`) say what Rust's scripts for gdb say, and have some types more, such as locks and what they hold.
+
+As long as the view of `std::string` is on, names of types are shortened as gdb does, `std::vector<int>`, and types are found by these short names too (`case:types_of_the_library_may_be_named_as_they_are_shown`). `print/r` and `print -raw-values` show the bare structure, `info pretty-printer` lists the views, `disable pretty-printer` switches them off, and `source FILE.view` adds more. The settings of `print` count for them as in gdb.
+
+Nitpick's `List` and `string` wait for the compiler's debug information (§6).
+
+`explore` asks gdb's questions and goes into a value or a type by its parts (`case:a_value_is_explored`).
 
 ## 8. Interfaces for programs
 

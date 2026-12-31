@@ -1,0 +1,305 @@
+# How values of LLVM's library for C++, libc++, are shown (plan doc 04 §7). They're said in the same words as those of GCC's library, which
+# are in built_in.view. What both have in common is there too.
+#
+# Written by looking at the types in the debug information of programs that Clang 20 compiled with libc++ 20. What was called otherwise
+# before is behind an `or`.
+
+# --- texts
+
+view std::__1::basic_string<C, *>
+  let rep = __rep_ or __r_.__value_
+  if rep.__s.__is_long_: text rep.__l.__data_, rep.__l.__size_
+  if !rep.__s.__is_long_: text (C *) &rep.__s.__data_, rep.__s.__size_
+  let n = rep.__s.__is_long_ ? rep.__l.__size_ : rep.__s.__size_
+  method size = (size_t) n
+  method length = (size_t) n
+  method empty = n == 0
+
+view std::__1::basic_string_view<C, *>
+  text __data_ or __data, __size_ or __size
+  method size = (size_t) (__size_ or __size)
+  method length = (size_t) (__size_ or __size)
+  method empty = (__size_ or __size) == 0
+
+# --- in a row
+
+view std::__1::vector<bool, *>
+  let n = __size_
+  let words = __cap_ or __cap_alloc_.__value_
+  label "std::vector<bool> of length {n}, capacity {64 * words}"
+  array n: (bool) ((__begin_[i / 64] >> (i % 64)) & 1)
+  method size = (size_t) n
+  method empty = n == 0
+  method [] = (bool) ((__begin_[a / 64] >> (a % 64)) & 1)
+
+view std::__1::vector<T, *>
+  let n = __end_ - __begin_
+  label "std::vector of length {n}, capacity {(__cap_ or __end_cap_.__value_) - __begin_}"
+  array n: __begin_[i]
+  method size = (size_t) n
+  method empty = n == 0
+  method front = *__begin_
+  method back = __end_[-1]
+  method at = __begin_[a]
+  method [] = __begin_[a]
+
+view std::__1::deque<T, *>
+  let per = sizeof(T) < 256 ? 4096 / sizeof(T) : 16
+  let n = __size_ or __size_.__value_
+  label "std::deque with {n} {n~element~elements}"
+  array n: __map_.__begin_[(__start_ + i) / per][(__start_ + i) % per]
+  method size = (size_t) n
+  method empty = n == 0
+  method front = __map_.__begin_[__start_ / per][__start_ % per]
+  method back = __map_.__begin_[(__start_ + n - 1) / per][(__start_ + n - 1) % per]
+  method at = __map_.__begin_[(__start_ + a) / per][(__start_ + a) % per]
+  method [] = __map_.__begin_[(__start_ + a) / per][(__start_ + a) % per]
+
+view std::__1::list<T, *>
+  let gap = (2 * sizeof(void *) + alignof(T) - 1) / alignof(T) * alignof(T)
+  let n = __size_ or __size_alloc_.__value_
+  if n == 0: label "empty std::list"
+  if n != 0: label "std::list"
+  list from __end_.__next_ next p->__next_ until (char *) p == (char *) &__end_: *(T *) ((char *) p + gap)
+  method size = (size_t) n
+  method empty = n == 0
+  method front = *(T *) ((char *) __end_.__next_ + gap)
+  method back = *(T *) ((char *) __end_.__prev_ + gap)
+
+view std::__1::forward_list<T, *>
+  let gap = (sizeof(void *) + alignof(T) - 1) / alignof(T) * alignof(T)
+  let first = __before_begin_.__next_ or __before_begin_.__value_.__next_
+  if first == 0: label "empty std::forward_list"
+  if first != 0: label "std::forward_list"
+  list from first next p->__next_ until p == 0: *(T *) ((char *) p + gap)
+  method empty = first == 0
+  method front = *(T *) ((char *) first + gap)
+
+view std::__1::span<T, N>
+  if has __size_: let n = __size_
+  if not has __size_: let n = N
+  label "std::span of length {n}"
+  array n: (__data_ or __data)[i]
+  method size = (size_t) n
+  method empty = n == 0
+  method [] = (__data_ or __data)[a]
+
+# It's shown as it's made
+view std::__1::array<T, N>
+  method size = (size_t) N
+  method empty = N == 0
+  method at = __elems_[a]
+  method [] = __elems_[a]
+  method front = __elems_[0]
+  method back = __elems_[N - 1]
+
+view std::initializer_list<T>
+  if has __size_: label "std::initializer_list of length {__size_}"
+  if has __size_: array __size_: __begin_[i]
+  if has _M_len: label "std::initializer_list of length {_M_len}"
+  if has _M_len: array _M_len: _M_array[i]
+
+# --- by keys
+
+view std::__1::map<K, V, *>
+  type P = __node_pointer of __tree_
+  let n = __tree_.__size_ or __tree_.__pair3_.__value_
+  label "std::map with {n} {n~element~elements}"
+  map from __tree_.__begin_node_ next successor(p) count n: (((P) p)->__value_.__cc_ or ((P) p)->__value_.__cc or ((P) p)->__value_).first, (((P) p)->__value_.__cc_ or ((P) p)->__value_.__cc or ((P) p)->__value_).second
+  method size = (size_t) n
+  method empty = n == 0
+
+view std::__1::multimap<K, V, *>
+  type P = __node_pointer of __tree_
+  let n = __tree_.__size_ or __tree_.__pair3_.__value_
+  label "std::multimap with {n} {n~element~elements}"
+  map from __tree_.__begin_node_ next successor(p) count n: (((P) p)->__value_.__cc_ or ((P) p)->__value_.__cc or ((P) p)->__value_).first, (((P) p)->__value_.__cc_ or ((P) p)->__value_.__cc or ((P) p)->__value_).second
+  method size = (size_t) n
+  method empty = n == 0
+
+view std::__1::set<T, *>
+  type P = __node_pointer of __tree_
+  let n = __tree_.__size_ or __tree_.__pair3_.__value_
+  label "std::set with {n} {n~element~elements}"
+  list from __tree_.__begin_node_ next successor(p) count n: ((P) p)->__value_
+  method size = (size_t) n
+  method empty = n == 0
+
+view std::__1::multiset<T, *>
+  type P = __node_pointer of __tree_
+  let n = __tree_.__size_ or __tree_.__pair3_.__value_
+  label "std::multiset with {n} {n~element~elements}"
+  list from __tree_.__begin_node_ next successor(p) count n: ((P) p)->__value_
+  method size = (size_t) n
+  method empty = n == 0
+
+view std::__1::unordered_map<K, V, *>
+  type P = __node_pointer of __table_
+  let n = __table_.__size_ or __table_.__p2_.__value_
+  label "std::unordered_map with {n} {n~element~elements}"
+  map from (P) (__table_.__first_node_.__next_ or __table_.__p1_.__value_.__next_) next (P) p->__next_ until p == 0: (p->__value_.__cc_ or p->__value_.__cc or p->__value_).first, (p->__value_.__cc_ or p->__value_.__cc or p->__value_).second
+  method size = (size_t) n
+  method empty = n == 0
+
+view std::__1::unordered_multimap<K, V, *>
+  type P = __node_pointer of __table_
+  let n = __table_.__size_ or __table_.__p2_.__value_
+  label "std::unordered_multimap with {n} {n~element~elements}"
+  map from (P) (__table_.__first_node_.__next_ or __table_.__p1_.__value_.__next_) next (P) p->__next_ until p == 0: (p->__value_.__cc_ or p->__value_.__cc or p->__value_).first, (p->__value_.__cc_ or p->__value_.__cc or p->__value_).second
+  method size = (size_t) n
+  method empty = n == 0
+
+view std::__1::unordered_set<T, *>
+  type P = __node_pointer of __table_
+  let n = __table_.__size_ or __table_.__p2_.__value_
+  label "std::unordered_set with {n} {n~element~elements}"
+  list from (P) (__table_.__first_node_.__next_ or __table_.__p1_.__value_.__next_) next (P) p->__next_ until p == 0: p->__value_
+  method size = (size_t) n
+  method empty = n == 0
+
+view std::__1::unordered_multiset<T, *>
+  type P = __node_pointer of __table_
+  let n = __table_.__size_ or __table_.__p2_.__value_
+  label "std::unordered_multiset with {n} {n~element~elements}"
+  list from (P) (__table_.__first_node_.__next_ or __table_.__p1_.__value_.__next_) next (P) p->__next_ until p == 0: p->__value_
+  method size = (size_t) n
+  method empty = n == 0
+
+# --- something or nothing
+
+view std::__1::optional<T>
+  let there = __engaged_
+  if !there: label "std::optional [no contained value]"
+  if there: let own = __val_
+  if labelled own: label "std::optional containing "
+  if labelled own: value own
+  if there: label "std::optional"
+  if there: child "[contained value]" = own
+
+view std::__1::variant<*>
+  let number = (unsigned char) __impl_.__index or (unsigned char) __impl_.__index_
+  let there = number < arguments
+  if there: label "std::variant [index {number}]"
+  if !there: label "std::variant [no contained value]"
+  if there: type V = argument number
+  if there: let own = *(V *) (&__impl_.__data or &__impl_.__data_)
+  if labelled own: label " containing "
+  if labelled own: value own
+  if there: array 1: own
+
+view std::__1::any
+  let handler = __h_ or __h
+  if handler == 0: label "std::any [no contained value]"
+  if symbol handler has _SmallHandler: type V = symbol handler between _SmallHandler< and >::__handle
+  if symbol handler has _LargeHandler: type V = symbol handler between _LargeHandler< and >::__handle
+  if symbol handler has _SmallHandler: let own = *(V *) (&__s_.__buf or &__s.__buf)
+  if symbol handler has _LargeHandler: let own = *(V *) (__s_.__ptr or __s.__ptr)
+  if handler != 0 && not bound own: label "std::any with an unknown type"
+  if bound own: label "std::any containing "
+  if labelled own: value own
+  if bound own: label "{V!short}"
+  if bound own: child "[contained value]" = own
+
+# --- pointers
+
+view std::__1::unique_ptr<T, *>
+  let to = __ptr_ or __ptr_.__value_
+  label "std::unique_ptr<{T}>"
+  child "get()" = to
+  method get = to
+  method * = *to
+  method -> = to
+  method [] = to[a]
+
+# How the counts are kept is written only where the library itself is made: behind the table of functions
+view std::__1::shared_ptr<T>
+  let c = __cntrl_
+  let uses = c == 0 ? 0 : (c->__shared_owners_ or ((long *) c)[1])
+  let weak = c == 0 ? 0 : (c->__shared_weak_owners_ or ((long *) c)[2])
+  if c == 0: label "std::shared_ptr<{T}> (empty)"
+  if c != 0 && uses >= 0: label "std::shared_ptr<{T}> (use count {uses + 1}, weak count {weak})"
+  if c != 0 && uses < 0: label "std::shared_ptr<{T}> (expired, weak count {weak + 1})"
+  child "get()" = __ptr_
+  method get = __ptr_
+  method * = *__ptr_
+  method -> = __ptr_
+  method use_count = c == 0 ? 0 : uses + 1
+
+view std::__1::weak_ptr<T>
+  let c = __cntrl_
+  let uses = c == 0 ? 0 : (c->__shared_owners_ or ((long *) c)[1])
+  let weak = c == 0 ? 0 : (c->__shared_weak_owners_ or ((long *) c)[2])
+  if c == 0: label "std::weak_ptr<{T}> (empty)"
+  if c != 0 && uses >= 0: label "std::weak_ptr<{T}> (use count {uses + 1}, weak count {weak})"
+  if c != 0 && uses < 0: label "std::weak_ptr<{T}> (expired, weak count {weak + 1})"
+  child "get()" = __ptr_
+
+# --- iterators
+
+view std::__1::__wrap_iter<P>
+  if (__i_ or __i) == 0: label "non-dereferenceable iterator for std::vector"
+  if (__i_ or __i) != 0: value *(__i_ or __i)
+
+view std::__1::__deque_iterator<T, *>
+  if __ptr_ == 0: label "non-dereferenceable iterator for std::deque"
+  if __ptr_ != 0: value *__ptr_
+
+view std::__1::__bit_iterator<*>
+  if __seg_ == 0: label "non-dereferenceable iterator for std::vector<bool>"
+  if __seg_ != 0: value (bool) ((*__seg_ >> __ctz_) & 1)
+
+view std::__1::__list_iterator<T, *>
+  if __ptr_ != 0: value *(T *) ((char *) __ptr_ + (2 * sizeof(void *) + alignof(T) - 1) / alignof(T) * alignof(T))
+  if __ptr_ == 0: label "non-dereferenceable iterator for std::list"
+
+view std::__1::__list_const_iterator<T, *>
+  if __ptr_ != 0: value *(T *) ((char *) __ptr_ + (2 * sizeof(void *) + alignof(T) - 1) / alignof(T) * alignof(T))
+  if __ptr_ == 0: label "non-dereferenceable iterator for std::list"
+
+view std::__1::__forward_list_iterator<P>
+  if __ptr_ != 0: value ((P) __ptr_)->__value_
+  if __ptr_ == 0: label "non-dereferenceable iterator for std::forward_list"
+
+view std::__1::__forward_list_const_iterator<P>
+  if __ptr_ != 0: value ((P) __ptr_)->__value_
+  if __ptr_ == 0: label "non-dereferenceable iterator for std::forward_list"
+
+view std::__1::__tree_iterator<T, P, *>
+  if __ptr_ != 0: value ((P) __ptr_)->__value_.__cc_ or ((P) __ptr_)->__value_.__cc or ((P) __ptr_)->__value_
+  if __ptr_ == 0: label "non-dereferenceable iterator for associative container"
+
+view std::__1::__tree_const_iterator<T, P, *>
+  if __ptr_ != 0: value ((P) __ptr_)->__value_.__cc_ or ((P) __ptr_)->__value_.__cc or ((P) __ptr_)->__value_
+  if __ptr_ == 0: label "non-dereferenceable iterator for associative container"
+
+view std::__1::__map_iterator<I>
+  value __i_
+
+view std::__1::__map_const_iterator<I>
+  value __i_
+
+view std::__1::__hash_iterator<P>
+  if __node_ != 0: value ((P) __node_)->__value_.__cc_ or ((P) __node_)->__value_.__cc or ((P) __node_)->__value_
+  if __node_ == 0: label "non-dereferenceable iterator for std::unordered container"
+
+view std::__1::__hash_const_iterator<P>
+  if __node_ != 0: value ((P) __node_)->__value_.__cc_ or ((P) __node_)->__value_.__cc or ((P) __node_)->__value_
+  if __node_ == 0: label "non-dereferenceable iterator for std::unordered container"
+
+view std::__1::__hash_map_iterator<I>
+  value __i_
+
+view std::__1::__hash_map_const_iterator<I>
+  value __i_
+
+# --- numbers and bits, and files
+
+view std::__1::bitset<N>
+  label "std::bitset"
+  list N only (((unsigned long *) &__first_)[i / 64] >> (i % 64)) & 1: 1
+
+view std::__1::atomic<T>
+  label "std::atomic<{T}> = {{ {(__a_.__a_value or __a_)!} }}"
+
+view std::__1::__fs::filesystem::path
+  label "filesystem::path {__pn_!}"
