@@ -54,6 +54,7 @@ use "./exploring.npk".*;
 use "./inside.npk".*;
 use "./beginning.npk".*;
 use "../live/interrupts.npk".*;
+use "../run/forks.npk".*;
 
 // Commands that have parts, but mean something with other words behind them too.
 func:takes_words = bool(int64:id) pure never fails {
@@ -404,6 +405,7 @@ pub func:do_lines = NIL(Desk->:d, int64:base) never fails {
     d.failed = false;
     bool:bad = false;
     Mark:m = raw values_mark(d);
+    bool:by_hand = d.by_hand;
     // Each round takes a line away; how many come instead, the user decides
     while (d.lines.count > base && !d.quit) unbounded {
         Line:l = raw list_pop(@d.lines);
@@ -418,6 +420,7 @@ pub func:do_lines = NIL(Desk->:d, int64:base) never fails {
         if (l.kind == LineKind.AtStop && l.number != d.goings) { continue; }
         drop values_drop(d, m);
         d.failed = false;
+        d.wrap_width = is (d.s.options.batch) : 0i64 : raw number_of(d, S_WIDTH);
         if (l.kind == LineKind.AfterCommand) {
             // The commands of the breakpoints where it led to, and then those of where they lead to
             if (d.after_stop.len > 0i64) {
@@ -432,6 +435,7 @@ pub func:do_lines = NIL(Desk->:d, int64:base) never fails {
         else if (l.kind == LineKind.AfterHook) { drop begin_hook(d, l.number); }
         else {
             if (l.kind == LineKind.Command && !l.hooked) { d.after_stop = ""; drop do_next(d, LineKind.AfterCommand, "", l.file, l.number); }
+            d.by_hand = l.typed;
             drop execute(d, @l);
         }
         discard(raw was_left(d));                              // Ctrl-C ends all that's left to do
@@ -439,18 +443,20 @@ pub func:do_lines = NIL(Desk->:d, int64:base) never fails {
         if (d.failed) { bad = true; }
     }
     drop values_drop(d, m);
+    d.by_hand = by_hand;
     d.failed = bad;
     pass NIL;
 };
 
 pub func:say_error = NIL(Desk->:d) never fails {
     drop write_out(d);
-    if (d.failed) { drop put_byte(@d.said, 10u8); drop write_wrong(d, @d.said); }
+    if (d.failed) { drop write_error(d); }
     pass NIL;
 };
 
 // One line of the user's, with all that comes of it.
 pub func:do_line = NIL(Desk->:d, string:text) never fails {
+    d.column = 0i64;                                           // whoever typed it has ended the line
     drop do_next(d, LineKind.Command, text, "", 0i64);
     drop do_lines(d, 0i64);
     drop say_error(d);
@@ -458,18 +464,38 @@ pub func:do_line = NIL(Desk->:d, string:text) never fails {
 };
 
 // How output stops at each screenful, for the next command.
-func:begin_page = NIL(Desk->:d, Editor->:e) never fails {
+func:begin_page = NIL(Desk->:d) never fails {
     d.page_left = false;
     d.page_used = 0i64;
     d.page = 0i64;
     if (!d.input.terminal || d.s.options.batch || !(raw is_on(d, S_PAGINATION)) || (raw number_of(d, S_HEIGHT)) < 0i64) { pass NIL; }
-    Size:s = raw terminal_size(@e.t);
-    d.page = s.lines;
-    d.page_width = s.columns;
+    d.page = raw number_of(d, S_HEIGHT);
+    d.page_width = is ((raw number_of(d, S_WIDTH)) < 1i64) : d.screen_columns : raw number_of(d, S_WIDTH);
     pass NIL;
 };
 
 func:ends_here = NIL(Desk->:d) never fails { drop say(d, is (d.input.terminal) : "quit\n" : ""); d.quit = raw may_leave(d); if (!d.quit) { drop say_error(d); d.failed = false; } drop write_out(d); pass NIL; };
+
+// `width` and `height` are those of the terminal, again after its size has changed. Without one, pages have no end.
+pub func:note_size = NIL(Desk->:d) never fails {
+    int64:columns = 80i64;
+    int64:lines = 24i64;
+    if (!d.input.terminal) {
+        Number:n = raw digits(raw from_environment(d, "COLUMNS"), 0i64, 10u64);
+        if (n.good && n.value > 0u64 && n.value < 32768u64) { columns = n.value =>! int64; }
+        lines = 0i64 - 1i64;
+    }
+    else if ((raw k_ioctl(1i64, TIOCGWINSZ, d.b.at)) >= 0i64) {
+        if ((raw get16(d.b, 2i64)) > 1u16) { columns = (raw get16(d.b, 2i64)) => int64; }
+        if ((raw get16(d.b, 0i64)) > 1u16) { lines = (raw get16(d.b, 0i64)) => int64; }
+    }
+    if (columns == d.screen_columns && lines == d.screen_lines) { pass NIL; }
+    d.screen_columns = columns;
+    d.screen_lines = lines;
+    drop set_value(d, S_WIDTH, raw numbered("", columns));
+    drop set_value(d, S_HEIGHT, is (lines < 0i64) : "unlimited" : raw numbered("", lines));
+    pass NIL;
+};
 
 // Lines from standard input, until there are no more. An empty one at a terminal does the last command again.
 pub func:listen = NIL(Desk->:d) never fails {
@@ -502,13 +528,29 @@ pub func:listen = NIL(Desk->:d) never fails {
             }
             text = raw buf_copy(@line);
         }
+        // With a backslash at its end, the line goes on in the next one
+        bool:left_ = false;
+        while (raw ends_in(text, "\\")) unbounded {            // each round takes a line
+            text = raw copy_of(raw part(text, 0i64, text.len - 1i64));
+            if (can_edit && (raw is_on(d, S_EDITING))) {
+                Typed:t = raw edit_line(d, @e, "");
+                if (t != Typed.Whole) { left_ = t == Typed.Left; break; }
+                text = string_concat(text, e.line);
+            }
+            else {
+                if (!(raw read_line(@d.input, @line))) { left_ = d.input.left_; break; }
+                text = string_concat(text, raw buf_view(@line));
+            }
+        }
+        if (left_) { discard(raw was_left(d)); d.failed = false; drop say(d, "Quit\n"); continue; }
         d.before = raw copy_of(string_from_bytes(d.again.ptr, d.again.len));
         Expanded:x = raw expanded(d, text);
         if (!x.good) { drop wrong(d, Code.CliWords, x.text); drop say_error(d); continue; }
         if (x.changed) { drop say_line(d, x.text); text = raw copy_of(x.text); }
         if ((raw trim(text)).len == 0i64) { text = raw copy_of(string_from_bytes(d.again.ptr, d.again.len)); }
         else { d.again = raw copy_of(text); if (d.input.terminal) { drop remember(d, text); } }
-        drop begin_page(d, @e);
+        drop note_size(d);
+        drop begin_page(d);
         drop do_line(d, text);
     }
     if (can_edit) { drop save_history(d); }

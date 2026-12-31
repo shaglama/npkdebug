@@ -180,7 +180,10 @@ func:add_inferiors = NIL(Desk->:d, string:words, bool:clones) never fails {
         drop say(d, "\n");
         if (path.len > 0i64) {
             drop enter_space(d, d.run.inferiors[i].space);
+            bool:by_hand = d.by_hand;
+            if (clones) { d.by_hand = false; }                 // it was read before
             drop load_program(d, path);
+            d.by_hand = by_hand;
             if (!d.failed) { drop renew_stops(d); }
             drop enter_space(d, here_space);
             if (d.failed) { pass NIL; }
@@ -233,7 +236,7 @@ func:each_inferior = NIL(Desk->:d, string:words, bool:kills) never fails {
         drop enter_inferior(d, i);
         if (raw is_core(d)) { drop leave_core(d); }
         else if (kills) { drop kill_it(d); }
-        else { drop let_process_go(d, p); drop watches_end(d); drop say_gone(d, asked[k], id, "detached"); }
+        else { drop detach_from(d, p); drop watches_end(d); }
         drop enter_inferior(d, here_);
     }
     drop drop_stops_of_threads(d);
@@ -251,6 +254,13 @@ pub func:attach = NIL(Desk->:d, string:words) never fails {
     if (!n.good || n.len != words.len || n.value > 2147483647u64) { drop wrong_name(d, Code.CliWords, "Illegal process-id: ", words, "."); pass NIL; }
     int64:id = n.value =>! int64;
     if (!(raw has_live(d))) { d.s.last_thread_number = 0i64; d.run.most_threads = 1i64; }
+    if (d.by_hand) {
+        drop say(d, is (d.program.i == 0i64) : "Attaching to " : "Attaching to program: ");
+        drop say(d, d.program_path);
+        drop say(d, is (d.program.i == 0i64) : "process " : ", process ");
+        drop say_number(d, id);
+        drop say(d, "\n");
+    }
     ProcId:p = raw add_process(@d.s, id, d.program, false);
     drop note_begun(d, p);
     int64:r = raw attach_to(d, p, id);
@@ -270,13 +280,6 @@ pub func:attach = NIL(Desk->:d, string:words) never fails {
     drop forget_frames(d);
     d.run.why = Why.Nothing;
     drop list_clear(@d.run.hits);
-    if (!d.s.options.batch) {
-        drop say(d, is (d.program.i == 0i64) : "Attaching to " : "Attaching to program: ");
-        drop say(d, d.program_path);
-        drop say(d, is (d.program.i == 0i64) : "process " : ", process ");
-        drop say_number(d, id);
-        drop say(d, "\n");
-    }
     if (raw say_events(d)) {
         for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].process.i == p.i && (raw lives(d, i)) && d.s.threads[i].task != id) { drop say(d, "[New LWP "); drop say_number(d, d.s.threads[i].task); drop say(d, "]\n"); } }
     }
@@ -302,7 +305,7 @@ func:takes_other = bool(Desk->:d, string:own, string:path) never fails {
     if (raw same(how, "off")) { pass false; }
     drop write_out(d);
     Buf:b = raw buf_new();
-    if (!d.s.options.batch) { drop put_byte(@b, 10u8); }
+    if (d.by_hand) { drop put_byte(@b, 10u8); }
     drop put(@b, "warning: Build ID mismatch between current exec-file ");
     drop put(@b, own);
     drop put(@b, "\nand automatically determined exec-file ");
@@ -313,7 +316,7 @@ func:takes_other = bool(Desk->:d, string:own, string:path) never fails {
     drop write_wrong(d, @b);
     drop buf_free(@b);
     if (raw same(how, "warn")) { pass false; }
-    if (d.s.options.batch) { pass true; }
+    if (!d.by_hand) { pass true; }
     if (!(raw yes_to(d, string_concat(string_concat("Load new symbol table from \"", path), "\"? ")))) { pass false; }
     drop say(d, "Reading symbols from ");
     drop say(d, path);

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Asks gdb and npkdebug the same small things and compares every word, errors too (AT-08).
 
-    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|libraries|beginnings|calls|threads|cores|strings]
+    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|typed|ways|narrow|libraries|beginnings|calls|threads|cores|strings]
 
 names      what each beginning of each command's name means, about three thousand of them, by `help`
 settings   what each setting says at the start, takes and refuses, and says then
 lines      the rows of LINES below, each in one run
 talks      long talks about values, types, memory and places to stop (tests/talks.py), each in one run
+typed      the same talks as somebody would type them, on a screen of 80 columns: more is said then, and long lines break
+ways       280 commands that are typed, and that stand in a command of the user's, where less is said and nothing is asked
+narrow     long lines on screens of many widths
 libraries  what npkdebug says of containers, with the C++ library of GCC and with that of LLVM
 beginnings the files with settings that are read at the start
 calls      540 functions with random parameters, called at -O0 and -O2 (tests/calls.py)
@@ -21,6 +24,7 @@ something else on purpose, it's named below with the reason.
 """
 import argparse
 import concurrent.futures
+import contextlib
 import os
 import pathlib
 import random
@@ -217,12 +221,17 @@ def lines(ours):
 QUESTION = r"\[y/n\]: |field number of choice: |you want to explore in '.*?': |Press enter to return to \w+ \w+: "
 
 
+WRITES = re.compile("files of memory|logging")
+
+
 def talks(ours):
     def one(name):
         program, talk = talks_.TALKS[name]
         commands = [*talks_.SETUP, *talk()]
         def told(tool):
-            answers = ask(tool, commands, program=(str(harness.build(program)),), folder=str(harness.SOURCES), size=len(commands))
+            # Some write files, and other tests may be at the same talk just now
+            with tempfile.TemporaryDirectory(prefix="npkdebug-talk-") if WRITES.match(name) else contextlib.nullcontext(harness.SOURCES) as folder:
+                answers = ask(tool, commands, program=(str(harness.build(program)),), folder=str(folder), size=len(commands))
             return [talks_.plain(re.sub(rf"(?m)^(?:{harness.OF_ITSELF.pattern})\n", "", t)) for t in answers]
 
         allowed = [p for p, _ in [*talks_.ALLOWED, *talks_.ALLOWED_IN.get(name, [])]]
@@ -247,6 +256,87 @@ def talks(ours):
             asked += n
             wrong += bad
     return asked, wrong
+
+
+# --- typed --------------------------------------------------------------------------------------------------------------
+
+
+def type_in(tool, commands, program, folder=harness.SOURCES):
+    """What's said to each of the commands when somebody types them, one after the other, and not with -batch."""
+    text = ""
+    for i, c in enumerate(commands):
+        c, *answers = c.split(" <<< ")
+        text += f"echo @@{i}@@\\n\n{c}\n" + "".join(a.replace("|", "\n") + "\n" for a in answers)
+    said = subprocess.run([*tool, "-q", "-nx", program], input=text, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=ENV, cwd=folder, timeout=400).stdout
+    said = re.sub(rf"(?m)^(?:{harness.OF_ITSELF.pattern}|\[Thread debugging using libthread_db enabled\])\n", "", re.sub(r"\((gdb|npkdebug)\) ", "", said))
+    parts = re.split(r"@@(\d+)@@\n", said)
+    out = dict(zip(parts[1::2], parts[2::2]))
+    return [re.sub(r"(fork returned pid) \d+", r"\1 N", out.get(str(i), "(nothing)")) for i in range(len(commands))]
+
+
+# Those read from standard input themselves, or write files that the other debugger writes too
+NOT_TYPED = re.compile(r"explore|surroundings|files of memory|logging")
+
+
+def typed(ours):
+    def one(name):
+        program, talk = talks_.TALKS[name]
+        # Of Rust's names some give way to a `?` in `even`, and then the lines aren't as long any more
+        commands = [c if c != "set width 0" or "rusty" in name else "set width 80" for c in [*talks_.SETUP, *talk()]]
+        def told(tool):
+            # Of some warnings of gdb about itself, only the sign is left
+            return [re.sub("⚠️ (?!warning)", "", talks_.even(name, talks_.plain(x))) for x in type_in(tool, commands, str(harness.build(program)))]
+
+        allowed = [p for p, _ in [*talks_.ALLOWED, *talks_.ALLOWED_IN.get(name, [])]]
+        theirs, mine = told(run.GDB), told(ours)
+        if theirs != mine:
+            theirs = told(run.GDB)                             # it may have fallen silent, as in the talks
+        return len(commands), [(f"{name}: {c}", x, y) for c, x, y in zip(commands, theirs, mine) if x != y and not any(re.fullmatch(p, c) for p in allowed)]
+
+    asked, wrong = 0, []
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        for n, bad in pool.map(one, [t for t in talks_.TALKS if not NOT_TYPED.match(t)]):
+            asked += n
+            wrong += bad
+    return asked, wrong
+
+
+def ways(ours):
+    asked = []
+    for part in (harness.ROOT / "tests/questions/typed-or-not.txt").read_text().replace("PROGRAMS/", str(harness.BUILT) + "/").split("---\n"):
+        head, *commands = part.strip().split("\n")
+        program, _, before = head.partition(": ")
+        asked += [(program, before.split("; ") if before else [], c, own) for c in commands for own in (False, True)]
+
+    def one(question):
+        program, before, command, own = question
+        with tempfile.TemporaryDirectory(prefix="npkdebug-ways-") as folder:
+            def told(tool):
+                lines = ["define mine", command, "end", "mine"] if own else [command]
+                said = type_in(tool, ["\n".join(["set width 0", "set height 0", *before]), "\n".join(lines)], str(harness.build(program)), folder)[1]
+                said = re.sub(r"\[Thread debugging using libthread_db enabled\]\n", "", said.split("A debugging session is active.")[0])
+                return re.sub(r"\n+", "\n", talks_.plain(said).lstrip(">"))
+
+            x, y = told(run.GDB), told(ours)
+        return [(f"{command!r} {'in a command' if own else 'typed'} after {before}", x, y)] if x != y else []
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        return len(asked), [x for bad in pool.map(one, asked) for x in bad]
+
+
+def narrow(ours):
+    chance, commands = random.Random(5), ["set height 0", "set width 0", "break main", "run"]
+    for _ in range(40):
+        lengths = [chance.randint(1, 60) for _ in range(4)]
+        for width in (10, 12, 15, 20, 23, 30, 37):
+            commands += ["set width 0", *(f"set var lengths[{k}] = 1ULL << {n - 1}" for k, n in enumerate(lengths)), f"set width {width}", "output/t lengths"]
+    commands += ["set width 0", "delete"]
+    questions = (harness.ROOT / "tests/questions/wide.txt").read_text().split("\n")[:-1]
+    for width in (0, 25, 30, 40, 50, 60, 72, 80, 100, 132):
+        commands += [f"set width {width}", *questions, "kill", "delete"]
+    program = str(harness.build("wide"))
+    theirs, mine = ([talks_.plain(x) for x in type_in(t, commands, program)] for t in (run.GDB, ours))
+    return len(commands), [(f"narrow: {c}", x, y) for c, x, y in zip(commands, theirs, mine) if x != y]
 
 
 # What's made otherwise in LLVM's library, or has more to say in GCC's
@@ -540,7 +630,7 @@ def main():
     if a.only:
         talks_.TALKS = {k: v for k, v in talks_.TALKS.items() if any(w in k for w in a.only.split(","))}
         assert talks_.TALKS, f"no talk has {a.only} in its name"
-    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "libraries": libraries, "beginnings": beginnings, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
+    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "typed": typed, "ways": ways, "narrow": narrow, "libraries": libraries, "beginnings": beginnings, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
     bad = 0
     chosen = a.parts or list(parts)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:

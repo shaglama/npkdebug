@@ -90,7 +90,7 @@ func:change_folder = NIL(Desk->:d, string:words) never fails {
         drop put(@d.said, raw errno_words(0i64 - r));
         drop put_byte(@d.said, 46u8);
     }
-    else if (!d.s.options.batch) { drop say_folder(d); }
+    else if (d.by_hand) { drop say_folder(d); }
     pass NIL;
 };
 
@@ -133,7 +133,9 @@ pub func:source = NIL(Desk->:d, string:given) never fails {
     FileBytes:m = raw file_bytes(path);
     if (m.fault != 0i64) {
         drop write_out(d);
-        drop warn(d, string_concat(string_concat(path, ": "), raw errno_words(0i64 - m.fault)));
+        // For a script that names another one that isn't there, that's no reason to end
+        if (d.by_hand) { drop wrong_name(d, Code.FileAccess, given, ": ", raw errno_words(0i64 - m.fault)); drop put_byte(@d.said, 46u8); }
+        else { drop warn(d, string_concat(string_concat(given, ": "), raw errno_words(0i64 - m.fault))); }
         pass NIL;
     }
     string:all = raw text_at(m.held, 0i64, m.len);
@@ -153,7 +155,7 @@ pub func:source = NIL(Desk->:d, string:given) never fails {
             line = string_concat(line, raw part(piece, 0i64, piece.len - 1i64));
             number = number + 1i64;
         }
-        drop list_push(@rows, Line{ kind: LineKind.Command, text: move(line), file: raw copy_of(path), number: first, hooked: false });
+        drop list_push(@rows, Line{ kind: LineKind.Command, text: move(line), file: raw copy_of(path), number: first, hooked: false, typed: false });
     }
     drop file_free(@m);
     drop do_next(d, LineKind.EndOfFile, path, "", 0i64);
@@ -210,7 +212,7 @@ pub func:set_environment = NIL(Desk->:d, string:words) never fails {
 };
 
 func:unset_environment = NIL(Desk->:d, string:words) never fails {
-    if (words.len == 0i64) { d.environment = raw list_init::<string>(16i64); pass NIL; }
+    if (words.len == 0i64) { if (raw yes_if_typed(d, "Delete all environment variables? ")) { d.environment = raw list_init::<string>(16i64); } pass NIL; }
     int64:i = raw place_in_environment(d, words);
     if (i < 0i64) { pass NIL; }
     List<string>:rest = raw list_init::<string>(d.environment.count);

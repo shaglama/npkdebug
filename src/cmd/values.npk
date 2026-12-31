@@ -277,7 +277,9 @@ func:write_type = NIL(Desk->:d, string:given, bool:opened) never fails {
     if (opened && places && (raw has_layout(d, t))) {
         if (raw is_struct_kind(d.s.types[t.i].kind)) { drop say(d, "/* offset      |    size */  "); }
         drop say(d, "type = ");
+        d.types.for_screen = true;
         drop put_laid_out(d, @d.out, t, "", 0i64, 0i64, hex);
+        d.types.for_screen = false;
         drop say_line(d, "");
         pass NIL;
     }
@@ -288,10 +290,10 @@ func:write_type = NIL(Desk->:d, string:given, bool:opened) never fails {
         TypeId:to = is (d.s.types[t.i].kind == TypeKind.Pointer) : d.s.types[t.i].target : t;
         if (raw is_bare_code(d, to)) { drop say_line(d, is (to.i == t.i) : "<unknown return type> ()" : "<unknown return type> (*)()"); pass NIL; }
     }
-    if (opened) { drop put_opened(d, @d.out, t, "", 0i64, 1i64); drop say_line(d, ""); pass NIL; }
+    if (opened) { d.types.for_screen = true; drop put_opened(d, @d.out, t, "", 0i64, 1i64); d.types.for_screen = false; drop say_line(d, ""); pass NIL; }
     // The name of a typedef gives way to what it's for, once
     if (named) { TypeId:own = raw unqualified(d, t); if (d.s.types[own.i].kind == TypeKind.Named) { t = d.s.types[own.i].target; } }
-    drop say_line(d, raw type_text(d, t));
+    drop say_line(d, raw shown_type(d, t));
     pass NIL;
 };
 

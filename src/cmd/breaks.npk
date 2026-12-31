@@ -295,12 +295,7 @@ func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:tempor
             string:how = raw text_value(d, S_BREAKPOINT_PENDING);
             if (raw same(how, "off")) { pass 0i64; }
             d.failed = false;
-            drop write_out(d);
-            Buf:e = raw buf_new();
-            drop put(@e, raw buf_view(@d.said));
-            drop put_byte(@e, 10u8);
-            discard(raw flush_to(@e, 2i64));
-            drop buf_free(@e);
+            drop write_error(d);
             if (raw same(how, "auto")) {
                 string:what = is (kind == StopKind.HardBreak) : "Make hw breakpoint" : is (kind == StopKind.Print) : "Make dprintf" : "Make breakpoint";
                 if (!(raw no_unless_typed(d, string_concat(what, " pending on future shared library load? ")))) { pass 0i64; }
@@ -342,8 +337,58 @@ func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:tempor
     t.condition = condition;
     d.s.stops[row] = t;
     if (o.condition.len > 0i64) { drop check_condition(d, row, false); }
-    if (!quiet) { drop say_stop(d, row); }
+    if (!quiet) {
+        if (d.by_hand) { drop say_all_others(d, row, @places); }
+        drop say_stop(d, row);
+    }
     pass row;
+};
+// Which breakpoints stand already where somebody makes another one: first in the order that its places have in the debug information.
+func:say_all_others = NIL(Desk->:d, int64:row, List<Spot>->:places) never fails {
+    Stop:t = d.s.stops[row];
+    List<int64>:rest = raw list_init::<int64>(4i64);
+    for (int64:k in 0i64...t.location_count) { drop list_push(@rest, t.first_location.i + k); }
+    while (rest.count > 0i64) decreases rest.count {
+        int64:first = 0i64;
+        DieRef:least = NO_DIE;
+        for (int64:k in 0i64...rest.count) {
+            for (int64:i in 0i64...(<-places).count) {
+                Spot:x = (<-places)[i];
+                if (x.address != d.s.locations[rest[k]].address || x.entry.of.i == 0i64 || x.by_line) { continue; }
+                if (least.of.i == 0i64 || x.entry.of.i < least.of.i || (x.entry.of.i == least.of.i && x.entry.at < least.at)) { least = x.entry; first = k; }
+                break;
+            }
+        }
+        drop say_others(d, row, d.s.locations[rest[first]]);
+        discard(raw list_remove(@rest, first));
+    }
+    pass NIL;
+};
+func:say_others = NIL(Desk->:d, int64:row, Location:at) never fails {
+    List<int64>:rows = raw list_init::<int64>(4i64);
+    uint64:address = at.address;
+    for (int64:i in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[i];
+        if (i == row || t.number <= 0i64 || !(raw is_break(t.kind) || t.kind == StopKind.Print)) { continue; }
+        for (int64:k in 0i64...t.location_count) {
+            Location:l = d.s.locations[t.first_location.i + k];
+            if (l.address == address && l.inferior == at.inferior) { drop list_push(@rows, i); break; }
+        }
+    }
+    if (rows.count == 0i64) { pass NIL; }
+    drop say(d, is (rows.count == 1i64) : "Note: breakpoint " : "Note: breakpoints ");
+    for (int64:i in 0i64...rows.count) {
+        Stop:t = d.s.stops[rows[i]];
+        if (i > 0i64) { drop say(d, is (i == rows.count - 1i64) : " and " : ", "); }
+        drop say_number(d, t.number);
+        if (t.only_thread != 0i64) { drop say(d, " (thread "); drop put_thread_number(d, @d.out, ThreadId{ i: t.only_thread }); drop say(d, ")"); }
+        else if (d.s.stops[row].only_thread != 0i64) { drop say(d, " (all threads)"); }
+        if (!t.enabled) { drop say(d, " (disabled)"); }
+    }
+    drop say(d, " also set at pc ");
+    drop say_hex(d, address);
+    drop say_line(d, ".");
+    pass NIL;
 };
 
 // --- numbers of breakpoints ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -623,7 +668,7 @@ func:condition = NIL(Desk->:d, string:words) never fails {
         t.condition = NO_NAME;
         d.s.stops[row] = t;
         drop check_condition(d, row, true);
-        if (!d.s.options.batch) { drop say(d, "Breakpoint "); drop say_number(d, t.number); drop say_line(d, " now unconditional."); }
+        if (d.by_hand) { drop say(d, "Breakpoint "); drop say_number(d, t.number); drop say_line(d, " now unconditional."); }
         pass NIL;
     }
     if (raw is_watch(t.kind)) {
@@ -644,6 +689,16 @@ func:condition = NIL(Desk->:d, string:words) never fails {
     pass NIL;
 };
 
+// How often a breakpoint is passed by.
+pub func:say_ignored = NIL(Desk->:d, int64:n, int64:number) never fails {
+    if (n == 0i64) { drop say(d, "Will stop next time breakpoint "); drop say_number(d, number); drop say(d, " is reached."); pass NIL; }
+    drop say(d, "Will ignore next ");
+    if (n > 1i64) { drop say_number(d, n); drop say(d, " crossings"); } else { drop say(d, "crossing"); }
+    drop say(d, " of breakpoint ");
+    drop say_number(d, number);
+    drop say(d, ".");
+    pass NIL;
+};
 func:ignore = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (a breakpoint number)."); pass NIL; }
     int64:at = 0i64;
@@ -660,11 +715,7 @@ func:ignore = NIL(Desk->:d, string:words) never fails {
     Stop:t = d.s.stops[row];
     t.ignore = n;
     d.s.stops[row] = t;
-    if (d.s.options.batch) { pass NIL; }
-    if (n == 0i64) { drop say(d, "Will stop next time breakpoint "); drop say_number(d, t.number); drop say(d, " is reached."); }
-    else if (n == 1i64) { drop say(d, "Will ignore next crossing of breakpoint "); drop say_number(d, t.number); drop say(d, "."); }
-    else { drop say(d, "Will ignore next "); drop say_number(d, n); drop say(d, " crossings of breakpoint "); drop say_number(d, t.number); drop say(d, "."); }
-    drop say_line(d, "");
+    if (d.by_hand) { drop say_ignored(d, n, t.number); drop say_line(d, ""); }
     pass NIL;
 };
 
@@ -699,7 +750,7 @@ func:clear = NIL(Desk->:d, string:words) never fails {
         if (hit) { drop list_push(@gone, i); }
     }
     if (gone.count == 0i64) { if (words.len > 0i64) { drop wrong_name(d, Code.NamePlace, "No breakpoint at ", words, "."); } else { drop wrong(d, Code.NamePlace, "No breakpoint at this line."); } pass NIL; }
-    if (!d.s.options.batch || gone.count > 1i64) {
+    if (d.by_hand || gone.count > 1i64) {
         drop say(d, is (gone.count > 1i64) : "Deleted breakpoints " : "Deleted breakpoint ");
         for (int64:i in 0i64...gone.count) { drop say_number(d, d.s.stops[gone[i]].number); drop say(d, " "); }
         drop say_line(d, "");
@@ -833,7 +884,15 @@ func:put_spot = NIL(Desk->:d, Location:l, string:place) never fails {
     if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) {
         bool:nearby = raw is_nearby(d, l.address);
         string:name = is (l.function.of.i != 0i64) : raw function_known_as(d, l.function, false) : is (nearby) : raw function_of_code(d, l.address) : "";
-        if (name.len > 0i64) { drop say(d, "in "); drop say(d, name); drop say(d, is (nearby) : " near " : " at "); }
+        if (name.len > 0i64) { 
+            // Where it's too long, it goes on below in the same column
+            int64:column = d.out.len - 1i64 - (raw find_last_byte(raw buf_view(@d.out), 10u8));
+            drop say(d, "in ");
+            drop say(d, name);
+            drop say(d, " ");
+            drop may_break(d, @d.out, column);
+            drop say(d, is (nearby) : "near " : "at ");
+        }
         drop say(d, raw name_text(@d.s, l.file));
         drop say(d, ":");
         drop say_number(d, l.line);
@@ -1037,9 +1096,16 @@ func:dprintf = NIL(Desk->:d, string:words) never fails {
     string:place = raw copy_of(raw trim(raw part(words, 0i64, is (comma < 0i64) : words.len : comma)));
     string:format = is (comma < 0i64) : "" : raw copy_of(raw trim(raw from(words, comma + 1i64)));
     if (format.len == 0i64) { drop wrong(d, Code.CliWords, "Format string required"); pass NIL; }
-    if ((raw byte_at(format, 0i64)) != 34u8) { drop wrong(d, Code.CliWords, "Bad format string, missing '\"'."); pass NIL; }
     int64:row = raw make_break(d, place, StopKind.Print, false, true);
     if (row == 0i64) { pass NIL; }
+    Stop:t = d.s.stops[row];
+    if (d.by_hand) { List<Spot>:none = raw list_init::<Spot>(1i64); drop say_all_others(d, row, @none); }
+    if ((raw byte_at(format, 0i64)) != 34u8) {
+        drop delete_stop(d, row);
+        d.s.last_stop_number = d.s.last_stop_number - 1i64;
+        drop wrong(d, Code.CliWords, "Bad format string, missing '\"'.");
+        pass NIL;
+    }
     NameId:own = raw set_stop_text(d, string_concat(string_concat("printf ", format), "\n"));
     d.s.stops[row].commands = own;
     drop say_stop(d, row);
@@ -1107,7 +1173,7 @@ func:save = NIL(Desk->:d, string:words) never fails {
         if (!t.enabled) { drop put(@o, "disable $bpnum\n"); }
     }
     if (!(raw put_into_file(words, @o))) { drop wrong_name(d, Code.CliWords, "Unable to open file '", words, "' for saving"); pass NIL; }
-    if (!d.s.options.batch) { drop say(d, "Saved to file '"); drop say(d, words); drop say_line(d, "'."); }
+    if (d.by_hand) { drop say(d, "Saved to file '"); drop say(d, words); drop say_line(d, "'."); }
     pass NIL;
 };
 

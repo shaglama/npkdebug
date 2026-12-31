@@ -49,7 +49,9 @@ pub enum:LineKind = {
 };
 
 // A line that's still to be done.
-pub struct:Line = { LineKind:kind; string:text; string:file; int64:number; bool:hooked; };       // `hooked`: its hooks have had their turn
+// `hooked`: its hooks have had their turn. `typed`: somebody has typed it, or it stands behind -ex: what it did is said, and what's
+// dangerous is asked about, where a script just does it.
+pub struct:Line = { LineKind:kind; string:text; string:file; int64:number; bool:hooked; bool:typed; };
 
 // A command that the user made: another name for something, or lines of its own.
 pub struct:Own = {
@@ -135,6 +137,14 @@ pub struct:Desk = {
     int64:shown_history;         // up to where `show commands` came
     int64:page;                  // so many lines fill the screen, or 0 if output doesn't stop there
     int64:page_width;
+    int64:screen_columns;        // the terminal's size, when it was last looked at
+    int64:screen_lines;
+    bool:locale_utf8;            // the environment says that characters are those of UTF-8
+    bool:by_hand;                // the command that's done now was typed: Line.typed
+    int64:wrap_width;            // so many characters go into a line, or 0 or less for any number
+    int64:wrap_indent;           // so many blanks more, for values inside of something
+    int64:column;                // how many of them the last line has already
+    bool:reads_never;            // `file -readnever`
     int64:page_used;             // lines since the last key
     string:unfinished;           // the last output, if its line has no end yet
     bool:page_left;              // somebody has seen enough of this command
@@ -154,6 +164,77 @@ pub func:say = NIL(Desk->:d, string:text) never fails { drop put(@d.out, text); 
 pub func:say_number = NIL(Desk->:d, int64:n) never fails { drop put_signed(@d.out, n); pass NIL; };
 pub func:say_hex = NIL(Desk->:d, uint64:n) never fails { drop put_hex(@d.out, n); pass NIL; };
 pub func:say_line = NIL(Desk->:d, string:text) never fails { drop put(@d.out, text); drop put_byte(@d.out, 10u8); pass NIL; };
+
+// A line that's longer than the screen breaks where its parts end, and goes on below, a few blanks further in. Whoever writes such a line
+// says where it may break: two bytes that no text has, and one for the number of blanks. When it's written out, they're gone.
+fixed uint8:BREAK = 255u8;
+fixed uint8:HERE = 252u8;
+pub func:may_break = NIL(Desk->:d, Buf->:o, int64:blanks) never fails {
+    if (d.wrap_width <= 0i64) { pass NIL; }
+    drop put_byte(o, BREAK);
+    drop put_byte(o, HERE);
+    int64:n = blanks + d.wrap_indent;
+    drop put_byte(o, (32i64 + (is (n > 90i64) : 90i64 : n)) =>! uint8);
+    pass NIL;
+};
+func:break_at = int64(string:t, int64:from_) never fails {
+    int64:i = raw find_byte(t, BREAK, from_);
+    while (i >= 0i64) unbounded {                              // each round goes on
+        if ((raw byte_at(t, i + 1i64)) == HERE) { pass i; }
+        i = raw find_byte(t, BREAK, i + 1i64);
+    }
+    pass 0i64 - 1i64;
+};
+// The same text in one line.
+pub func:unbroken = string(string:t) never fails {
+    int64:i = raw break_at(t, 0i64);
+    if (i < 0i64) { pass raw copy_of(t); }
+    Buf:o = raw buf_new();
+    int64:from_ = 0i64;
+    while (i >= 0i64) unbounded { drop put(@o, raw part(t, from_, i)); from_ = i + 3i64; i = raw break_at(t, from_); }        // the same
+    drop put(@o, raw from(t, from_));
+    pass raw buf_take(@o);
+};
+// Breaks what's to be written. The screen itself goes on below where there's no such place.
+func:break_lines = NIL(Desk->:d) never fails {
+    string:t = raw buf_copy(@d.out);
+    drop buf_clear(@d.out);
+    int64:place = 0i64 - 1i64;                                 // of the last break that there could be in this line
+    int64:blanks = 0i64;
+    int64:column_there = 0i64;
+    int64:i = 0i64;
+    while (i < t.len) unbounded {                              // each round takes a byte or more
+        uint8:c = raw byte_at(t, i);
+        if (c == BREAK && (raw byte_at(t, i + 1i64)) == HERE) {
+            // At the very beginning of a line of the screen there's nothing to gain
+            place = is (d.column > 0i64) : d.out.len : 0i64 - 1i64;
+            blanks = ((raw byte_at(t, i + 2i64)) => int64) - 32i64;
+            column_there = d.column;
+            i = i + 3i64;
+            continue;
+        }
+        i = i + 1i64;
+        if (c == 10u8) { drop put_byte(@d.out, c); d.column = 0i64; place = 0i64 - 1i64; continue; }
+        // The bytes behind the first one of a character take no room
+        bool:takes = (c & 192u8) != 128u8;
+        int64:width = is (!takes) : 0i64 : is (c == 9u8) : 8i64 - (d.column & 7i64) : 1i64;
+        if (takes && d.column + width >= d.wrap_width) {
+            if (place >= 0i64) {
+                string:behind = raw copy_of(raw from(raw buf_view(@d.out), place));
+                drop buf_truncate(@d.out, place);
+                drop put_byte(@d.out, 10u8);
+                drop put_times(@d.out, 32u8, blanks);
+                drop put(@d.out, behind);
+                d.column = blanks + (d.column - column_there);
+                place = 0i64 - 1i64;
+            }
+            else { drop put_byte(@d.out, c); d.column = 0i64; continue; }        // the screen's own next line
+        }
+        drop put_byte(@d.out, c);
+        d.column = d.column + width;
+    }
+    pass NIL;
+};
 
 // Stops at each screenful until somebody presses Return. `q` leaves out the rest.
 func:write_pages = NIL(Desk->:d) never fails {
@@ -190,6 +271,7 @@ pub func:wants_out = bool(Desk->:d) never fails { if (d.asked.len == 0i64) { pas
 // Writes what was said. The program that we debug writes to the same place, so this comes before it goes on.
 pub func:write_out = NIL(Desk->:d) never fails {
     if (d.held > 0i64) { pass NIL; }
+    if (d.wrap_width > 0i64) { drop break_lines(d); }
     if (d.log >= 0i64) {
         discard(raw k_write_text(d.log, raw buf_view(@d.out)));
         if (d.log_only) { drop buf_clear(@d.out); pass NIL; }
@@ -221,9 +303,33 @@ pub func:wrong_name = NIL(Desk->:d, Code:code, string:before, string:name, strin
     pass NIL;
 };
 // A warning doesn't end anything. It's written at once.
+// The sign in front of what's wrong and of a warning, at a terminal that can show it.
+pub func:shows_signs = bool(Desk->:d) never fails {
+    if (d.numbers[S_STYLE_ENABLED] != 1i64) { pass false; }
+    string:how = string_from_bytes(d.values[S_STYLE_EMOJI].ptr, d.values[S_STYLE_EMOJI].len);
+    if (!(raw same(how, "auto"))) { pass raw same(how, "on"); }
+    string:host = string_from_bytes(d.values[S_HOST_CHARSET].ptr, d.values[S_HOST_CHARSET].len);
+    pass is (raw begins(host, "auto")) : d.locale_utf8 : (raw begins(host, "UTF-8"));
+};
+pub func:put_mark = NIL(Desk->:d, Buf->:o, int64:setting) never fails {
+    if (raw shows_signs(d)) { drop put(o, string_from_bytes(d.values[setting].ptr, d.values[setting].len)); }
+    pass NIL;
+};
+// Says what's wrong: `said` holds it.
+pub func:write_error = NIL(Desk->:d) never fails {
+    drop write_out(d);
+    Buf:w = raw buf_new();
+    drop put_mark(d, @w, S_STYLE_ERROR_PREFIX);
+    drop put(@w, raw buf_view(@d.said));
+    drop put_byte(@w, 10u8);
+    drop write_wrong(d, @w);
+    drop buf_free(@w);
+    pass NIL;
+};
 pub func:warn = NIL(Desk->:d, string:text) never fails {
     drop write_out(d);
     Buf:w = raw buf_new();
+    drop put_mark(d, @w, S_STYLE_WARNING_PREFIX);
     drop put(@w, "warning: ");
     drop put(@w, text);
     drop put_byte(@w, 10u8);
@@ -436,7 +542,7 @@ pub func:desk_new = Desk() never fails {
                said: raw buf_new(), failed: false, code: Code.CliCommand, values: raw list_init::<string>(SETTING_COUNT),
                numbers: raw list_init::<int64>(SETTING_COUNT), lines: raw list_init::<Line>(16i64), quit: false, program: NO_IMAGE, program_path: "",
                environment: raw list_init::<string>(64i64), input: raw input_new(), own: raw list_init::<Own>(8i64), before: "", again: "", history: raw list_init::<string>(64i64), shown_history: 0i64, page: 0i64,
-               page_width: 80i64, page_used: 0i64, unfinished: "", page_left: false,
+               page_width: 80i64, screen_columns: 0i64, screen_lines: 0i64, locale_utf8: false, by_hand: false, wrap_width: 0i64, wrap_indent: 0i64, column: 0i64, reads_never: false, page_used: 0i64, unfinished: "", page_left: false,
                goings: 0i64, after_stop: "", depth: 0i64, hooks: 0i64, held: 0i64, log: 0i64 - 1i64, log_name: "", log_only: false };
 };
 // The first row of each list that nobody means.
@@ -450,9 +556,12 @@ pub func:desk_free = NIL(Desk->:d) never fails {
 };
 
 pub func:do_next = NIL(Desk->:d, LineKind:kind, string:text, string:file, int64:number) never fails {
-    drop list_push(@d.lines, Line{ kind: kind, text: raw copy_of(text), file: raw copy_of(file), number: number, hooked: false });
+    bool:typed = kind == LineKind.Command && file.len == 0i64 && !d.s.options.batch;
+    drop list_push(@d.lines, Line{ kind: kind, text: raw copy_of(text), file: raw copy_of(file), number: number, hooked: false, typed: typed });
     pass NIL;
 };
+// The line that comes next stands for the command that's done now: it's typed if that one was.
+pub func:hand_on = NIL(Desk->:d) never fails { d.lines[d.lines.count - 1i64].typed = d.by_hand; pass NIL; };
 // Puts the lines of a text on the list, the first one on top.
 pub func:do_text = NIL(Desk->:d, LineKind:kind, string:all, int64:number) never fails {
     int64:ends = all.len;

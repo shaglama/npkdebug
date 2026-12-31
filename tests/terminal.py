@@ -57,6 +57,9 @@ CASES = [
     ("search", ["echo apple\\n\r", "echo pear\\n\r", "echo plum\\n\r", ctrl("r"), "app", "\r", ctrl("r"), "p", ctrl("r"), ctrl("r"), WAIT, "\r"]),
     ("search_ends_with_a_key", ["echo apple\\n\r", "echo pear\\n\r", ctrl("r"), "apple", ctrl("e"), "x", "\r"]),
     ("search_is_given_up", ["echo apple\\n\r", "echo k", ctrl("r"), "app", ctrl("g"), "eep\\n\r"]),
+    ("the_size_of_the_screen", ["show width\r", "show height\r", "set width 30\r", "show width\r", "set width 0\r", "show width\r"]),
+    ("a_line_goes_on_in_the_next_one", ["echo one \\\r", "two \\\r", "three\\n\r", UP, WAIT, "\r"]),
+    ("a_line_that_goes_on_is_given_up", ["echo one \\\r", "two", ctrl("c"), WAIT, "echo three\\n\r"], ["(gdb) echo one \\\ntwo\nQuit\n(gdb) echo three\\n\nthree"]),
     ("a_long_line", ["echo " + "0123456789" * 9 + "\\n", HOME, RIGHT * 5, "abc", END, WAIT, "\r"]),
     ("a_line_that_just_fills_the_screen", ["echo above\\n\r", "echo " + "x" * (COLUMNS - 5 - len("(gdb) ") - 2) + "\\n", WAIT, "\x7f" * 3, "\\n\r"]),
     ("a_long_line_is_cut", ["echo " + "0123456789" * 9, ctrl("u"), "echo short\\n\r"]),
@@ -191,9 +194,13 @@ def type_into(words, keys, folder, home, patience=1):
     """What's on the screen when all keys were typed, and what the program ended with."""
     process, file = pty.fork()
     if process == 0:
-        os.chdir(folder)
-        env = {"PATH": os.environ["PATH"], "HOME": str(home), "TERM": "xterm", "LC_ALL": "C.UTF-8", "SHELL": "/bin/sh"}
-        os.execvpe(words[0], words, env)
+        # Whatever happens, this copy of the test mustn't go on as if it were the test
+        try:
+            os.chdir(folder)
+            env = {"PATH": os.environ["PATH"], "HOME": str(home), "TERM": "xterm", "LC_ALL": "C.UTF-8", "SHELL": "/bin/sh"}
+            os.execvpe(words[0], words, env)
+        finally:
+            os._exit(127)
     fcntl.ioctl(file, termios.TIOCSWINSZ, struct.pack("HHHH", LINES, COLUMNS, 0, 0))
     screen = Screen()
     over = False
@@ -275,6 +282,9 @@ def main():
     parser.add_argument("--show", action="store_true")
     parser.add_argument("words", nargs="*")
     a = parser.parse_args()
+    a.tool = os.path.abspath(a.tool)
+    if not os.access(a.tool, os.X_OK):
+        parser.error(f"there's no {a.tool}")
     cases = [c for c in [*CASES, *WITH_A_PROGRAM] if not a.words or any(w in c[0] for w in a.words)]
     program = str(harness.build("typed"))
     bad = 0
@@ -282,7 +292,7 @@ def main():
     def one(case, patience=1):
         name, keys, *more = case
         want = more[-1] if more else None
-        given = ["-iex", "set width 0", program] if case in WITH_A_PROGRAM else []
+        given = [program] if case in WITH_A_PROGRAM else []
         with tempfile.TemporaryDirectory() as folder:
             home = pathlib.Path(folder, "home")
             home.mkdir()
@@ -292,7 +302,7 @@ def main():
             (at / "sub").mkdir(parents=True)
             for f in ("alpha", "alps", "beta"):
                 (at / f).write_text("")
-            ours = re.sub(re.escape(folder), "{dir}", type_into([a.tool, "-q", "-nx", "-iex", "set prompt (gdb) ", "-iex", "set debug-file-directory /nonexistent", *given], keys, at, home, patience))
+            ours = re.sub(re.escape(folder), "{dir}", type_into([a.tool, "-q", "-nx", "-iex", "set style enabled off", "-iex", "set prompt (gdb) ", "-iex", "set debug-file-directory /nonexistent", *given], keys, at, home, patience))
             if want:
                 return name, "\n".join(want), ours, all(w in ours for w in want)
             theirs = re.sub(re.escape(folder), "{dir}", type_into([*run.GDB, "-q", "-nx", "-iex", "set style enabled off", *given], keys, at, home, patience))

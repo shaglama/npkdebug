@@ -426,7 +426,7 @@ struct:Parts = {
     int64:shown;
 };
 // What goes in front of the next part. False if there's no room for it any more.
-func:next_part = bool(Buf->:o, Parts->:s, Look->:l, int64:depth, bool:named) never fails {
+func:next_part = bool(Desk->:d, Buf->:o, Parts->:s, Look->:l, int64:depth, bool:named) never fails {
     if (s.full) { pass false; }
     if (!s.open) {
         if (s.labelled) { drop put(o, " = "); }
@@ -437,22 +437,22 @@ func:next_part = bool(Buf->:o, Parts->:s, Look->:l, int64:depth, bool:named) nev
     }
     bool:in_lines = is (s.named) : l.pretty : l.array_lines;
     if (s.shown > 0i64) { drop put_byte(o, 44u8); if (!in_lines) { drop put_byte(o, 32u8); } }
-    if (in_lines) { drop indent(o, 2i64 + (2i64 * depth)); }
+    if (in_lines) { drop indent(d, o, 2i64 + (2i64 * depth)); } else { drop may_break(d, o, 2i64 + (2i64 * depth)); }
     s.shown = s.shown + 1i64;
     pass true;
 };
 // After as many parts as are wanted, dots say that there may be more. As in gdb, nobody looks whether there are.
-func:behind_part = NIL(Buf->:o, Parts->:s, Look->:l, int64:depth) never fails {
+func:behind_part = NIL(Desk->:d, Buf->:o, Parts->:s, Look->:l, int64:depth) never fails {
     if (s.full || l.elements < 0i64 || s.shown < l.elements) { pass NIL; }
-    if (is (s.named) : l.pretty : l.array_lines) { drop indent(o, 2i64 + (2i64 * depth)); }
+    if (is (s.named) : l.pretty : l.array_lines) { drop indent(d, o, 2i64 + (2i64 * depth)); }
     drop put(o, "...");
     s.full = true;
     pass NIL;
 };
-func:close_parts = NIL(Buf->:o, Parts->:s, Look->:l, int64:depth) never fails {
+func:close_parts = NIL(Desk->:d, Buf->:o, Parts->:s, Look->:l, int64:depth) never fails {
     if (!s.open) { pass NIL; }
     bool:in_lines = is (s.named) : l.pretty : l.array_lines;
-    if (in_lines && s.shown > 0i64) { drop indent(o, 2i64 * depth); }
+    if (in_lines && s.shown > 0i64) { drop indent(d, o, 2i64 * depth); }
     drop put_byte(o, 125u8);
     pass NIL;
 };
@@ -558,7 +558,7 @@ func:put_parts = bool(Desk->:d, Buf->:o, int64:line, Parts->:s, Look->:l, int64:
             // Whether the first one can be read shows whether there are any
             if (!d.failed && !s.open) { Mark:own = raw values_mark(d); discard(raw fetched(d, v)); }
             if (d.failed && !s.open) { drop values_drop(d, m); pass false; }
-            if (!(raw next_part(o, s, l, depth, kind != ViewKind.Array))) { d.failed = false; drop values_drop(d, m); break; }
+            if (!(raw next_part(d, o, s, l, depth, kind != ViewKind.Array))) { d.failed = false; drop values_drop(d, m); break; }
             if (called.root != 0i64) {
                 ValueId:c = raw worked(d, @called, called.root, false);
                 drop put_byte(o, 91u8);
@@ -571,7 +571,7 @@ func:put_parts = bool(Desk->:d, Buf->:o, int64:line, Parts->:s, Look->:l, int64:
             if (kind == ViewKind.Map) {
                 drop put(o, "] = ");
                 // A value counts by itself
-                if (l.elements >= 0i64 && s.shown >= l.elements) { drop behind_part(o, s, l, depth); }
+                if (l.elements >= 0i64 && s.shown >= l.elements) { drop behind_part(d, o, s, l, depth); }
                 else {
                     s.shown = s.shown + 1i64;
                     ValueId:w = raw worked(d, @other, other.root, false);
@@ -579,7 +579,7 @@ func:put_parts = bool(Desk->:d, Buf->:o, int64:line, Parts->:s, Look->:l, int64:
                 }
             }
             number = number + 1i64;
-            drop behind_part(o, s, l, depth);
+            drop behind_part(d, o, s, l, depth);
         }
         if (chained) {
             bits = after;
@@ -587,7 +587,7 @@ func:put_parts = bool(Desk->:d, Buf->:o, int64:line, Parts->:s, Look->:l, int64:
             if (bits == marked) {
                 // It would go on for ever
                 drop values_drop(d, m);
-                if (raw next_part(o, s, l, depth, true)) { drop put(o, "<it comes back to a part from before>"); }
+                if (raw next_part(d, o, s, l, depth, true)) { drop put(o, "<it comes back to a part from before>"); }
                 s.full = true;
                 break;
             }
@@ -689,18 +689,18 @@ func:put_by_view = NIL(Desk->:d, Buf->:o, int64:row, ValueId:v, Look->:l, int64:
                 (ViewKind.Array, ViewKind.Listed, ViewKind.Map) { discard(raw put_parts(d, o, i, @s, l, depth)); },
                 (ViewKind.Child) {
                     ValueId:x = raw work_words(d, words);
-                    if (!d.failed) { if (raw next_part(o, @s, l, depth, true)) { drop put(o, name); drop put(o, " = "); drop put_one_part(d, o, x, l, depth); drop behind_part(o, @s, l, depth); } }
+                    if (!d.failed) { if (raw next_part(d, o, @s, l, depth, true)) { drop put(o, name); drop put(o, " = "); drop put_one_part(d, o, x, l, depth); drop behind_part(d, o, @s, l, depth); } }
                 },
                 (*) { }
             }
         }
         if (d.failed) {
-            drop close_parts(o, @s, l, depth);
+            drop close_parts(d, o, @s, l, depth);
             drop put_failure(d, o);
             pass NIL;
         }
     }
-    drop close_parts(o, @s, l, depth);
+    drop close_parts(d, o, @s, l, depth);
     pass NIL;
 };
 pub func:has_view = bool(Desk->:d, TypeId:t, Look->:l) never fails {

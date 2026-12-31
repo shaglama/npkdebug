@@ -29,6 +29,8 @@ use "./settings.npk".*;
 use "./typed.npk".*;
 use "../run/spaces.npk".*;
 use "../target/core.npk".*;
+use "../source/spots.npk".*;
+use "./dump.npk".*;
 
 pub func:has_symbols = bool(Desk->:d) never fails {
     for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].symbol_count > 0i64) { pass true; } }
@@ -96,8 +98,8 @@ pub func:find_debug = NIL(Desk->:d, ImageId:i) never fails {
 };
 
 // Says what's read, where somebody waits for it.
-func:say_reading = NIL(Desk->:d, string:given) never fails {
-    if (d.s.options.batch) { pass NIL; }
+pub func:say_reading = NIL(Desk->:d, string:given) never fails {
+    if (!d.by_hand) { pass NIL; }
     drop say(d, "Reading symbols from ");
     drop say(d, given);
     drop say(d, "...\n");
@@ -116,7 +118,7 @@ func:say_fault = NIL(Desk->:d, string:given, string:path, string:fault) never fa
 
 // Reads the heads of the units, of the file itself or of the one with its debug information.
 pub func:read_units = NIL(Desk->:d, ImageId:i) never fails {
-    int64:file = raw open_debug(@d.s, @d.f, @d.dw, i, i);
+    int64:file = is (d.s.images[i.i].bare) : 0i64 : raw open_debug(@d.s, @d.f, @d.dw, i, i);
     ImageId:other = d.s.images[i.i].debug;
     if (file == 0i64 && other.i != 0i64) { file = raw open_debug(@d.s, @d.f, @d.dw, other, i); }
     pass NIL;
@@ -124,27 +126,92 @@ pub func:read_units = NIL(Desk->:d, ImageId:i) never fails {
 
 // The program that's debugged has become another one, and nobody is asked.
 pub func:exchange_program = NIL(Desk->:d, string:path) never fails {
-    bool:was = d.s.options.batch;
-    d.s.options.batch = true;
+    bool:was = d.by_hand;
+    d.by_hand = false;
     drop load_program(d, path);
-    d.s.options.batch = was;
+    d.by_hand = was;
     d.failed = false;
     pass NIL;
 };
 
+// Whether another file may take the place of the one that runs.
+func:may_change = bool(Desk->:d) never fails { pass d.s.here_process.i == 0i64 || (raw yes_if_typed(d, "A program is being debugged already.\nAre you sure you want to change the file? ")); };
+// The file that the program's names are from, or none. One that has just been read doesn't count yet.
+func:names_from = ImageId(Desk->:d) never fails { pass raw names_before(d, NO_IMAGE); };
+func:names_before = ImageId(Desk->:d, ImageId:new) never fails {
+    Image:m = d.s.images[d.program.i];
+    if (d.program.i != 0i64 && m.file >= 0i64) { pass is (m.bare) : m.debug : d.program; }
+    for (int64:i in 1i64...d.s.images.count) { if (i != new.i && d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Program) { pass ImageId{ i: i }; } }
+    pass NO_IMAGE;
+};
+// Whether other names may take the place of those that are there.
+func:may_exchange_names = bool(Desk->:d, string:given) never fails {
+    pass raw yes_if_typed(d, string_concat(string_concat("Load new symbol table from \"", given), "\"? "));
+};
+func:say_if_bare = NIL(Desk->:d, string:given) never fails {
+    if (d.by_hand && !(raw has_debug(@d.s, @d.f))) { drop say(d, "(No debugging symbols found in "); drop say(d, given); drop say(d, ")\n"); }
+    pass NIL;
+};
+
+// `exec-file`: what's run from now on. The names stay those that are there.
+func:exec_file = NIL(Desk->:d, string:words) never fails {
+    int64:at = 0i64;
+    string:given = raw next_shell_word(words, @at);
+    if (raw begins(given, "-")) { drop wrong(d, Code.CliWords, "No executable file name was specified"); pass NIL; }
+    given = raw at_home(d, given);
+    if (!(raw may_change(d))) { pass NIL; }
+    string:path = raw absolute(given);
+    Loaded:l = raw load_image(@d.s, @d.names, @d.f, raw real_path(path), ImageKind.Program, 0u64);
+    if (l.image.i == 0i64) { drop say_fault(d, given, path, l.fault); pass NIL; }
+    drop run_instead(d, l.image, path);
+    pass NIL;
+};
+func:run_instead = NIL(Desk->:d, ImageId:new, string:path) never fails {
+    ImageId:names = raw names_before(d, new);
+    for (int64:i in 1i64...new.i) {
+        Image:m = d.s.images[i];
+        if (m.file < 0i64 || (m.kind != ImageKind.Program && m.kind != ImageKind.Debug)) { continue; }
+        // Beside its names there may be a file of their own with the debug information
+        if (i != names.i && i != d.s.images[names.i].debug.i) { drop forget_image(d, ImageId{ i: i }); continue; }
+        d.s.images[i].kind = ImageKind.Debug;
+    }
+    Image:m = d.s.images[new.i];
+    m.bare = true;
+    m.symbol_count = 0i64;
+    m.debug = names;
+    d.s.images[new.i] = m;
+    d.program = new;
+    d.program_path = raw copy_of(path);
+    if (names.i != 0i64) { drop forget_units(@d.dw, names); drop read_units(d, new); }
+    pass NIL;
+};
+
+func:load_file = NIL(Desk->:d, string:words) never fails {
+    FileWords:x = raw read_file_words(d, words, false);
+    if (!x.good) { pass NIL; }
+    d.reads_never = x.only_names;
+    drop load_program(d, x.path);
+    d.reads_never = false;
+    if (!d.failed) { drop say_read_now(d, @x); }
+    pass NIL;
+};
 pub func:load_program = NIL(Desk->:d, string:given) never fails {
-    if (d.s.here_process.i != 0i64 && !(raw yes_if_typed(d, "A program is being debugged already.\nAre you sure you want to change the file? "))) { pass NIL; }
+    if (!(raw may_change(d))) { pass NIL; }
+    bool:had_names = (raw names_from(d)).i != 0i64;
     string:path = raw absolute(given);
     // What's shown is where a link leads to, and what's run is the link: a program may go by its name
     Loaded:l = raw load_image(@d.s, @d.names, @d.f, raw real_path(path), ImageKind.Program, 0u64);
     if (l.image.i == 0i64) { drop say_fault(d, given, path, l.fault); pass NIL; }
+    if (had_names) { if (!(raw may_exchange_names(d, given))) { drop run_instead(d, l.image, path); pass NIL; } }
     drop say_reading(d, given);
     drop forget_program(d, l.image.i);
     d.program = l.image;
     d.program_path = move(path);
-    drop find_debug(d, l.image);
-    drop read_units(d, l.image);
-    if (!d.s.options.batch && !(raw has_debug(@d.s, @d.f))) { drop say(d, "(No debugging symbols found in "); drop say(d, given); drop say(d, ")\n"); }
+    if (!d.reads_never) {
+        drop find_debug(d, l.image);
+        drop read_units(d, l.image);
+    }
+    drop say_if_bare(d, given);
     pass NIL;
 };
 
@@ -166,6 +233,7 @@ func:forget_symbols = NIL(Desk->:d) never fails {
         if (m.file < 0i64 || (m.kind != ImageKind.Program && m.kind != ImageKind.Debug)) { continue; }
         if (i != d.program.i) { drop forget_image(d, ImageId{ i: i }); continue; }
         m.debug = NO_IMAGE;
+        m.bare = true;
         m.symbol_count = 0i64;
         m.unit_count = 0i64;
         drop forget_units(@d.dw, ImageId{ i: i });
@@ -174,38 +242,93 @@ func:forget_symbols = NIL(Desk->:d) never fails {
     pass NIL;
 };
 
-func:symbol_file = NIL(Desk->:d, string:words) never fails {
-    if (words.len == 0i64) { drop forget_symbols(d); pass NIL; }
+// What stands behind `file`, `exec-file` and `symbol-file`: a file, and how it's read.
+struct:FileWords = {
+    bool:good;
+    string:path;
+    bool:now;                    // -readnow: there's nothing more to wait for, and gdb says so
+    bool:only_names;               // -readnever: only the names of its symbols
+    uint64:moved;
+};
+func:at_home = string(Desk->:d, string:p) never fails {
+    if (!(raw same(p, "~")) && !(raw begins(p, "~/"))) { pass raw copy_of(p); }
+    pass string_concat(raw from_environment(d, "HOME"), raw from(p, 1i64));
+};
+func:read_file_words = FileWords(Desk->:d, string:words, bool:may_move) never fails {
+    FileWords:x = FileWords{ good: false, path: "", now: false, only_names: false, moved: 0u64 };
+    int64:at = 0i64;
+    bool:only_names = false;
+    while (at < words.len) unbounded {                         // each round takes a word
+        string:w = raw next_shell_word(words, @at);
+        if (!only_names && (raw begins(w, "-"))) {
+            if (raw same(w, "--")) { only_names = true; continue; }
+            if (raw same(w, "-readnow")) { x.now = true; continue; }
+            if (raw same(w, "-readnever")) { x.only_names = true; continue; }
+            if (may_move && (raw same(w, "-o"))) {
+                string:v = raw next_shell_word(words, @at);
+                if (v.len == 0i64) { drop wrong(d, Code.CliWords, "Missing argument to -o"); pass x; }
+                x.moved = raw address_of_words(d, v);
+                if (d.failed) { pass x; }
+                continue;
+            }
+            drop wrong_name(d, Code.CliWords, "Unrecognized argument \"", w, "\"");
+            pass x;
+        }
+        if (x.path.len > 0i64) { drop wrong_name(d, Code.CliWords, "Unrecognized argument \"", w, "\""); pass x; }
+        x.path = raw at_home(d, w);
+    }
+    x.good = x.path.len > 0i64;
+    if (!x.good) { drop wrong(d, Code.CliWords, is (may_move) : "no symbol file name was specified" : "No executable file name was specified"); }
+    pass x;
+};
+func:say_read_now = NIL(Desk->:d, FileWords->:x) never fails { if (d.by_hand && x.now) { drop say(d, "Expanding full symbols from "); drop say(d, x.path); drop say_line(d, "..."); } pass NIL; };
+
+func:symbol_file = NIL(Desk->:d, string:given) never fails {
+    if (given.len == 0i64) {
+        ImageId:old_ = raw names_from(d);
+        if (old_.i != 0i64) { if (!(raw yes_if_typed(d, string_concat(string_concat("Discard symbol table from `", raw name_text(@d.s, d.s.images[old_.i].path)), "'? ")))) { pass NIL; } }
+        drop forget_symbols(d);
+        pass NIL;
+    }
+    FileWords:x = raw read_file_words(d, given, true);
+    if (!x.good) { pass NIL; }
+    string:words = raw copy_of(x.path);
     string:path = raw absolute(words);
+    if ((raw names_from(d)).i != 0i64) { if (!(raw may_exchange_names(d, words))) { pass NIL; } }
     // Beside a program it's the file that goes with it
     ImageKind:kind = is (d.program.i != 0i64) : ImageKind.Debug : ImageKind.Program;
-    Loaded:l = raw load_image(@d.s, @d.names, @d.f, path, kind, d.s.images[d.program.i].bias);
+    Loaded:l = raw load_image(@d.s, @d.names, @d.f, path, kind, d.s.images[d.program.i].bias +% x.moved);
     if (l.image.i == 0i64) {
         if ((raw find(l.fault, "not in executable format", 0i64)) >= 0i64) {
             drop wrong_name(d, Code.FileKind, "`", path, "': can't read symbols: file format not recognized.");
         } else { drop say_fault(d, words, path, l.fault); }
         pass NIL;
     }
+    drop say_reading(d, words);
     // What was there before goes, but not what has just come
     for (int64:i in 1i64...l.image.i) {
         Image:m = d.s.images[i];
         if (m.file < 0i64 || (m.kind != ImageKind.Program && m.kind != ImageKind.Debug)) { continue; }
         if (i != d.program.i) { drop forget_image(d, ImageId{ i: i }); continue; }
         // Its own names go too: only those of the file count now
+        m.bare = true;
         m.symbol_count = 0i64;
         m.unit_count = 0i64;
         m.debug = l.image;
         d.s.images[i] = m;
         drop forget_units(@d.dw, ImageId{ i: i });
-        drop read_units(d, ImageId{ i: i });
+        if (!x.only_names) { drop read_units(d, ImageId{ i: i }); }
     }
-    if (d.program.i == 0i64) { drop read_units(d, l.image); }
+    if (d.program.i == 0i64 && !x.only_names) { drop read_units(d, l.image); }
+    drop say_read_now(d, @x);
+    drop say_if_bare(d, words);
     pass NIL;
 };
 
 func:add_symbol_file = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "add-symbol-file takes a file name and an address"); pass NIL; }
     int64:at = 0i64;
+    FileWords:x = FileWords{ good: true, path: "", now: false, only_names: false, moved: 0u64 };
     string:path = "";
     string:given = "";
     bool:has_start = false;
@@ -215,16 +338,17 @@ func:add_symbol_file = NIL(Desk->:d, string:words) never fails {
     defer { drop buf_free(@said_); }
     while (at < words.len) decreases words.len - at {
         int64:before = at;
-        string:w = raw copy_of(raw next_word(words, @at));
-        if (raw same(w, "-readnow")) { continue; }
+        string:w = raw next_shell_word(words, @at);
+        if (raw same(w, "-readnow")) { x.now = true; continue; }
+        if (raw same(w, "-readnever")) { x.only_names = true; continue; }
         if (raw same(w, "-o")) {
-            string:v = raw copy_of(raw next_word(words, @at));
+            string:v = raw next_shell_word(words, @at);
             moved = (raw digits(v, is (raw begins(v, "0x")) : 2i64 : 0i64, is (raw begins(v, "0x")) : 16u64 : 10u64)).value;
             continue;
         }
         if (raw same(w, "-s")) {
-            string:name = raw copy_of(raw next_word(words, @at));
-            string:v = raw copy_of(raw next_word(words, @at));
+            string:name = raw next_shell_word(words, @at);
+            string:v = raw next_shell_word(words, @at);
             drop put(@said_, "\t");
             drop put(@said_, name);
             drop put(@said_, "_addr = ");
@@ -232,7 +356,7 @@ func:add_symbol_file = NIL(Desk->:d, string:words) never fails {
             drop put_byte(@said_, 10u8);
             continue;
         }
-        if (path.len == 0i64) { path = raw absolute(w); given = move(w); continue; }
+        if (path.len == 0i64) { given = raw at_home(d, w); path = raw absolute(given); continue; }
         Number:n = raw digits(w, is (raw begins(w, "0x")) : 2i64 : 0i64, is (raw begins(w, "0x")) : 16u64 : 10u64);
         if (!n.good) { drop wrong_name(d, Code.NameUnknown, "No symbol \"", w, "\" in current context."); pass NIL; }
         start = n.value;
@@ -240,21 +364,29 @@ func:add_symbol_file = NIL(Desk->:d, string:words) never fails {
         if (at == before) { break; }
     }
     if (path.len == 0i64) { drop wrong(d, Code.CliWords, "You must provide a filename to be loaded."); pass NIL; }
+    drop say(d, "add symbol table from file \"");
+    drop say(d, given);
+    drop say(d, "\"");
+    if (has_start || said_.len > 0i64) { drop say(d, " at"); }
+    else if (moved != 0u64) { drop say(d, " with all sections offset by "); drop say_hex(d, moved); }
+    drop say_line(d, "");
+    if (has_start) { drop say(d, "\t.text_addr = "); drop say_hex(d, start); drop say(d, "\n"); }
+    drop say(d, raw buf_view(@said_));
+    if (!(raw yes_if_typed(d, ""))) { pass NIL; }
     Loaded:l = raw load_image(@d.s, @d.names, @d.f, path, ImageKind.Library, moved);
     if (l.image.i == 0i64) { drop say_fault(d, given, path, l.fault); pass NIL; }
+    drop say_reading(d, given);
     if (has_start) {
         int64:c = raw section_named(@d.s, @d.f, l.image, ".text");
         Image:m = d.s.images[l.image.i];
         m.bias = start -% d.f.sections[c].address;
         d.s.images[l.image.i] = m;
     }
-    drop find_debug(d, l.image);
-    drop read_units(d, l.image);
-    drop say(d, "add symbol table from file \"");
-    drop say(d, given);
-    drop say_line(d, is (has_start || said_.len > 0i64) : "\" at" : "\"");
-    if (has_start) { drop say(d, "\t.text_addr = "); drop say_hex(d, start); drop say(d, "\n"); }
-    drop say(d, raw buf_view(@said_));
+    if (!x.only_names) { drop find_debug(d, l.image); drop read_units(d, l.image); }
+    x.path = raw copy_of(given);
+    drop say_read_now(d, @x);
+    if (d.s.images[l.image.i].unit_count == 0i64 && d.s.images[d.s.images[l.image.i].debug.i].unit_count == 0i64) { drop say_if_bare(d, given); }
+    drop renew_stops(d);
     pass NIL;
 };
 
@@ -262,16 +394,21 @@ func:remove_symbol_file = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "remove-symbol-file: no symbol file provided"); pass NIL; }
     if (raw begins(words, "-a")) {
         string:v = raw trim(raw from(words, 2i64));
+        if (v.len == 0i64) { drop wrong(d, Code.CliWords, "remove-symbol-file: no address provided"); pass NIL; }
         uint64:at = (raw digits(v, is (raw begins(v, "0x")) : 2i64 : 0i64, is (raw begins(v, "0x")) : 16u64 : 10u64)).value;
         ImageId:i = raw image_at(@d.s, at);
         if (d.s.images[i.i].kind != ImageKind.Library) { drop wrong(d, Code.NameUnknown, "No symbol file found"); pass NIL; }
+        if (!(raw yes_if_typed(d, string_concat(string_concat("Remove symbol table from file \"", raw name_text(@d.s, d.s.images[i.i].path)), "\"? ")))) { pass NIL; }
         drop forget_image(d, i);
+        drop renew_stops(d);
         pass NIL;
     }
-    string:path = raw absolute(words);
+    int64:at = 0i64;
+    string:path = raw absolute(raw at_home(d, raw next_shell_word(words, @at)));
     for (int64:i in 1i64...d.s.images.count) {
         if (d.s.images[i].file >= 0i64 && d.s.images[i].kind == ImageKind.Library && (raw same(raw name_text(@d.s, d.s.images[i].path), path))) {
             drop forget_image(d, ImageId{ i: i });
+            drop renew_stops(d);
             pass NIL;
         }
     }
@@ -324,7 +461,9 @@ func:info_files = NIL(Desk->:d) never fails {
         int64:row = d.s.processes[d.s.here_process.i].core;
         drop say(d, "Local core dump file:\n\t`");
         drop say(d, string_from_bytes(d.g.cores[row].path.ptr, d.g.cores[row].path.len));
-        drop say(d, "', file type elf64-x86-64.\n");
+        drop say(d, "', ");
+    drop may_break(d, @d.out, 8i64);
+    drop say(d, "file type elf64-x86-64.\n");
         for (int64:i in 0i64...d.g.cores[row].loads.count) {
             CoreLoad:l = d.g.cores[row].loads[i];
             // One that's only partly there counts as two
@@ -342,7 +481,9 @@ func:info_files = NIL(Desk->:d) never fails {
     if (d.program.i == 0i64) { pass NIL; }
     drop say(d, "Local exec file:\n\t`");
     drop say(d, raw name_text(@d.s, d.s.images[d.program.i].path));
-    drop say(d, "', file type elf64-x86-64.\n\tEntry point: ");
+    drop say(d, "', ");
+    drop may_break(d, @d.out, 8i64);
+    drop say(d, "file type elf64-x86-64.\n\tEntry point: ");
     drop say_hex(d, (raw entry_point(@d.s, @d.f, d.program)) +% d.s.images[d.program.i].bias);
     drop say(d, "\n");
     drop say_sections(d, d.program, false);
@@ -382,6 +523,18 @@ pub func:say_symbol_at = NIL(Desk->:d, uint64:at, string:words) never fails {
     pass NIL;
 };
 
+func:say_none = NIL(Desk->:d, string:what) never fails { if (d.by_hand && !d.failed) { drop say_line(d, what); } pass NIL; };
+// `file` alone: neither a program nor its names.
+func:no_file = NIL(Desk->:d) never fails {
+    if (!(raw may_change(d))) { pass NIL; }
+    ImageId:old_ = raw names_from(d);
+    d.program = NO_IMAGE;
+    d.program_path = "";
+    drop say_none(d, "No executable file now.");
+    if (old_.i != 0i64) { if (!(raw yes_if_typed(d, string_concat(string_concat("Discard symbol table from `", raw name_text(@d.s, d.s.images[old_.i].path)), "'? ")))) { pass NIL; } }
+    drop forget_program(d, d.s.images.count);
+    pass NIL;
+};
 // What was known by the old files is looked up in the new ones.
 func:files_are_new = NIL(Desk->:d) never fails {
     if (!(raw runs(d))) { drop forget_libraries(d); }
@@ -396,16 +549,25 @@ pub func:files_command = bool(Desk->:d, int64:id, string:words) never fails {
     if (id == C_FILE || id == C_EXEC_FILE || id == C_TARGET_EXEC || id == C_SYMBOL_FILE || id == C_ADD_SYMBOL_FILE || id == C_REMOVE_SYMBOL_FILE) { drop own_files(d); }
     pick (id) {
         (C_FILE) {
-            if (words.len == 0i64) { drop forget_program(d, d.s.images.count); }
-            else { drop load_program(d, words); }
+            if (words.len == 0i64) { drop no_file(d); }
+            else { drop load_file(d, words); }
             if (!d.failed) { drop files_are_new(d); }
+            if (words.len == 0i64) { drop say_none(d, "No symbol file now."); }
         },
         (C_TARGET_EXEC, C_EXEC_FILE) {
+            if (id == C_TARGET_EXEC && (raw can_go(d))) {
+                if (!(raw yes_if_typed(d, "A program is being debugged already.  Kill it? "))) { drop wrong(d, Code.CliWords, "Program not killed."); pass true; }
+                drop kill_it(d);
+            }
             // The symbols stay, for they were read
-            if (words.len == 0i64) { d.program = NO_IMAGE; d.program_path = ""; }
-            else { drop load_program(d, words); if (!d.failed) { drop files_are_new(d); } }
+            if (words.len == 0i64) { if (raw may_change(d)) { d.program = NO_IMAGE; d.program_path = ""; drop say_none(d, "No executable file now."); } }
+            else { drop exec_file(d, words); if (!d.failed) { drop files_are_new(d); } }
         },
-        (C_SYMBOL_FILE) { drop symbol_file(d, words); if (!d.failed) { drop files_are_new(d); } },
+        (C_SYMBOL_FILE) {
+            drop symbol_file(d, words);
+            if (!d.failed) { drop files_are_new(d); }
+            if (words.len == 0i64) { drop say_none(d, "No symbol file now."); }
+        },
         (C_ADD_SYMBOL_FILE) { drop add_symbol_file(d, words); },
         (C_REMOVE_SYMBOL_FILE) { drop remove_symbol_file(d, words); },
         (C_INFO_FILES) { drop info_files(d); },

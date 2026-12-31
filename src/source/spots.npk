@@ -394,7 +394,16 @@ pub func:described = int64(Where->:w) never fails {
 };
 
 func:no_table = NIL(Desk->:d) never fails { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass NIL; };
-func:has_symbols = bool(Desk->:d) never fails { for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].symbol_count > 0i64) { pass true; } } pass false; };
+// Without those of a program, a library's names alone are no table of symbols.
+func:has_symbols = bool(Desk->:d) never fails {
+    for (int64:i in 1i64...d.s.images.count) {
+        if (d.s.images[i].file < 0i64 || d.s.images[i].symbol_count == 0i64 || d.s.images[i].kind == ImageKind.Kernel) { continue; }
+        bool:of_library = i == d.run.linker.i;
+        for (int64:k in 0i64...d.run.libraries.count) { if (d.run.libraries[k].image == i) { of_library = true; } }
+        if (!of_library) { pass true; }
+    }
+    pass false;
+};
 pub func:has_lines = bool(Desk->:d) never fails { for (int64:f in 1i64...d.dw.files.count) { if (d.dw.files[f].unit_count > 0i64) { pass true; } } pass raw has_lines_nearby(d); };
 
 // The same for commands that go by what was shown last, and not by where `list` goes on.
@@ -441,6 +450,23 @@ func:place_ends = int64(string:t, int64:at) never fails {
 pub func:unquoted = string(string:t) never fails {
     if (t.len >= 2i64 && ((raw byte_at(t, 0i64)) == 34u8 || (raw byte_at(t, 0i64)) == 39u8) && (raw byte_at(t, t.len - 1i64)) == (raw byte_at(t, 0i64))) { pass raw copy_of(raw part(t, 1i64, t.len - 1i64)); }
     pass raw copy_of(t);
+};
+
+// The next word as a shell takes it: quotes and backslashes keep blanks in it. At the end it's empty, and `at` behind the text.
+pub func:next_shell_word = string(string:t, int64->:at) never fails {
+    while ((<-at) < t.len) decreases t.len - (<-at) { if (!(raw is_blank(raw byte_at(t, (<-at))))) { break; } (<-at) = (<-at) + 1i64; }
+    Buf:o = raw buf_new();
+    uint8:quote = 0u8;
+    while ((<-at) < t.len) unbounded {                         // each round takes a byte or two
+        uint8:c = raw byte_at(t, (<-at));
+        (<-at) = (<-at) + 1i64;
+        if (quote == 0u8 && (raw is_blank(c))) { break; }
+        if (c == 92u8 && quote != 39u8 && (<-at) < t.len) { drop put_byte(@o, raw byte_at(t, (<-at))); (<-at) = (<-at) + 1i64; continue; }
+        if (quote == 0u8 && (c == 34u8 || c == 39u8)) { quote = c; continue; }
+        if (quote != 0u8 && c == quote) { quote = 0u8; continue; }
+        drop put_byte(@o, c);
+    }
+    pass raw buf_take(@o);
 };
 
 // Words that end a place: they belong to `break`.

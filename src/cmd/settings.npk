@@ -15,6 +15,7 @@ use "./gdb_names.npk".*;
 use "./table.npk".*;
 use "./logging.npk".*;
 use "../lang/language.npk".*;
+use "./running.npk".*;
 
 pub fixed int64:NO_LIMIT = 0i64 - 1i64;
 
@@ -216,6 +217,14 @@ pub func:settings_begin = NIL(Desk->:d) never fails {
         if (start.len > 0i64) { drop set_value(d, id, start); }
     }
     d.failed = false;
+    string:l = raw from_environment(d, "LC_ALL");
+    if (l.len == 0i64) { l = raw from_environment(d, "LC_CTYPE"); }
+    if (l.len == 0i64) { l = raw from_environment(d, "LANG"); }
+    d.locale_utf8 = (raw find(l, "UTF-8", 0i64)) >= 0i64 || (raw find(l, "utf8", 0i64)) >= 0i64 || (raw find(l, "utf-8", 0i64)) >= 0i64 || (raw find(l, "UTF8", 0i64)) >= 0i64;
+    // Colours and signs are for a terminal that has them, and for who wants them
+    string:kind = raw from_environment(d, "TERM");
+    bool:styled = !d.s.options.batch && kind.len > 0i64 && !(raw same(kind, "dumb")) && (raw from_environment(d, "NO_COLOR")).len == 0i64;
+    drop set_value(d, S_STYLE_ENABLED, is (styled) : "on" : "off");
     pass NIL;
 };
 
@@ -308,6 +317,11 @@ pub func:say_sentence = NIL(Desk->:d, int64:id) never fails {
         drop say(d, raw language_at(d, UnitId{ i: 0i64 }));
         drop say_line(d, "\".");
         if (raw is_other_language(d)) { drop say_line(d, "Warning: the current language does not match this frame."); }
+        pass NIL;
+    }
+    if (id == S_STYLE_EMOJI && (raw same(value, "auto"))) {
+        drop say(d, "CLI emoji styling is automatic (currently ");
+        drop say_line(d, is (raw shows_signs(d)) : "enabled)." : "disabled).");
         pass NIL;
     }
     if (id == S_SCHEDULER_LOCKING) {
@@ -417,5 +431,6 @@ pub func:cmd_with = NIL(Desk->:d, string:words) never fails {
     if (d.failed) { pass NIL; }
     drop do_next(d, LineKind.Restore, before, "", s.id);
     drop do_next(d, LineKind.Command, command, "", 0i64);
+    drop hand_on(d);
     pass NIL;
 };

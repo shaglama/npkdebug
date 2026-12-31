@@ -73,13 +73,15 @@ async func:main = int32(cstring[]:argv) {
     d.s.options = move(a.options);
     drop environment_begin(@d);
     drop settings_begin(@d);
-    if (d.s.options.batch) { drop set_value(@d, S_HEIGHT, "unlimited"); drop set_value(@d, S_WIDTH, "unlimited"); }
+    if (d.s.options.batch) { drop set_value(@d, S_HEIGHT, "unlimited"); drop set_value(@d, S_WIDTH, "unlimited"); } else { drop note_size(@d); }
     drop variables_begin(@d);
     drop read_own_settings(@d);
     drop do_work(@d, true);
     if (d.s.options.program.len > 0i64 && !d.quit) {
         string:program = raw copy_of(string_from_bytes(d.s.options.program.ptr, d.s.options.program.len));
+        d.by_hand = !d.s.options.batch;
         drop load_program(@d, program);
+        d.by_hand = false;
         (await prepare(@d)) ?! MachineFault;
         drop say_error(@d);
         d.failed = false;

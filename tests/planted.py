@@ -54,6 +54,9 @@ GATES = {
     "views": OURS + "tests/cases/run.py views.talk",
     "libraries": OURS + "tests/commands.py libraries",
     "beginnings": OURS + "tests/commands.py beginnings",
+    "hand": OURS + "tests/commands.py typed",
+    "ways": OURS + "tests/commands.py ways",
+    "narrow": OURS + "tests/commands.py narrow",
     "typed": OURS + "tests/terminal.py a_program ctrl_c a_function the_program",
     "ended": OURS + "tests/stress.py asked",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
@@ -425,6 +428,20 @@ PLANTED = [
     ("src/cmd/beginning.npk", "|| (raw begins(path, string_concat(one, \"/\")))", "", "beginnings"),
     ("src/cmd/inside.npk", "if (x.joined) { continue; }", "", "talks tables of lines"),
     ("src/cmd/inside.npk", "d.shown.first + ((raw page(d)) / 2i64)", "d.shown.first", "talks surroundings"),
+    # WP-37, typed
+    ("src/cmd/table.npk", "place = is (d.column > 0i64) : d.out.len : 0i64 - 1i64;", "place = d.out.len;", "narrow", FEW),
+    ("src/cmd/table.npk", "if (takes && d.column + width >= d.wrap_width) {", "if (takes && d.column + width > d.wrap_width) {", "narrow"),
+    ("src/cmd/framing.npk", "    d.wrap_width = 0i64;\n    drop put_shown(d, o, v, l, \"\");", "    drop put_shown(d, o, v, l, \"\");", "hand views"),
+    ("src/cmd/framing.npk", "    d.wrap_indent = indent;\n", "", "hand views"),
+    ("src/value/print_type.npk", "is (whole) : 4i64 : 8i64", "4i64", "hand library"),
+    ("src/cmd/table.npk", "d.lines[d.lines.count - 1i64].typed = d.by_hand;", "", "ways", FEW),
+    ("src/cmd/typed.npk", "if (!d.by_hand) { pass true; }", "", "ways"),
+    ("src/cmd/breaks.npk", "x.entry.at < least.at)) { least", "x.entry.at > least.at)) { least", "hand objects"),
+    ("src/cmd/files.npk", "        d.s.images[i].kind = ImageKind.Debug;\n", "", "ways"),
+    ("src/cmd/files.npk", "    m.bare = true;\n    m.symbol_count = 0i64;\n    m.debug = names;", "    m.symbol_count = 0i64;\n    m.debug = names;", "ways"),
+    ("src/source/spots.npk", "if (quote != 0u8 && c == quote) { quote = 0u8; continue; }", "", "ways"),
+    ("src/cmd/interp.npk", "    d.screen_lines = lines;\n    drop set_value(d, S_WIDTH, raw numbered(\"\", columns));", "    d.screen_lines = lines;", "terminal"),
+    ("src/cmd/interp.npk", "while (raw ends_in(text, \"\\\\\")) unbounded {", "while (false) unbounded {", "terminal"),
 ]
 
 
