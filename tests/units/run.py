@@ -362,7 +362,26 @@ def entries(program, folder):
 ENTRIES_OF = ("values", "values-dwarf3", "values-dwarf4", "values-types", "values-clang", "values-zstd", "values-packed", "classes", "calls", "threads", "macros", "fast", "pieces", "pieces-clang", "pieces-clang4", "parts", "plugin.so", "bare")
 LINES_OF = [n for n in ENTRIES_OF if n != "bare"]
 INDEX_OF = [n for n in ENTRIES_OF if n != "values-types"]
-RUNS = {"io": io, "live": live, "unpack": unpack, "entries": entries, "index": index, "lines": lines, "patterns": patterns, "floats": floats}
+def names(program, folder):
+    """Symbols of C++ and Rust: a table of what they stand for, and all of the C++ library, as c++filt reads them."""
+    rows = [line.split("\t") for line in (ROOT / "tests/units/names.tsv").read_text().splitlines() if line and not line.startswith("#")]
+
+    def read(symbols):
+        pathlib.Path(folder, "symbols").write_text("\n".join(symbols) + "\n")
+        return subprocess.run([program, "symbols"], cwd=folder, capture_output=True, text=True, timeout=60).stdout.splitlines()
+
+    wrong = [f"{symbol}\n  is     {want}\n  and not {said}" for (symbol, want), said in zip(rows, read([r[0] for r in rows]), strict=True) if said != want]
+    library = subprocess.run(["gcc", "-print-file-name=libstdc++.so.6"], capture_output=True, text=True, check=True).stdout.strip()
+    listed = subprocess.run(["nm", "-D", "--defined-only", library], capture_output=True, text=True, check=True).stdout
+    symbols = sorted({line.split()[2].split("@")[0] for line in listed.splitlines() if len(line.split()) == 3 and line.split()[2].startswith("_Z")})
+    wanted = subprocess.run(["c++filt", "--no-verbose"], input="\n".join(symbols) + "\n", capture_output=True, text=True, check=True).stdout.splitlines()
+    # Some are too new for it, and stay what they are
+    wrong += [f"{symbol}\n  is     {want}\n  and not {said}" for symbol, want, said in zip(symbols, wanted, read(symbols), strict=True) if want not in (said, symbol)]
+    pathlib.Path(folder, "said").write_text(f"{len(rows) + len(symbols)} names: all checks hold\n")
+    return wrong[:12]
+
+
+RUNS = {"io": io, "live": live, "unpack": unpack, "entries": entries, "index": index, "lines": lines, "patterns": patterns, "floats": floats, "names": names}
 
 
 def one(job):

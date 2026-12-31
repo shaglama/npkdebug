@@ -1,0 +1,56 @@
+// Makes names of symbols readable, for tests/units/run.py to compare (docs/TESTING.md, gate AT-07, WP-32).
+//
+//   names FILE
+//
+// The file has a symbol on each line. For each a line is written: what it stands for in C++ or Rust, or the symbol itself.
+
+mod:names;
+
+use "../../src/io/region.npk".*;
+use "../../src/io/block.npk".*;
+use "../../src/io/text.npk".*;
+use "../../src/lang/mangled_name.npk".*;
+use "../../src/lang/demangle.npk".*;
+
+func:main = int32(cstring[]:argv) {
+    FileBytes:f = raw file_bytes(string_from_bytes(argv[1i64].ptr, argv[1i64].len));
+    string:all = raw text_at(f.held, 0i64, f.len);
+    Buf:o = raw buf_new();
+    Demangler:p = raw demangler_new();
+    int64:at = 0i64;
+    while (at < all.len) decreases all.len - at {
+        int64:ends = raw find_byte(all, 10u8, at);
+        string:t = raw copy_of(raw part(all, at, ends));
+        at = ends + 1i64;
+        string:said = raw demangle(@p, t);
+        if (said.len > 0i64) { drop put(@o, said); } else { drop put(@o, t); }
+        drop put_byte(@o, 10u8);
+    }
+    bool:written = raw flush_to(@o, 1i64);
+    drop buf_free(@o);
+    drop buf_free(@p.text);
+    drop file_free(@f);
+    exit is (written) : 0i32 : 1i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (RequiresViolated)  { exit 81i32; },
+        (EnsuresViolated)   { exit 82i32; },
+        (IntOverflow)       { exit 83i32; },
+        (OutOfBounds)       { exit 84i32; },
+        (LimitViolated)     { exit 85i32; },
+        (DecreasesViolated) { exit 86i32; },
+        (ShiftRange)        { exit 87i32; },
+        (DivByZero)         { exit 88i32; },
+        (DivOverflow)       { exit 89i32; },
+        (HeapOom)           { exit 90i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (Unreachable)       { exit 92i32; },
+        (WildLeak)          { exit 93i32; },
+        (StackExhausted)    { exit 94i32; },
+        (MachineFault)      { exit 95i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 99i32;
+};
