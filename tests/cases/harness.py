@@ -312,7 +312,7 @@ def split(text, count):
 
 HOLES = {"{addr}": r"0x[0-9a-f]+", "{far}": r"0x7[0-9a-f]{11}", "{n}": r"\d+", "{*}": r".*", "{dir}": re.escape(str(SOURCES)), "{built}": re.escape(str(BUILT))}
 
-PARTS = re.compile(r"(\{(?:addr|n|\*|dir|built)\}|(?<=\S)  +(?=\S))")
+PARTS = re.compile(r"(\{(?:addr|far|n|\*|dir|built)\}|(?<=\S)  +(?=\S))")
 
 
 TABLE = re.compile(r"\{n\}|^\s*(?:Id|Num) +(?:Active +)?(?:Target Id|Description) ")
