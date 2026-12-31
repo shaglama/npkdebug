@@ -523,7 +523,9 @@ Around it these came right as well:
 
 **Done when** `scripts.talk` passes, and `commands.talk` is empty of pending cases.
 
-**As built so far.** All lines that are still to be done are on one list, and nothing calls the interpreter for a block: behind the lines of a loop, a hook or a command of the user's stands one that says what comes then. So an error leaves the list in order, and loops cost no memory. The commands of a breakpoint come when the command that led there is done, as with gdb. `printf` is in `cmd/printing.npk`, `shell` in `cmd/plain.npk`.
+**As built.** All lines that are still to be done are on one list, and nothing calls the interpreter for a block: behind the lines of a loop, a hook or a command of the user's stands one that says what comes then. So an error leaves the list in order, and loops cost no memory. The commands of a breakpoint come when the command that led there is done, as with gdb. `printf` is in `cmd/printing.npk`, `shell` in `cmd/plain.npk`, and the files with settings in `cmd/beginning.npk`. `cmd/inside.npk` has small commands that no package had taken: `maintenance info sections` and `line-table`, `info main`, `edit`, `path`.
+
+The first time that somebody ran a program at a real terminal, npkdebug ended at the next prompt: the terminal was still the program's. `live/foreground.npk` gives it away and takes it back, with its settings. And Ctrl-C ended npkdebug, when a command worked or when the program had another terminal. A handler of a few instructions notes it now, and passes it on to the program that runs. `tests/terminal.py` types at a program too since then, and `tests/stress.py asked` sends signals at random moments.
 
 ### WP-38 — MI
 

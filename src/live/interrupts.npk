@@ -1,0 +1,41 @@
+// What somebody wants from us in the middle of our work: Ctrl-C, and the signals that ask for an end (plan doc 03 §3, WP-37).
+//
+// A handler notes the signal in a page of its own, where every long loop can look without asking the kernel. It also passes it on to the
+// program that runs just then. That can't be done later: we wait for the program's news, and a signal that comes just before we begin to
+// wait would be noticed only at the next one. The handler is a few instructions of machine code, for the kernel calls it and not we.
+
+mod:interrupts;
+
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+
+fixed int64:PAGE_LEN = 4096i64;
+fixed int64:RESTORER = 64i64;                    // where the second piece of code begins
+
+pub fixed int64:ASKED_TO_END = 1i64;             // SIGHUP
+pub fixed int64:ASKED_TO_STOP = 2i64;            // SIGINT
+pub fixed int64:ASKED_TO_QUIT = 15i64;           // SIGTERM
+
+// 29 bytes: mov [asked], edi; mov edi, [process]; test edi, edi; jz out; mov esi, SIGINT; mov eax, kill; syscall; out: ret
+fixed uint8[29]:HANDLER = [089hexu8, 03Dhexu8, 0FAhexu8, 00Fhexu8, 0u8, 0u8, 08Bhexu8, 03Dhexu8, 0FChexu8, 00Fhexu8, 0u8, 0u8, 085hexu8, 0FFhexu8, 074hexu8, 00Chexu8,
+                           0BEhexu8, 2u8, 0u8, 0u8, 0u8, 0B8hexu8, 03Ehexu8, 0u8, 0u8, 0u8, 00Fhexu8, 005hexu8, 0C3hexu8];
+// mov rax, rt_sigreturn; syscall
+fixed uint8[9]:BACK = [048hexu8, 0C7hexu8, 0C0hexu8, 00Fhexu8, 0u8, 0u8, 0u8, 00Fhexu8, 005hexu8];
+
+// The page that's looked at: which signal came last, and at 8 the process that gets it too. Without a handler the page stays 0.
+pub func:interrupts_begin = Block() never fails {
+    Block:both = raw block_new(2i64 * PAGE_LEN);
+    Block:page = Block{ at: both.at + PAGE_LEN, len: PAGE_LEN };
+    for (int64:i in 0i64...29i64) { drop put8(both, i, HANDLER[i]); }
+    for (int64:i in 0i64...9i64) { drop put8(both, RESTORER + i, BACK[i]); }
+    if ((raw k_make_code(both.at, PAGE_LEN)) < 0i64) { pass page; }
+    Block:small = Block{ at: page.at + 1024i64, len: 256i64 };
+    int64[3]:signals = [ASKED_TO_END, ASKED_TO_STOP, ASKED_TO_QUIT];
+    for (int64:i in 0i64...3i64) { discard(raw k_signal_handler(signals[i], both.at, both.at + RESTORER, small)); }
+    pass page;
+};
+// The signal that came, or 0.
+pub func:asked_for = int64(Block:page) never fails { pass raw int32_at(page, 0i64) => int64; };
+pub func:nothing_asked = NIL(Block:page) never fails { drop put32(page, 0i64, 0u32); pass NIL; };
+// From now on this process gets it too, or none with 0.
+pub func:pass_on_to = NIL(Block:page, int64:process) never fails { drop put32(page, 8i64, process =>! uint32); pass NIL; };

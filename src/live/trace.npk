@@ -11,6 +11,7 @@ use "../contracts/linux_spec.npk".*;
 use "../contracts/x64_spec.npk".*;
 use "../io/block.npk".*;
 use "../io/calls.npk".*;
+use "./foreground.npk".*;
 
 // What's where in `words`
 pub fixed int64:W_STATUS  = 0i64;        // of waitpid
@@ -43,6 +44,7 @@ pub struct:Live = {
     XLayout:layout;
     bool:layout_known;
     bool:has_shadow;             // it can keep a shadow stack. A program that doesn't use it has no value for its pointer
+    Foreground:front;            // whose the terminal is
     List<int64>:children;        // process, place in the runtime's table of children, and file, in threes
 };
 
@@ -59,7 +61,7 @@ pub func:live_new = Live() never fails {
     List<uint64>:p = raw list_init::<uint64>(PAGES);
     for (int64:i in 0i64...PAGES) { drop list_push(@p, 1u64); }
     pass Live{ words: w, news: news, stores: raw list_init::<RegStore>(8i64), memory_file: 0i64 - 1i64, memory_of: 0i64,
-               pages: raw block_new(PAGES * PAGE_LEN), page_at: move(p), layout: X_OLD, layout_known: false, has_shadow: false,
+               pages: raw block_new(PAGES * PAGE_LEN), page_at: move(p), layout: X_OLD, layout_known: false, has_shadow: false, front: raw foreground_new(),
                children: raw list_init::<int64>(6i64) };
 };
 

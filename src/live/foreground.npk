@@ -1,0 +1,67 @@
+// Whose the terminal is: ours while somebody types commands, and the program's while it runs (plan doc 03 §5, WP-37).
+//
+// The kernel gives keys, and signals such as that of Ctrl-C, to one group of processes. A program that we start gets a group of its own,
+// so that Ctrl-C means it and not us. When it stops, the terminal has to come back, or nobody could type a command. How the terminal is
+// set goes along: a program that switches the echo off finds it off when it goes on, and meanwhile we have our own settings.
+
+mod:foreground;
+
+use "../contracts/linux_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+
+fixed int64:TCGETS = 21505i64;
+fixed int64:TCSETSW = 21507i64;                  // after all output is out
+fixed int64:TIOCGPGRP = 21519i64;
+fixed int64:TIOCSPGRP = 21520i64;
+
+pub struct:Foreground = {
+    Block:ours;                  // how the terminal is set for us, for the program, and room for numbers, 64 bytes each
+    bool:shared;                 // there's a terminal, and it was ours at the start
+    int64:group;                 // that of npkdebug itself
+    bool:given;                  // the program has it
+    bool:has_theirs;
+};
+fixed int64:THEIRS = 64i64;
+fixed int64:NUMBERS = 128i64;
+
+pub func:foreground_new = Foreground() never fails {
+    Foreground:f = Foreground{ ours: raw block_new(4096i64), shared: false, group: raw k_getpgid(0i64), given: false, has_theirs: false };
+    int64:r = raw k_ioctl(0i64, TIOCGPGRP, f.ours.at + NUMBERS);
+    f.shared = r >= 0i64 && (raw int32_at(f.ours, NUMBERS)) == f.group;
+    // Who takes the terminal back does so from the background, and mustn't be stopped for that
+    if (f.shared) { discard(raw k_signal_ignore(SIGTTOU, Block{ at: f.ours.at + 1024i64, len: 256i64 })); }
+    pass f;
+};
+func:hand_over = NIL(Foreground->:f, int64:group) never fails {
+    drop put32(f.ours, NUMBERS, group =>! uint32);
+    discard(raw k_ioctl(0i64, TIOCSPGRP, f.ours.at + NUMBERS));                 // without a terminal it doesn't matter
+    pass NIL;
+};
+// The program goes on. `process` is one that we've started: another one has a terminal of its own.
+pub func:give_terminal = NIL(Foreground->:f, int64:process) never fails {
+    if (!f.shared || f.given) { pass NIL; }
+    int64:group = raw k_getpgid(process);
+    if (group <= 0i64 || group == f.group) { pass NIL; }
+    discard(raw k_ioctl(0i64, TCGETS, f.ours.at));
+    if (f.has_theirs) { discard(raw k_ioctl(0i64, TCSETSW, f.ours.at + THEIRS)); }
+    drop hand_over(f, group);
+    f.given = true;
+    pass NIL;
+};
+// It has stopped, or it's gone. `remember` says whether it will want its settings again.
+pub func:take_terminal = NIL(Foreground->:f, bool:remember) never fails {
+    if (!f.shared || !f.given) { pass NIL; }
+    f.has_theirs = remember && (raw k_ioctl(0i64, TCGETS, f.ours.at + THEIRS)) >= 0i64;
+    drop hand_over(f, f.group);
+    discard(raw k_ioctl(0i64, TCSETSW, f.ours.at));
+    f.given = false;
+    pass NIL;
+};
+// A program that begins takes the terminal by itself, before anybody else could.
+pub func:it_has_the_terminal = NIL(Foreground->:f) never fails {
+    if (!f.shared) { pass NIL; }
+    discard(raw k_ioctl(0i64, TCGETS, f.ours.at));
+    f.given = true;
+    pass NIL;
+};

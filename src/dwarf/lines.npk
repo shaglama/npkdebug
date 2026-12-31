@@ -17,12 +17,13 @@ use "../io/paths.npk".*;
 use "./forms.npk".*;
 use "./units.npk".*;
 
+pub fixed uint32:EPILOGUE_BEGINS = 1048576u32;                  // in the column of a row: the end of the function begins there
 #[derive(Copy)]
 pub struct:LineRow = {
     uint64:address;              // in the file
     int32:file;                  // a row of Sources.files
     int32:line;                  // 0 for code that belongs to none
-    int32:column;
+    int32:column;                // and EPILOGUE_BEGINS
     bool:statement;              // a good place to stop
     bool:behind_prologue;
     bool:ends;                   // nothing is known from here on
@@ -259,6 +260,7 @@ pub func:lines_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources
     uint64:marked_at = 0u64;                                    // where the last statement stands
     bool:has_mark = false;
     bool:prologue = false;
+    uint64:epilogue = 0u64;
     int64:op = 0i64;
     uint64:ways = 0u64;                                         // DWARF's discriminator
     bool:has_ways = false;                                      // whether this line had one that isn't 0
@@ -296,7 +298,8 @@ pub func:lines_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources
             else if (o == LNS_SET_FILE) { file = ((raw r_uleb(b, @r)) & 1048575u64) =>! int64; }
             else if (o == LNS_SET_COLUMN) { column = raw r_uleb(b, @r); }
             else if (o == LNS_NEGATE_STMT) { statement = !statement; }
-            else if (o == LNS_SET_BASIC_BLOCK || o == LNS_SET_EPILOGUE_BEGIN) { }
+            else if (o == LNS_SET_EPILOGUE_BEGIN) { epilogue = EPILOGUE_BEGINS => uint64; }
+            else if (o == LNS_SET_BASIC_BLOCK) { }
             else if (o == LNS_CONST_ADD_PC) {
                 LineStep:x = raw line_step(255i64, h.opcode_base, h.line_base, h.line_range);
                 int64:sum = op + x.address;
@@ -320,9 +323,10 @@ pub func:lines_of = UnitLines(Session->:s, NameTable->:t, DebugInfo->:g, Sources
         if (!joined) { last_line = line; last_file = shown; }
         if (ends) { last_line = 0i64; last_file = 0i64; }
         int64:good_line = is (line < 0i64 || line > 2147483647i64) : 0i64 : line;
-        drop list_push(@rows, LineRow{ address: address, file: shown =>! int32, line: (is (ends) : 0i64 : good_line) =>! int32, column: (column & 1048575u64) =>! int32,
+        drop list_push(@rows, LineRow{ address: address, file: shown =>! int32, line: (is (ends) : 0i64 : good_line) =>! int32, column: ((column & 1048575u64) | epilogue) =>! int32,
                                        statement: statement, behind_prologue: prologue, ends: ends, joined: joined });
         prologue = false;
+        epilogue = 0u64;
         if (ends) {
             // What the linker dropped begins at 0, or at an address that nobody has
             uint64:begins = rows[from_].address;

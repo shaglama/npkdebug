@@ -8,7 +8,7 @@ A debugger for Linux programs on x86-64, written in [Nitpick](https://github.com
 
 ## What it's going to be
 
-- **At once familiar**: the commands, short names, expressions and formats of gdb 17.1, with the same answers. 1,096 of gdb's 1,622 commands and settings [have their place in the plan](roadmap/plan/commands.tsv), and the others a reason why not.
+- **At once familiar**: the commands, short names, expressions and formats of gdb 17.1, with the same answers. 1,105 of gdb's 1,622 commands and settings [have their place in the plan](roadmap/plan/commands.tsv), and the others a reason why not.
 - **Quick**: gdb needs 430 µs each time it finds that a breakpoint's condition is false. Worked out inside the program, as npkdebug will do it, that took 20 ns in a first trial.
 - **Able to go back**: record a program once, then step backwards through it, or ask which instruction wrote a wrong value. gdb's recorder stops at the first `printf` here.
 - **Helpful after a crash**: `explain` says what happened and why, in a sentence for people or as JSON for CI and agents.
@@ -23,7 +23,7 @@ It's one of a family: the C compiler [npkcee](https://github.com/shaglama/npkcee
 | :--- | :--- |
 | [The plan](roadmap/plan/README.md) | what npkdebug does, and 58 packages of work with 11 checkpoints |
 | [The cases](docs/TESTING.md#the-cases) | 308 cases: small talks with a debugger, with every answer known and tried with gdb. Seventy-one of them show where npkdebug does better, or will, [each with its reason](roadmap/plan/02-COMMANDS-AND-ANSWERS-SPEC.md#9-where-npkdebug-differs-from-gdb-171) |
-| [The long talks](docs/TESTING.md#the-long-talks) | over 43,000 answers of gdb about 69 programs, compared word for word |
+| [The long talks](docs/TESTING.md#the-long-talks) | over 43,000 answers of gdb about 71 programs, compared word for word |
 | [The random talks](docs/TESTING.md#the-gates) | 10,000 talks about C programs that are made at random: breakpoints, steps, watched values and expressions in code of GCC and Clang from `-O0` to `-O2`, with the same answers from both debuggers |
 | [The instructions](docs/TESTING.md#the-gates) | 13,764 forms of x86-64 instructions with gdb's text in both ways of writing, and all code of the C library read the same way as gdb does, in a third of its time |
 | [A tracer](tests/seed/tracer.npk) | 178 lines of Nitpick that start a program, stop it at a place, and let it go: the smallest debugger, and the proof that it can be done |

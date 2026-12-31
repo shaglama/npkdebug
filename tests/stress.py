@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Many things at once: threads, signals, processes, coming and going (AT-16, plan doc 05 §6).
 
-    tests/stress.py [--tool PROGRAM] [threads|signals|forks|attach|killed]...
+    tests/stress.py [--tool PROGRAM] [threads|signals|forks|attach|killed|asked]...
 
 tests/programs/busy.c counts itself whether all went right, so nothing here depends on another debugger.
 
@@ -10,6 +10,7 @@ signals  a thousand signals a second come from outside while the program is step
 forks    a hundred children, by fork, vfork and execve, are let go, and no trap is in them; then forty are followed, one after the other
 attach   500 times to a program with three threads that adds up. It's right at the end, and nothing of ours is left in it
 killed   npkdebug is killed at a random moment: what it started ends too, and what it was attached to and what stood still goes on
+asked    somebody asks npkdebug to stop or to end, at a random moment: it does, and a program that was there before goes on
 """
 import argparse
 import concurrent.futures
@@ -263,7 +264,55 @@ def is_at(process, path):
         return False
 
 
-PARTS = {"threads": threads, "signals": signals, "forks": forks, "attach": attach, "killed": killed}
+# --- asked to end ----------------------------------------------------------------------------------------------------------------------
+
+
+def asked(tool, busy):
+    """Ctrl-C from elsewhere ends what a script does, and the other two signals end npkdebug, at any moment. A program that was there before goes on, also if it runs just then."""
+    def one(n):
+        chance = random.Random(n)
+        with tempfile.TemporaryDirectory() as folder:
+            pathlib.Path(folder, "continue").write_text("while 1\ncontinue\nend\n")
+            pathlib.Path(folder, "count").write_text("set $i = 0\nwhile 1\nset $i = $i + 1\nend\n")
+            other = subprocess.Popen([busy, "sums"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+            p = None
+            try:
+                each = int(other.stdout.readline().split()[1])
+                way = chance.choice([["continue"], ["break one_round", f"source {folder}/continue"], ["break one_round if 0", "continue"], ["watch watched", "continue"], [f"source {folder}/count"], ["break one_round if 0", f"source {folder}/continue"]])
+                # On its own, so that a signal that it sends to the wrong ones hits nobody else
+                p = subprocess.Popen(words(tool, [f"attach {other.pid}", *way], []), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                time.sleep(chance.uniform(0.15, 0.7))
+                which = [signal.SIGTERM, signal.SIGHUP, signal.SIGINT][n % 3]
+                # A script that lets the program go on does so again, so Ctrl-C is pressed until it's a command that it meets
+                for _ in range(200):
+                    p.send_signal(which)
+                    try:
+                        said = p.communicate(timeout=0.1)[0]
+                        break
+                    except subprocess.TimeoutExpired:
+                        said = None
+                if said is None:
+                    p.kill()
+                    return [f"asked {n}: npkdebug goes on after {which.name} with {way}"]
+                if which != signal.SIGINT and p.returncode != 128 + which:
+                    return [f"asked {n}: npkdebug ends with {p.returncode} after {which.name}: {said[-300:]!r}"]
+                status = pathlib.Path(f"/proc/{other.pid}/status").read_text()
+                other.send_signal(signal.SIGTERM)
+                said = other.communicate(timeout=60)[0]
+                r = re.search(r"rounds (\d+) total (\d+) watched 3", said)
+                if "TracerPid:\t0\n" not in status or not r or int(r[1]) * each % 2**64 != int(r[2]):
+                    return [f"asked {n}: after {which.name} with {way} the program ended with {other.returncode} and said {said!r}"]
+                return []
+            finally:
+                other.kill()
+                if p:
+                    p.kill()
+
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        return 36, [x for bad in pool.map(one, range(36)) for x in bad]
+
+
+PARTS = {"threads": threads, "signals": signals, "forks": forks, "attach": attach, "killed": killed, "asked": asked}
 
 
 def main():

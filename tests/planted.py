@@ -53,6 +53,9 @@ GATES = {
     "suite": OURS + "tests/suite.py",
     "views": OURS + "tests/cases/run.py views.talk",
     "libraries": OURS + "tests/commands.py libraries",
+    "beginnings": OURS + "tests/commands.py beginnings",
+    "typed": OURS + "tests/terminal.py a_program ctrl_c a_function the_program",
+    "ended": OURS + "tests/stress.py asked",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
 }
 FEW = True
@@ -411,6 +414,17 @@ PLANTED = [
     ("src/expr/eval.npk", "quiet && !(raw only_reads(d, t, asked))", "quiet", "talks named"),
     ("src/lang/overloads.npk", "is (has == wants) : 0i64", "is (has != wants) : 0i64", "talks constness"),
     ("src/value/arith.npk", "pass raw without_names(d, t); };", "pass t; };", "talks named"),
+    # WP-37
+    ("src/live/foreground.npk", "    drop hand_over(f, f.group);\n", "", "typed", FEW),
+    ("src/live/foreground.npk", "if (f.has_theirs) { discard(raw k_ioctl(0i64, TCSETSW, f.ours.at + THEIRS)); }", "", "typed"),
+    ("src/live/interrupts.npk", "00Chexu8,", "000hexu8,", "ended"),
+    ("src/cmd/interp.npk", "        discard(raw was_left(d)); ", "        ", "typed"),
+    ("src/cmd/interp.npk", "if (signal != ASKED_TO_STOP) { d.quit = true; d.ended_by = signal; }", "", "ended"),
+    ("src/cmd/interp.npk", "if (d.lines[i].kind == LineKind.Loop) { outermost = i; break; }", "", "typed"),
+    ("src/cmd/beginning.npk", "if (raw is_safe(d, path)) {", "if (true) {", "beginnings", FEW),
+    ("src/cmd/beginning.npk", "|| (raw begins(path, string_concat(one, \"/\")))", "", "beginnings"),
+    ("src/cmd/inside.npk", "if (x.joined) { continue; }", "", "talks tables of lines"),
+    ("src/cmd/inside.npk", "d.shown.first + ((raw page(d)) / 2i64)", "d.shown.first", "talks surroundings"),
 ]
 
 
@@ -440,7 +454,8 @@ def plant(fault):
         (folder / path).write_text(text.replace(there, instead, 1))
         # "talks folded,step" has only the talks with these words, for all of them take a minute, and "insns forms" only that part
         name, _, only = gate.partition(" ")
-        r = subprocess.run(["bash", "-c", GATES[name] + (f" {'' if name in ('insns', 'stress') else '--only '}'{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ})
+        r = subprocess.run(["bash", "-c", GATES[name] + (f" {'' if name in ('insns', 'stress') else '--only '}'{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ},
+                           start_new_session=True)            # a signal that goes astray hits nobody else
     said = r.stdout + r.stderr
     took = time.monotonic() - began
     if r.returncode == 0:

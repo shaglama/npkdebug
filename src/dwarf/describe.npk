@@ -50,9 +50,9 @@ func:put_type_at = NIL(Desk->:d, Buf->:o, Walk->:w, uint64:offset) never fails {
     TypeId:t = raw type_of(d, DieRef{ of: w.of, at: at });
     drop put_byte(o, 60u8);
     drop put(o, raw type_name(d, t));
-    drop put(o, "> [0x");
+    drop put(o, " [0x");
     drop put_base(o, at =>! uint64, 16u64, 0i64);
-    drop put_byte(o, 93u8);
+    drop put(o, "]>");
     pass NIL;
 };
 
@@ -103,10 +103,17 @@ func:put_operations = NIL(Desk->:d, Buf->:o, Walk->:w, uint64:bias, uint8[]:b, i
             drop put(o, " offset ");
             drop put_signed(o, raw r_sleb(b, @r));
         }
-        else if (op == OP_DEREF_TYPE || op == OP_GNU_DEREF_TYPE) { uint64:n = (raw r8(b, @r)) => uint64; drop put_byte(o, 32u8); drop put_type_at(d, o, w, raw r_uleb(b, @r)); drop put(o, " ("); drop put_unsigned(o, n); drop put(o, "-byte)"); }
-        else if (op == OP_CONST_TYPE || op == OP_GNU_CONST_TYPE) { drop put_byte(o, 32u8); drop put_type_at(d, o, w, raw r_uleb(b, @r)); int64:n = (raw r8(b, @r)) => int64; drop skip(@r, n); }
-        else if (op == OP_REGVAL_TYPE || op == OP_GNU_REGVAL_TYPE) { uint64:n = raw r_uleb(b, @r); drop put_byte(o, 32u8); drop put_type_at(d, o, w, raw r_uleb(b, @r)); drop put(o, " ["); drop put_register(o, n); drop put_byte(o, 93u8); }
-        else if (op == OP_CONVERT || op == OP_REINTERPRET || op == OP_GNU_CONVERT || op == OP_GNU_REINTERPRET) { drop put_byte(o, 32u8); drop put_type_at(d, o, w, raw r_uleb(b, @r)); }
+        else if (op == OP_DEREF_TYPE || op == OP_GNU_DEREF_TYPE) { uint64:n = (raw r8(b, @r)) => uint64; drop put_type_at(d, o, w, raw r_uleb(b, @r)); drop put_byte(o, 32u8); drop put_unsigned(o, n); }
+        else if (op == OP_CONST_TYPE || op == OP_GNU_CONST_TYPE) {
+            drop put_type_at(d, o, w, raw r_uleb(b, @r));
+            int64:n = (raw r8(b, @r)) => int64;
+            drop put_byte(o, 32u8);
+            drop put_signed(o, n);
+            drop put(o, " byte block:");
+            for (int64:i in 0i64...n) { if (r.at < ends && !r.bad) { drop put_byte(o, 32u8); drop put_base(o, (raw r8(b, @r)) => uint64, 16u64, 2i64); } }
+        }
+        else if (op == OP_REGVAL_TYPE || op == OP_GNU_REGVAL_TYPE) { uint64:n = raw r_uleb(b, @r); drop put_type_at(d, o, w, raw r_uleb(b, @r)); drop put(o, " ["); drop put_register(o, n); drop put_byte(o, 93u8); }
+        else if (op == OP_CONVERT || op == OP_REINTERPRET || op == OP_GNU_CONVERT || op == OP_GNU_REINTERPRET) { drop put_type_at(d, o, w, raw r_uleb(b, @r)); }
         else if (op == OP_IMPLICIT_VALUE) { uint64:n = raw r_uleb(b, @r); drop put_byte(o, 32u8); drop put_unsigned(o, n); drop skip(@r, (n & 1048575u64) =>! int64); }
         else if (op == OP_ADDRX || op == OP_GNU_ADDR_INDEX || op == OP_CONSTX || op == OP_GNU_CONST_INDEX) {
             Dwarf:x = w.dwarf;

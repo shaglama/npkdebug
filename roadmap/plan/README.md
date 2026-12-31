@@ -3,7 +3,7 @@
 **`npkdebug`** runs a program under control: it stops where it's told, shows what's there in the terms of the source, changes it, and goes on, or back. It's one static program without libc, written **100% in `--extra-picky=no-wildx` Nitpick (`.npk`)**, for programs on Linux and x86-64. It's the sixth tool of the C suite beside [npkcee](https://github.com/shaglama/npkcee), [npkasm](https://github.com/shaglama/npkasm), [npkld](https://github.com/shaglama/npkld), [npkmake](https://github.com/shaglama/npkmake) and [npkar](https://github.com/shaglama/npkar).
 
 1. **Who knows gdb knows npkdebug**: the same commands, short names, expressions and formats, and the same answers, letter for letter. So scripts, editors and habits go on working. A difference stays only for one of the reasons in doc 00 §2, and each has a case that shows it.
-2. **As complete as it makes sense**: of the 1,622 commands and settings of gdb 17.1, 1,096 have a package that brings them. The others are named with the reason (doc 02 §11).
+2. **As complete as it makes sense**: of the 1,622 commands and settings of gdb 17.1, 1,105 have a package that brings them. The others are named with the reason (doc 02 §11).
 3. **Quicker where it hurts.** A breakpoint with a condition that's false costs gdb 430 µs each time. Tried inside the program, it's 20 ns.
 4. **It goes where gdb doesn't**: back in time through any program, to the place that wrote a wrong value; from a crash to its cause; into Nitpick programs, with their traps and errors by name.
 

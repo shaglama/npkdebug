@@ -51,6 +51,9 @@ use "./cores.npk".*;
 use "../lang/npk.npk".*;
 use "./viewing.npk".*;
 use "./exploring.npk".*;
+use "./inside.npk".*;
+use "./beginning.npk".*;
+use "../live/interrupts.npk".*;
 
 // Commands that have parts, but mean something with other words behind them too.
 func:takes_words = bool(int64:id) pure never fails {
@@ -328,6 +331,8 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
     if (m.id == C_INFO_ERROR_CHAIN) { drop info_error_chain(d); pass NIL; }
     if (raw view_command(d, m.id, words)) { pass NIL; }
     if (raw explore_command(d, m.id, words)) { pass NIL; }
+    if (raw inside_command(d, m.id, words)) { pass NIL; }
+    if (raw beginning_command(d, m.id, words)) { pass NIL; }
     if (m.id == C_CATCH_CATCH || m.id == C_TCATCH_CATCH) { drop catch_exception(d, words, StopKind.CatchCatch, m.id == C_TCATCH_CATCH); pass NIL; }
     if (m.id == C_CATCH_RETHROW || m.id == C_TCATCH_RETHROW) { drop catch_exception(d, words, StopKind.CatchRethrow, m.id == C_TCATCH_RETHROW); pass NIL; }
     if (m.id == C_CATCH_FORK || m.id == C_TCATCH_FORK) { drop catch_event(d, words, StopKind.CatchFork, m.id == C_TCATCH_FORK); pass NIL; }
@@ -372,6 +377,29 @@ func:in_file = NIL(Desk->:d, string:file, int64:number) never fails {
 
 // Does everything that was put on the list since it had `base` lines. An error takes the rest of that away, but settings get
 // their values back.
+// Ctrl-C ends what's done, and all that would have come behind it. The other signals end npkdebug as `quit` does, so that a process that
+// it's attached to goes on without a trace.
+func:was_left = bool(Desk->:d) never fails {
+    if (!(raw wants_out(d))) { pass false; }
+    int64:signal = raw asked_for(d.asked);
+    drop nothing_asked(d.asked);
+    drop buf_clear(@d.out);
+    if (signal != ASKED_TO_STOP) { d.quit = true; d.ended_by = signal; }
+    drop wrong(d, Code.CliWords, "Quit");
+    pass true;
+};
+// Takes away all loops with what's in them. What stands behind the outermost one goes on.
+func:leave_loops = NIL(Desk->:d, int64:base) never fails {
+    int64:outermost = d.lines.count;
+    for (int64:i in base...d.lines.count) { if (d.lines[i].kind == LineKind.Loop) { outermost = i; break; } }
+    while (d.lines.count > outermost) decreases d.lines.count {
+        Line:l = raw list_pop(@d.lines);
+        if (l.kind == LineKind.Restore) { drop set_value(d, l.number, l.text); }
+        if (l.kind == LineKind.EndOfCall) { d.depth = d.depth - 1i64; }
+        if (l.kind == LineKind.HookDone) { d.own[l.number].busy = false; }
+    }
+    pass NIL;
+};
 pub func:do_lines = NIL(Desk->:d, int64:base) never fails {
     d.failed = false;
     bool:bad = false;
@@ -406,6 +434,8 @@ pub func:do_lines = NIL(Desk->:d, int64:base) never fails {
             if (l.kind == LineKind.Command && !l.hooked) { d.after_stop = ""; drop do_next(d, LineKind.AfterCommand, "", l.file, l.number); }
             drop execute(d, @l);
         }
+        discard(raw was_left(d));                              // Ctrl-C ends all that's left to do
+        if (d.ends_loops) { d.ends_loops = false; drop leave_loops(d, base); }
         if (d.failed) { bad = true; }
     }
     drop values_drop(d, m);
@@ -439,7 +469,7 @@ func:begin_page = NIL(Desk->:d, Editor->:e) never fails {
     pass NIL;
 };
 
-func:ends_here = NIL(Desk->:d) never fails { drop say(d, is (d.input.terminal) : "quit\n" : ""); d.quit = raw may_leave(d); drop write_out(d); pass NIL; };
+func:ends_here = NIL(Desk->:d) never fails { drop say(d, is (d.input.terminal) : "quit\n" : ""); d.quit = raw may_leave(d); if (!d.quit) { drop say_error(d); d.failed = false; } drop write_out(d); pass NIL; };
 
 // Lines from standard input, until there are no more. An empty one at a terminal does the last command again.
 pub func:listen = NIL(Desk->:d) never fails {
@@ -459,13 +489,17 @@ pub func:listen = NIL(Desk->:d) never fails {
             // What stands in front of the prompt, for the last output had no end of a line, belongs to what's drawn
             Typed:t = raw edit_line(d, @e, string_concat(d.unfinished, raw text_value(d, S_PROMPT)));
             d.unfinished = "";
-            if (t == Typed.Over) { drop ends_here(d); continue; }
+            if (t == Typed.Over) { if (raw was_left(d)) { d.failed = false; continue; } drop ends_here(d); continue; }
             if (t == Typed.Left) { drop say(d, "Quit\n"); continue; }
             text = raw copy_of(e.line);
         } else {
             drop say(d, raw text_value(d, S_PROMPT));
             drop write_out(d);
-            if (!(raw read_line(@d.input, @line))) { drop ends_here(d); continue; }
+            if (!(raw read_line(@d.input, @line))) {
+                if (d.input.left_) { if (raw was_left(d)) { d.failed = false; drop say(d, is (d.quit) : "" : "Quit\n"); } continue; }
+                drop ends_here(d);
+                continue;
+            }
             text = raw buf_copy(@line);
         }
         d.before = raw copy_of(string_from_bytes(d.again.ptr, d.again.len));

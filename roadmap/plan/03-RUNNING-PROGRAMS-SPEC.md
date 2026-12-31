@@ -18,11 +18,11 @@ The tracer goes on until the last `execve` that belongs to the start, the shell'
 
 `run` stops at the first breakpoint, `start` at `main`, `starti` at the first instruction. The options are `EXITKILL`, `TRACEFORK`, `TRACEVFORK`, `TRACEVFORKDONE`, `TRACECLONE`, `TRACEEXEC` and `TRACESYSGOOD`. `EXITKILL` is taken off before anything is let go. What was let go stays our child as long as we're there, so its end is told to us, and nobody has to know of it.
 
-**The terminal** is the program's while it runs and ours while it stands. Ctrl-C goes to the program's group and stops it as `SIGINT`; a program that blocks `SIGINT` is stopped with `PTRACE_INTERRUPT` instead.
+**The terminal** is the program's while it runs and ours while it stands. Ctrl-C goes to the program's group and stops it as `SIGINT`; a program that blocks `SIGINT` goes on, as under gdb. How the terminal is set goes along with it: a program that has switched the echo off finds it off when it goes on (`live/foreground.npk`). Where npkdebug itself gets Ctrl-C, for the program has a terminal of its own, it passes it on (`live/interrupts.npk`). While a command works, Ctrl-C ends that command and all that would have come behind it. `SIGTERM` and `SIGHUP` end npkdebug as `quit` does, so that a process it's attached to goes on without a trace.
 
 ## 3. Stops
 
-One loop waits with `poll` for `SIGCHLD` (through `signalfd`), the terminal, a front end and a remote. Then `waitpid(-1, __WALL | WNOHANG)` is asked until nothing's left.
+While the program runs, npkdebug waits with `waitpid(-1, __WALL)` and nothing else, for that takes one system call. Where something else counts too, a front end or a remote, it waits with `poll` for `SIGCHLD` (through `signalfd`) and for that, and then asks with `WNOHANG` until nothing's left.
 
 - A stop is one of: a trap of ours, a step, a watch, a signal, the start or end of a system call, a new thread, a fork, a new program, an end. It's told apart by the status, the event number, `si_code` and `dr6`, in this order.
 - **All stop**: when one thread stops, the others are stopped with `PTRACE_INTERRUPT` (they were taken with `PTRACE_SEIZE`), and everything that arrives in between is kept, not lost.

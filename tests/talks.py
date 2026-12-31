@@ -524,6 +524,11 @@ def newer():
     yield from [f"set substitute-path {harness.SOURCES} {folder}", "info line 5", "info source", "break leaf", "list 1", "list", "run", "frame", "next", "directory", "list 1", "list", "bt", "kill", f"file {harness.build('parts')}", "list main", "list"]
 
 
+def tables_of_lines(name):
+    """What a compiler says of the lines, row by row: with several ways through one line, and with lines that have no code."""
+    return lambda: ["list main", "info scope main", f"maintenance info line-table {name}"]
+
+
 def questions(name):
     """The lines of tests/questions/NAME.txt, one after the other. Each part begins without breakpoints and without a program that runs."""
     def talk():
@@ -622,8 +627,8 @@ def odd_signs():
 
 TALKS = {
     **{f"script {n}": ("resting" if n == "threads" else "calls", script(n)) for n in ("own", "loops", "hooks", "stops", "pipes", "frames", "threads")},
-    "stubs": ("calls", stubs), "chosen": ("chosen", chosen), "spaces": ("spaces", spaces), "probes": ("calls", probes), "patterns": ("calls", patterns), "logging": ("calls", logging), "newer": ("calls", newer), "odd signs": ("calls", odd_signs),
-    **{f"lists {p}": (p, lists(p)) for p in ("calls", "values", "values-clang", "kinds", "scopes", "scopes-fast", "scopes-clang", "fast", "pieces", "pieces-clang", "parts", "folded-2", "folded-clang", "threads", "values-dwarf4", "values-dwarf3", "calls-symbols", "registers")},
+    "stubs": ("calls", stubs), "chosen": ("chosen", chosen), "spaces": ("spaces", spaces), "probes": ("calls", probes), "patterns": ("calls", patterns), "logging": ("calls", logging), "newer": ("calls", newer), **{f"tables of lines {p}": (p, tables_of_lines(f)) for p, f in (("scopes-fast", "scopes.c"), ("objects-fast", "objects.cc"), ("values-clang", "values.c"), ("pieces-clang", "pieces.c"), ("tails", "tails.c"))}, "odd signs": ("calls", odd_signs),
+    **{f"lists {p}": (p, lists(p)) for p in ("calls", "values", "values-clang", "kinds", "scopes", "scopes-fast", "scopes-clang", "fast", "pieces", "pieces-clang", "parts", "folded-2", "folded-clang", "threads", "values-dwarf4", "values-dwarf3", "calls-symbols", "registers", "computed")},
     "instructions": ("calls", instructions), **{f"disassembled {p}": (p, disassembled(p)) for p in ("calls", "values-clang", "fast", "folded-2", "folded-clang", "pieces", "pieces-clang", "scopes-fast", "parts", "bare", "beginnings")},
     **{f"watching {p}": (p, questions(f"watching-{p}")) for p in ("watched", "pointed", "calls", "fast", "folded-2", "values", "signals")},
     **{name: row for p in ("family", "forks", "lends", "calls", "watched", "reads") for name, row in alone(f"programs {p}", p, f"programs-{p}").items()},
@@ -635,7 +640,7 @@ TALKS = {
     **{p: (p, questions(p.split("-")[0])) for p in ("shapes", "shapes-types", "members", "tables", "tables-clang", "thrown", "given", "overloads", "references-fast")},
     "library types": ("library", questions("library-types")), **{f"{p} walk": (p, questions("library-walk")) for p in ("library", "library-fast")},
     **{f"objects-clang {w}": ("objects-clang", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names")},
-    **alone("letters", "values", "letters"), **alone("large", "large", "large"), "left out": ("left-out", questions("left-out")), "sizes": ("sizes", questions("sizes")), **alone("offsets", "calls", "offsets"),
+    **alone("letters", "values", "letters"), **alone("large", "large", "large"), "left out": ("left-out", questions("left-out")), "sizes": ("sizes", questions("sizes")), **alone("offsets", "calls", "offsets"), **alone("surroundings", "calls", "surroundings"),
     **{f"views {w}": ("containers", questions(f"views-{w}")) for w in ("values", "settings", "methods", "types", "arguments", "damaged", "names")}, "views inside": ("wrapped", questions("views-inside")),
     "LLVM's library": ("containers-libcxx", questions("llvm-library")),
     **{p: (p, questions(p)) for p in ("constness", "named", "explored", "explored-too")},
@@ -697,6 +702,7 @@ ALLOWED = [
 ]
 # And in one talk only
 ALLOWED_IN = {
+    **{f"surroundings {n}": [(r"edit \*.*", "gdb says it behind what the editor says, when it isn't at a terminal"), (r"info auto-load local-gdbinit", "npkdebug has a file of its own")] for n in range(1, 10)},
     "library types": [(r"(whatis|break) std::(vector|map)<.*", "gdb knows these only with all that the library fills in"), (r"info breakpoints", "one of them only npkdebug has found")],
     **{n: [(r"ptype va", "gdb says that a function with any parameters has none"), (r"whatis (Ch<'a'>|L<-5l?>)", "gdb knows the first only as Ch<(char)97>, and has other words for what isn't there")] for n in ("arguments", "arguments-clang")},
     "LLVM's library": [(r"ptype (flags|hashed)", "npkdebug also says a class's own name for a type where gdb doesn't find it"), (r"ptype call", "gdb writes out the class of a lambda among the parameters")],
@@ -743,6 +749,9 @@ def even(name, text):
     if name == "tails":
         # It gives up on the value at the entry if the function ends with a jump into a library (doc 02 §9)
         text = re.sub(r"(says \(s=)s@entry=", r"\1", text)
+    if name.startswith("tables of lines"):
+        # Where gdb keeps them itself
+        text = re.sub(r"linetable: .*\n| \(\(struct \w+ \*\) 0x\w+\)", "", text)
     if name.startswith("lists"):
         # gdb takes `calls.1` for a name of Ada (doc 02 §9)
         text = re.sub(r"(?m)^(0x\w+  \w+)\.\d+$", r"\1", text).replace("nested[calls]", "nested.calls")

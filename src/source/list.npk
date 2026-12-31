@@ -30,10 +30,11 @@ use "../dwarf/types.npk".*;
 use "../value/print_value.npk".*;
 use "../expr/scene.npk".*;
 use "../lang/npk.npk".*;
+use "../cmd/plain.npk".*;
 
 // --- list ----------------------------------------------------------------------------------------------------------------------------------
 
-func:page = int64(Desk->:d) never fails { int64:n = raw number_of(d, S_LISTSIZE); pass is (n < 0i64) : 1000000i64 : n; };
+pub func:page = int64(Desk->:d) never fails { int64:n = raw number_of(d, S_LISTSIZE); pass is (n < 0i64) : 1000000i64 : n; };
 
 func:no_such_line = NIL(Desk->:d, int64:file, int64:line, int64:count) never fails {
     drop wrong(d, Code.NamePlace, "Line number ");
@@ -174,7 +175,7 @@ func:list_ = NIL(Desk->:d, string:words) never fails {
 };
 
 // Says that several lines are meant, where only one can be.
-func:say_spots = NIL(Desk->:d, List<Spot>->:l, string:which, string:name) never fails {
+pub func:say_spots = NIL(Desk->:d, List<Spot>->:l, string:which, string:name) never fails {
     drop say(d, "Specified ");
     drop say(d, which);
     drop say(d, " line '");
@@ -216,7 +217,7 @@ func:one_of_each = NIL(List<Spot>->:l) never fails {
 };
 
 // Whether nothing but blanks follows a place, up to `ends` or the end.
-func:ends_well = bool(Desk->:d, string:words, int64:at, int64:ends) never fails {
+pub func:ends_well = bool(Desk->:d, string:words, int64:at, int64:ends) never fails {
     int64:i = at;
     string:more = raw copy_of(raw trim(raw part(words, at, is (ends < 0i64) : words.len : ends)));
     if (more.len == 0i64) { pass true; }
@@ -562,10 +563,13 @@ pub func:show_substitutes = NIL(Desk->:d, string:words) never fails {
 };
 
 // `show directories` and `show substitute-path`. False if it's another setting.
+// `show paths`, and what `path` says at the end.
+pub func:say_path = NIL(Desk->:d) never fails { drop say(d, "Executable and object file path: "); drop say_line(d, raw environment_of(d, "PATH")); pass NIL; };
 pub func:show_paths = bool(Desk->:d, string:words) never fails {
     int64:at = 0i64;
     string:w = raw copy_of(raw next_word(words, @at));
     if (w.len >= 3i64 && (raw begins("directories", w))) { drop show_folders(d); pass true; }
+    if (w.len >= 2i64 && (raw begins("paths", w))) { drop say_path(d); pass true; }
     if (w.len >= 2i64 && (raw begins("substitute-path", w))) { drop show_substitutes(d, raw from(words, at)); pass true; }
     pass false;
 };
