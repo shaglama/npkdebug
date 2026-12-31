@@ -308,8 +308,8 @@ def asked(tool, busy):
                 if p:
                     p.kill()
 
-    with concurrent.futures.ThreadPoolExecutor(6) as pool:
-        return 36, [x for bad in pool.map(one, range(36)) for x in bad]
+    with concurrent.futures.ThreadPoolExecutor(12) as pool:
+        return 200, [x for bad in pool.map(one, range(200)) for x in bad]
 
 
 PARTS = {"threads": threads, "signals": signals, "forks": forks, "attach": attach, "killed": killed, "asked": asked}

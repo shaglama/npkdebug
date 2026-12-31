@@ -27,6 +27,8 @@ use "./stops.npk".*;
 use "./spaces.npk".*;
 use "./watched.npk".*;
 use "./going.npk".*;
+use "../io/region.npk".*;
+use "../live/interrupts.npk".*;
 
 pub func:numbered = string(string:words, int64:n) never fails { Buf:b = raw buf_new(); drop put(@b, words); drop put_signed(@b, n); pass raw buf_take(@b); };
 pub func:tells_of_inferiors = bool(Desk->:d) never fails { pass raw is_on(d, S_PRINT_INFERIOR_EVENTS); };
@@ -182,6 +184,7 @@ pub func:let_process_go = NIL(Desk->:d, ProcId:p) never fails {
     if (d.run.made.id != 0i64 && d.s.threads[d.run.made.by.i].process.i == p.i) { discard(raw k_ptrace(PTRACE_DETACH, d.run.made.id, 0i64, 0i64)); d.run.made = NOBODY_MADE; }
     int64:number = d.s.processes[p.i].number;
     for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted && l.inferior == number) { discard(raw t_untrap(@d.s, @d.g, p, l.address, l.covered)); l.inserted = false; d.s.locations[i] = l; } }
+    drop take_back(d, p);
     for (int64:i in 1i64...d.s.threads.count) {
         if (d.s.threads[i].process.i != p.i || d.s.threads[i].state != RunState.Stopped) { continue; }
         ThreadId:t = ThreadId{ i: i };
@@ -204,6 +207,51 @@ pub func:let_process_go = NIL(Desk->:d, ProcId:p) never fails {
     if (here_) { drop nobody_here(d); }
     pass NIL;
 };
+// Whether a signal is among those in a line of /proc/…/status, such as `ShdPnd:`.
+func:has_signal_in = bool(string:path, string:line, int64:signal) never fails {
+    FileBytes:m = raw file_bytes(path);
+    if (m.fault != 0i64) { pass false; }
+    string:all = raw text_at(m.held, 0i64, m.len);
+    int64:at = raw find(all, line, 0i64);
+    Number:n = Number{ good: false, value: 0u64, len: 0i64 };
+    if (at >= 0i64) { n = raw digits(all, at + line.len, 16u64); }
+    drop file_free(@m);
+    pass n.good && ((n.value >> ((signal - 1i64) =>! uint64)) & 1u64) == 1u64;
+};
+// Whoever wanted npkdebug to end has had us send the program a SIGINT, so that it stops and we wake up. If it stopped for another reason
+// just then, the signal is still under way, and would end it as soon as it's on its own. So one of its threads is let go to fetch it: a
+// signal that waits comes before the next instruction.
+func:take_back = NIL(Desk->:d, ProcId:p) never fails {
+    if (!(raw has_sent_one(d.asked))) { pass NIL; }
+    // One of its threads may have stopped with it already, and nobody has looked at that yet
+    for (int64:i in 1i64...d.s.threads.count) {
+        if (d.s.threads[i].process.i != p.i || d.s.threads[i].state != RunState.Stopped) { continue; }
+        bool:has_it = d.s.threads[i].signal == SIGINT;
+        if (d.s.threads[i].status >= 0i64) { Status:s = raw status_of(d.s.threads[i].status); has_it = s.told == Told.Stopped && s.code == SIGINT; }
+        if (has_it) { d.s.threads[i].signal = 0i64; d.s.threads[i].status = 0i64 - 1i64; pass NIL; }
+    }
+    string:at = raw numbered("/proc/", d.s.processes[p.i].id);
+    if (!(raw has_signal_in(string_concat(at, "/status"), "\nShdPnd:\t", SIGINT))) { pass NIL; }
+    for (int64:i in 1i64...d.s.threads.count) {
+        if (d.s.threads[i].process.i != p.i || d.s.threads[i].state != RunState.Stopped) { continue; }
+        // One that doesn't want it now wouldn't stop
+        if (raw has_signal_in(string_concat(raw numbered(string_concat(at, "/task/"), d.s.threads[i].task), "/status"), "\nSigBlk:\t", SIGINT)) { continue; }
+        // What else it was asked for comes first, such as to stop with the others
+        for (int64:turn in 0i64...4i64) {
+            int64:signal = raw signal_to_leave(d, ThreadId{ i: i });
+            if ((raw k_ptrace(PTRACE_CONT, d.s.threads[i].task, 0i64, signal)) < 0i64) { break; }
+            News:n = raw t_news(@d.g, d.s.threads[i].task);
+            bool:is_it = n.status.told == Told.Stopped && n.status.code == SIGINT;
+            d.s.threads[i].signal = 0i64;
+            d.s.threads[i].status = is (is_it) : 0i64 - 1i64 : raw word_of(n.status);
+            d.s.threads[i].trap_code = 0i64 - 1i64;
+            if (is_it || n.status.told != Told.Event) { break; }
+        }
+        pass NIL;
+    }
+    pass NIL;
+};
+
 // What a thread still has to get: the signal that it was stopped with, or one that has stopped it meanwhile and that nobody has
 // looked at. A trap of ours leaves none, but the thread stands behind it.
 func:signal_to_leave = int64(Desk->:d, ThreadId:t) never fails {
