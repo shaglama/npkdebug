@@ -416,7 +416,12 @@ func:put_result = NIL(Desk->:d, TypeId:t, ValueId:v, uint64[17]->:to) never fail
         Class:k = is (i == 0i64) : c.first : c.second;
         uint64:bits = raw get64(tmp, i * 8i64);
         if (k == Class.Whole) {
-            if (x.len < 8i64 && (raw is_number_kind(raw value_kind(d, v)))) { bits = ((raw number_in(d, v)) =>! uint128) =>! uint64; }
+            // Only the bytes of the result change
+            int64:n = x.len - (i * 8i64);
+            if (n < 8i64) {
+                uint64:mask = (1u64 << ((n * 8i64) =>! uint64)) - 1u64;
+                bits = (bits & mask) | ((raw t_register(@d.s, @d.g, d.s.here_thread, is (whole == 0i64) : RAX : RDX)).first & ~mask);
+            }
             (<-to)[is (whole == 0i64) : RAX : RDX] = bits;
             whole = whole + 1i64;
         }

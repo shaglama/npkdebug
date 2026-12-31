@@ -26,6 +26,7 @@ import hashlib
 import os
 import pathlib
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -100,7 +101,7 @@ PROGRAMS = {
     "family": ("family.c", C),
     "lends": ("lends.c", C),
     "reads": ("reads.c", C),
-    "busy": ("busy.c", C), "large": ("large.c", CC + " -g -O0 -no-pie -w {src} -o {out}"), "left-out": ("left_out.c", CC + " -g -O0 -no-pie -ffunction-sections -fdata-sections -Wl,--gc-sections {src} -o {out}"),
+    "busy": ("busy.c", C), "sizes": ("sizes.c", C), "large": ("large.c", CC + " -g -O0 -no-pie -w {src} -o {out}"), "left-out": ("left_out.c", CC + " -g -O0 -no-pie -ffunction-sections -fdata-sections -Wl,--gc-sections {src} -o {out}"),
    
     "stays": ("stays.c", C),
     "cancelled": ("cancelled.c", C),
@@ -136,7 +137,7 @@ def build(name):
             return out
         stamp.unlink(missing_ok=True)
         # The compiler runs beside the source, so that the debug information has the short name.
-        words = [w.format(src=path if nitpick else source, out=out) for w in command.split()]
+        words = [w.format(src=path if nitpick else source, out=out) for w in shlex.split(command)]
         with turns.turn():
             r = subprocess.run(words, cwd=ROOT if nitpick else SOURCES, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ}, capture_output=True, text=True)
         if r.returncode:

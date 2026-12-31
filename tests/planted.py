@@ -50,6 +50,7 @@ GATES = {
     "steps": OURS + "tests/cases/run.py a_step_ends a_function_may",
     "rust": OURS + "tests/cases/run.py rust.talk",
     "nitpick": OURS + "tests/cases/run.py nitpick.talk",
+    "suite": OURS + "tests/suite.py",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
 }
 FEW = True
@@ -383,6 +384,15 @@ PLANTED = [
     ("src/cmd/going_commands.npk", "if (t.kind == StopKind.CatchTrap) { drop choose_failed(d); }", "", "nitpick"),
     ("src/cmd/framing.npk", '" near " : " at "', '" at " : " at "', "nitpick"),
     ("src/source/spots.npk", "if (nearby) { if (raw has_place_in(d, out, x.address)) { continue; } }", "if (nearby) { continue; }", "nitpick"),
+    # WP-35
+    ("src/run/prologue.npk", "if (r.behind_prologue) { pass r.address +% bias; }", "", "suite placeless"),
+    ("src/dwarf/types.npk", "if (last.len > 0i64) { drop put_byte(@o, 32u8); drop put(@o, last); }", "", "suite kinds"),
+    ("src/value/value.npk", "if (!(raw fetched_whole(d, v))) { pass NO_VALUE; }", "if (!(raw fetched(d, v))) { pass NO_VALUE; }", "suite partly gone"),
+    ("src/expr/eval.npk", "if (!quiet) { drop say_no_entry(d, x.frame); }", "", "suite tails"),
+    ("src/cmd/disassemble.npk", "if (next > 0i64 && next < first) { first = next; }", "", "talks instructions", FEW),
+    ("src/cmd/stepping.npk", "bits = (bits & mask) |", "bits = bits |", "talks sizes"),
+    ("src/source/spots.npk", "is (line == 0i64) : 15i64 : line", "is (line == 0i64) : 10i64 : line", "talks offsets"),
+    ("src/expr/eval.npk", "if (quiet) { if (raw is_refused(d, t, x)) { pass NO_VALUE; } }", "", "suite elsewhere"),
 ]
 
 

@@ -148,6 +148,7 @@ func:has_place_in = bool(Desk->:d, List<Spot>->:l, uint64:address) never fails {
 };
 // All places where code of a line begins. If it has none, the next line that has some counts, and `out` has that one.
 pub func:places_of_line = NIL(Desk->:d, List<int64>->:files, int64:line, List<Spot>->:out) never fails {
+    if (line < 1i64) { pass NIL; }
     List<int64>:units = raw units_with(d, files);
     int64:own = units.count;
     // What Nitpick's compiler made has no units, but something like lines
@@ -476,20 +477,16 @@ func:only_in = NIL(List<Spot>->:spots, List<int64>->:files) never fails {
     pass NIL;
 };
 
-// FUNCTION:LINE, a line of that function. One above it means the function.
+// FUNCTION:LINE. Whatever the line is, the function is meant.
 func:line_of_function = bool(Desk->:d, string:name, string:line, Where->:w) never fails {
     Number:k = raw digits(line, 0i64, 10u64);
     if (!k.good || k.len != line.len) { pass false; }
     List<Spot>:l = raw list_init::<Spot>(2i64);
     drop places_of_name(d, name, false, @l);
+    if (l.count == 0i64) { drop places_of_code(d, name, @l); }
     if (l.count == 0i64) { pass false; }
     w.good = true;
-    Spot:f = l[0i64];
-    if ((k.value =>! int64) <= f.line) { drop list_push(@w.spots, f); pass true; }
-    List<int64>:files = raw list_init::<int64>(1i64);
-    drop add_rows_of_file(d, @files, f.file);
-    w.line = k.value =>! int64;
-    drop line_spots(d, @files, w.line, false, @w.spots);
+    drop list_push(@w.spots, l[0i64]);
     pass true;
 };
 
@@ -640,11 +637,13 @@ pub func:read_where = Where(Desk->:d, string:t, int64:at, bool:data) never fails
     bool:plus = (raw byte_at(words, 0i64)) == 43u8;
     bool:minus = (raw byte_at(words, 0i64)) == 45u8;
     Number:n = raw digits(words, is (plus || minus) : 1i64 : 0i64, 10u64);
-    if (n.good && n.len + (is (plus || minus) : 1i64 : 0i64) == words.len && n.value < 2147483648u64) {
+    bool:alone = (plus || minus) && words.len == 1i64;
+    if (alone || (n.good && n.len + (is (plus || minus) : 1i64 : 0i64) == words.len && n.value < 2147483648u64)) {
         if (!(raw has_lines(d))) { drop no_table(d); pass w; }
         drop begin_shown(d);
-        int64:line = n.value =>! int64;
-        if (plus) { line = d.shown.line + line; } else if (minus) { line = d.shown.line - line; if (line < 1i64) { line = 1i64; } }
+        int64:line = is (alone) : 0i64 : n.value =>! int64;
+        // Without a number, or with a 0, it's five lines further, and fifteen back
+        if (plus) { line = d.shown.line + (is (line == 0i64) : 5i64 : line); } else if (minus) { line = d.shown.line - (is (line == 0i64) : 15i64 : line); }
         List<int64>:files = raw list_init::<int64>(1i64);
         drop add_rows_of_file(d, @files, d.shown.file);
         w.good = true;

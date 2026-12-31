@@ -227,13 +227,41 @@ pub func:conversion_name = string(string:n) never fails {
 };
 // The names of numbers as gdb says them: `long unsigned int` is `unsigned long`.
 pub func:number_name = string(string:n) never fails {
-    if (raw same(n, "long int")) { pass "long"; }
-    if (raw same(n, "short int")) { pass "short"; }
-    if (raw same(n, "long unsigned int")) { pass "unsigned long"; }
-    if (raw same(n, "short unsigned int")) { pass "unsigned short"; }
-    if (raw same(n, "long long int")) { pass "long long"; }
-    if (raw same(n, "long long unsigned int")) { pass "unsigned long long"; }
-    pass raw copy_of(n);
+    if ((raw find_byte(n, 32u8, 0i64)) < 0i64 && !(raw same(n, "unsigned")) && !(raw same(n, "signed"))) { pass raw copy_of(n); }
+    int64:longs = 0i64;
+    bool:short_ = false;
+    bool:letter_ = false;
+    bool:sign = false;
+    bool:no_sign = false;
+    bool:some_ = false;
+    string:last = "";
+    int64:at = 0i64;
+    while (at < n.len) unbounded {                             // next_word goes on
+        string:w = raw copy_of(raw next_word(n, @at));
+        if (w.len == 0i64) { break; }
+        if (last.len > 0i64) { pass raw copy_of(n); }
+        if (raw same(w, "long")) { longs = longs + 1i64; }
+        else if (raw same(w, "short")) { short_ = true; }
+        else if (raw same(w, "char")) { letter_ = true; }
+        else if (raw same(w, "signed")) { sign = true; }
+        else if (raw same(w, "unsigned")) { no_sign = true; }
+        else if (!(raw same(w, "int"))) {
+            // One word more may follow, such as __int128, if C has no other use for it
+            string[8]:others = ["double", "float", "bool", "wchar_t", "_Bool", "struct", "union", "enum"];
+            for (int64:k in 0i64...8i64) { if (raw same(w, string_from_bytes(others[k].ptr, others[k].len))) { pass raw copy_of(n); } }
+            for (int64:k in 0i64...w.len) { if (!(raw is_word(raw byte_at(w, k)))) { pass raw copy_of(n); } }
+            last = move(w);
+            continue;
+        }
+        some_ = true;
+    }
+    if (!some_ || (sign && no_sign)) { pass raw copy_of(n); }
+    string:size = is (letter_) : "char" : is (longs > 1i64) : "long long" : is (longs == 1i64) : "long" : is (short_) : "short" : "int";
+    Buf:o = raw buf_new();
+    if (no_sign) { drop put(@o, "unsigned "); } else if (sign && letter_) { drop put(@o, "signed "); }
+    drop put(@o, size);
+    if (last.len > 0i64) { drop put_byte(@o, 32u8); drop put(@o, last); }
+    pass raw buf_take(@o);
 };
 
 func:number_said = int64(Saying:v, int64:other) pure never fails { pass is (v.what == Said.Nothing || v.what == Said.Bytes) : other : v.number =>! int64; };

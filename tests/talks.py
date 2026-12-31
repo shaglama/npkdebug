@@ -424,7 +424,7 @@ def lists(program):
         functions = sorted({m[1] for m in re.finditer(r" FUNC +\w+ +\w+ +\d+ ([A-Za-z]\w*)$", out, re.M)})
         for kind in ("functions", "variables", "types"):
             yield from [f"info {kind}", f"info {kind} -q", f"info {kind} s", f"info {kind} ^[a-m]", f"info {kind} nosuch", f"info {kind} -q nosuch", f"info {kind} -n", f"info {kind} -t int", f"info {kind} -t 'int (int)' a", f"info {kind} [", f"info {kind} -t"]
-        yield from ["info scope", "info scope nosuch", "info address", "info address nosuch", "info address main", "info address _start", *([] if program.endswith("symbols") else ["info address int"])]
+        yield from ["info scope", "info scope nosuch", "info address", "info address nosuch", "info address main", "info address _start", "info address int"]
         yield from (f"info scope {f}" for f in functions if program != "calls-symbols" and not f.startswith("_") and f not in ("both", "helper", "in_a_header", *(["nested"] if "clang" in program else [])))      # these are in several places, and gdb takes any
         yield from (f"info scope {n}" for n in range(5, 50, 3))
         yield from ["break main", "run", "info scope main", "info address main", "info address argc", "info address argv", "next", "next", "next", "info scope *$pc"]
@@ -623,7 +623,7 @@ TALKS = {
     **{p: (p, questions(p.split("-")[0])) for p in ("shapes", "shapes-types", "members", "tables", "tables-clang", "thrown", "given", "overloads", "references-fast")},
     "library types": ("library", questions("library-types")), **{f"{p} walk": (p, questions("library-walk")) for p in ("library", "library-fast")},
     **{f"objects-clang {w}": ("objects-clang", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names")},
-    **alone("letters", "values", "letters"), **alone("large", "large", "large"), "left out": ("left-out", questions("left-out")),
+    **alone("letters", "values", "letters"), **alone("large", "large", "large"), "left out": ("left-out", questions("left-out")), "sizes": ("sizes", questions("sizes")), **alone("offsets", "calls", "offsets"),
     # Rust
     **{f"rusty {w}": ("rusty", questions(f"rust-{w}")) for w in ("values", "expressions", "more", "functions")},
     **{f"step {p}": (p, by_lines("rusty::main", n, "step")) for p, n in (("rusty", 110), ("rusty-fast", 100))}, "next rusty-v0": ("rusty-v0", by_lines("rusty::borrowed", 30, "next", "step", "next")),
@@ -718,6 +718,8 @@ def even(name, text):
         # It takes a variable of an inner block, whose code is gone, for the parameter
         text = re.sub(r"level ?= ?(level@entry=)?(<optimized out>|-?\d+)", "level=?", text)
     if name.endswith("rusty-fast"):
+        # Of an enum only the part is gone that says which variant it is. gdb reads that as 0
+        text = text.replace("self = core::option::Option<&str>::None", "self = <optimized out>")
         # A parameter that's known gives way to a variable of the same name that isn't. And a text is there or not, as a number is
         text = re.sub(r"\b(count|self|n|len|index)( ?= ?)(\d+|0x\w+( <[^>]*>)?|<optimized out>)", r"\1\2?", text).replace("<error reading variable: value has been optimized out>", "<optimized out>")
     if name.endswith("rusty-v0") or name.startswith("insns rusty"):

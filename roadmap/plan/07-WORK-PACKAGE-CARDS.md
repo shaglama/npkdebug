@@ -467,9 +467,24 @@ Tried on copies of the five sisters with a trap planted in each: an index, a div
 
 **Read.** `../npkcee/tests/debug.py`, `../npkasm/src/emit/debug_sections.npk`.
 
-**Do.** `tests/suite.py`: the cases' programs compiled by npkcee and assembled by npkasm, at the commits of their `main`, pinned here. `dwarf` and `talks` with these programs too.
+**Do.** `tests/suite.py`: the cases' programs compiled by npkcee and linked by npkld, and one assembled by npkasm, at the commits of their `main`, pinned here. The long talks with these programs too.
 
 **Done when** each difference to GCC's program is explained by the compiler, or is a fault with an entry in doc 06 §8.
+
+**As built.** `scripts/suite.sh` builds the three from their pinned commits with our own compiler, in under a minute. npkcee takes GCC's options, so each program is made with the same ones, and `tests/suite.py` has all talks about C with them. npkasm reads NASM's language, which no compiler of the suite writes, so it has a program of its own, `squares.asm`.
+
+npkcee makes its code with LLVM, but calls itself by its own name, and gdb goes by names. At first 546 of 29,192 answers were different, and all of them were ours to repair:
+
+- LLVM's line tables say where a function's own work begins. That counts whoever wrote them, not only for Clang.
+- What a compiler calls a type of numbers is put in order: `unsigned __int128` is `unsigned int __int128`.
+- Values that are partly nowhere: a function doesn't take them, a new value for such a part is lost, and a variable of the debugger remembers what's missing.
+- `n@entry` says why nobody knows it: the compiler wrote nothing of the call, or there's no caller.
+- `return` writes only the bytes of the result, and the rest of the register stays.
+- `x/-2i` goes back over what fills up the space between functions. `disassemble /s` begins further up if its first line was begun elsewhere.
+- `whatis` refuses what `print` refuses for data without debug information.
+- `break +`, `break -` and lines in front of the first.
+
+Ten answers are gdb's own mistakes or have junk from the stack in them, and are named in `EXPLAINED` of `tests/suite.py`.
 
 ### WP-36 — Views
 

@@ -142,6 +142,7 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:a_copy_is_named_by_its_number` | A | `restart x` takes gdb to checkpoint 0, whatever `x` is. |
 | `case:copies_can_be_left_and_made_again` | B | `detach` with checkpoints, and then the program ends: gdb stops with an internal error. |
 | `case:numbers_of_a_process_by_their_names` | A | `info proc stat` calls the priority "jiffies remaining in current time slice" and the number of threads "jiffies until next timeout", as Linux did long ago. Without a terminal, its group is shown as 18446744073709551615 instead of -1. |
+| `case:a_place_that_was_switched_off_stays_off` | A | Of a breakpoint in two programs, one place is switched off. When the second program starts, gdb has it on again. |
 | `case:all_programs_at_once` | A | With `schedule-multiple`, one program ends while another stops: gdb says that it can't take its breakpoints out any more, and that nothing can go on. |
 | `case:info_program_has_the_whole_address` | A | `info program` leaves out the upper half of the address when gdb was attached to the process. |
 | `case:attach_says_why_it_was_refused` | A | gdb says "Inappropriate ioctl for device" instead of "Operation not permitted". |

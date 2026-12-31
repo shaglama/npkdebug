@@ -301,6 +301,13 @@ func:bits_gone = bool(Desk->:d, ValueId:v, int64:at, int64:n) never fails {
     pass m.piece_count > 0i64 && done < at + n;
 };
 
+// Whether a value is there with all of its bytes. If not, that's an error.
+pub func:fetched_whole = bool(Desk->:d, ValueId:v) never fails {
+    if (!(raw fetched(d, v))) { pass false; }
+    if (d.s.values[v.i].whereabouts == Whereabouts.Pieces) { if (raw piece_gone(d, v, d.vals.more[v.i].inside, d.s.values[v.i].len)) { drop optimized_out(d); pass false; } }
+    pass true;
+};
+
 func:cut_bits = uint128(Desk->:d, TypeId:t, uint128:all, int64:low, int64:n) never fails {
     uint128:mask = is (n >= 128i64) : ~0u128 : (1u128 << (n =>! uint128)) - 1u128;
     uint128:v = (all >> (low =>! uint128)) & mask;
@@ -443,7 +450,7 @@ pub func:part_of_value = ValueId(Desk->:d, ValueId:v, TypeId:t, int64:at, int64:
     if (x.whereabouts == Whereabouts.Memory) { y.address = x.address +% (at =>! uint64); }
     if (x.bytes_at < 0i64 && (x.whereabouts == Whereabouts.Memory || x.whereabouts == Whereabouts.Gone)) { pass raw add_row(d, y, m); }
     TypeKind:kind = d.s.types[(raw plain_type(d, t)).i].kind;
-    if (x.whereabouts == Whereabouts.Pieces && !(raw is_struct_kind(kind)) && kind != TypeKind.Array) { if (raw piece_gone(d, v, m.inside + at, n)) { y.whereabouts = Whereabouts.Gone; pass raw add_row(d, y, NOTHING_MORE); } }
+    if (x.whereabouts == Whereabouts.Pieces && !(raw is_struct_kind(kind)) && kind != TypeKind.Array) { if (raw piece_gone(d, v, m.inside + at, n)) { ValueId:g = raw gone_value(d, t); d.vals.more[g.i].piece_count = m.piece_count; pass g; } }
     if (!(raw fetched(d, v))) { pass NO_VALUE; }
     x = d.s.values[v.i];
     y.bytes_at = raw take_room(d, n);
@@ -476,7 +483,7 @@ pub func:field_value = ValueId(Desk->:d, ValueId:v, TypePart:p) never fails {
     int64:first = p.at + ((p.bit_at => int64) / 8i64);
     int64:low = (p.bit_at => int64) % 8i64;
     int64:count = (low + (p.bit_len => int64) + 7i64) / 8i64;
-    if (x.whereabouts == Whereabouts.Pieces) { if (raw bits_gone(d, v, (d.vals.more[v.i].inside + p.at) * 8i64 + (p.bit_at => int64), p.bit_len => int64)) { pass raw gone_value(d, p.type); } }
+    if (x.whereabouts == Whereabouts.Pieces) { if (raw bits_gone(d, v, (d.vals.more[v.i].inside + p.at) * 8i64 + (p.bit_at => int64), p.bit_len => int64)) { ValueId:g = raw gone_value(d, p.type); d.vals.more[g.i].piece_count = d.vals.more[v.i].piece_count; pass g; } }
     uint128:bits = 0u128;
     if (first + count <= x.len) { bits = raw get_wide(d.vals.room, x.bytes_at + first, count); }
     Value:y = x;
@@ -777,8 +784,8 @@ pub func:variable_value = ValueId(Desk->:d, string:name) never fails {
     m.variable = i;
     d.vals.more[v.i] = m;
     Value:x = d.s.values[v.i];
-    // It's the variable that would be changed, and not what it was made from
-    if (x.whereabouts != Whereabouts.Gone) { x.whereabouts = Whereabouts.Nowhere; }
+    // It's the variable that would be changed, and not what it was made from. What was missing then is still missing
+    if (x.whereabouts != Whereabouts.Gone && !(x.whereabouts == Whereabouts.Pieces && (raw piece_gone(d, v, 0i64, x.len)))) { x.whereabouts = Whereabouts.Nowhere; }
     d.s.values[v.i] = x;
     pass v;
 };
@@ -905,8 +912,10 @@ pub func:assigned = ValueId(Desk->:d, ValueId:to, ValueId:from_) never fails {
     ValueId:v = from_;
     if (k != TypeKind.Array || (raw value_kind(d, from_)) != TypeKind.Array || d.types.more[(raw plain_type(d, x.type)).i].vector) { v = raw cast_to(d, x.type, from_); }
     if (d.failed) { pass NO_VALUE; }
+    // A part that was in none of the pieces takes a new value, and is still nowhere
+    if (x.whereabouts == Whereabouts.Gone && m.piece_count > 0i64) { pass raw gone_value(d, x.type); }
     if (m.variable < 0i64 && !m.signal && (x.whereabouts == Whereabouts.Nowhere || x.whereabouts == Whereabouts.Gone)) { drop wrong(d, Code.ExprNoPlace, "Left operand of assignment is not an lvalue."); pass NO_VALUE; }
-    if (!(raw fetched(d, v))) { pass NO_VALUE; }
+    if (!(raw fetched_whole(d, v))) { pass NO_VALUE; }
     Value:y = d.s.values[v.i];
     if (k == TypeKind.Array) {
         // A shorter array is filled up with zeros
@@ -950,8 +959,12 @@ pub func:assigned = ValueId(Desk->:d, ValueId:to, ValueId:from_) never fails {
     else if (x.whereabouts == Whereabouts.Register) { if (!(raw write_register_of(d, x.frame, x.address =>! int64, m.inside, d.vals.room, y.bytes_at, x.len))) { pass NO_VALUE; } }
     else {
         int64:done = 0i64;
+        // A piece that's nowhere but in the description can't be written. What was in it isn't there any more then
+        int64:copies = d.pieces.count;
+        bool:lost = false;
         for (int64:i in 0i64...m.piece_count) {
             PieceAt:p = d.pieces[m.first_piece + i];
+            drop list_push(@d.pieces, p);
             int64:first = done / 8i64;
             int64:n = p.bits / 8i64;
             done = done + p.bits;
@@ -962,7 +975,18 @@ pub func:assigned = ValueId(Desk->:d, ValueId:to, ValueId:from_) never fails {
             if ((p.bits % 8i64) != 0i64 || p.from_ != 0i64) { drop wrong(d, Code.ExprNoPlace, "Can't do read-modify-write to update bitfield; containing word has been optimized out"); pass NO_VALUE; }
             if (p.site.site == Site.Memory) { if (!(raw change_memory(d, p.site.number +% ((from_at - first) =>! uint64), d.vals.room, source, to_at - from_at))) { pass NO_VALUE; } }
             else if (p.site.site == Site.Register) { if (!(raw write_register_of(d, x.frame, p.site.number =>! int64, from_at - first, d.vals.room, source, to_at - from_at))) { pass NO_VALUE; } }
-            else { drop wrong(d, Code.ExprNoPlace, "Left operand of assignment is not an lvalue."); pass NO_VALUE; }
+            else { p.site = NOT_KEPT; d.pieces[copies + i] = p; lost = true; }
+        }
+        if (lost) {
+            m.first_piece = copies;
+            bool:some_ = false;
+            int64:from_ = 0i64;
+            for (int64:i in 0i64...m.piece_count) {
+                PieceAt:p = d.pieces[copies + i];
+                if (p.site.site != Site.Gone && from_ < (m.inside + x.len) * 8i64 && from_ + p.bits > m.inside * 8i64) { some_ = true; }
+                from_ = from_ + p.bits;
+            }
+            if (!some_) { drop changed_program(d); pass raw gone_value(d, x.type); }
         }
     }
     x.bytes_at = y.bytes_at;
