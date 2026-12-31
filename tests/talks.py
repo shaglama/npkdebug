@@ -3,11 +3,39 @@
 A talk is a program and what's said to the debugger, one command after the other, so that an answer may depend on those
 before it. The number in front of a value isn't compared, for gdb uses one up for an answer that it then can't give.
 """
+import atexit
 import os
+import pathlib
 import re
+import shutil
 import subprocess
+import tempfile
+import threading
 
 import harness
+
+ONE_AT_A_TIME = threading.RLock()
+
+
+def once(make):
+    """Makes something when it's first wanted, and gives the same to all that ask later, also if they ask at the same time."""
+    made = []
+
+    def ask():
+        with ONE_AT_A_TIME:
+            if not made:
+                made.append(make())
+            return made[0]
+    return ask
+
+
+@once
+def own_folder():
+    """For files that a talk needs. Each run of the tests has one of its own, for others may be at the same talks."""
+    (harness.ROOT / "build/tmp").mkdir(parents=True, exist_ok=True)
+    folder = tempfile.mkdtemp(prefix="npkdebug-talks-", dir=harness.ROOT / "build/tmp")
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    return pathlib.Path(folder)
 
 KINDS = """a_char a_schar a_uchar a_short a_ushort an_int an_uint a_long a_ulong a_llong a_ullong a_big a_ubig a_bool a_float a_double a_ldouble a_quad
 a_half a_cfloat a_cdouble an_i8 an_u8 an_i64 a_size a_diff a_wide a_c16 a_c32 a_c8 wide_text text16 text32 wide_pointer a_const a_volatile both const_pointer to_const
@@ -349,9 +377,7 @@ def files_of_memory():
     """Values and memory that go to files and come back, and what's found in memory. The files are compared too."""
     kinds = ("", "binary ", "ihex ", "srec ", "tekhex ", "verilog ")
     show = "shell od -An -c -N 900 m.out"
-    folder = harness.ROOT / "build/tmp/files-of-memory"
-    folder.mkdir(parents=True, exist_ok=True)
-    yield from [f"cd {folder}", "shell rm -f m.out a.out b.out c.out d.out"]
+    yield "shell rm -f m.out a.out b.out c.out d.out"
     yield from ("find ;; find &matrix ;; find &matrix, +sizeof(matrix), 3 ;; print $_ ;; print $numfound ;; find/b &matrix, +sizeof(matrix), 3 ;; find/w1 &matrix, +sizeof(matrix), 3,4 ;; find/h &matrix, &matrix[1][2], 5 ;; find/g &matrix, +24, 5 ;; find &matrix, +24, 99"
                 " ;; find &matrix, &matrix-1, 99 ;; find &matrix, +24 ;; find/z &matrix, +24, 1 ;; find words, +200, \"two\" ;; find/w0 &matrix, +24, 3 ;; find &matrix, +2, 3 ;; find &matrix, +0xffffffffffffffff, 3 ;; find &matrix, +24, 3 4 ;; find &matrix, +24, 3, ;; find &matrix, +24, \"x\""
                 " ;; find/b &matrix, +24, 300 ;; print $_ ;; compare-sections ;; compare-sections .text ;; compare-sections .nosuch ;; compare-sections -r ;; restore m.out ;; dump ;; dump value ;; dump value m.out ;; dump memory ;; dump memory m.out ;; dump memory m.out 1 ;; dump memory m.out 5 1"
@@ -513,14 +539,20 @@ def no_memory():
     yield from ("break leaf", "run", f"break *{at}", "info breakpoints", "continue", "run", "info breakpoints", "continue", "kill", "starti", "info breakpoints", "continue")
 
 
-def newer():
-    """A source that has changed since the program was made. That's said once, when it's read."""
-    folder = harness.ROOT / "build/tmp/newer"
-    folder.mkdir(parents=True, exist_ok=True)
+@once
+def older_and_newer():
+    folder = own_folder() / "newer"
+    folder.mkdir()
     made = harness.build("calls").stat().st_mtime
     for name, later in (("calls.c", 10), ("parts.c", -10)):
         (folder / name).write_bytes((harness.SOURCES / name).read_bytes())
         os.utime(folder / name, (made + later, made + later))
+    return folder
+
+
+def newer():
+    """A source that has changed since the program was made. That's said once, when it's read."""
+    folder = older_and_newer()
     yield from [f"set substitute-path {harness.SOURCES} {folder}", "info line 5", "info source", "break leaf", "list 1", "list", "run", "frame", "next", "directory", "list 1", "list", "bt", "kill", f"file {harness.build('parts')}", "list main", "list"]
 
 
@@ -548,15 +580,22 @@ def alone(name, program, file):
 
 def script(name):
     """The parts of tests/scripts/NAME.gdb, each read from a file of its own, so that an error ends only one of them."""
-    def talk():
-        folder = harness.ROOT / "build/tmp/scripts" / name
-        folder.mkdir(parents=True, exist_ok=True)
+    @once
+    def files():
+        folder = own_folder() / "scripts" / name
+        folder.mkdir(parents=True)
         (folder / "hello.gdb").write_text("echo hello\\n\nprint 1\n")
+        parts = (harness.ROOT / "tests/scripts" / f"{name}.gdb").read_text().split("---\n")
+        for i, part in enumerate(parts):
+            (folder / f"{i}.gdb").write_text(part)
+        return folder, len(parts)
+
+    def talk():
+        folder, count = files()
         yield f"cd {folder}"
         # Questions are asked, and nobody is there to answer
         yield "set confirm on"
-        for i, part in enumerate((harness.ROOT / "tests/scripts" / f"{name}.gdb").read_text().split("---\n")):
-            (folder / f"{i}.gdb").write_text(part)
+        for i in range(count):
             yield f"source {i}.gdb"
     return talk
 
@@ -609,9 +648,7 @@ def patterns():
 
 def logging():
     """What's said goes into a file."""
-    folder = harness.ROOT / "build/tmp/logging"
-    folder.mkdir(parents=True, exist_ok=True)
-    yield from [f"cd {folder}", "shell rm -f q1 q2"]
+    yield "shell rm -f q1 q2"
     yield from ("set logging file q1 ;; set logging enabled on ;; set logging overwrite on ;; set logging redirect on ;; set logging debugredirect on ;; set logging file q2 ;; set logging enabled off ;; shell cat q1 ;; set logging enabled on"
                 " ;; print 1 ;; nosuch ;; set logging enabled off ;; shell cat q2 ;; set logging on ;; echo hi\\n ;; set logging off ;; shell cat q2 ;; with logging enabled on -- print 5 ;; show logging enabled ;; shell cat q2 ;; set logging xx"
                 " ;; set logging enabled maybe ;; set logging overwrite ;; set logging file ;; set logging file a b ;; show logging file").split(" ;; ")
