@@ -292,3 +292,39 @@ differs: C it looks where the function's last jump leads, finds no debug informa
 >> run
 > print s@entry
 $1 = {addr} "one"
+
+== a_function_that_jumped_on_still_goes_back
+program: fast
+differs: A gdb says that it goes back to where its caller goes back to, and doesn't tell what it returned
+>> break last
+>> run
+> up
+#1  {addr} in jumps (y=y@entry=5) at fast.c:4
+4	__attribute__((noinline)) int jumps(int y) { sink = y; return last(y + 1); }
+> info frame
+Stack level 1, frame at {addr}:
+ rip = {addr} in jumps (fast.c:4); saved rip = {addr}
+ tail call frame, caller of frame at {addr}
+ source language c.
+ Arglist at unknown address.
+ Locals at unknown address, Previous frame's sp is {addr}
+> print $_siginfo.si_signo
+$1 = 5
+> finish
+{...}
+Value returned is $2 = 18
+
+== what_a_function_got_that_is_also_folded_in
+program: twice
+differs: C the function is folded in elsewhere, so the call names a description of it that has no address, and gdb gives up
+>> break seldom
+>> run
+>> break mixed
+>> continue
+> print n@entry
+$1 = 6
+> set print entry-values both
+> bt
+#0  mixed (n=6, n@entry=6) at twice.c:6
+#1  {addr} in seldom (n=1, n@entry=1) at twice.c:19
+#2  {addr} in main (argc=1, argc@entry=<optimized out>, argv=<optimized out>, argv@entry=<optimized out>) at twice.c:27

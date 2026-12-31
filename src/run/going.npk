@@ -40,6 +40,7 @@ use "./watched.npk".*;
 use "./spaces.npk".*;
 use "./forks.npk".*;
 use "./checkpoints.npk".*;
+use "../target/core.npk".*;
 
 // Why the SIGTRAP came, if a step has led into the handler of a signal: the kernel puts the signal's own number there
 fixed int64:ENTERED = 5i64;
@@ -72,7 +73,7 @@ pub func:is_ours = bool(Desk->:d, int64:i) never fails {
     if (i <= 0i64 || d.s.threads[i].state == RunState.Gone) { pass false; }
     if (d.s.threads[i].process.i == d.s.here_process.i) { pass true; }
     ProcId:p = d.s.threads[i].process;
-    pass d.run.together && d.s.processes[p.i].id != 0i64 && !d.s.processes[p.i].resting;
+    pass d.run.together && d.s.processes[p.i].id != 0i64 && !d.s.processes[p.i].resting && d.s.processes[p.i].core == 0i64;
 };
 // The kernel's number of the process that a thread belongs to. Its first thread has the same one.
 pub func:process_id_of = int64(Desk->:d, int64:i) never fails { pass d.s.processes[d.s.threads[i].process.i].id; };
@@ -95,7 +96,7 @@ func:note_base = uint64(Desk->:d, ThreadId:t) never fails {
 pub func:put_thread = NIL(Desk->:d, Buf->:o, ThreadId:t) never fails {
     int64:task = d.s.threads[t.i].task;
     uint64:base = raw note_base(d, t);
-    if (base == 0u64) { drop put(o, "process "); drop put_signed(o, task); pass NIL; }
+    if (base == 0u64) { drop put(o, is (d.s.processes[d.s.threads[t.i].process.i].core != 0i64) : "LWP " : "process "); drop put_signed(o, task); pass NIL; }
     drop put(o, "Thread ");
     drop put_hex(o, base);
     drop put(o, " (LWP ");
@@ -119,6 +120,7 @@ pub func:thread_name = string(Desk->:d, ThreadId:t) never fails {
 };
 // The name that the kernel has for it.
 pub func:system_name = string(Desk->:d, ThreadId:t) never fails {
+    if (d.s.processes[d.s.threads[t.i].process.i].core != 0i64) { pass ""; }
     Buf:p = raw buf_new();
     drop put(@p, "/proc/");
     drop put_signed(@p, d.s.processes[d.s.threads[t.i].process.i].id);
@@ -144,9 +146,11 @@ pub func:say_events = bool(Desk->:d) never fails { pass raw is_on(d, S_PRINT_THR
 
 func:begin_thread = ThreadId(Desk->:d, ProcId:p, int64:task) never fails {
     ThreadId:t = raw note_thread(d, p, task);
-    // It begins with a stop of its own. Without that, nothing is known of its registers
-    News:n = raw t_news(@d.g, task);
-    if (n.task <= 0i64 || n.status.told == Told.Exited || n.status.told == Told.Killed) { drop set_state(d, t, RunState.Gone); pass t; }
+    // It begins with a stop of its own. Without that, nothing is known of its registers. It may have been heard before its maker's news
+    if (!(raw take_early(d, task))) {
+        News:n = raw t_news(@d.g, task);
+        if (n.task <= 0i64 || n.status.told == Told.Exited || n.status.told == Told.Killed) { drop set_state(d, t, RunState.Gone); pass t; }
+    }
     drop set_state(d, t, RunState.Stopped);
     // The first one was never announced, but its end may be
     for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].process.i == p.i && (raw lives(d, i)) && d.s.threads[i].state == RunState.Stopped && (i >= d.run.bases.count || d.run.bases[i] == 0u64)) { discard(raw note_base(d, ThreadId{ i: i })); } }
@@ -413,17 +417,6 @@ pub func:take_early = bool(Desk->:d, int64:task) never fails {
     pass false;
 };
 
-// A thread was made. It's stopped at its first instruction then.
-func:thread_made = NIL(Desk->:d, ProcId:p, int64:task) never fails {
-    if (raw take_early(d, task)) {
-        ThreadId:t = raw note_thread(d, p, task);
-        if (raw say_events(d)) { drop put(@d.out, "[New "); drop put_thread(d, @d.out, t); drop put(@d.out, "]\n"); drop write_out(d); }
-        pass NIL;
-    }
-    discard(raw begin_thread(d, p, task));
-    pass NIL;
-};
-
 // --- where the program lies ------------------------------------------------------------------------------------------------------------------------------------------------------
 
 // The kernel says where the program begins. The difference to what the file says is what all its addresses are moved by.
@@ -442,6 +435,7 @@ pub func:place_program = NIL(Desk->:d) never fails {
 };
 // A number from what the kernel gave the program at its start, or 0.
 pub func:auxiliary = uint64(Desk->:d, uint64:kind) never fails {
+    if (raw is_core(d)) { pass raw core_auxiliary(@d.g.cores[d.s.processes[d.s.here_process.i].core], kind); }
     Buf:p = raw buf_new();
     drop put(@p, "/proc/");
     drop put_signed(@p, d.s.processes[d.s.here_process.i].id);
@@ -483,7 +477,7 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
         pass Verdict.GoOn;
     }
     if (s.told == Told.Event) {
-        if (s.event == PTRACE_EVENT_CLONE) { drop thread_made(d, d.s.threads[t.i].process, h.message); pass Verdict.GoOn; }
+        if (s.event == PTRACE_EVENT_CLONE) { discard(raw begin_thread(d, d.s.threads[t.i].process, h.message)); pass Verdict.GoOn; }
         if (s.event == PTRACE_EVENT_FORK || s.event == PTRACE_EVENT_VFORK) {
             bool:shares = s.event == PTRACE_EVENT_VFORK;
             drop come_to(d, t);
@@ -530,8 +524,10 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
             ThreadId:was = d.s.here_thread;
             drop come_to(d, t);
             bool:stays = raw watches_hit(d, slots, true, false);
-            if ((stays || (raw sees_code(d, slots))) && (raw wants_trap(d, t, pc))) { if (raw hit_at(d, pc)) { stays = true; } }
-            if (stays) { d.run.why = Why.Place; pass Verdict.Stay; }
+            // Also if the value is still the same: whoever goes on from here passes that trap by
+            if (raw wants_trap(d, t, pc)) { if (raw hit_at(d, pc)) { stays = true; } }
+            if (stays) { d.run.goal_met = raw is_goal(d, pc); d.run.goal_too = raw goal_reached(d, pc); d.run.why = Why.Place; pass Verdict.Stay; }
+            if (code == TRAP_HWBKPT) { if (raw goal_reached(d, pc)) { d.run.why = Why.Trap; pass Verdict.Stay; } }
             drop come_to(d, was);
             if (code == TRAP_HWBKPT && !stepping) { pass Verdict.GoOn; }
         }
@@ -540,7 +536,7 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
             // A place of ours that a step has led to counts as well
             if (raw wants_trap(d, t, pc)) {
                 drop come_to(d, t);
-                if (raw hit_at(d, pc)) { d.run.why = Why.Place; pass Verdict.Stay; }
+                if (raw hit_at(d, pc)) { d.run.goal_met = raw is_goal(d, pc); d.run.goal_too = raw goal_reached(d, pc); d.run.why = Why.Place; pass Verdict.Stay; }
                 if (raw goal_reached(d, pc)) { d.run.why = Why.Trap; pass Verdict.Stay; }
             }
             pass Verdict.Done;
@@ -551,7 +547,7 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
             if (raw has_come_again(d, t, at)) { pass Verdict.GoOn; }
             ThreadId:was = d.s.here_thread;
             drop come_to(d, t);
-            if (raw hit_at(d, at)) { d.run.why = Why.Place; pass Verdict.Stay; }
+            if (raw hit_at(d, at)) { d.run.goal_met = raw is_goal(d, at); d.run.goal_too = raw goal_reached(d, at); d.run.why = Why.Place; pass Verdict.Stay; }
             if (raw goal_reached(d, at)) { d.run.why = Why.Trap; pass Verdict.Stay; }
             drop come_to(d, was);
             pass Verdict.GoOn;
@@ -561,6 +557,8 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
     // Where a function comes back to that the debugger called there may be no code, and then it's this signal that tells
     if (s.code == SIGSEGV && (raw is_goal(d, pc))) {
         drop come_to(d, t);
+        // A variable may have been watched that goes with it
+        if (raw hit_at(d, pc)) { d.run.goal_met = true; d.run.goal_too = raw goal_reached(d, pc); d.run.why = Why.Place; pass Verdict.Stay; }
         if (raw goal_reached(d, pc)) { d.run.why = Why.Trap; pass Verdict.Stay; }
     }
     // A signal
@@ -627,7 +625,7 @@ func:goal_reached = bool(Desk->:d, uint64:address) never fails {
         if (g.any_frame) { d.run.goal_function = g.function; pass true; }
         if (d.s.here_thread.i != d.run.goal_thread.i) { continue; }
         if (g.sp != 0u64) { if ((raw register_of(d, d.s.here_thread, RSP)) == g.sp) { d.run.goal_was_return = true; pass true; } continue; }
-        if (raw has_frame(d, 0i64)) { if (d.frames[d.frames[1i64].physical].cfa == g.cfa) { pass true; } }
+        if (raw has_frame(d, 0i64)) { if (d.frames[d.frames[1i64].physical].cfa == g.cfa) { d.run.goal_function = g.function; pass true; } }
     }
     pass false;
 };
@@ -699,7 +697,7 @@ func:written_by_kernel = bool(Desk->:d) never fails {
     drop forget_memory(@d.g.live);
     for (int64:i in 0i64...d.run.watches.count) {
         Stop:t = d.s.stops[d.run.watches[i].stop];
-        if (t.number > 0i64 && t.enabled && t.kind != StopKind.WatchSteps && t.kind != StopKind.WatchRead && (raw differs_now(d, i))) { pass true; }
+        if (t.number > 0i64 && t.enabled && t.kind != StopKind.WatchSteps && t.kind != StopKind.WatchRead && !d.run.watches[i].by_call && (raw differs_now(d, i))) { pass true; }
     }
     pass false;
 };
@@ -747,6 +745,7 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
     drop list_clear(@d.run.hit_places);
     drop write_out(d);
     d.run.goal_thread = d.s.here_thread;
+    if (d.run.watches.count > 0i64) { drop renew_places(d); }
     if (!(raw traps_fit(d))) { drop list_clear(@d.run.goals); pass NIL; }
     d.run.together = (raw is_on(d, S_SCHEDULE_MULTIPLE)) && d.run.inferiors.count > 1i64;
     // At the last stop a process had just been made, and nobody has decided about it yet
@@ -754,13 +753,18 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
     ThreadId:t = d.s.here_thread;
     d.run.goal_function = NO_DIE;
     d.run.goal_was_return = false;
+    d.run.goal_too = false;
+    d.run.goal_met = false;
+    d.run.no_reason = false;
+    // Conditions are read in the innermost function, also in one that wasn't shown
+    if (d.run.hidden_folded > 0i64) { d.run.hidden_folded = 0i64; drop forget_frames(d); }
     bool:locked = raw alone(d, stepping || one);
     // A function that was called once and given up may still come back
     for (int64:i in 0i64...d.run.calls.count) { uint64:home = d.run.calls[i].home; if (!(raw is_goal(d, home))) { drop list_push(@d.run.goals, raw goal_anywhere(home, NO_DIE)); } }
     if (d.run.fresh) {
         d.run.fresh = false;
         uint64:pc = raw register_of(d, t, RIP);
-        if (raw wants_trap(d, t, pc)) { if (raw hit_at(d, pc)) { d.run.why = Why.Place; drop list_clear(@d.run.goals); pass NIL; } }
+        if (raw wants_trap(d, t, pc)) { if (raw hit_at(d, pc)) { d.run.why = Why.Place; drop list_clear(@d.run.goals); drop hide_folded(d); pass NIL; } }
     }
     bool:meanwhile = false;
     // Each round lets the program run once
@@ -779,7 +783,10 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
         // in front of that instruction, makes no difference
         if (one || ((raw wants_trap(d, t, pc)) && (d.s.threads[t.i].signal == 0i64 || meanwhile))) {
             drop forget_frames(d);
-            Verdict:v = raw one_step(d, t, one, meanwhile);
+            // Who goes by steps only has to look at each place that they lead to
+            Verdict:v = raw one_step(d, t, one || (raw needs_steps(d)), meanwhile);
+            // The same instruction may have changed what only steps can notice
+            if (d.run.why == Why.Place && (raw needs_steps(d))) { discard(raw watches_hit(d, 0u64, false, true)); }
             if (d.run.why != Why.Nothing || v == Verdict.Stay) { break; }
             // What only steps can notice is looked at after each
             if (v == Verdict.Done && (raw needs_steps(d))) { drop forget_frames(d); if (raw watches_hit(d, 0u64, false, true)) { d.run.why = Why.Place; break; } }
@@ -802,6 +809,8 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
         if (raw needs_steps(d)) {
             // Something is watched that the processor can't: each instruction is looked at. The threads take turns
             Verdict:v = raw one_step(d, t, true, false);
+            // Where a breakpoint stands it may have changed as well
+            if (d.run.why == Why.Place) { discard(raw watches_hit(d, 0u64, false, true)); }
             if (d.run.why != Why.Nothing || v == Verdict.Stay) { break; }
             if (v == Verdict.Done) { d.run.why = Why.Nothing; }
             if (raw has_left(d, d.s.here_thread.i)) { continue; }
@@ -898,6 +907,24 @@ pub func:settle_all = NIL(Desk->:d) never fails {
 };
 // Functions that were folded in and begin right here haven't been gone into yet: the program stands at the call. Someone who
 // asked for the function itself is in it.
+// Whether a breakpoint of a folded function stands at an address. Then nobody passes that function by, even if the condition is false.
+pub func:is_marked = bool(Desk->:d, DieRef:e, uint64:address) never fails {
+    int64:own = raw inferior_number(d);
+    for (int64:i in 1i64...d.s.locations.count) {
+        Location:l = d.s.locations[i];
+        if (l.address != address || l.function.at != e.at || l.function.of.i != e.of.i || l.inferior != own || !l.enabled || l.unfit || l.stop.i == 0i64) { continue; }
+        Stop:t = d.s.stops[l.stop.i];
+        if (t.number > 0i64 && t.enabled) { pass true; }
+    }
+    // One that was hit may be gone since
+    for (int64:i in 0i64...d.run.hits.count) {
+        Stop:t = d.s.stops[d.run.hits[i]];
+        if (t.location_count == 0i64) { continue; }             // a watched expression
+        Location:l = d.s.locations[t.first_location.i + d.run.hit_places[i] - 1i64];
+        if (l.function.at == e.at && l.function.of.i == e.of.i) { pass true; }
+    }
+    pass false;
+};
 pub func:hide_folded = NIL(Desk->:d) never fails {
     d.run.hidden_folded = 0i64;
     drop forget_frames(d);
@@ -909,12 +936,7 @@ pub func:hide_folded = NIL(Desk->:d) never fails {
         Here:h = raw here_at(d, pc);
         if (!(raw starts_here(d, e, h.address))) { break; }
         bool:asked = d.run.why == Why.Trap && d.run.goal_was_return;
-        for (int64:i in 0i64...d.run.hits.count) {
-            Stop:t = d.s.stops[d.run.hits[i]];
-            if (t.location_count == 0i64) { continue; }         // a watched expression
-            Location:l = d.s.locations[t.first_location.i + d.run.hit_places[i] - 1i64];
-            if (l.function.at == e.at && l.function.of.i == e.of.i) { asked = true; }
-        }
+        if (raw is_marked(d, e, pc)) { asked = true; }
         if (d.run.why == Why.Trap && d.run.goal_function.of.i == e.of.i && d.run.goal_function.at == e.at) { asked = true; }
         for (int64:i in 0i64...d.run.inside.count) { if (d.run.inside[i].at == e.at && d.run.inside[i].of.i == e.of.i) { asked = true; } }
         if (asked) { break; }

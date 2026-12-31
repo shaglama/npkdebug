@@ -18,6 +18,7 @@ use "../cmd/running.npk".*;
 use "./value_store.npk".*;
 use "./value.npk".*;
 use "./register_value.npk".*;
+use "../target/core.npk".*;
 
 fixed int64:SIGNAL_LEN = 128i64;
 
@@ -95,6 +96,13 @@ func:signal_type = TypeId(Desk->:d) never fails {
 // Nothing (void) without a program.
 pub func:signal_value = ValueId(Desk->:d) never fails {
     if (!(raw runs(d))) { pass raw nothing_value(d); }
+    if (raw is_core(d)) {
+        int64:at = raw core_reason(@d.g.cores[d.s.processes[d.s.here_process.i].core], d.s.threads[d.s.here_thread.i].task);
+        if (at == 0i64) { pass raw nothing_value(d); }
+        ValueId:c = raw value_of_bytes(d, raw signal_type(d), Block{ at: at, len: SIGNAL_LEN }, 0i64, SIGNAL_LEN);
+        d.vals.more[c.i].signal = true;
+        pass c;
+    }
     // It may have come to rest since, and then the kernel knows nothing of the signal any more
     if (d.run.last_signal_of.i == d.s.here_thread.i && d.s.here_thread.i != 0i64) { drop block_copy(d.g.live.words, W_SIGNAL, d.run.last_signal, 0i64, SIGNAL_LEN); }
     else if (!(raw read_signal(@d.g.live, d.s.threads[d.s.here_thread.i].task))) { pass raw nothing_value(d); }
@@ -107,7 +115,7 @@ pub func:signal_value = ValueId(Desk->:d) never fails {
 // Changes some bytes of it, for the time when the program goes on.
 pub func:change_signal = bool(Desk->:d, int64:to, Block:b, int64:at, int64:n) never fails {
     int64:task = d.s.threads[d.s.here_thread.i].task;
-    if (!(raw runs(d)) || to < 0i64 || to + n > SIGNAL_LEN || !(raw read_signal(@d.g.live, task))) { pass false; }
+    if (!(raw can_go(d)) || to < 0i64 || to + n > SIGNAL_LEN || !(raw read_signal(@d.g.live, task))) { pass false; }
     drop block_copy(d.g.live.words, W_SIGNAL + to, b, at, n);
     pass (raw write_signal(@d.g.live, task)) >= 0i64;
 };

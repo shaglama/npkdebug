@@ -32,7 +32,7 @@ Talks over MI and DAP are cases of the same kind, with the answers of `gdb -i=mi
 
 ## 4. Random talks (`tests/diff_gdb.py`, `AT-15`)
 
-A program made at random (functions, loops, structures, threads in some) and 5 to 40 commands made to fit it: breakpoints with conditions, steps, frames, expressions, changes of values, watchpoints. gdb and `npkdebug` have the same talk, and must say the same, but for what the harness of the cases leaves out. In CI 300 talks run, in a full run 10,000.
+A program made at random (functions, loops, structures, unions, arrays, pointers), compiled by GCC or Clang at one of four levels, and 5 to 40 commands made to fit it: breakpoints with conditions, steps, frames, expressions, changes of values, watchpoints. gdb and `npkdebug` have the same talk, and must say the same, but for what the harness of the cases leaves out. Talks that have found a fault once are had each time. In CI 1,000 talks run, in a full run 10,000.
 
 ## 5. Damaged input (`tests/malformed.py`, `AT-12`)
 

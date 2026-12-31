@@ -5,7 +5,7 @@
 #
 #   scripts/verify_all.sh [--quick] [--skip GATE]... [GATE...]
 #
-#   --quick      leave out what takes long; before a push this is enough
+#   --quick      leave out what takes long, and have only 300 random talks; before a push this is enough
 #   --skip GATE  leave this one out
 #   --list       name the gates
 #   GATE...      run only these
@@ -19,6 +19,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 export LLVM_BIN=${LLVM_BIN:-/usr/lib/llvm-20/bin}
 export NIKOS_BIN=${NIKOS_BIN:-$HOME/.local/nikos/bin}
 JOBS=${JOBS:-$(nproc)}
+export RANDOM_TALKS=${RANDOM_TALKS:-10000}
 LOGS=build/verify
 
 # Name, command, and what it stands for. The slowest come first, so that none is waited for at the end.
@@ -33,6 +34,7 @@ gates=(
     "terminal|tests/terminal.py|AT-08: the same keys leave the same screen as in gdb"
     "insns|tests/insns.py|AT-13: instructions have gdb's text and length, and llvm-objdump finds the same"
     "commands|tests/commands.py|AT-08: commands, settings and errors have gdb's words"
+    "talks|tests/diff_gdb.py|AT-15: random commands to random programs have gdb's answers"
     "stress|tests/stress.py|AT-16: threads, signals, processes, coming and going, all at once"
     "symbols|tests/symbols.py|AT-08: addresses in many programs have the names that gdb gives them"
     "plan|python3 tests/check_plan.py --self-test|AT-04: plan, ledger, cases, scripts and documents agree"
@@ -47,7 +49,7 @@ long=(self-test planted)
 list=0 only=() skip=()
 while [ $# -gt 0 ]; do
     case $1 in
-        --quick) skip+=("${long[@]}") ;;
+        --quick) skip+=("${long[@]}"); RANDOM_TALKS=300 ;;
         --list) list=1 ;;
         --skip) [ $# -gt 1 ] || { echo "--skip needs the name of a gate" >&2; exit 2; }; shift; skip+=("$1") ;;
         -h|--help) sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 0 ;;

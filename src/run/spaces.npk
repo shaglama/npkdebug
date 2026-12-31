@@ -130,7 +130,7 @@ pub func:inferior_here = int64(Desk->:d) never fails {
     pass d.run.here_inferior;
 };
 func:made = Inferior(int64:number, int64:space) never fails {
-    pass Inferior{ number: number, process: NO_PROC, by: NO_THREAD, space: space, path: "", connection: 0i64, by_fork: false, arguments: "", folder: "", environment: raw list_init::<string>(1i64) };
+    pass Inferior{ number: number, process: NO_PROC, by: NO_THREAD, space: space, path: "", connection: 0i64, from_core: false, by_fork: false, arguments: "", folder: "", environment: raw list_init::<string>(1i64) };
 };
 pub func:inferior_number = int64(Desk->:d) never fails { int64:i = raw inferior_here(d); pass d.run.inferiors[i].number; };
 pub func:new_inferior = int64(Desk->:d, int64:space) never fails {
@@ -153,6 +153,8 @@ pub func:inferior_numbered = int64(Desk->:d, int64:n) never fails {
 pub func:has_several = bool(Desk->:d) never fails { discard(raw inferior_here(d)); pass d.run.inferiors.count > 1i64 || d.run.inferiors[0i64].number != 1i64; };
 pub func:is_live = bool(Desk->:d, int64:i) never fails { ProcId:p = d.run.inferiors[i].process; if (p.i == 0i64) { pass false; } pass d.s.processes[p.i].id != 0i64; };
 pub func:has_live = bool(Desk->:d) never fails { discard(raw inferior_here(d)); for (int64:i in 0i64...d.run.inferiors.count) { if (raw is_live(d, i)) { pass true; } } pass false; };
+// Whether one of them is a process, and not a core file.
+pub func:has_process = bool(Desk->:d) never fails { for (int64:i in 0i64...d.run.inferiors.count) { if ((raw is_live(d, i)) && !d.run.inferiors[i].from_core) { pass true; } } pass false; };
 // The process of the program with this number, if it runs now: the chosen one, or any if all go on together.
 pub func:process_that_runs = ProcId(Desk->:d, int64:number) never fails {
     if (d.run.inferiors.count <= 1i64) { pass d.s.here_process; }
@@ -174,9 +176,14 @@ pub func:path_of = string(Desk->:d, int64:i) never fails {
 
 // The chosen one has a process from now on. Those that live side by side share a connection.
 pub func:note_begun = NIL(Desk->:d, ProcId:p) never fails {
+    // What's watched is looked at anew, and also whether the processor can do that
+    for (int64:i in 0i64...d.run.watches.count) { if (d.run.watches[i].inferior == raw inferior_number(d)) { d.run.watches[i].is_old = true; } }
     int64:here_ = raw inferior_here(d);
-    int64:shared = d.run.inferiors[here_].connection;
-    for (int64:i in 0i64...d.run.inferiors.count) { if (raw is_live(d, i)) { shared = d.run.inferiors[i].connection; } }
+    // A core file has its own, and processes share one
+    bool:core = d.s.processes[p.i].core != 0i64;
+    int64:shared = is (d.run.inferiors[here_].from_core || core) : 0i64 : d.run.inferiors[here_].connection;
+    if (!core) { for (int64:i in 0i64...d.run.inferiors.count) { if ((raw is_live(d, i)) && !d.run.inferiors[i].from_core) { shared = d.run.inferiors[i].connection; } } }
+    d.run.inferiors[here_].from_core = core;
     if (shared == 0i64) { d.run.connections = d.run.connections + 1i64; shared = d.run.connections; }
     d.run.inferiors[here_].process = p;
     d.run.inferiors[here_].connection = shared;
@@ -185,7 +192,7 @@ pub func:note_begun = NIL(Desk->:d, ProcId:p) never fails {
 };
 pub func:note_gone = NIL(Desk->:d, ProcId:p) never fails {
     int64:i = raw inferior_of(d, p);
-    if (i >= 0i64) { d.run.inferiors[i].process = NO_PROC; d.run.inferiors[i].by = NO_THREAD; d.run.inferiors[i].connection = 0i64; }
+    if (i >= 0i64) { d.run.inferiors[i].process = NO_PROC; d.run.inferiors[i].by = NO_THREAD; d.run.inferiors[i].connection = 0i64; d.run.inferiors[i].from_core = false; }
     pass NIL;
 };
 
@@ -250,6 +257,7 @@ func:copy_of_inferior = Inferior(Desk->:d, int64:i) never fails {
     x.process = d.run.inferiors[i].process;
     x.by = d.run.inferiors[i].by;
     x.connection = d.run.inferiors[i].connection;
+    x.from_core = d.run.inferiors[i].from_core;
     x.by_fork = d.run.inferiors[i].by_fork;
     x.path = raw copy_of(string_from_bytes(d.run.inferiors[i].path.ptr, d.run.inferiors[i].path.len));
     x.arguments = raw copy_of(string_from_bytes(d.run.inferiors[i].arguments.ptr, d.run.inferiors[i].arguments.len));
@@ -294,7 +302,7 @@ pub func:enter_inferior = NIL(Desk->:d, int64:i) never fails {
     d.s.here_thread = raw thread_in(d, i);
     // Two that share their files may lie elsewhere, or have loaded other libraries
     if (!(raw shares_space(d, i)) || d.s.here_thread.i == 0i64) { pass NIL; }
-    if (d.s.threads[d.s.here_thread.i].state != RunState.Stopped) { pass NIL; }
+    if (d.s.threads[d.s.here_thread.i].state != RunState.Stopped || (raw is_core(d))) { pass NIL; }
     drop place_program(d);
     d.run.nobody_told = true;
     discard(raw libraries_changed(d));

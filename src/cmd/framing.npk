@@ -99,7 +99,7 @@ fixed string[6]:INFO_WAYS = ["auto", "source-line", "location", "source-and-loca
 pub func:way = string(Desk->:d, int64:setting) never fails { pass raw copy_of(raw text_value(d, setting)); };
 
 // What's in front of a value of an argument or a variable: errors are said where the value would be.
-func:put_shown = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
+func:put_shown = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, string:name) never fails {
     if (!d.failed) {
         int64:was = o.len;
         drop put_inner(d, o, v, l, 0i64);
@@ -110,9 +110,11 @@ func:put_shown = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
         string:why = raw buf_copy(@d.said);
         if (raw same(why, "value has been optimized out")) { drop put(o, "<optimized out>"); pass NIL; }
         if (raw same(why, "value is not available")) { drop put(o, "<unavailable>"); pass NIL; }
-        drop put(o, "<error reading variable: ");
+        // Where it stands by itself, it's named again
+        drop put(o, is (name.len > 0i64) : "<error reading variable " : "<error reading variable: ");
+        if (name.len > 0i64) { drop put(o, name); drop put(o, " ("); }
         drop put(o, why);
-        drop put_byte(o, 62u8);
+        drop put(o, is (name.len > 0i64) : ")>" : ">");
     }
     pass NIL;
 };
@@ -177,13 +179,13 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
             drop put_byte(o, 61u8);
             if (bad) { d.failed = true; drop buf_clear(@d.said); drop put(@d.said, said_); }
             if (!bad && l.plain_only && !(raw is_scalar(d, raw value_type(d, v)))) { drop put(o, "..."); }
-            else { drop put_shown(d, o, v, @l); }
+            else { drop put_shown(d, o, v, @l, ""); }
         }
         if (shows_entry) {
             if (shows) { drop put(o, ", "); }
             drop put(o, name);
             drop put(o, "@entry=");
-            if (!has_entry) { drop put(o, "<optimized out>"); } else { drop put_shown(d, o, at_entry, @l); }
+            if (!has_entry) { drop put(o, "<optimized out>"); } else { drop put_shown(d, o, at_entry, @l, ""); }
         }
         drop values_drop(d, m);
     }
@@ -254,7 +256,7 @@ pub func:show_frame_line = NIL(Desk->:d, int64:file, int64:line) never fails {
     int64:first = line - (size / 2i64);
     if (first < 1i64) { first = 1i64; }
     // What `list` shows next is the lines around this one
-    d.shown = Shown{ file: file, first: line, last: 0i64, at_end: false, line: line, told: line };
+    d.shown = Shown{ file: file, first: line, last: 0i64, at_end: false, line: line, told: line, counts_in: 0i64 };
     discard(raw is_open(d, o));
     pass NIL;
 };
@@ -303,7 +305,7 @@ func:put_variable = NIL(Desk->:d, DieRef:e, FrameId:f, int64:indent) never fails
     drop put(@d.out, raw name_at(d, e));
     drop put(@d.out, " = ");
     ValueId:v = raw value_of_entry(d, e, f);
-    drop put_shown(d, @d.out, v, @l);
+    drop put_shown(d, @d.out, v, @l, raw name_at(d, e));
     drop put_byte(@d.out, 10u8);
     drop values_drop(d, m);
     pass NIL;
@@ -350,9 +352,9 @@ func:list_variables = NIL(Desk->:d, string:words, bool:args) never fails {
     how.by_name = name_words.len > 0i64;
     Pattern:name = raw pattern_of(name_words, false);
     Pattern:type_ = raw pattern_of(type_words, false);
-    // A file of its own without functions, such as one in assembly, just has none
+    // A file of its own without functions, such as one in assembly, just has no variables
     if (d.s.frames[f.i].entry.of.i == 0i64) {
-        if (!how.quiet) { drop say_line(d, is ((raw here_at(d, raw look_at(d, f))).in_unit.i == 0i64) : "No symbol table info available." : is (args) : "No arguments." : "No locals."); }
+        if (!how.quiet) { drop say_line(d, is (args || (raw here_at(d, raw look_at(d, f))).in_unit.i == 0i64) : "No symbol table info available." : "No locals."); }
         pass NIL;
     }
     int64:n = 0i64;
@@ -465,6 +467,15 @@ func:show_stack = NIL(Desk->:d, string:count_words, bool:full, string:arguments,
 
 // --- choosing a frame --------------------------------------------------------------------------------------------------------------------------------------------------
 
+// `list` goes on around the chosen frame's line, though nothing is shown of it.
+pub func:list_around_frame = NIL(Desk->:d) never fails {
+    FrameId:f = raw chosen_frame(d);
+    if (f.i == 0i64) { d.failed = false; pass NIL; }
+    FrameLine:l = raw frame_line(d, f);
+    int64:before = is (d.shown.counts_in != 0i64) : d.shown.counts_in : d.shown.file;
+    if (l.line > 0i64) { d.shown = Shown{ file: l.file, first: l.line, last: 0i64, at_end: false, line: l.line, told: l.line, counts_in: before }; }
+    pass NIL;
+};
 func:choose = NIL(Desk->:d, int64:level, bool:quiet) never fails {
     d.s.here_frame = FrameId{ i: level + 1i64 };
     if (!quiet) { drop show_frame(d, d.s.here_frame, SAY_LINE | SAY_PLACE); }
@@ -534,6 +545,11 @@ func:frame_meant = int64(Desk->:d, string:words, int64:way_) never fails {
     pass n;
 };
 func:frame_command = NIL(Desk->:d, string:words, int64:way_, bool:info, bool:quiet) never fails {
+    if (!(raw runs(d)) && (words.len > 0i64 || way_ != 0i64)) {
+        if (way_ == 0i64) { ValueId:v = raw value_of_words(d, words); if (d.failed) { pass NIL; } discard(raw number_in(d, v)); if (d.failed) { pass NIL; } }
+        drop wrong(d, Code.RunNoProgram, "No registers.");
+        pass NIL;
+    }
     if (!(raw needs_frame(d))) { pass NIL; }
     int64:level = d.s.frames[d.s.here_frame.i].level;
     if (words.len > 0i64 || way_ != 0i64) { level = raw frame_meant(d, words, way_); }
@@ -593,7 +609,18 @@ func:info_frame = NIL(Desk->:d, int64:level) never fails {
     string:ends = raw copy_of(raw either(first, "outermost", raw either(!more && !folded, string_from_bytes(d.stack_ends.ptr, d.stack_ends.len), "")));
     if (back.good && ends.len == 0i64) { drop put_at(d, back.value); } else { drop say(d, "<not saved>"); }
     drop say(d, "\n");
-    if (folded) { drop say(d, " inlined into frame "); drop say_number(d, level + 1i64); drop say(d, "\n"); }
+    // It jumped to the next one instead of calling it, and nothing of it is left on the stack
+    bool:gone = d.s.frames[f.i].kind == FrameKind.Jumped;
+    // A folded function that has called another one: what that one has saved is all that's known of its registers
+    bool:calls = folded && level > 0i64;
+    if (calls) { calls = d.frames[f.i - 1i64].physical == f.i - 1i64; }
+    if (folded) {
+        drop say(d, " inlined into frame ");
+        drop say_number(d, level + 1i64);
+        if (level > 0i64) { drop say(d, ", caller of frame at "); drop put_at(d, d.frames[d.frames[f.i - 1i64].physical].cfa); }
+        drop say(d, "\n");
+    }
+    else if (gone) { drop say(d, " tail call frame, caller of frame at "); drop put_at(d, d.frames[d.frames[f.i - 1i64].physical].cfa); drop say(d, "\n"); }
     else {
         bool:some = false;
         if (ends.len > 0i64) { drop say(d, " Outermost frame: "); drop say_line(d, ends); }
@@ -612,7 +639,7 @@ func:info_frame = NIL(Desk->:d, int64:level) never fails {
     if (unit_.i != 0i64) { drop say(d, " source language "); drop say(d, raw language_word(d.s.units[unit_.i].language)); drop say(d, ".\n"); }
     uint64:base = raw base_of(d, f, @own);
     bool:handler = d.s.frames[f.i].kind == FrameKind.Handler;
-    if (folded || ours || handler) { drop say(d, " Arglist at unknown address.\n Locals at unknown address,"); }
+    if (folded || ours || handler || gone) { drop say(d, " Arglist at unknown address.\n Locals at unknown address,"); }
     else {
         drop say(d, " Arglist at ");
         drop put_at(d, base);
@@ -622,7 +649,9 @@ func:info_frame = NIL(Desk->:d, int64:level) never fails {
         drop put_at(d, base);
         drop say(d, ",");
     }
-    if (folded) { drop say_line(d, " Previous frame's sp in rsp"); pass NIL; }
+    if (folded && !calls) { drop say_line(d, " Previous frame's sp in rsp"); pass NIL; }
+    if (calls) { up = raw no_frame_more(); known = raw step_out(d, f.i - 1i64, @up); own = d.frames[f.i - 1i64]; more = false; }
+    if (gone) { drop say(d, " Previous frame's sp is "); drop put_at(d, own.cfa); drop say(d, "\n"); pass NIL; }
     bool:jumped = more && d.s.frames[f.i + 1i64].kind == FrameKind.Jumped;
     // The kernel has kept the stack pointer with all the others, and it's told where
     bool:kept = handler && known && up.regs[RSP].how == Kept.InMemory;

@@ -184,7 +184,7 @@ pub func:follow = Placed(Desk->:d, Asking->:a, Block:expression) never fails {
             if (s.count == 0i64) { break; }
             here_ = NOT_KEPT;
             here_.site = Site.Value;
-            here_.number = s[s.count - 1i64];
+            here_.number = raw list_pop(@s);                    // a piece after this one has nothing left to lie at
             named = true;
             continue;
         }
@@ -205,7 +205,15 @@ pub func:follow = Placed(Desk->:d, Asking->:a, Block:expression) never fails {
             if (r.bad || n > ((b.len - r.at) =>! uint64)) { break; }
             Block:asked = Block{ at: expression.at + r.at, len: n =>! int64 };
             drop skip(@r, n =>! int64);
-            RegSaid:v = raw entry_value(d, a, asked);
+            RegSaid:v = raw entry_value(d, a, asked, 0i64);
+            if (!v.good) { pass NOT_KEPT; }
+            drop list_push(@s, v.value);
+            continue;
+        }
+        if (op == OP_GNU_PARAMETER_REF) {
+            // A parameter that the compiler left out of this copy of the function: only the call says what it would have been
+            int64:to = a.walk.head.at + ((raw r32(b, @r)) => int64);
+            RegSaid:v = raw entry_value(d, a, Block{ at: 0i64, len: 0i64 }, to);
             if (!v.good) { pass NOT_KEPT; }
             drop list_push(@s, v.value);
             continue;
@@ -412,13 +420,15 @@ pub func:listed_at = Block(Desk->:d, Asking->:a, int64:at, uint64:pc) never fail
     pass always;
 };
 
-// What a register held when the function was called. The caller's code says it at the call, if it can.
-pub func:entry_value = RegSaid(Desk->:d, Asking->:a, Block:asked) never fails {
+// What a register held when the function was called, or what a parameter was, by the place of its entry. The caller's code says it
+// at the call, if it can.
+pub func:entry_value = RegSaid(Desk->:d, Asking->:a, Block:asked, int64:parameter) never fails {
     RegSaid:none = RegSaid{ good: false, value: 0u64 };
-    if (a.frame.i == 0i64 || asked.len == 0i64 || a.depth > MOST_DEPTH) { pass none; }
+    if (a.frame.i == 0i64 || (asked.len == 0i64 && parameter == 0i64) || a.depth > MOST_DEPTH) { pass none; }
     int64:up = d.frames[a.frame.i].physical + 1i64;
-    while (up < d.frames.count) decreases d.frames.count - up { if (d.frames[up].physical == up) { break; } up = up + 1i64; }
-    if (up >= d.frames.count) { pass none; }
+    // The caller may not have been looked at so far, and what's folded into it counts as one with it
+    while (raw has_frame(d, up - 1i64)) unbounded { if (d.frames[up].physical == up) { break; } up = up + 1i64; }          // the stack has an end
+    if (!(raw has_frame(d, up - 1i64))) { pass none; }
     CallSite:c = raw call_at(d, FrameId{ i: up });
     if (c.entry.tag == 0u64) { pass none; }
     // It has to be a call of this very function, and not of one that went on to it
@@ -441,21 +451,27 @@ pub func:entry_value = RegSaid(Desk->:d, Asking->:a, Block:asked) never fails {
     Entry:p = raw first_child(@d.dw.abbrevs, @c.walk, c.entry);
     while (p.tag != 0u64) unbounded {                          // entries only go on to higher places
         Saying:where_ = raw said_by(@d.dw.abbrevs, @c.walk, p, AT_LOCATION);
-        if (where_.what == Said.Bytes && where_.len == asked.len) {
+        bool:same_ = false;
+        if (parameter != 0i64) {
+            Saying:which = raw said_by(@d.dw.abbrevs, @c.walk, p, AT_CALL_PARAMETER);
+            if (which.what == Said.Nothing) { which = raw said_by(@d.dw.abbrevs, @c.walk, p, AT_ABSTRACT_ORIGIN); }
+            if (which.what != Said.Nothing) { DieRef:to = raw led_to(@d.s, @d.dw, @c.walk, which); same_ = to.of.i != 0i64 && to.at == parameter; }
+        }
+        else if (where_.what == Said.Bytes && where_.len == asked.len) {
             Block:w = raw said_bytes(where_);
-            bool:same_ = true;
+            same_ = true;
             for (int64:i in 0i64...asked.len) { if ((raw get8(w, i)) != (raw get8(asked, i))) { same_ = false; } }
-            if (same_) {
-                Saying:v = raw said_by(@d.dw.abbrevs, @c.walk, p, AT_CALL_VALUE);
-                if (v.what == Said.Nothing) { v = raw said_by(@d.dw.abbrevs, @c.walk, p, AT_GNU_CALL_SITE_VALUE); }
-                if (v.what != Said.Bytes) { pass none; }
-                Asking:deeper = Asking{ walk: c.walk, bias: c.bias, frame: FrameId{ i: up }, has_object: false, object: 0u64, depth: a.depth + 1i64 };
-                bool:was = d.failed;
-                Placed:x = raw follow(d, @deeper, raw said_bytes(v));
-                if (!was && d.failed) { d.failed = false; pass none; }
-                if (x.site == Site.Register) { pass raw frame_register(d, FrameId{ i: up }, x.number =>! int64); }
-                pass RegSaid{ good: x.site == Site.Memory || x.site == Site.Value, value: x.number };
-            }
+        }
+        if (same_) {
+            Saying:v = raw said_by(@d.dw.abbrevs, @c.walk, p, AT_CALL_VALUE);
+            if (v.what == Said.Nothing) { v = raw said_by(@d.dw.abbrevs, @c.walk, p, AT_GNU_CALL_SITE_VALUE); }
+            if (v.what != Said.Bytes) { pass none; }
+            Asking:deeper = Asking{ walk: c.walk, bias: c.bias, frame: FrameId{ i: up }, has_object: false, object: 0u64, depth: a.depth + 1i64 };
+            bool:was = d.failed;
+            Placed:x = raw follow(d, @deeper, raw said_bytes(v));
+            if (!was && d.failed) { d.failed = false; pass none; }
+            if (x.site == Site.Register) { pass raw frame_register(d, FrameId{ i: up }, x.number =>! int64); }
+            pass RegSaid{ good: x.site == Site.Memory || x.site == Site.Value, value: x.number };
         }
         p = raw next_sibling(@d.dw.abbrevs, @c.walk, p);
     }

@@ -19,16 +19,33 @@ use "../live/registers.npk".*;
 use "../live/start.npk".*;
 use "../live/traps.npk".*;
 use "../live/processor.npk".*;
+use "./core.npk".*;
 
 #[derive(Copy)]
 pub enum:TargetKind = { Still; Living; Core; Tape; Remote; };
 
 pub struct:Target = {
-    TargetKind:kind;
+    TargetKind:kind;             // of the processes that live
     Live:live;
+    List<CoreFile>:cores;        // row 0 is nobody's. Which one a process is, its own row says
 };
 
-pub func:target_new = Target() never fails { pass Target{ kind: TargetKind.Still, live: raw live_new() }; };
+pub func:target_new = Target() never fails { 
+    Target:g = Target{ kind: TargetKind.Still, live: raw live_new(), cores: raw list_init::<CoreFile>(1i64) };
+    drop list_push(@g.cores, raw no_core("", ""));
+    pass g;
+};
+// Keeps a core file, and gives the number of its row.
+pub func:add_core = int64(Target->:g, move CoreFile:c) never fails { drop list_push(@g.cores, move(c)); pass g.cores.count - 1i64; };
+// Has a thread of a core file know its registers: they're kept as if they had just been read.
+pub func:registers_of_core = NIL(Target->:g, int64:row, CoreThread:x, ThreadId:t) never fails {
+    int64:at = g.cores[row].held.held.at;
+    int64:wide = is (x.wide_at > 0i64) : x.wide_at : x.float_at;
+    int64:len = is (x.wide_at > 0i64) : x.wide_len : is (x.float_at > 0i64) : 512i64 : 0i64;
+    drop keep_registers_of_core(@g.live, t, at + x.general_at, at + wide, len);
+    pass NIL;
+};
+func:core_of = int64(Session->:s, ThreadId:t) never fails { pass s.processes[s.threads[t.i].process.i].core; };
 
 func:process_of = int64(Session->:s, ThreadId:t) never fails { pass s.processes[s.threads[t.i].process.i].id; };
 
@@ -36,6 +53,7 @@ func:process_of = int64(Session->:s, ThreadId:t) never fails { pass s.processes[
 
 // `n` bytes of a process to place `at` of a block. The answer is how many there are from the first one on.
 pub func:t_read = int64(Session->:s, Target->:g, ProcId:p, uint64:from, Block:to, int64:at, int64:n) never fails {
+    if (s.processes[p.i].core != 0i64) { pass raw core_read(@g.cores[s.processes[p.i].core], from, to, at, n); }
     pick (g.kind) {
         (TargetKind.Living) { pass raw read_memory(@g.live, s.processes[p.i].id, from, to, at, n); },
         (TargetKind.Still)  { pass 0i64; },
@@ -45,16 +63,36 @@ pub func:t_read = int64(Session->:s, Target->:g, ProcId:p, uint64:from, Block:to
     }
 };
 pub func:t_write = int64(Session->:s, Target->:g, ProcId:p, uint64:to, Block:b, int64:at, int64:n) never fails {
-    if (g.kind != TargetKind.Living) { pass 0i64; }
+    if (g.kind != TargetKind.Living || s.processes[p.i].core != 0i64) { pass 0i64; }
     pass raw write_memory(@g.live, s.processes[p.i].id, to, b, at, n);
 };
 pub func:t_register = RegBytes(Session->:s, Target->:g, ThreadId:t, int64:reg) never fails {
-    if (g.kind != TargetKind.Living || t.i <= 0i64) { pass NO_BYTES; }
+    if (t.i <= 0i64) { pass NO_BYTES; }
+    int64:core = raw core_of(s, t);
+    if (core != 0i64) {
+        if (reg == PL3_SSP) {
+            uint64:at = 0u64;
+            if (!(raw core_shadow(@g.cores[core], s.threads[t.i].task, @at))) { pass NO_BYTES; }
+            pass RegBytes{ len: 8i64, first: at, second: 0u64, third: 0u64, fourth: 0u64 };
+        }
+        XLayout:said = X_OLD;
+        bool:is_said = reg >= YMM0H && (raw core_layout(@g.cores[core], (raw store_of(@g.live, t)).wide_len, @said));
+        if (reg >= YMM0H && !is_said) { drop learn_layout(@g.live); }
+        XLayout:own = g.live.layout;
+        if (is_said) { g.live.layout = said; }
+        RegBytes:r = raw read_register(@g.live, t, 0i64, reg);
+        g.live.layout = own;
+        pass r;
+    }
+    if (g.kind != TargetKind.Living) { pass NO_BYTES; }
     if (reg >= YMM0H && reg <= PL3_SSP) { drop learn_layout(@g.live); }
     pass raw read_register(@g.live, t, s.threads[t.i].task, reg);
 };
+// Whether there is a register for a shadow stack, with a value or without.
+pub func:t_has_shadow = bool(Session->:s, Target->:g, ThreadId:t) never fails { int64:core = raw core_of(s, t); pass is (core != 0i64) : g.cores[core].has_shadow : g.live.has_shadow; };
 pub func:t_set_register = bool(Session->:s, Target->:g, ThreadId:t, int64:reg, RegBytes:v) never fails {
     if (g.kind != TargetKind.Living || t.i <= 0i64) { pass false; }
+    if ((raw core_of(s, t)) != 0i64) { pass false; }
     if (reg >= YMM0H && reg <= PL3_SSP) { drop learn_layout(@g.live); }
     pass raw write_register(@g.live, t, s.threads[t.i].task, reg, v);
 };
@@ -95,7 +133,7 @@ pub func:t_news_now = News(Target->:g, int64:task) never fails { pass raw news_n
 
 // A row for a process that begins, and one for its first thread.
 pub func:add_process = ProcId(Session->:s, int64:id, ImageId:program, bool:ours) never fails {
-    Process:p = Process{ number: 1i64, id: id, program: program, ours: ours, exit_code: 0i64 - 1i64, exit_signal: 0i64, last_thread: 0i64, resting: false };
+    Process:p = Process{ number: 1i64, id: id, program: program, ours: ours, exit_code: 0i64 - 1i64, exit_signal: 0i64, last_thread: 0i64, core: 0i64, resting: false };
     drop list_push(@s.processes, p);
     pass ProcId{ i: s.processes.count - 1i64 };
 };

@@ -38,8 +38,8 @@ func:put_operation = NIL(Buf->:o, uint64:op) never fails {
     else if (op >= OP_GNU_PUSH_TLS_ADDRESS && op <= OP_GNU_VARIABLE_VALUE) { int64:i = (op - OP_GNU_PUSH_TLS_ADDRESS) =>! int64; drop put(o, string_from_bytes(OWN_NAMES[i].ptr, OWN_NAMES[i].len)); }
     pass NIL;
 };
-func:put_register = NIL(Buf->:o, uint64:dwarf) never fails {
-    int64:r = raw reg_from_dwarf(dwarf);
+func:put_register = NIL(Buf->:o, uint64:dwarf) never fails { drop put_register_name(o, raw reg_from_dwarf(dwarf)); pass NIL; };
+pub func:put_register_name = NIL(Buf->:o, int64:r) never fails {
     drop put_byte(o, 36u8);
     if (r >= 0i64 && r < REG_COUNT) { drop put(o, string_from_bytes(REG_NAMES[r].ptr, REG_NAMES[r].len)); }
     pass NIL;
@@ -80,7 +80,7 @@ func:put_operations = NIL(Desk->:d, Buf->:o, Walk->:w, uint64:bias, uint8[]:b, i
         }
         else if (op == OP_CONSTU || op == OP_PLUS_UCONST) { drop put_byte(o, 32u8); drop put_unsigned(o, raw r_uleb(b, @r)); }
         else if (op == OP_CONSTS || op == OP_FBREG) { drop put_byte(o, 32u8); drop put_signed(o, raw r_sleb(b, @r)); }
-        else if (op == OP_BRA || op == OP_SKIP) { int64:n = raw r_signed(b, @r, 2i64); drop put(o, " to "); drop put_signed(o, (r.at - zero) +% n); }
+        else if (op == OP_BRA || op == OP_SKIP) { int64:n = raw r_signed(b, @r, 2i64); drop put(o, is (op == OP_BRA) : " " : " to "); drop put_signed(o, (r.at - zero) +% n); }
         else if (op == OP_PICK || op == OP_DEREF_SIZE || op == OP_XDEREF_SIZE) { drop put_byte(o, 32u8); drop put_unsigned(o, (raw r8(b, @r)) => uint64); }
         else if (op >= OP_REG0 && op < OP_BREG0) { drop put(o, " ["); drop put_register(o, op - OP_REG0); drop put_byte(o, 93u8); }
         else if (op == OP_REGX) { uint64:n = raw r_uleb(b, @r); drop put_byte(o, 32u8); drop put_unsigned(o, n); drop put(o, " ["); drop put_register(o, n); drop put_byte(o, 93u8); }
@@ -121,6 +121,7 @@ func:put_operations = NIL(Desk->:d, Buf->:o, Walk->:w, uint64:bias, uint8[]:b, i
             drop skip(@r, n);
             nested = true;
         }
+        else if (op == OP_GNU_PARAMETER_REF) { drop put(o, " offset "); drop put_base(o, (raw r32(b, @r)) => uint64, 16u64, 0i64); }
         else if (op == OP_CALL2) { drop skip(@r, 2i64); }
         else if (op == OP_CALL4) { drop skip(@r, 4i64); }
         else if (op == OP_CALL_REF) { drop skip(@r, w.head.offset_len => int64); }
@@ -145,7 +146,7 @@ func:skip_operands = NIL(uint8[]:b, Cur->:r, uint64:op, Walk->:w) never fails {
     if (op == OP_ADDR || op == OP_CONST8U || op == OP_CONST8S) { drop skip(r, 8i64); }
     else if (op == OP_CONST1U || op == OP_CONST1S || op == OP_PICK || op == OP_DEREF_SIZE || op == OP_XDEREF_SIZE) { drop skip(r, 1i64); }
     else if (op == OP_CONST2U || op == OP_CONST2S || op == OP_BRA || op == OP_SKIP || op == OP_CALL2) { drop skip(r, 2i64); }
-    else if (op == OP_CONST4U || op == OP_CONST4S || op == OP_CALL4) { drop skip(r, 4i64); }
+    else if (op == OP_CONST4U || op == OP_CONST4S || op == OP_CALL4 || op == OP_GNU_PARAMETER_REF) { drop skip(r, 4i64); }
     else if (op == OP_CALL_REF) { drop skip(r, w.head.offset_len => int64); }
     else if ((op >= OP_BREG0 && op <= OP_FBREG) || op == OP_CONSTU || op == OP_CONSTS || op == OP_PLUS_UCONST || op == OP_ADDRX || op == OP_CONSTX || op == OP_GNU_ADDR_INDEX || op == OP_GNU_CONST_INDEX || op == OP_CONVERT || op == OP_REINTERPRET
              || op == OP_GNU_CONVERT || op == OP_GNU_REINTERPRET) { discard(raw r_uleb(b, r)); }
@@ -219,7 +220,7 @@ pub func:describe_expression = NIL(Desk->:d, Buf->:o, Walk->:w, uint64:bias, Blo
         uint64:op = (raw r8(b, @r)) => uint64;
         uint64:n = raw r_uleb(b, @r);
         if (op == OP_PIECE) { drop put(o, raw either(ends == at, "", behind)); drop put_unsigned(o, n); drop put(o, "-byte piece"); }
-        else { uint64:from_ = raw r_uleb(b, @r); drop put(o, raw either(ends == at, "", behind)); drop put_unsigned(o, n); drop put(o, "-bit piece"); if (from_ > 0u64) { drop put(o, ", offset "); drop put_unsigned(o, from_); drop put(o, " bits"); } }
+        else { uint64:from_ = raw r_uleb(b, @r); drop put(o, raw either(ends == at, "", behind)); drop put_unsigned(o, n); drop put(o, "-bit piece"); if (from_ > 0u64 || ends != at) { drop put(o, ", offset "); drop put_unsigned(o, from_); drop put(o, " bits"); } }
         if (ends != at) { drop put_byte(o, 93u8); }
         if (r.bad || r.at <= at) { break; }
         at = r.at;
@@ -248,7 +249,7 @@ pub func:describe_list = NIL(Desk->:d, Buf->:o, Walk->:w, uint64:bias, Block:fra
             if (kind == LLE_BASE_ADDRESSX || kind == LLE_BASE_ADDRESS) {
                 base = is (kind == LLE_BASE_ADDRESSX) : raw indexed_address(@x, @u, raw r_uleb(b, @r)) : raw r64(b, @r);
                 drop put(o, "  Base address ");
-                drop put_hex(o, base +% bias);
+                drop put_hex(o, base);                          // as the file has it
                 continue;
             }
             if (kind == 9u64) { discard(raw r_uleb(b, @r)); discard(raw r_uleb(b, @r)); continue; }                // GNU's pair of views
@@ -263,7 +264,7 @@ pub func:describe_list = NIL(Desk->:d, Buf->:o, Walk->:w, uint64:bias, Block:fra
             low = raw r64(b, @r);
             high = raw r64(b, @r);
             if (low == 0u64 && high == 0u64) { break; }
-            if (low == ~0u64) { base = high; drop put(o, "  Base address "); drop put_hex(o, base +% bias); continue; }
+            if (low == ~0u64) { base = high; drop put(o, "  Base address "); drop put_hex(o, base); continue; }
             low = low +% base;
             high = high +% base;
         }

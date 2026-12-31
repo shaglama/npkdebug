@@ -135,8 +135,14 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:all_programs_at_once` | A | With `schedule-multiple`, one program ends while another stops: gdb says that it can't take its breakpoints out any more, and that nothing can go on. |
 | `case:info_program_has_the_whole_address` | A | `info program` leaves out the upper half of the address when gdb was attached to the process. |
 | `case:attach_says_why_it_was_refused` | A | gdb says "Inappropriate ioctl for device" instead of "Operation not permitted". |
+| `case:a_function_that_jumped_on_still_goes_back` | A | `finish` in a function that was reached by a jump out of another one: gdb says that it goes back to where that other function's caller goes back to, and leaves out what it returned. `npkdebug` stops at the caller and shows the value. |
+| `case:a_cast_of_an_array_keeps_what_is_in_it` | A | For gdb `(int [2])arr` is the bytes of the array's address, and `arr = arr` writes them into the program. `npkdebug` leaves the array what it is. |
+| `case:a_list_is_as_long_as_its_type_leaves_open` | C | gdb can't count the parts of `(int []){1, 2, 3}`, and takes `(int){5}` for an address. `npkdebug` does with both what C does. |
+| `case:a_watched_variable_may_get_its_value_later` | A | gdb takes a watchpoint on a variable that has no value yet, and deletes it when the variable gets one. `npkdebug` waits for the value, and shows it. |
+| `case:what_a_function_got_that_is_also_folded_in` | C | `n@entry` in a function that's called here and folded into its caller elsewhere: the call names a description of the function that has no address, so gdb says that no target is specified. `npkdebug` finds the function, and has the value that was given to it. |
+| `case:a_condition_has_the_variables_of_its_breakpoint` | C | `break outer if n > 5`, and the compiler has folded `inner` in right where `outer` begins: gdb looks for the `n` of `inner`, finds no frame for it and stops each time, and it doesn't know `outer`'s own variables. `npkdebug` takes those of the function that the breakpoint is of. |
 
-**Small ones** that no case asks for are named in `ALLOWED` of `tests/talks.py`, each with its reason: gdb loses the sign of a `_Float16`, or a character in front of an incomplete one.
+**Small ones** that no case asks for are named in `ALLOWED` of `tests/talks.py`, each with its reason: gdb loses the sign of a `_Float16`, or a character in front of an incomplete one; it takes the bits around a bit field for its own when that's cast to a structure; it doesn't add up two `_Bool`. `print/a main` has the address of `main`, and gdb says that it can't be converted. In a core file it finds the wide registers only if their area has a size that it knows: on processors with AMX, and on some of AMD's, it leaves them out or has no values, while `npkdebug` reads and writes where each part lies. Of `rwatch` for more than the processor can look after, npkdebug says so at once, and gdb when the program starts, which then can't go on.
 
 **Letter E, without a case**, for the harness leaves these lines out or no case asks:
 

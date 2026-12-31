@@ -61,6 +61,8 @@ PROGRAMS = {
     "fast": ("fast.c", CC + " -g -O2 -no-pie {src} -o {out}"),
     "parts": ("parts.c", CC + " -g -O0 -no-pie {src} parts_one.c parts_two.c -o {out}"),
     "pieces": ("pieces.c", CC + " -g -O2 -no-pie {src} -o {out}"),
+    "casts": ("casts.c", C), "placeless": ("placeless.c", CC + " -g -O2 -no-pie {src} -o {out}"), "twice": ("twice.c", CC + " -g -O2 -no-pie {src} -o {out}"),
+    "within": ("within.c", CC + " -g -O2 -no-pie {src} -o {out}"),
     "pieces-clang": ("pieces.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O2 -no-pie -w {src} -o {out}"),
     "pieces-clang4": ("pieces.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -gdwarf-4 -O2 -ffunction-sections -fdebug-ranges-base-address -no-pie -w {src} -o {out}"),
     "macros": ("macros.c", CC + " -g3 -O0 -no-pie {src} -o {out}"),
@@ -100,9 +102,14 @@ PROGRAMS = {
     "traps": ("traps.npk", "scripts/build.sh -O0 {src} {out}"),
 }
 
+# The libraries that a program loads by itself while it runs. Without them it would do something else, and so would the debuggers
+LOADED = {"spaces": ["counter.so"], "loads": ["plugin.so"]}
+
 
 def build(name):
     """The program's path. It's made anew when its source, the command or the compiler's pin has changed."""
+    for library in LOADED.get(name, ()):
+        build(library)
     source, command = PROGRAMS[name]
     out = BUILT / name
     path = SOURCES / source

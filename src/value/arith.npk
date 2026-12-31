@@ -26,7 +26,7 @@ pub enum:Op = {
 pub func:is_comparison = bool(Op:o) pure never fails { pass o == Op.Same || o == Op.Other || o == Op.Less || o == Op.More || o == Op.LessOrSame || o == Op.MoreOrSame; };
 
 func:is_float = bool(TypeKind:k) pure never fails { pass k == TypeKind.Float || k == TypeKind.Decimal; };
-func:has_vector = bool(Desk->:d, ValueId:v) never fails { TypeId:p = raw plain_type(d, raw value_type(d, v)); pass d.s.types[p.i].kind == TypeKind.Array && d.types.more[p.i].vector; };
+pub func:has_vector = bool(Desk->:d, ValueId:v) never fails { TypeId:p = raw plain_type(d, raw value_type(d, v)); pass d.s.types[p.i].kind == TypeKind.Array && d.types.more[p.i].vector; };
 
 // What two whole numbers become before they're put together: at least an `int`, and the wider of the two.
 pub func:common_type = TypeId(Desk->:d, TypeId:a, TypeId:b) never fails {
@@ -188,9 +188,9 @@ pub func:same_bytes = bool(Desk->:d, ValueId:a, ValueId:b) never fails {
 func:vector_binary = ValueId(Desk->:d, Op:op, ValueId:ga, ValueId:gb, bool:cpp) never fails {
     ValueId:a = ga;
     ValueId:b = gb;
-    if (!(raw has_vector(d, a))) { a = raw cast_to(d, raw value_type(d, b), a); }
+    if (!(raw has_vector(d, a))) { a = raw in_every_place(d, raw value_type(d, b), a); }
     if (d.failed) { pass NO_VALUE; }
-    if (!(raw has_vector(d, b))) { b = raw cast_to(d, raw value_type(d, a), b); }
+    if (!(raw has_vector(d, b))) { b = raw in_every_place(d, raw value_type(d, a), b); }
     if (d.failed) { pass NO_VALUE; }
     TypeId:pa = raw plain_type(d, raw value_type(d, a));
     TypeId:pb = raw plain_type(d, raw value_type(d, b));
@@ -204,7 +204,6 @@ func:vector_binary = ValueId(Desk->:d, Op:op, ValueId:ga, ValueId:gb, bool:cpp) 
         if (d.failed) { pass NO_VALUE; }
         ValueId:r = raw binary(d, op, x, y, cpp);
         if (d.failed) { pass NO_VALUE; }
-        if (raw is_comparison(op)) { r = raw value_of_int(d, T_LONG, is (raw is_true(d, r)) : 0i64 - 1i64 : 0i64); }
         r = raw cast_to(d, d.s.types[pa.i].target, r);
         if (d.failed) { pass NO_VALUE; }
         drop block_copy(d.vals.room, d.s.values[z.i].bytes_at + (i * each), d.vals.room, d.s.values[r.i].bytes_at, each);
@@ -295,14 +294,24 @@ pub func:binary = ValueId(Desk->:d, Op:op, ValueId:ga, ValueId:gb, bool:cpp) nev
     TypeKind:ka = raw value_kind(d, a);
     TypeKind:kb = raw value_kind(d, b);
     if (op == Op.Both || op == Op.Either) {
+        if ((raw has_operators(ka)) || (raw has_operators(kb))) { pass raw user_operator(d, op); }
         bool:x = raw is_true(d, a);
         bool:y = raw is_true(d, b);
         if (d.failed) { pass NO_VALUE; }
         pass raw truth(d, is (op == Op.Both) : (x && y) : (x || y), cpp);
     }
-    if ((raw has_operators(ka)) || (raw has_operators(kb))) { pass raw user_operator(d, op); }
+    if (raw has_operators(ka)) {
+        if (d.s.values[a.i].whereabouts != Whereabouts.Memory) { pass raw not_these(d, "Attempt to take address of value not located in memory."); }
+        pass raw user_operator(d, op);
+    }
+    if (raw has_operators(kb)) { pass raw not_these(d, "Can't do that binary op on that type"); }
     bool:compares = raw is_comparison(op);
-    if (compares && (raw has_vector(d, a)) != (raw has_vector(d, b))) { pass raw not_these(d, is (op == Op.Same || op == Op.Other) : "Invalid type combination in equality test." : "Invalid type combination in ordering comparison."); }
+    if (compares && (raw has_vector(d, a)) && (raw has_vector(d, b)) && (op == Op.Same || op == Op.Other) && d.s.values[a.i].len == d.s.values[b.i].len) {
+        bool:equal = raw same_bytes(d, a, b);
+        if (d.failed) { pass NO_VALUE; }
+        pass raw truth(d, equal == (op == Op.Same), cpp);
+    }
+    if (compares && ((raw has_vector(d, a)) || (raw has_vector(d, b)))) { pass raw not_these(d, is (op == Op.Same || op == Op.Other) : "Invalid type combination in equality test." : "Invalid type combination in ordering comparison."); }
     if ((raw has_vector(d, a)) || (raw has_vector(d, b))) { pass raw vector_binary(d, op, a, b, cpp); }
     // Text that was written here is compared by its characters
     if (compares && ka == TypeKind.Array && kb == TypeKind.Array && (d.s.values[a.i].whereabouts != Whereabouts.Memory || d.s.values[b.i].whereabouts != Whereabouts.Memory)) {
@@ -362,19 +371,12 @@ pub func:unary = ValueId(Desk->:d, Op:op, ValueId:g, bool:cpp) never fails {
     if (d.failed) { pass NO_VALUE; }
     TypeKind:k = raw value_kind(d, v);
     if (op == Op.Not) {
-        if (raw has_operators(k)) { pass raw user_operator(d, op); }
-        if (k == TypeKind.Union) {
-            Block:b = raw value_block(d, v);
-            if (d.failed) { pass NO_VALUE; }
-            for (int64:i in 0i64...b.len) { if ((raw get8(b, i)) != 0u8) { pass raw truth(d, false, cpp); } }
-            pass raw truth(d, true, cpp);
-        }
-        if (k == TypeKind.Array || k == TypeKind.Function) { pass raw truth(d, false, cpp); }
+        if (raw has_operators(k)) { pass is (d.s.values[v.i].whereabouts != Whereabouts.Memory) : raw not_these(d, "Attempt to take address of value not located in memory.") : raw user_operator(d, op); }
         bool:yes = raw is_true(d, v);
         if (d.failed) { pass NO_VALUE; }
         pass raw truth(d, !yes, cpp);
     }
-    if (raw has_operators(k)) { pass raw user_operator(d, op); }
+    if (raw has_operators(k)) { pass is (d.s.values[v.i].whereabouts != Whereabouts.Memory) : raw not_these(d, "Attempt to take address of value not located in memory.") : raw user_operator(d, op); }
     if (raw has_vector(d, v)) {
         TypeId:p = raw plain_type(d, raw value_type(d, v));
         ValueId:z = raw zero_value(d, raw value_type(d, v));

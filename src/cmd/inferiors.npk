@@ -38,6 +38,8 @@ use "./going_commands.npk".*;
 use "../expr/eval.npk".*;
 use "../io/calls.npk".*;
 use "../run/checkpoints.npk".*;
+use "./cores.npk".*;
+use "./breaks.npk".*;
 
 // --- choosing one ----------------------------------------------------------------------------------------------------------------------
 
@@ -90,7 +92,7 @@ func:info_inferiors = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { for (int64:i in 0i64...d.run.inferiors.count) { drop list_push(@rows, i); } }
     else {
         List<int64>:asked = raw list_init::<int64>(4i64);
-        if (!(raw numbers_in(d, words, @asked))) { pass NIL; }
+        if (!(raw asked_numbers(d, words, @asked))) { pass NIL; }
         for (int64:i in 0i64...d.run.inferiors.count) { for (int64:k in 0i64...asked.count) { if (asked[k] == d.run.inferiors[i].number) { drop list_push(@rows, i); break; } } }
     }
     if (rows.count == 0i64) { drop say_line(d, "No inferiors."); pass NIL; }
@@ -112,7 +114,7 @@ func:info_inferiors = NIL(Desk->:d, string:words) never fails {
         drop pad(@d.out, from_, widest);
         drop say(d, " ");
         from_ = d.out.len;
-        if (d.run.inferiors[i].connection != 0i64) { drop say_number(d, d.run.inferiors[i].connection); drop say(d, " (native)"); }
+        if (d.run.inferiors[i].connection != 0i64) { drop say_number(d, d.run.inferiors[i].connection); drop say(d, is (d.run.inferiors[i].from_core) : " (core)" : " (native)"); }
         drop pad(@d.out, from_, 20i64);
         drop say(d, " ");
         from_ = d.out.len;
@@ -127,21 +129,12 @@ func:info_inferiors = NIL(Desk->:d, string:words) never fails {
     }
     pass NIL;
 };
-// Numbers and ranges of them, `1 3-5`.
+// Numbers and ranges of them, `1 3-5`, of programs that something is to be done with.
 func:numbers_in = bool(Desk->:d, string:words, List<int64>->:out) never fails {
-    int64:at = 0i64;
-    while (at < words.len) unbounded {                         // each round takes a word
-        string:w = raw copy_of(raw next_word(words, @at));
-        Number:n = raw digits(w, 0i64, 10u64);
-        if (!n.good && (raw byte_at(w, 0i64)) == 36u8) { ValueId:v = raw value_of_words(d, w); if (d.failed) { pass false; } drop list_push(out, (raw number_in(d, v)) =>! int64); continue; }
-        if (!n.good || (n.len < w.len && (raw byte_at(w, n.len)) != 45u8)) { drop wrong(d, Code.CliWords, "Arguments must be inferior IDs."); pass false; }
-        int64:first = (n.value & 1048575u64) =>! int64;
-        int64:last = first;
-        if (n.len < w.len) { Number:m = raw digits(w, n.len + 1i64, 10u64); if (m.good) { last = (m.value & 1048575u64) =>! int64; } }
-        if (last < first) { drop wrong(d, Code.CliWords, "inverted range"); pass false; }
-        for (int64:k in first...(last + 1i64)) { drop list_push(out, k); }
-    }
-    pass true;
+    Numbers:l = raw numbers_new();
+    int64:n = 0i64;
+    while (raw next_number(d, words, @l, @n)) unbounded { if (out.count < 1000000i64) { drop list_push(out, n); } }          // each round takes a number
+    pass !d.failed;
 };
 
 // --- making and removing them -----------------------------------------------------------------------------------------------------------
@@ -183,7 +176,7 @@ func:add_inferiors = NIL(Desk->:d, string:words, bool:clones) never fails {
         drop say(d, "]\n");
         drop say(d, "Added inferior ");
         drop say_number(d, d.run.inferiors[i].number);
-        if (!alone_ && (raw is_live(d, d.run.here_inferior))) { drop say(d, " on connection "); drop say_number(d, d.run.inferiors[d.run.here_inferior].connection); drop say(d, " (native)"); d.run.inferiors[i].connection = d.run.inferiors[d.run.here_inferior].connection; }
+        if (!alone_ && (raw is_live(d, d.run.here_inferior))) { drop say(d, " on connection "); drop say_number(d, d.run.inferiors[d.run.here_inferior].connection); drop say(d, is (d.run.inferiors[d.run.here_inferior].from_core) : " (core)" : " (native)"); d.run.inferiors[i].connection = d.run.inferiors[d.run.here_inferior].connection; d.run.inferiors[i].from_core = d.run.inferiors[d.run.here_inferior].from_core; }
         drop say(d, "\n");
         if (path.len > 0i64) {
             drop enter_space(d, d.run.inferiors[i].space);
@@ -214,6 +207,7 @@ func:remove_inferiors = NIL(Desk->:d, string:words) never fails {
 // --- attaching and letting go -------------------------------------------------------------------------------------------------------------
 
 func:detach = NIL(Desk->:d, string:words) never fails {
+    if (raw is_core(d)) { drop leave_core(d); pass NIL; }
     if (!(raw needs_process(d))) { pass NIL; }
     if (words.len > 0i64) { drop wrong_name(d, Code.CliWords, "Undefined detach command: \"", words, "\".  Try \"help detach\"."); pass NIL; }
     // As long as there's a copy, the program itself hasn't been let go
@@ -226,7 +220,7 @@ func:detach = NIL(Desk->:d, string:words) never fails {
 };
 func:each_inferior = NIL(Desk->:d, string:words, bool:kills) never fails {
     discard(raw inferior_here(d));
-    if (words.len == 0i64) { drop wrong(d, Code.CliWords, is (kills) : "Requires an argument (inferior id(s) to kill)" : "Requires an argument (inferior id(s) to detach)"); pass NIL; }
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, is (kills) : "Requires argument (inferior id(s) to kill)" : "Requires argument (inferior id(s) to detach)"); pass NIL; }
     List<int64>:asked = raw list_init::<int64>(4i64);
     if (!(raw numbers_in(d, words, @asked))) { pass NIL; }
     for (int64:k in 0i64...asked.count) {
@@ -237,7 +231,8 @@ func:each_inferior = NIL(Desk->:d, string:words, bool:kills) never fails {
         ProcId:p = d.run.inferiors[i].process;
         int64:id = d.s.processes[p.i].id;
         drop enter_inferior(d, i);
-        if (kills) { drop kill_it(d); }
+        if (raw is_core(d)) { drop leave_core(d); }
+        else if (kills) { drop kill_it(d); }
         else { drop let_process_go(d, p); drop watches_end(d); drop say_gone(d, asked[k], id, "detached"); }
         drop enter_inferior(d, here_);
     }
@@ -246,10 +241,11 @@ func:each_inferior = NIL(Desk->:d, string:words, bool:kills) never fails {
 };
 
 pub func:attach = NIL(Desk->:d, string:words) never fails {
-    if (raw runs(d)) {
+    if (raw can_go(d)) {
         if (!(raw yes_to(d, "A program is being debugged already.  Kill it? "))) { drop wrong(d, Code.CliWords, "Not killed."); pass NIL; }
         drop kill_it(d);
     }
+    drop leave_core(d);
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (process-id to attach)."); pass NIL; }
     Number:n = raw digits(words, 0i64, 10u64);
     if (!n.good || n.len != words.len || n.value > 2147483647u64) { drop wrong_name(d, Code.CliWords, "Illegal process-id: ", words, "."); pass NIL; }

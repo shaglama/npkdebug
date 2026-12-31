@@ -287,6 +287,12 @@ pub func:type_of = TypeId(Desk->:d, DieRef:e) never fails {
     Walk:w = p.walk;
     Entry:x = p.entry;
     uint64:tag = x.tag;
+    if (tag == TAG_INLINED_SUBROUTINE) {
+        // A copy of a function has its type
+        TypeId:own = raw type_of(d, raw led_to(@d.s, @d.dw, @w, raw said_by(@d.dw.abbrevs, @w, x, AT_ABSTRACT_ORIGIN)));
+        drop remember_type(d, e, own);
+        pass own;
+    }
     if (tag == TAG_ARRAY_TYPE) {
         // The element first, for it can't be made of the array
         TypeId:a = raw array_from(d, @w, x, e, raw type_said(d, @w, x));
@@ -340,7 +346,23 @@ pub func:type_of = TypeId(Desk->:d, DieRef:e) never fails {
     // The code of a function that's also folded into others leads to what's said of all its copies
     if (tag == TAG_SUBPROGRAM) {
         DieRef:origin = raw led_to(@d.s, @d.dw, @w, raw said_by(@d.dw.abbrevs, @w, x, AT_ABSTRACT_ORIGIN));
-        if (origin.of.i != 0i64) { TypeId:other = raw type_of(d, origin); drop remember_type(d, e, other); pass other; }
+        if (origin.of.i != 0i64) {
+            TypeId:other = raw type_of(d, origin);
+            // The compiler may have put its parameters into another order
+            Type:own = d.s.types[other.i];
+            if (own.kind == TypeKind.Function && (raw has_parameters(d, @w, x))) {
+                own.entry = e;
+                own.first_part = 0i64;
+                own.part_count = 0i64;
+                TypeMore:more = d.types.more[other.i];
+                more.parts_ready = false;
+                more.pointer = NO_TYPE;
+                other = raw new_type(d, own);
+                d.types.more[other.i] = more;
+            }
+            drop remember_type(d, e, other);
+            pass other;
+        }
     }
     // A type of a unit of its own is only named here
     if (t.declared_only) {
@@ -483,7 +505,6 @@ pub func:read_parts = NIL(Desk->:d, TypeId:t) never fails {
     Walk:w = p.walk;
     List<TypePart>:parts = raw list_init::<TypePart>(8i64);
     bool:flags = true;
-    uint64:bits = 0u64;
     Entry:c = raw first_child(@d.dw.abbrevs, @w, p.entry);
     while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
         if (x.kind == TypeKind.Enumeration) {
@@ -492,15 +513,20 @@ pub func:read_parts = NIL(Desk->:d, TypeId:t) never fails {
                 int64:n = v.number =>! int64;
                 if (v.what == Said.Number && x.size < 8i64 && x.has_sign) { n = v.number =>! int64; }
                 drop list_push(@parts, raw part_of(raw said_name(d, @w, c), NO_TYPE, n, 0i64));
-                // Bits that belong to one name only make flags. Several in a name have to stand side by side
+                // Names of no more than one bit each make flags
                 uint64:u = n =>! uint64;
-                uint64:low = u & (0u64 -% u);
-                if (n < 0i64 || (u & bits) != 0u64 || (u != 0u64 && ((u +% low) & u) != 0u64)) { flags = false; }
-                bits = bits | u;
+                if (n < 0i64 || (u & (u -% 1u64)) != 0u64) { flags = false; }
             }
         }
         else if (x.kind == TypeKind.Function) {
-            if (c.tag == TAG_FORMAL_PARAMETER) { drop list_push(@parts, raw part_of(raw said_name(d, @w, c), raw type_said(d, @w, c), 0i64, 0i64)); }
+            if (c.tag == TAG_FORMAL_PARAMETER) {
+                Entry:named = c;
+                Walk:where_ = w;
+                // One of a copy leads to where its name and type are said
+                DieRef:origin = raw led_to(@d.s, @d.dw, @w, raw said_by(@d.dw.abbrevs, @w, c, AT_ABSTRACT_ORIGIN));
+                if (origin.of.i != 0i64) { Place:o = raw place_of(@d.s, @d.dw, origin); named = o.entry; where_ = o.walk; }
+                drop list_push(@parts, raw part_of(raw said_name(d, @where_, named), raw type_said(d, @where_, named), 0i64, 0i64));
+            }
             else if (c.tag == TAG_UNSPECIFIED_PARAMETERS) { m.more_words = true; }
         }
         else if (c.tag == TAG_MEMBER || c.tag == TAG_INHERITANCE || c.tag == TAG_VARIABLE) {
@@ -524,6 +550,11 @@ pub func:read_parts = NIL(Desk->:d, TypeId:t) never fails {
     d.s.types[t.i] = x;
     pass NIL;
 };
+func:has_parameters = bool(Desk->:d, Walk->:w, Entry:e) never fails {
+    Entry:c = raw first_child(@d.dw.abbrevs, w, e);
+    while (c.tag != 0u64) unbounded { if (c.tag == TAG_FORMAL_PARAMETER) { pass true; } c = raw next_sibling(@d.dw.abbrevs, w, c); }          // entries only go on to higher places
+    pass false;
+};
 func:has_more_words = bool(Desk->:d, Walk->:w, Entry:e) never fails {
     Entry:c = raw first_child(@d.dw.abbrevs, w, e);
     while (c.tag != 0u64) unbounded { if (c.tag == TAG_UNSPECIFIED_PARAMETERS) { pass true; } c = raw next_sibling(@d.dw.abbrevs, w, c); }
@@ -538,12 +569,15 @@ pub func:type_part = TypePart(Desk->:d, TypeId:t, int64:n) never fails { pass d.
 // How many elements an array has, or -1 if that isn't known without a running program.
 pub func:array_len = int64(Desk->:d, TypeId:t) never fails { pass is (d.s.types[t.i].part_count == 0i64) : 0i64 - 1i64 : (raw type_part(d, t, 0i64)).len; };
 
+fixed int64:MOST_BYTES = 4611686018427387904i64;
 pub func:type_size = int64(Desk->:d, TypeId:t) never fails {
     TypeId:x = raw plain_type(d, t);
     if (d.s.types[x.i].kind == TypeKind.Array) {
         int64:n = raw array_len(d, x);
         int64:each = raw type_size(d, d.s.types[x.i].target);
-        if (n <= 0i64 || each <= 0i64 || n > 1099511627776i64 / (is (each < 1i64) : 1i64 : each)) { pass 0i64; }
+        if (n <= 0i64 || each <= 0i64) { pass 0i64; }
+        // The length may be junk, as that of an array which hasn't been made yet. Nobody can have that much
+        if (n > MOST_BYTES / each) { pass MOST_BYTES; }
         pass n * each;
     }
     pass d.s.types[x.i].size;

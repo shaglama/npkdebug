@@ -38,20 +38,56 @@ use "./running.npk".*;
 use "./script.npk".*;
 use "../run/watched.npk".*;
 use "../run/spaces.npk".*;
+use "./cores.npk".*;
+use "./interp.npk".*;
 
 // --- what's said at a stop ---------------------------------------------------------------------------------------------------------------------------------------------------
 
+// Notes which breakpoints stand where the program has stopped.
+func:note_met = NIL(Desk->:d) never fails {
+    drop list_clear(@d.run.met);
+    // What only steps can watch is looked at wherever the program stops, so it's always among them
+    for (int64:i in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[i];
+        if (t.number > 0i64 && t.enabled && t.kind == StopKind.WatchSteps && (raw watches_here(d, raw watched_by(d, i)))) { drop list_push(@d.run.met, i); }
+    }
+    if (d.run.why == Why.Signal || d.run.why == Why.Back) { pass NIL; }
+    uint64:pc = raw register_of(d, d.s.here_thread, RIP);
+    int64:own = raw inferior_number(d);
+    for (int64:i in 1i64...d.s.locations.count) {
+        Location:l = d.s.locations[i];
+        if (l.address != pc || !l.enabled || l.unfit || l.inferior != own || l.stop.i == 0i64) { continue; }
+        Stop:t = d.s.stops[l.stop.i];
+        if (t.number > 0i64 && t.enabled && (raw is_break(t.kind))) { drop list_push(@d.run.met, l.stop.i); }
+    }
+    pass NIL;
+};
+pub func:is_stuck = bool(Desk->:d) never fails { pass d.failed && d.run.midway && d.code == Code.RunMemory && (raw begins(raw buf_view(@d.said), "Warning:")); };
 // Tells why the program stopped, and where. `in_line`: a step ended in the function where it began, so the line is enough.
 pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
     // What was still to be done at an earlier stop isn't done any more
     d.goings = (d.goings + 1i64) & 1152921504606846975i64;
     d.after_stop = "";
+    if (raw is_stuck(d)) {
+        // Amid a step a trap couldn't be put where one belongs: it ends right there
+        drop say_error(d);
+        d.failed = false;
+        d.run.why = Why.Nothing;
+        d.run.no_reason = true;
+    }
+    d.run.midway = false;
     if (d.run.why == Why.Ended && !d.failed) { drop hook_of_stop(d); }
     if (d.run.why == Why.Ended || !(raw runs(d)) || d.failed) { pass NIL; }
+    drop note_met(d);
+    // Where the function has ended whose variable was watched, that may be so too
+    if (d.run.why == Why.Place && d.run.hits.count == 0i64 && d.run.event_words.len > 0i64) {
+        uint64:pc = raw register_of(d, d.s.here_thread, RIP);
+        for (int64:k in 0i64...d.run.calls.count) { if (d.run.calls[k].home == pc) { drop end_call(d, k); drop list_clear(@d.run.met); break; } }
+    }
     if (d.run.why == Why.Trap) {
         // A function that we called has come back, long after its command. All is as it was in front of that, and nobody is told
         uint64:pc = raw register_of(d, d.s.here_thread, RIP);
-        for (int64:k in 0i64...d.run.calls.count) { if (d.run.calls[k].home == pc) { drop end_call(d, k); pass NIL; } }
+        for (int64:k in 0i64...d.run.calls.count) { if (d.run.calls[k].home == pc) { drop end_call(d, k); drop list_clear(@d.run.met); drop list_around_frame(d); pass NIL; } }
     }
     if (!d.failed) { drop hook_of_stop(d); }
     // What's to be done at the breakpoints that were hit, the first one first. `silent` in front says that nobody is told
@@ -70,6 +106,7 @@ pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails 
         drop put_thread(d, @d.out, d.s.here_thread);
         drop say_line(d, "]");
     }
+    if ((d.run.why == Why.Trap || d.run.why == Why.Back) && d.run.event_words.len > 0i64) { drop say(d, d.run.event_words); }
     if (d.run.why == Why.Signal) { drop say_signal(d, d.s.here_thread); drop show_stop(d); }
     else if (d.run.why == Why.Place && d.run.hits.count == 0i64 && d.run.event_words.len > 0i64) { drop say(d, d.run.event_words); drop show_stop(d); }
     else if (d.run.why == Why.Place && (raw say_watched(d, told))) { drop show_stop(d); }
@@ -78,6 +115,7 @@ pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails 
         int64:row = d.run.hits[told];
         Stop:t = d.s.stops[row];
         bool:temporary = t.afterwards == Afterwards.Delete;
+        if (d.run.event_words.len > 0i64 && t.kind != StopKind.CatchLoad && t.kind != StopKind.CatchUnload) { drop say(d, d.run.event_words); }
         drop put_byte(@d.out, 10u8);
         if (t.kind == StopKind.CatchLoad || t.kind == StopKind.CatchUnload) {
             drop say(d, is (temporary) : "Temporary catchpoint " : "Catchpoint ");
@@ -162,10 +200,11 @@ enum:StartHow = { Freely; ToMain; NotAtAll; };
 func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
     if (d.program.i == 0i64) { drop wrong(d, Code.RunNoProgram, "No executable file specified.\nUse the \"file\" or \"exec-file\" command."); pass NIL; }
     if (words.len > 0i64) { drop set_value(d, S_ARGS, words); }
-    if (raw runs(d)) {
+    if (raw can_go(d)) {
         if (!(raw yes_if_typed(d, "The program being debugged has been started already.\nStart it from the beginning? "))) { pass NIL; }
         drop kill_it(d);
     }
+    drop leave_core(d);
     if (how == StartHow.ToMain) { if ((raw make_break(d, "main", StopKind.Break, true, false)) == 0i64) { pass NIL; } }
     if (!d.s.options.batch) {
         drop say(d, "Starting program: ");
@@ -211,19 +250,27 @@ func:continue_ = NIL(Desk->:d, string:words) never fails {
         ValueId:v = raw value_of_words(d, words);
         if (d.failed) { pass NIL; }
         int64:n = (raw number_in(d, v)) =>! int64;
-        if (d.run.hits.count > 0i64) {
-            int64:row = d.run.hits[0i64];
+        // That's for all breakpoints that stood here, also those that weren't the reason to stop
+        bool:told = false;
+        for (int64:row in 1i64...d.s.stops.count) {
             Stop:t = d.s.stops[row];
-            if (t.number > 0i64) {
-                t.ignore = is (n > 0i64) : n - 1i64 : 0i64;
-                d.s.stops[row] = t;
-                drop say(d, "Will ignore next ");
-                drop say_number(d, t.ignore);
-                drop say(d, " crossings of breakpoint ");
-                drop say_number(d, t.number);
-                drop say_line(d, ".  Continuing.");
-            }
+            if (t.number <= 0i64) { continue; }
+            bool:here_ = false;
+            for (int64:i in 0i64...d.run.hits.count) { if (d.run.hits[i] == row) { here_ = true; } }
+            for (int64:i in 0i64...d.run.met.count) { if (d.run.met[i] == row) { here_ = true; } }
+            if (!here_) { continue; }
+            t.ignore = is (n > 0i64) : n - 1i64 : 0i64;
+            d.s.stops[row] = t;
+            if (d.s.options.batch) { continue; }
+            if (told) { drop say_line(d, ""); }
+            drop say(d, "Will ignore next ");
+            drop say_number(d, t.ignore);
+            drop say(d, " crossings of breakpoint ");
+            drop say_number(d, t.number);
+            drop say(d, ".");
+            told = true;
         }
+        if (told) { drop say_line(d, "  Continuing."); }
     }
     else if (!d.s.options.batch) { drop say_line(d, "Continuing."); }
     drop go_on(d);
@@ -371,9 +418,24 @@ func:signal = NIL(Desk->:d, string:words) never fails {
     drop go_on(d);
     pass NIL;
 };
+fixed string:GONE_BREAK = "It stopped at a breakpoint that has since been deleted.";
+// Those of our own breakpoints that were a reason, and signals. `told`: some of the user's were named already.
+func:say_our_reasons = NIL(Desk->:d, bool:told) never fails {
+    int64:n = 0i64;
+    if (d.run.why == Why.Place) {
+        if (d.run.goal_met) { n = 1i64; }
+        // The end of a watched variable: its watchpoint, and a breakpoint of ours
+        else if (d.run.hits.count == 0i64 && d.run.event_words.len > 0i64) { n = is (raw begins(d.run.event_words, "Error")) : 1i64 : 2i64; }
+    }
+    if (d.run.why == Why.Trap) { n = 1i64; }                     // the end of `finish`, `until` or `advance`
+    if (d.run.why == Why.Back) { n = is (told) : 1i64 : 2i64; }
+    for (int64:i in 0i64...n) { drop say_line(d, GONE_BREAK); }
+    if (d.run.why == Why.Signal && !told) { int64:row = raw signal_row(d.run.signal); drop say(d, "It stopped with signal "); drop say(d, raw signal_name(row)); drop say(d, ", "); drop say(d, raw signal_words(row)); drop say_line(d, "."); }
+    pass NIL;
+};
 
 func:info_program = NIL(Desk->:d) never fails {
-    if (!(raw runs(d))) { drop say_line(d, "The program being debugged is not being run."); pass NIL; }
+    if (!(raw can_go(d))) { drop say_line(d, "The program being debugged is not being run."); pass NIL; }
     drop say(d, "Last stopped for ");
     drop say(d, "thread ");
     drop put_thread_number(d, @d.out, d.s.here_thread);
@@ -385,15 +447,24 @@ func:info_program = NIL(Desk->:d) never fails {
     drop say(d, ".\nProgram stopped at ");
     drop put_hex(@d.out, raw register_of(d, d.s.here_thread, RIP));
     drop say_line(d, ".");
+    if (d.run.no_reason || d.run.why == Why.Nothing) { pass NIL; }       // gdb doesn't say more there either
     if (d.run.why == Why.Step) { drop say_line(d, "It stopped after being stepped."); }
-    else if (d.run.hits.count > 0i64) {
-        for (int64:i in 0i64...d.run.hits.count) {
-            Stop:t = d.s.stops[d.run.hits[i]];
-            if (t.number > 0i64) { drop say(d, "It stopped at breakpoint "); drop say_number(d, t.number); drop say_line(d, "."); }
-            else { drop say_line(d, "It stopped at a breakpoint that has since been deleted."); }
+    else {
+        // By their numbers, also those that are gone since
+        bool:told = false;
+        for (int64:r in 1i64...d.s.stops.count) {
+            bool:there = false;
+            if (d.run.why == Why.Place) { for (int64:i in 0i64...d.run.hits.count) { if (d.run.hits[i] == r) { there = true; } } }
+            // Also those that weren't the reason, for a condition was false
+            for (int64:i in 0i64...d.run.met.count) { if (d.run.met[i] == r) { there = true; } }
+            if (!there) { continue; }
+            told = true;
+            int64:n = d.s.stops[r].number;
+            if (n > 0i64) { drop say(d, "It stopped at breakpoint "); drop say_number(d, n); drop say_line(d, "."); }
+            else { drop say_line(d, GONE_BREAK); }
         }
+        drop say_our_reasons(d, told);
     }
-    else if (d.run.why == Why.Signal) { int64:row = raw signal_row(d.run.signal); drop say(d, "It stopped with signal "); drop say(d, raw signal_name(row)); drop say(d, ", "); drop say(d, raw signal_words(row)); drop say_line(d, "."); }
     pass NIL;
 };
 

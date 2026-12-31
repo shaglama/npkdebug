@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Asks gdb and npkdebug the same small things and compares every word, errors too (AT-08).
 
-    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|calls|threads]
+    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|calls|threads|cores|strings]
 
 names      what each beginning of each command's name means, about three thousand of them, by `help`
 settings   what each setting says at the start, takes and refuses, and says then
@@ -9,6 +9,8 @@ lines      the rows of LINES below, each in one run
 talks      long talks about values, types, memory and places to stop (tests/talks.py), each in one run
 calls      540 functions with random parameters, called at -O0 and -O2 (tests/calls.py)
 threads    programs whose threads come and go, 80 times
+cores      core files that gdb, npkdebug and the kernel wrote, each read by both, and damaged ones
+strings    800 texts made at random, with runs, UTF-8 and bytes that are no characters
 
 With --only just those talks are had that have one of the WORDs in their names.
 
@@ -19,7 +21,9 @@ import argparse
 import concurrent.futures
 import os
 import pathlib
+import random
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -215,10 +219,6 @@ def talks(ours):
 
         theirs, mine = told(run.GDB), told(ours)
         bad = [i for i, c in enumerate(commands) if talks_.even(name, theirs[i]) != talks_.even(name, mine[i]) and not any(re.fullmatch(p, c) for p, _ in talks_.ALLOWED)]
-        # With some builds of the C library gdb loses its list of libraries when several of them go away at once, and shows the kernel's
-        # own, which has no file, as one that's missing. What it says of libraries from there on isn't of use
-        lost = next((i for i, t in enumerate(theirs) if "linux-vdso.so.1" in t), len(commands))
-        bad = [i for i in bad if i < lost or not re.fullmatch(r"info sharedlibrary|(print|info symbol) _dl_\w+", commands[i])]
         return len(commands), [(f"{name}: {commands[i]}", theirs[i], mine[i]) for i in bad]
 
     asked, wrong = 0, []
@@ -254,9 +254,203 @@ def threads(ours):
         return len(runs), [w for bad in pool.map(one, runs) for w in bad]
 
 
+# How each program comes to where it ends, and what's asked about its core file
+WIDE = re.compile(r"(k\d|[xyz]mm\d+|pkru|mxcsr|pl3_ssp|Invalid register|[a-z0-9_]+ +<unavailable>)")
+CORES = {
+    "signals fault": ["handle SIGUSR1 nostop noprint", "handle SIGUSR2 nostop noprint", "run"], "threads": ["break 16", "run", "continue"], "calls-pie": ["break leaf", "run"], "fast": ["break last", "run"],
+    "spaces": ["break look", "run"], "registers": ["break 60", "run"], "values": ["break main", "run"], "bare": ["starti", "stepi 3"], "calls-static": ["break leaf", "run"], "folded-2": ["break main", "run", "step 6"],
+}
+ASKED = ["info threads", "bt", "thread apply all bt", "info frame", "info registers", "info registers mxcsr st0 xmm1 fs_base ymm3 k1", "info all-registers", "info locals", "info args", "x/8i $pc", "x/64xb $sp", "x/16xg $sp",
+         "info sharedlibrary", "info auxv", "info proc", "info proc mappings", "info proc stat", "info files", "print $_siginfo", "print $_", "info inferiors", "info program", "up", "info locals", "print $sp", "frame 0", "info symbol $pc",
+         "info line *$pc", "disassemble $pc,+30", "print $rip = 5", "set var *(char *)$sp = 1", "print *(char *)0", "stepi", "next", "continue", "finish", "until", "print getpid()", "call (int)getpid()", "checkpoint", "break main", "info breakpoints",
+         "generate-core-file x", "kill", "thread 2", "bt 1", "print/x $rsp", "x/2xg $sp", "detach", "bt", "info inferiors", "info registers rip"]
+
+
+def cores(ours):
+    ulimit = "ulimit -c unlimited; "
+
+    def written(row):
+        """The core files of one program, by who wrote them."""
+        folder, (what, way) = row
+        name, *args = what.split()
+        program = str(harness.build(name))
+        out = {}
+        for who, tool in (("gdb", run.GDB), ("npkdebug", ours)):
+            path = f"{folder}/{name}.{who}"
+            subprocess.run([*tool, "-q", "-nx", "-batch", *(w for c in [*way, f"generate-core-file {path}"] for w in ("-ex", c)), "--args", program, *args], stdin=subprocess.DEVNULL, capture_output=True, env=ENV, timeout=120)
+            out[who] = path
+        return program, what, out
+
+    def one(row):
+        program, what, who, path = row
+        said = [ask(tool, [f"core-file {path}", *ASKED], program=(program,), size=len(ASKED) + 1) for tool in (run.GDB, ours)]
+        rows = [(f"{what}, by {who}: {c}", *(talks_.plain(re.sub(rf"(?m)^(?:{harness.OF_ITSELF.pattern})\n", "", t)) for t in pair)) for c, *pair in zip(["core-file", *ASKED], *said)]
+        # Some processors keep the wide registers in an area of a size that gdb doesn't know. Then it leaves them out, also those of
+        # its own files, or has no values for them (doc 02 §9)
+        there = [ask(tool, [f"core-file {path}", "info registers xmm1 ymm1 k1 pl3_ssp"], program=(program,), size=2)[-1] for tool in (run.GDB, ours)]
+        if ".reg-xstate" in said[0][0] or len(re.findall(r"(?m)^(ymm1|k1) ", there[0])) < len(re.findall(r"(?m)^(ymm1|k1) ", there[1])):
+            blind.add(who)
+            rows = [(c, *("".join(sorted(line for line in re.sub(r"(?m)^warning: .*\.reg-xstate/.*\n", "", t).splitlines(True) if not (" registers" in c or "all-registers" in c) or not WIDE.match(line))) for t in pair))
+                    for c, *pair in rows]
+        # gdb's own file lacks the stack of a thread (doc 02 §9). It takes the whole command line for the name of the program, and doesn't
+        # know a thread's address in a static program
+        def allowed(r):
+            theirs, mine = (re.sub(r"Thread 0x\w+ \(LWP N\)", "LWP N", re.sub(r" +", " ", x)) for x in r[1:])
+            return who == "gdb" and what == "threads" or r[0].endswith("info proc") and args_of(r[1]) == r[2] or name_of(what) == "calls-static" and theirs == mine
+        return len(rows), [r for r in rows if r[1] != r[2] and not allowed(r)]
+
+    def args_of(said):
+        return re.sub(r"^exe = '(\S+) [^']*'", r"exe = '\1'", said)
+
+    def name_of(what):
+        return what.split()[0]
+
+    def damaged(row):
+        """A file that's cut short, or has other bytes, is read as far as it goes, or refused."""
+        number, path = row
+        chance = random.Random(number)
+        data = bytearray(pathlib.Path(path).read_bytes()[:400000])
+        if number % 3 == 0:
+            del data[chance.randrange(len(data)):]
+        for _ in range(chance.randrange(1, 40) if data else 0):
+            at = chance.randrange(min(len(data), 20000 if number % 2 else 1200))
+            data[at] = chance.choice([0, 255, 127, 1, chance.randrange(256)])
+        bad = pathlib.Path(f"{path}.{number}")
+        bad.write_bytes(data)
+        try:
+            r = subprocess.run([*ours, "-q", "-nx", "-batch", *(w for c in [f"core-file {bad}", "info threads", "bt 20", "info registers", "info auxv", "info proc mappings", "info files", "x/40xb $sp", "print $_siginfo", "info sharedlibrary"] for w in ("-ex", c))],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=ENV, timeout=60)
+            said, ended = r.stdout, r.returncode
+        except subprocess.TimeoutExpired:
+            said, ended = "", "no end after 60 seconds"
+        bad.unlink()
+        return [] if ended in (0, 1) and "something is wrong in npkdebug itself" not in said else [(f"damaged file {number} of {path}", "an end", f"{ended}: {said[-300:]}")]
+
+    def relaid(path):
+        """The registers are the same if the file comes from another kind of processor, whose wide ones lie elsewhere."""
+        data = pathlib.Path(path).read_bytes()
+        heads = struct.unpack_from("<Q", data, 32)[0]
+        kind, _, at, _, _, size = next(h for h in (struct.unpack_from("<IIQQQQ", data, heads + i * 56) for i in range(struct.unpack_from("<H", data, 56)[0])) if h[0] == 4)
+        notes, end = [], at + size
+        while at < end:
+            name, length, number = struct.unpack_from("<III", data, at)
+            body = at + 12 + ((name + 3) & ~3)
+            notes.append((number, data[at + 12:at + 12 + name], data[body:body + length]))
+            at = body + ((length + 3) & ~3)
+        parts = {p: (where, n) for number, _, body in notes if number == 0x205 for p, _, where, n in struct.iter_unpack("<4I", body)}
+        ways = {"amd": ({2: 576, 5: 832, 6: 896, 7: 1408, 9: 2432}, 2440), "amd without keys": ({2: 576, 5: 832, 6: 896, 7: 1408}, 2432), "avx": ({2: 576}, 832), "intel": ({2: 576, 5: 1088, 6: 1152, 7: 1664, 9: 2688}, 2696)}
+        asked_ = [f"print {w}" for w in ("$mxcsr", "$xmm1", "$ymm1", "$ymm15", "$zmm1", "$zmm20", "$k1", "$k7", "$pkru")]
+        known = dict(zip(asked_, ask(ours, [f"core-file {path}", *asked_], size=20)[1:]))
+        needs = {"$ymm1": 2, "$ymm15": 2, "$zmm1": 6, "$zmm20": 7, "$k1": 5, "$k7": 5, "$pkru": 9}
+        bad, n = [], 0
+        for way, (places, length) in ways.items():
+            for said in (True, False):
+                new = []
+                for number, name, body in notes:
+                    if number == 0x202:
+                        x = bytearray(body[:576]) + bytes(length - 576)
+                        for p, where in places.items():
+                            if p in parts:
+                                x[where:where + parts[p][1]] = body[parts[p][0]:parts[p][0] + parts[p][1]]
+                        body = bytes(x)
+                    if number == 0x205:
+                        if not said:
+                            continue
+                        body = b"".join(struct.pack("<4I", p, 0, where, parts[p][1]) for p, where in places.items() if p in parts)
+                    new.append(struct.pack("<III", len(name), len(body), number) + name + bytes(-len(name) % 4) + body + bytes(-len(body) % 4))
+                # Only the head, one segment and the notes: there's no memory to ask for
+                text = b"".join(new)
+                out = pathlib.Path(f"{path}.relaid")
+                out.write_bytes(data[:32] + struct.pack("<Q", 64) + data[40:56] + struct.pack("<H", 1) + data[58:64] + struct.pack("<IIQQQQQQ", 4, 4, 120, 0, 0, len(text), 0, 4) + text)
+                for c, x in zip(asked_, ask(ours, [f"core-file {out}", *asked_], size=20)[1:]):
+                    part = needs.get(c.split()[1])
+                    if part is None or part in places and part in parts:
+                        n += 1
+                        if re.sub(r"^\$\d+ = ", "", x) != re.sub(r"^\$\d+ = ", "", known[c]):
+                            bad.append((f"registers laid out as on {way}, {'said' if said else 'not said'}: {c}", known[c], x))
+        return n, bad
+
+    blind = set()
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as folder, concurrent.futures.ThreadPoolExecutor(6) as pool:
+        made = list(pool.map(written, [(folder, row) for row in CORES.items()]))
+        # The kernel writes one too, if this machine lets it, or its service keeps it
+        rows = [(program, what, who, path) for program, what, files in made for who, path in files.items()]
+        subprocess.run(["bash", "-c", ulimit + f"cd {folder}; {made[0][0]} fault"], stdin=subprocess.DEVNULL, capture_output=True)
+        rows += [(made[0][0], "signals fault", "the kernel", str(p)) for p in pathlib.Path(folder).glob("core*")]
+        asked, wrong = 0, []
+        for n, bad in pool.map(one, rows):
+            asked += n
+            wrong += bad
+        for bad in pool.map(damaged, [(i, made[i % 2][2]["npkdebug"]) for i in range(120)]):
+            asked += 1
+            wrong += bad
+        n, bad = relaid(made[0][2]["npkdebug"])
+        asked += n
+        wrong += bad
+    if blind:
+        print(f"cores: gdb can't read this processor's wide registers from the files by {' and '.join(sorted(blind))}, so they weren't compared")
+    return asked, wrong
+
+
+def strings(ours):
+    """Texts made at random: runs, characters of several bytes, bytes that are none, and an end at every place."""
+    chance, count = random.Random(5), 800
+
+    def one():
+        out = []
+        while len(out) < 300:
+            roll = chance.random()
+            if roll < 0.35:
+                out += [0] * chance.choice([1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 15, 16, 20])
+            elif roll < 0.6:
+                out += [chance.randrange(32, 127) for _ in range(chance.randrange(1, 12))]
+            elif roll < 0.7:
+                out += [chance.randrange(32, 127)] * chance.randrange(8, 20)
+            elif roll < 0.85:
+                out += list(chr(chance.choice([0xE4, 0x724, 0x20AC, 0x1F600, 0x378, 0x300, 0x85, 0xA0])).encode())
+            else:
+                out += [chance.randrange(128, 256) for _ in range(chance.randrange(1, 6))]
+        return out[:chance.choice([300, 250, 210, 202, 201, 200, 40, 7])]
+
+    def signs(text):
+        """One after the other, so that it doesn't matter how they're put together, and what comes behind them."""
+        front, sign, end = text.partition("<incomplete sequence")
+        out = []
+        for one, times, many in re.findall(r"""'(\\\d{3}|\\.|.)' <repeats (\d+) times>|"((?:\\\d{3}|\\.|[^"\\])*)\"""", front):
+            out += [one] * int(times) if times else re.findall(r"\\\d{3}|\\.|.", many)
+        return out, sign + end
+
+    def same(theirs, mine):
+        """gdb leaves out what stands in front of an incomplete character (doc 02 §9)."""
+        (x, end), (y, other) = signs(theirs), signs(mine)
+        more = y[len(x):]                              # one character, which may be shown as several bytes
+        return end != "" and end == other and x == y[:len(x)] and (len(more) == 1 or 1 < len(more) <= 4 and all(re.fullmatch(r"\\\d{3}", m) for m in more))
+
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as folder:
+        source = "".join(f"{chance.choice(['char', 'unsigned char'])} a{i}[] = {{{', '.join(f'(char){x}' for x in one())}}};\n" for i in range(count))
+        pathlib.Path(folder, "texts.c").write_text(source + "int main(void) { return 0; }\n")
+        subprocess.run(["gcc", "-w", "-g", "texts.c", "-o", "texts"], cwd=folder, check=True)
+        commands = [c for i in range(count) for c in ([f"print a{i}"] if i % 4 else ["set print elements 20", f"print a{i}", "set print elements 200"])]
+        theirs, mine = (ask(tool, commands, program=("texts",), folder=folder, size=len(commands)) for tool in (run.GDB, ours))
+    rows = [(c, talks_.plain(x), talks_.plain(y)) for c, x, y in zip(commands, theirs, mine)]
+    return len(rows), [r for r in rows if r[1] != r[2] and not same(*r[1:])]
+
+
 def calls(ours):
     with tempfile.TemporaryDirectory() as folder:
         return calls_.run(ours, pathlib.Path(folder))
+
+
+def apart(theirs, ours):
+    """Two answers from the first line on that differs, for a long one is the same for most of its length."""
+    a, b = theirs.split("\n"), ours.split("\n")
+    n = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    # Also a line may be long
+    x, y = "\n".join(a[n:]), "\n".join(b[n:])
+    k = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+    k = max(0, k - 150)
+    where = "" if n == 0 else f"(line {n + 1}) "
+    return where + repr(x[k:k + 400]), where + repr(y[k:k + 400])
 
 
 def main():
@@ -269,14 +463,15 @@ def main():
     if a.only:
         talks_.TALKS = {k: v for k, v in talks_.TALKS.items() if any(w in k for w in a.only.split(","))}
         assert talks_.TALKS, f"no talk has {a.only} in its name"
-    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "calls": calls, "threads": threads}
+    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
     bad = 0
     chosen = a.parts or list(parts)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for part, (asked, wrong) in zip(chosen, pool.map(lambda p: parts[p]([a.tool, *run.GDB[-2:]]), chosen)):
             bad += len(wrong)
             for command, theirs, ours in wrong if a.all else wrong[:12]:
-                print(f"{part}: {command}\n  gdb:      {theirs[:400]!r}\n  npkdebug: {ours[:400]!r}")
+                x, y = apart(theirs, ours)
+                print(f"{part}: {command}\n  gdb:      {x}\n  npkdebug: {y}")
             print(f"{part}: {asked - len(wrong)} of {asked} have gdb's answer")
     return 1 if bad else 0
 

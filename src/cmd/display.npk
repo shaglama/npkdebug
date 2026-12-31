@@ -50,8 +50,10 @@ func:block_of_tree = DieRef(Desk->:d, Tree->:t) never fails {
         Place:p = raw place_of(@d.s, @d.dw, x.meaning.entry);
         Walk:w = p.walk;
         if (p.entry.tag != TAG_VARIABLE && p.entry.tag != TAG_FORMAL_PARAMETER) { continue; }
-        // What has an address of its own is there without a frame
+        if (raw is_written_down(d, x.meaning.entry)) { continue; }
+        // What has an address of its own is there without a frame, and what isn't there at all needs none either
         Saying:v = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOCATION);
+        if (v.what == Said.Nothing || (v.what == Said.Bytes && v.len == 0i64)) { continue; }
         if (v.what == Said.Bytes && v.len > 0i64) { uint64:op = (raw get8(raw said_bytes(v), 0i64)) => uint64; if (op == OP_ADDR || op == OP_ADDRX) { continue; } }
         if ((raw is_so(@d.dw.abbrevs, @w, p.entry, AT_EXTERNAL))) { continue; }
         for (int64:k in 0i64...blocks.count) {
@@ -62,20 +64,32 @@ func:block_of_tree = DieRef(Desk->:d, Tree->:t) never fails {
     }
     pass is (best < 0i64) : NO_DIE : blocks[best];
 };
-func:is_inside = bool(Desk->:d, DieRef:block) never fails {
-    if (block.of.i == 0i64) { pass true; }
+// The frame that a block belongs to: the chosen one, or if that's of a folded function, one of those that it's folded into. Without a
+// block it's the chosen one.
+func:frame_for = bool(Desk->:d, DieRef:block, FrameId->:out) never fails {
+    if (block.of.i == 0i64) { if (raw runs(d)) { (<-out) = raw chosen_frame(d); d.failed = false; } pass true; }
     if (!(raw runs(d))) { pass false; }
-    Scene:s = raw scene_here(d);
-    if (d.failed) { d.failed = false; pass false; }
-    List<DieRef>:blocks = raw blocks_of(d, @s);
-    for (int64:i in 0i64...blocks.count) { if (blocks[i].at == block.at && blocks[i].of.i == block.of.i) { pass true; } }
+    FrameId:f = raw chosen_frame(d);
+    if (d.failed || f.i == 0i64) { d.failed = false; pass false; }
+    int64:own = d.frames[f.i].physical;
+    while (true) unbounded {                                   // each round goes one frame further out, and a function is folded into few
+        Scene:s = raw scene_of(d, f);
+        List<DieRef>:blocks = raw blocks_of(d, @s);
+        for (int64:i in 0i64...blocks.count) { if (blocks[i].at == block.at && blocks[i].of.i == block.of.i) { (<-out) = f; pass true; } }
+        if (!(raw has_frame(d, d.s.frames[f.i].level + 1i64))) { pass false; }
+        f = FrameId{ i: f.i + 1i64 };
+        if (d.frames[f.i].physical != own) { pass false; }
+    }
     pass false;
 };
 
 func:show_one = NIL(Desk->:d, int64:i) never fails {
     Display:x = d.run.displays[i];
-    if (!(raw is_inside(d, x.block))) { pass NIL; }
     string:words = raw copy_of(string_from_bytes(d.run.display_words[i].ptr, d.run.display_words[i].len));
+    if (x.is_new && (raw runs(d))) { x.is_new = false; drop look_up_names(d, @x, words); d.failed = false; d.run.displays[i] = x; }
+    Scene:s = x.made_in;
+    s.frame = NO_FRAME;
+    if (!(raw frame_for(d, x.block, @s.frame))) { pass NIL; }
     Mark:m = raw values_mark(d);
     drop say_number(d, x.number);
     drop say(d, ": ");
@@ -87,7 +101,7 @@ func:show_one = NIL(Desk->:d, int64:i) never fails {
         drop put_byte(@d.out, 32u8);
         drop say(d, words);
         drop say(d, is (x.count != 1i64 || x.format == 105u8) : "\n" : "  ");
-        uint64:from_ = raw place_to_look(d, words);
+        uint64:from_ = raw place_in_scene(d, words, s);
         if (!d.failed && x.format == 105u8) { drop examine_insns(d, from_, x.count); }
         else if (!d.failed) { Look:l = raw look_now(d); drop show_pieces(d, from_, x.count, x.format, x.size, @l); }
         if (d.failed) { drop say_trouble(d); }
@@ -97,7 +111,7 @@ func:show_one = NIL(Desk->:d, int64:i) never fails {
     if (x.format != 0u8) { drop put_byte(@d.out, 47u8); drop put_byte(@d.out, x.format); drop put_byte(@d.out, 32u8); }
     drop say(d, words);
     drop say(d, " = ");
-    ValueId:v = raw value_of_words(d, words);
+    ValueId:v = raw value_in_scene(d, words, s);
     Look:l = raw look_now(d);
     l.format = x.format;
     if (!d.failed && x.format != 0u8 && !(raw is_format(x.format))) { drop undefined_format(d, x.format); }
@@ -107,7 +121,7 @@ func:show_one = NIL(Desk->:d, int64:i) never fails {
     drop values_drop(d, m);
     pass NIL;
 };
-func:say_trouble = NIL(Desk->:d) never fails { drop put_trouble(d, @d.out); drop say_line(d, ""); pass NIL; };
+func:say_trouble = NIL(Desk->:d) never fails { d.failed = false; string:why = raw buf_copy(@d.said); drop say(d, "<error: "); drop say(d, why); drop say_line(d, ">"); pass NIL; };
 
 pub func:show_displays = NIL(Desk->:d) never fails {
     if (d.failed) { pass NIL; }
@@ -115,9 +129,20 @@ pub func:show_displays = NIL(Desk->:d) never fails {
     pass NIL;
 };
 
+// What the names of an expression mean here, and where it means something at all.
+func:look_up_names = NIL(Desk->:d, Display->:x, string:words) never fails {
+    Scene:s = raw scene_here(d);
+    if (d.failed) { pass NIL; }
+    Tree:t = raw read_expression(d, words, 0i64, s, true);
+    if (d.failed) { pass NIL; }
+    x.made_in = s;
+    x.block = raw block_of_tree(d, @t);
+    pass NIL;
+};
+
 func:add_display = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { drop show_displays(d); pass NIL; }
-    Display:x = Display{ number: 0i64, enabled: true, count: 1i64, format: 0u8, size: 0u8, block: NO_DIE };
+    Display:x = Display{ number: 0i64, enabled: true, count: 1i64, format: 0u8, size: 0u8, block: NO_DIE, made_in: NO_SCENE, is_new: !(raw runs(d)) };
     int64:at = 0i64;
     if ((raw byte_at(words, 0i64)) == 47u8) {
         Asked:a = raw read_format(d, words, 1i64);
@@ -131,11 +156,8 @@ func:add_display = NIL(Desk->:d, string:words) never fails {
     while (at < words.len) decreases words.len - at { if (!(raw is_blank(raw byte_at(words, at)))) { break; } at = at + 1i64; }
     string:rest = raw copy_of(raw from(words, at));
     if (rest.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (expression to compute)."); pass NIL; }
-    Scene:s = raw scene_here(d);
+    drop look_up_names(d, @x, rest);
     if (d.failed) { pass NIL; }
-    Tree:t = raw read_expression(d, rest, 0i64, s, true);
-    if (d.failed) { pass NIL; }
-    x.block = raw block_of_tree(d, @t);
     d.run.last_display = d.run.last_display + 1i64;
     x.number = d.run.last_display;
     drop list_push(@d.run.displays, x);
@@ -169,19 +191,17 @@ func:change_displays = NIL(Desk->:d, string:words, Doing:what) never fails {
         for (int64:i in 0i64...d.run.displays.count) { Display:x = d.run.displays[i]; x.enabled = what == Doing.SwitchOn; d.run.displays[i] = x; }
         pass NIL;
     }
-    int64:at = 0i64;
-    while (at < words.len && !d.failed) unbounded {            // each round takes a word
-        Span:x = raw next_span(d, words, @at);
-        if (x.flaw != Flaw.None) { drop say_flaw_of(d, @x, "display"); if (x.flaw == Flaw.Empty) { break; } continue; }
-        for (int64:n in x.first...(x.last + 1i64)) {
-            int64:row = 0i64 - 1i64;
-            for (int64:i in 0i64...d.run.displays.count) { if (d.run.displays[i].number == n) { row = i; } }
-            if (row < 0i64) { drop say(d, "No display number "); drop say_number(d, n); drop say_line(d, "."); continue; }
-            if (what == Doing.Remove) { drop take_away(d, row); continue; }
-            Display:y = d.run.displays[row];
-            y.enabled = what == Doing.SwitchOn;
-            d.run.displays[row] = y;
-        }
+    Numbers:l = raw numbers_new();
+    int64:n = 0i64;
+    while (raw next_number(d, words, @l, @n)) unbounded {      // each round takes a number
+        if (n == 0i64) { drop bad_number(d, "display", l.word); continue; }
+        int64:row = 0i64 - 1i64;
+        for (int64:i in 0i64...d.run.displays.count) { if (d.run.displays[i].number == n) { row = i; } }
+        if (row < 0i64) { drop say(d, "No display number "); drop say_number(d, n); drop say_line(d, "."); continue; }
+        if (what == Doing.Remove) { drop take_away(d, row); continue; }
+        Display:y = d.run.displays[row];
+        y.enabled = what == Doing.SwitchOn;
+        d.run.displays[row] = y;
     }
     pass NIL;
 };
@@ -196,7 +216,8 @@ func:info_display = NIL(Desk->:d) never fails {
         if (x.size != 0u8) { drop put_byte(@d.out, 47u8); drop say_number(d, x.count); drop put_byte(@d.out, x.size); drop put_byte(@d.out, x.format); drop put_byte(@d.out, 32u8); }
         else if (x.format != 0u8) { drop put_byte(@d.out, 47u8); drop put_byte(@d.out, x.format); drop put_byte(@d.out, 32u8); }
         drop say(d, raw copy_of(string_from_bytes(d.run.display_words[i].ptr, d.run.display_words[i].len)));
-        if (!(raw is_inside(d, x.block))) { drop say(d, " (cannot be evaluated in the current context)"); }
+        FrameId:somewhere = NO_FRAME;
+        if (!(raw frame_for(d, x.block, @somewhere))) { drop say(d, " (cannot be evaluated in the current context)"); }
         drop say_line(d, "");
     }
     pass NIL;

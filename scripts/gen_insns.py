@@ -23,9 +23,9 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-FROM = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "../npkasm").resolve()
-if not (FROM / "src/encode/insn_table.npk").exists():
-    FROM = pathlib.Path("/home/randy/Workspace/REPOS/npkasm")
+# Beside this repository, also when this is a worktree somewhere below it
+BESIDE = next((up / "npkasm" for up in ROOT.parents if (up / "npkasm/src/encode/insn_table.npk").exists()), ROOT / "../npkasm")
+FROM = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else BESIDE).resolve()
 BASE = 35                       # a cell is a character whose code is this much more than its value
 
 # --- npkasm's rows, whose cells src/contracts/encoder_spec.npk there explains -----------------------------------------------------

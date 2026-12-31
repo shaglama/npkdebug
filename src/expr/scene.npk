@@ -95,11 +95,10 @@ func:names_below = NIL(Desk->:d, Walk->:w, Entry:e, UnitId:of, List<DieRef>->:ou
     Entry:c = raw first_child(@d.dw.abbrevs, w, e);
     while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
         DieRef:here_ = DieRef{ of: of, at: c.at };
-        if (raw is_data(c.tag)) {
-            bool:again_ = false;
-            for (int64:i in 0i64...said_already.count) { DieRef:x = (<-said_already)[i]; if (x.at == c.at && x.of.i == of.i) { again_ = true; } }
-            if (!again_) { drop list_push(out, here_); }
-        }
+        bool:again_ = false;
+        for (int64:i in 0i64...said_already.count) { DieRef:x = (<-said_already)[i]; if (x.at == c.at && x.of.i == of.i) { again_ = true; } }
+        if (again_) { }
+        else if (raw is_data(c.tag)) { drop list_push(out, here_); }
         // A block without code of its own has nothing but names, and they belong to the one around it
         else if (depth < 20i64 && (raw is_block(c.tag)) && !(raw says(@d.dw.abbrevs, w, c, AT_LOW_PC)) && !(raw says(@d.dw.abbrevs, w, c, AT_RANGES)) && !(raw says(@d.dw.abbrevs, w, c, AT_ABSTRACT_ORIGIN))) {
             drop names_below(d, w, c, of, out, said_already, depth + 1i64);
@@ -125,6 +124,12 @@ pub func:names_of_block = NIL(Desk->:d, DieRef:block, List<DieRef>->:out) never 
         Entry:e = raw entry_at(@d.dw.abbrevs, @w, x.at);
         Saying:from_ = raw said_by(@d.dw.abbrevs, @w, e, AT_ABSTRACT_ORIGIN);
         if (from_.what != Said.Nothing) { drop list_push(@there, raw led_to(@d.s, @d.dw, @w, from_)); }
+    }
+    // A block of it that has code here speaks for itself
+    Entry:c = raw first_child(@d.dw.abbrevs, @w, p.entry);
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        if (raw is_block(c.tag)) { Saying:from_ = raw said_by(@d.dw.abbrevs, @w, c, AT_ABSTRACT_ORIGIN); if (from_.what != Said.Nothing) { drop list_push(@there, raw led_to(@d.s, @d.dw, @w, from_)); } }
+        c = raw next_sibling(@d.dw.abbrevs, @w, c);
     }
     Place:m = raw place_of(@d.s, @d.dw, model);
     Walk:mw = m.walk;
@@ -256,7 +261,13 @@ pub func:look_up_in = Meaning(Desk->:d, DieRef:block, string:name) never fails {
             pass m;
         }
     }
-    pass raw own_type(d, block, name, false);
+    Meaning:t = raw own_type(d, block, name, false);
+    if (t.kind != MeaningKind.Nothing) { pass t; }
+    // Inside of a folded function its name means this copy, which nobody outside can name
+    if ((raw tag_at(d, block)) == TAG_INLINED_SUBROUTINE) {
+        if (raw same(raw name_at(d, block), name)) { t.kind = MeaningKind.Function; t.entry = block; t.local = true; }
+    }
+    pass t;
 };
 // A name of a block and the ones around it.
 pub func:look_up_local = Meaning(Desk->:d, Scene->:s, string:name) never fails {
@@ -461,7 +472,7 @@ pub func:value_at_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
     bool:was = d.failed;
     // Of what lies in the function, folded or not, the function's own call counts
     a.frame = FrameId{ i: d.frames[f.i].physical };
-    RegSaid:v = raw entry_value(d, @a, Block{ at: b.at, len: 1i64 });
+    RegSaid:v = raw entry_value(d, @a, Block{ at: b.at, len: 1i64 }, 0i64);
     d.failed = was;
     if (!v.good) { pass NO_VALUE; }
     TypeId:t = raw type_of_entry(d, e);
@@ -470,6 +481,15 @@ pub func:value_at_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
 };
 
 // The value of a variable, a parameter, a function or a constant, for a frame.
+// Whether a variable is only a number that the compiler wrote down, so that it's the same everywhere and lies nowhere.
+pub func:is_written_down = bool(Desk->:d, DieRef:e) never fails {
+    if (e.of.i == 0i64) { pass false; }
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    if (p.entry.tag != TAG_VARIABLE && p.entry.tag != TAG_FORMAL_PARAMETER) { pass false; }
+    Saying:v = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CONST_VALUE);
+    pass v.what != Said.Nothing;
+};
 pub func:value_of_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
     Place:p = raw place_of(@d.s, @d.dw, e);
     Walk:w = p.walk;
@@ -478,7 +498,7 @@ pub func:value_of_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
         TypeId:t = raw type_of(d, raw parent_of(d, e));
         pass raw value_of_constant(d, t, raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CONST_VALUE));
     }
-    if (p.entry.tag == TAG_SUBPROGRAM) {
+    if (p.entry.tag == TAG_SUBPROGRAM || p.entry.tag == TAG_INLINED_SUBROUTINE) {
         uint64:at = raw function_start(@d.dw, @w, p.entry);
         if (at == 0u64) {
             // Folded in everywhere, or only declared here

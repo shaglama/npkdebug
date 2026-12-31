@@ -20,6 +20,8 @@ use "./settings.npk".*;
 use "./typed.npk".*;
 use "./framing.npk".*;
 use "./running.npk".*;
+use "../target/core.npk".*;
+use "../contracts/elf_spec.npk".*;
 
 // --- files that the kernel makes up -----------------------------------------------------------------------------------------------------
 
@@ -53,7 +55,7 @@ pub func:link_of = string(string:path) never fails {
 };
 pub func:in_proc = string(int64:id, string:file) never fails { pass string_concat(raw numbered("/proc/", id), file); };
 // The next line of a text, without its end.
-func:next_line = string(string:t, int64->:at) never fails {
+pub func:next_line = string(string:t, int64->:at) never fails {
     int64:from_ = <-at;
     int64:ends = raw find_byte(t, 10u8, from_);
     if (ends < 0i64) { ends = t.len; }
@@ -61,7 +63,7 @@ func:next_line = string(string:t, int64->:at) never fails {
     pass raw copy_of(raw part(t, from_, ends));
 };
 // A command line as it's typed: the kernel has a zero behind each word.
-func:command_line = string(int64:id) never fails {
+pub func:command_line = string(int64:id) never fails {
     string:raw_ = raw whole(raw in_proc(id, "/cmdline"));
     Buf:o = raw buf_new();
     int64:n = raw_.len;
@@ -69,7 +71,7 @@ func:command_line = string(int64:id) never fails {
     for (int64:i in 0i64...n) { uint8:c = raw byte_at(raw_, i); drop put_byte(@o, is (c == 0u8) : 32u8 : c); }
     pass raw buf_take(@o);
 };
-func:comm_of = string(int64:id) never fails { string:t = raw whole(raw in_proc(id, "/comm")); pass raw copy_of(raw trim(t)); };
+pub func:comm_of = string(int64:id) never fails { string:t = raw whole(raw in_proc(id, "/comm")); pass raw copy_of(raw trim(t)); };
 
 // --- info proc -----------------------------------------------------------------------------------------------------------------------------
 
@@ -160,7 +162,28 @@ fixed int64:P_EXE = 4i64;
 fixed int64:P_MAPPINGS = 8i64;
 fixed int64:P_STATUS = 16i64;
 fixed int64:P_STAT = 32i64;
+// A core file only knows which files were where.
+func:info_proc_of_core = NIL(Desk->:d, int64:parts) never fails {
+    int64:row = d.s.processes[d.s.here_process.i].core;
+    if ((parts & (P_EXE | P_MAPPINGS)) == 0i64) { drop wrong(d, Code.RunNoProgram, "unable to handle request"); pass NIL; }
+    if ((parts & P_EXE) != 0i64) { drop say(d, "exe = '"); drop say(d, raw core_program(@d.g.cores[row], raw core_auxiliary(@d.g.cores[row], AUX_ENTRY))); drop say(d, "'\n"); }
+    if ((parts & P_MAPPINGS) == 0i64) { pass NIL; }
+    drop say(d, "Mapped address spaces:\n\nStart Addr         End Addr           Size               Offset             File \n");
+    for (int64:i in 0i64...d.g.cores[row].maps.count) {
+        CoreMap:m = d.g.cores[row].maps[i];
+        drop put_address(@d.out, m.low);
+        drop say(d, " ");
+        drop put_address(@d.out, m.high);
+        drop say(d, " ");
+        drop put_hex_cell(d, m.high -% m.low, 18i64);
+        drop put_hex_cell(d, m.offset, 18i64);
+        drop say(d, raw map_name(@d.g.cores[row], i));
+        drop say(d, " \n");
+    }
+    pass NIL;
+};
 func:info_proc = NIL(Desk->:d, string:words, int64:parts) never fails {
+    if (words.len == 0i64 && (raw is_core(d))) { drop info_proc_of_core(d, parts); pass NIL; }
     int64:id = is (raw runs(d)) : d.s.processes[d.s.here_process.i].id : 0i64;
     if (words.len > 0i64) {
         Number:n = raw digits(words, 0i64, 10u64);
@@ -208,9 +231,13 @@ func:info_auxv = NIL(Desk->:d) never fails {
     if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "The program has no auxiliary information now."); pass NIL; }
     Block:b = raw block_new(8192i64);
     defer { drop block_free(@b); }
-    int64:f = raw k_open(raw in_proc(d.s.processes[d.s.here_process.i].id, "/auxv"), OPEN_READ);
-    int64:n = is (f < 0i64) : 0i64 : raw k_read(f, b.at, 8192i64);
-    drop k_close(f);
+    int64:n = 0i64;
+    if (raw is_core(d)) { n = raw core_words(@d.g.cores[d.s.processes[d.s.here_process.i].core], b); }
+    else {
+        int64:f = raw k_open(raw in_proc(d.s.processes[d.s.here_process.i].id, "/auxv"), OPEN_READ);
+        n = is (f < 0i64) : 0i64 : raw k_read(f, b.at, 8192i64);
+        drop k_close(f);
+    }
     int64:at = 0i64;
     while (at + 16i64 <= n) decreases n - at {
         uint64:kind = raw get64(b, at);
@@ -319,7 +346,7 @@ func:field = string(string:line, int64:n) never fails {
 };
 func:field_number = int64(string:line, int64:n) never fails { Number:x = raw digits(raw field(line, n), 0i64, 10u64); pass is (x.good) : (x.value & 9223372036854775807u64) =>! int64 : 0i64; };
 // A field of /proc/PID/stat behind the name, counted as the kernel's manual does. The state is number 3.
-func:stat_field = int64(string:stat, int64:n) never fails {
+pub func:stat_field = int64(string:stat, int64:n) never fails {
     int64:close = stat.len - 1i64;
     while (close > 0i64) decreases close { if ((raw byte_at(stat, close)) == 41u8) { break; } close = close - 1i64; }
     pass raw field_number(raw copy_of(raw trim(raw from(stat, close + 1i64))), n - 3i64);

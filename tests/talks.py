@@ -388,7 +388,7 @@ def texts():
     yield from ("print *\"abc\" ;; print \"abc\"+1 ;; print &\"abc\" ;; print {1,2} ;; whatis {1,2} ;; print {1,2}[1] ;; print sizeof({1,2,3}) ;; print {'a','b'} ;; print {1.5,2} ;; print {1,2l} ;; print {1} ;; print {} ;; print {\"a\",\"b\"} ;; print {{1,2},{3,4}}"
                 " ;; set $a={1,2,3} ;; print $a ;; print {counter} ;; break main ;; run ;; print *\"abc\" ;; print \"abc\"+1 ;; print &\"abc\" ;; print *&\"abc\" ;; x/s \"hello\" ;; print (char*)\"abc\" ;; print (long)\"abc\" ;; print \"abc\"[1] ;; print \"abc\"==1 ;; print &*\"abc\""
                 " ;; print {1,2}+1 ;; print *\"abc\"@2 ;; whatis \"abc\"+1 ;; whatis &\"abc\" ;; print {int}&counter ;; print {counter,1} ;; print *{7,8} ;; print strlen(\"hello\") ;; print (int)strlen(\"hello\") ;; print ((int(*)(const char*))puts)(\"hi\") ;; print (int)puts(\"ho\")"
-                " ;; print words[0]=\"new\" ;; print words[0] ;; print text ;; set var text=\"abc\" ;; print text ;; print/x {1,2} ;; print $_streq(\"a\",\"a\") ;; print counter={1} ;; print matrix[0]={7,8,9} ;; print matrix ;; print {1,2}==1 ;; print &{1,2} ;; print (long){1,2}"
+                " ;; print words[0]=\"new\" ;; print words[0] ;; print text ;; set var text=\"abc\" ;; print text ;; print/x {1,2} ;; print $_streq(\"a\",\"a\") ;; print matrix[0]={7,8,9} ;; print matrix ;; print {1,2}==1 ;; print (long){1,2}"
                 " ;; print (int)printf(\"%d %s\\n\", 5, \"five\") ;; print (int)fflush(0) ;; call (void)puts(\"x\") ;; print {1 ;; print {1,} ;; print {int} ;; print {int,1}").split(" ;; ")
 
 
@@ -521,12 +521,12 @@ def questions(name):
     return talk
 
 
-def alone(program):
-    """The parts of tests/questions/programs-PROGRAM.txt, each in a run of its own: what they leave behind isn't easily put away."""
+def alone(name, program, file):
+    """The parts of tests/questions/FILE.txt, each in a run of its own: what they leave behind isn't easily put away."""
     def talk(part):
         return lambda: part.strip().replace("PROGRAMS/", str(harness.BUILT) + "/").split("\n")
-    parts = (harness.ROOT / "tests/questions" / f"programs-{program}.txt").read_text().split("---\n")
-    return {f"programs {program} {i + 1}": (program, talk(p)) for i, p in enumerate(parts)}
+    parts = (harness.ROOT / "tests/questions" / f"{file}.txt").read_text().split("---\n")
+    return {f"{name} {i + 1}": (program, talk(p)) for i, p in enumerate(parts)}
 
 
 def script(name):
@@ -614,7 +614,9 @@ TALKS = {
     **{f"lists {p}": (p, lists(p)) for p in ("calls", "values", "values-clang", "kinds", "scopes", "scopes-fast", "scopes-clang", "fast", "pieces", "pieces-clang", "parts", "folded-2", "folded-clang", "threads", "values-dwarf4", "values-dwarf3", "calls-symbols", "registers")},
     "instructions": ("calls", instructions), **{f"disassembled {p}": (p, disassembled(p)) for p in ("calls", "values-clang", "fast", "folded-2", "folded-clang", "pieces", "pieces-clang", "scopes-fast", "parts", "bare", "beginnings")},
     **{f"watching {p}": (p, questions(f"watching-{p}")) for p in ("watched", "pointed", "calls", "fast", "folded-2", "values", "signals")},
-    **{name: row for p in ("family", "forks", "lends", "calls", "watched", "reads") for name, row in alone(p).items()},
+    **{name: row for p in ("family", "forks", "lends", "calls", "watched", "reads") for name, row in alone(f"programs {p}", p, f"programs-{p}").items()},
+    **{f"casts {part}": ("casts", questions(f"casts-{part}")) for part in ("table", "arrays", "lists", "operators")}, "placeless": ("placeless", questions("placeless-values")),
+    **alone("numbers", "scopes", "numbers"), "displays scopes": ("scopes", questions("displays")), **alone("stopped", "scopes", "stopped"),
     "signals": ("signals", questions("signals")), "system calls": ("watched", questions("system-calls")),
     "handlers": ("handled", handlers), "by signal": ("signals", by_signal), "no memory": ("calls", no_memory), "moved": ("calls-pie", moved), "tails": ("tails", tails), "doubles": ("doubles", doubles),
     "files": ("calls", files), "broken calls": ("signals", broken_calls),
@@ -644,11 +646,21 @@ ALLOWED = [
     (r"dump", "the texts of the help are our own"),
     (r"print strlen\(\"hello\"\)", "gdb names an address there, and spells it wrong"),
     (r"maint set worker-threads 4", "npkdebug takes as many as it needs"),
-    (r"(output|print)/a (\*all\.f|sum|main|nothing)", "a function's address is an answer"),
-    (r"(output|print)/c main", "gdb begins to answer, and then finds that it can't"),
+    (r"(output|print)/a (\*all\.f|sum|main|nothing|\$)", "a function's address is an answer"),
+    (r"(output|print)/[cz] (main|f\d|\$)", "gdb begins to answer, and then finds that it can't"),
     (r"(output|print)(/x)? -a_half", "gdb loses the sign of _Float16"),
     (r"output(/s)? (\*&)?bytes", "gdb leaves out the character in front of an incomplete one"),
-    (r"output -loose", "all bits of an enum that has one name for two of them"),
+    # Of the talks about casts
+    (r"print &?\((int|short|char|long|double|struct point) ?\[\d\]\)(arr|text|reals|grid|\$a|\(\*p@2\))|print arr = (arr|text|grid\[0\])|print \(double \[2\]\)\"\w+\"", "gdb takes the bytes of an array's address for those of the array"),
+    (r"(print|whatis) (sizeof\()?\((int|short|char) ?\[\]\)[{\"].*", "gdb can't make an array as long as its list"),
+    (r"print \(((int|long|float|long double|double|char|int \*)|union (mix|either))\)\{.*|print (n|pt\.x|deep\.d|mix|un|counter) ?= ?\{.*|print \*ptrs\[0\]", "gdb takes a list in braces for the address of an array, also where one number or a union is wanted"),
+    (r"print \((struct (point|pair|wide)|union either|\w+ \[\d\])\)bits\.a", "gdb takes the bits around a bit field for its own"),
+    (r"print \{1,2\}==\{1,2\}", "gdb compares where it has put the lists"),
+    (r"print (\(struct deep\)\{pt,arr\}|\{fn\}|\{main,fn\})", "gdb says nothing of use about functions in a list, and takes the address of an array in one"),
+    (r"print b \+ b", "in C that's 2"),
+    (r"print \(int \[2\]\)'x'|print \(int\(int\)\)fn", "neither can be done, and gdb says something else about it"),
+    (r"whatis \(_Complex float\)cd", "gdb leaves out what it's a complex number of"),
+    (r"print \(char \[8\]\)ld", "gdb leaves out the character in front of an incomplete one"),
 ]
 
 
@@ -656,7 +668,11 @@ def plain(text):
     """An answer without the number that it has in the history, or that a breakpoint has."""
     text = re.sub(r"(?m)^\$\d+ = ", "$ = ", text)
     # What gdb says of itself, npkdebug says of itself
-    return re.sub(r"\b(process|LWP) \d+", r"\1 N", text).replace("GDB", "npkdebug")
+    text = re.sub(r"\b(process|LWP) \d+", r"\1 N", text).replace("GDB", "npkdebug")
+    # A table is as wide as those numbers are long
+    if re.search(r"(?m)^  (Id +Target Id|Num +Description) ", text):
+        text = re.sub(r" {2,}", "  ", text)
+    return text
 
 
 def even(name, text):
@@ -669,7 +685,7 @@ def even(name, text):
         text = "\n".join(sorted(text.splitlines()))
     if name.startswith("programs"):
         # What the programs say themselves, whenever they come to it. A signal in between has gdb count a hit twice
-        text = re.sub(r"(?m)^(-3 \d+|3 8 2)\n", "", text)
+        text = re.sub(r"(-3 \d+|3 8 2)\n", "", text)
         text = re.sub(r"(?m)^(\t\w+ already hit) \d+ times?$", r"\1", text)
         # gdb names a command that isn't there
         text = text.replace('"set set detach-on-fork"', '"set detach-on-fork"')

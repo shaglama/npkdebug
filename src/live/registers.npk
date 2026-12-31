@@ -39,6 +39,19 @@ func:load_general = bool(Live->:l, ThreadId:t, int64:task) never fails {
     pass true;
 };
 
+// The registers of a core file's thread, from where they stand in memory. They stay, for the thread never goes on.
+pub func:keep_registers_of_core = NIL(Live->:l, ThreadId:t, int64:general, int64:wide, int64:len) never fails {
+    RegStore:s = raw store_of(l, t);
+    Block:from_ = Block{ at: general, len: USER_REGS_LEN };
+    drop block_copy(s.held, 0i64, from_, 0i64, USER_REGS_LEN);
+    s.has_general = true;
+    drop block_clear(s.held, WIDE_AT, WIDE_ROOM);
+    int64:n = is (len < WIDE_ROOM) : len : WIDE_ROOM;
+    if (n > 0i64) { drop block_copy(s.held, WIDE_AT, Block{ at: wide, len: n }, 0i64, n); s.has_wide = true; }
+    s.wide_len = n;
+    l.stores[t.i] = s;
+    pass NIL;
+};
 func:load_wide = bool(Live->:l, ThreadId:t, int64:task) never fails {
     RegStore:s = raw store_of(l, t);
     if (s.has_wide) { pass true; }

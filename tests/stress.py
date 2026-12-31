@@ -60,8 +60,10 @@ def threads(tool, busy):
         n = [int(x) for x in re.findall(r"hit Breakpoint 1, pass \(n=(\d+)\)", said)]
         return expect("threads one by one", said, r"passed 200 odd 100\n") + ([] if sorted(n) == list(range(200)) else [f"threads one by one: these came: {sorted(n)}"])
 
-    with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        return 9, [x for bad in pool.map(one, ["all", "some", "each"] * 3) for x in bad]
+    # Now and then the news of a new thread come in another order, so it's done often, and several at a time
+    kinds = ["all", "some", "each"] * 3 + ["each"] * 200
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        return len(kinds), [x for bad in pool.map(one, kinds) for x in bad]
 
 
 # --- signals --------------------------------------------------------------------------------------------------------------------

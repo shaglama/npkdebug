@@ -256,7 +256,9 @@ func:checkpoint = NIL(Desk->:d) never fails {
     pass NIL;
 };
 
-func:info_checkpoints = NIL(Desk->:d) never fails {
+func:info_checkpoints = NIL(Desk->:d, string:words) never fails {
+    int64:only = 0i64 - 1i64;
+    if (words.len > 0i64) { only = raw copy_called(d, words, "show"); if (only < 0i64) { pass NIL; } }
     if (d.run.copies.count == 0i64) { drop say_line(d, "No checkpoints."); pass NIL; }
     bool:several = raw has_several(d);
     int64:widest = 9i64;
@@ -269,7 +271,7 @@ func:info_checkpoints = NIL(Desk->:d) never fails {
     for (int64:k in 0i64...d.run.inferiors.count) {
         for (int64:i in 0i64...d.run.copies.count) {
             Copy_:x = d.run.copies[i];
-            if (x.inferior != d.run.inferiors[k].number) { continue; }
+            if (x.inferior != d.run.inferiors[k].number || (only >= 0i64 && i != only)) { continue; }
             bool:active = raw is_chosen(d, i);
             drop say(d, is (active && k == here_) : "* " : "  ");
             Buf:o = raw buf_new();
@@ -313,11 +315,11 @@ func:copy_called = int64(Desk->:d, string:words, string:what) never fails {
         if ((raw inferior_numbered(d, number)) < 0i64) { drop wrong(d, Code.CliWords, "No inferior number '"); drop put_signed(@d.said, number); drop put(@d.said, "'"); pass 0i64 - 1i64; }
         w = raw copy_of(raw from(w, n.len + 1i64));
     }
+    if ((raw copies_of(d, number)) == 0i64) { drop wrong(d, Code.CliWords, "Inferior "); drop put_signed(@d.said, number); drop put(@d.said, " has no checkpoints"); pass 0i64 - 1i64; }
     ValueId:v = raw value_of_words(d, w);
     if (d.failed) { pass 0i64 - 1i64; }
     id = (raw number_in(d, v)) =>! int64;
     if (d.failed) { pass 0i64 - 1i64; }
-    if ((raw copies_of(d, number)) == 0i64) { drop wrong(d, Code.CliWords, "Inferior "); drop put_signed(@d.said, number); drop put(@d.said, " has no checkpoints"); pass 0i64 - 1i64; }
     for (int64:i in 0i64...d.run.copies.count) { if (d.run.copies[i].inferior == number && d.run.copies[i].id == id) { pass i; } }
     drop wrong(d, Code.CliWords, "Invalid checkpoint number ");
     drop put_signed(@d.said, id);
@@ -358,7 +360,7 @@ pub func:checkpoint_command = bool(Desk->:d, int64:id, string:words) never fails
     pick (id) {
         (C_CHECKPOINT) { drop checkpoint(d); },
         (C_RESTART) { drop restart(d, words); },
-        (C_INFO_CHECKPOINTS) { drop info_checkpoints(d); },
+        (C_INFO_CHECKPOINTS) { drop info_checkpoints(d, words); },
         (C_DELETE_CHECKPOINT) { drop drop_checkpoint(d, words, true); },
         (C_DETACH_CHECKPOINT) { drop drop_checkpoint(d, words, false); },
         (*) { pass false; }

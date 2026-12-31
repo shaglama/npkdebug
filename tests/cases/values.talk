@@ -390,3 +390,76 @@ $1 = {addr} <main>
 ! Undefined output format "q".
 > print 1
 $2 = 1
+
+== a_list_in_braces_is_a_value_of_its_type
+program: casts
+>> break fn
+>> run
+> print (struct point){1, 2}
+$1 = {x = 1, y = 2}
+> print (struct deep){{1, 2}, {3}, "abc"}
+$2 = {at = {x = 1, y = 2}, many = {3, 0, 0}, name = "abc\000\000", d = 0, un = {inner = 0}}
+> print pt = {5, 6}
+$3 = {x = 5, y = 6}
+> print deep.name = "xy"
+$4 = "xy\000\000\000"
+> print (int [3]){1, 2}
+$5 = {1, 2, 0}
+> print (struct point){1, 2, 3}
+! too many initializers
+> print (int [2]){1, 2, 3}
+! Too many array elements
+> print bits = {9, 1, 2}
+$6 = {a = 1, b = 1, c = 2}
+> print v4 == {1, 2, 3, 4}
+$7 = 1
+
+== a_list_is_as_long_as_its_type_leaves_open
+program: casts
+differs: C it can't count the parts of a list, and takes the list for an address where one number or a union is wanted
+>> break fn
+>> run
+> print (int []){1, 2, 3}
+$1 = {1, 2, 3}
+> print (int){5}
+$2 = 5
+> print (union mix){{1, 2}}
+$3 = {p = {x = 1, y = 2}, d = 4.2439915824246103e-314, c = "\001\000\000\000\002\000\000"}
+> print n = {6}
+$4 = 6
+
+== a_cast_of_an_array_keeps_what_is_in_it
+program: casts
+differs: A it takes the bytes of the array's address for those of the array, and `arr = arr` writes them into the program
+>> break fn
+>> run
+> print (int [2])arr
+$1 = {1, 2}
+> print (short [4])arr
+$2 = {1, 0, 2, 0}
+> print arr = arr
+$3 = {1, 2}
+> print (short [])arr
+$4 = {1, 0, 2, 0}
+
+== what_lies_nowhere_has_no_address
+program: placeless
+>> break f
+>> run
+> print &x
+! Address requested for identifier "x" which is in register $rdi
+> print &gone
+! Can't take address of "gone" which isn't an lvalue.
+> print arr+1
+! Can't take address of "arr" which isn't an lvalue.
+> print &in.a
+! Attempt to take address of value not located in memory.
+> whatis &gone
+type = int *
+> whatis gone+1
+! value has been optimized out
+> print $kept = gone
+$1 = <optimized out>
+> printf "%d %d\n", x, gone
+1 
+! value has been optimized out

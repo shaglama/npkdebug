@@ -61,6 +61,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 | `commands` | AT-08 | npkdebug answers in gdb's words, errors too, over 35,000 times: to each beginning of a command's name, to each setting with each of its values, and in [long talks](#the-long-talks) about values, types, the stack, breakpoints and steps. It also calls 540 functions with random parameters, and runs a program with threads 80 times. |
 | `terminal` | AT-08 | Whoever types the same keys to npkdebug and to gdb, sees the same screen: editing, old lines, search, completion, long lines. |
 | `insns` | AT-13 | Each instruction has the length and the text that gdb gives it, in both ways of writing: over 13,000 forms, random bytes, and the code of the C library, gdb and Clang, where `llvm-objdump` finds the same ones. |
+| `talks` | AT-15 | A program made at random, and up to 40 commands made to fit it, get the same answers from both debuggers: 10,000 such talks, 1,000 on GitHub, or 300 with `--quick`. `tests/diff_gdb.py --show N` has talk `N`, and shows the shortest part of it that differs. |
 | `stress` | AT-16 | Many things at once: 200 threads pass a breakpoint, a thousand signals a second come while the program is stepped, a hundred children come and go, npkdebug attaches 500 times to a program that adds up, and is killed at random moments. The programs count themselves whether all went right. |
 | `symbols` | AT-08 | npkdebug names 10,000 addresses in 23 programs as gdb does, also where the names are in another file or packed. |
 | `plan` | AT-04 | The plan, the list of commands, the cases, the scripts and all documents agree with each other. |
@@ -72,7 +73,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 
 ## The cases
 
-A case is a small talk with a debugger, with every answer known: 238 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
+A case is a small talk with a debugger, with every answer known: 248 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
 
 Where gdb does something else than the case says, the case has a line `differs`, with a letter and a reason. It then **has to** fail with gdb. So a reason can't stay when it no longer holds, and npkdebug can't be given an expectation that nobody else shares without a word about it.
 
@@ -134,7 +135,7 @@ A talk that needs no loop is a file in [`tests/questions`](../tests/questions): 
 
 Scripts are tested with files: [`tests/scripts`](../tests/scripts) has one for each part of the language, in pieces with a line of dashes between them. Both debuggers read piece after piece in one run, so an error ends only the piece that it's in.
 
-`ALLOWED` lists the few answers that differ on purpose, each with its reason, and `even()` takes gdb's own mistakes out. With some builds of the C library gdb loses its list of libraries on the way; `tests/commands.py` notices that, and leaves out what gdb says of them from there on. What a new talk finds is repaired, or gets a reason there.
+`ALLOWED` lists the few answers that differ on purpose, each with its reason, and `even()` takes gdb's own mistakes out. What a new talk finds is repaired, or gets a reason there.
 
 ## On GitHub
 

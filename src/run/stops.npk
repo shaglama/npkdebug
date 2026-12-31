@@ -49,7 +49,7 @@ use "./forks.npk".*;
 // --- where a place is -------------------------------------------------------------------------------------------------------------------------------------------
 
 // The innermost block with an address, also one of a folded function.
-func:innermost = int64(Desk->:d, Walk->:w, Entry:e, uint64:address, int64:found, int64:depth) never fails {
+func:innermost = int64(Desk->:d, Walk->:w, Entry:e, uint64:address, int64:found, bool:only_functions, int64:depth) never fails {
     if (depth > 100i64) { pass found; }
     List<Range>:pieces = raw list_init::<Range>(4i64);
     Entry:c = raw first_child(@d.dw.abbrevs, w, e);
@@ -57,7 +57,7 @@ func:innermost = int64(Desk->:d, Walk->:w, Entry:e, uint64:address, int64:found,
         if (c.tag == TAG_LEXICAL_BLOCK || c.tag == TAG_INLINED_SUBROUTINE) {
             drop list_clear(@pieces);
             drop ranges_of(@d.dw.abbrevs, w, c, @pieces);
-            for (int64:i in 0i64...pieces.count) { if (address >= pieces[i].low && address < pieces[i].high) { pass raw innermost(d, w, c, address, c.at, depth + 1i64); } }
+            for (int64:i in 0i64...pieces.count) { if (address >= pieces[i].low && address < pieces[i].high) { pass raw innermost(d, w, c, address, is (only_functions && c.tag == TAG_LEXICAL_BLOCK) : found : c.at, only_functions, depth + 1i64); } }
         }
         c = raw next_sibling(@d.dw.abbrevs, w, c);
     }
@@ -67,7 +67,67 @@ func:block_with = int64(Desk->:d, Here:h, FunctionRow:f) never fails {
     if (f.entry.of.i == 0i64) { pass 0i64; }
     Place:p = raw place_of(@d.s, @d.dw, f.entry);
     Walk:w = p.walk;
-    pass raw innermost(d, @w, p.entry, h.address, p.entry.at, 0i64);
+    pass raw innermost(d, @w, p.entry, h.address, p.entry.at, false, 0i64);
+};
+// Where a condition is read: in the function that the breakpoint is of, or else in the innermost one at an address, also a folded one.
+func:scene_at = Scene(Desk->:d, uint64:address, DieRef:named) never fails {
+    Here:h = raw here_at(d, address);
+    Scene:s = NO_SCENE;
+    s.in_unit = h.in_unit;
+    s.debug = h.debug;
+    s.address = h.address;
+    s.function = named;
+    if (named.of.i != 0i64) { pass s; }
+    DieRef:function = (raw function_here(d, h)).entry;
+    if (function.of.i != 0i64) {
+        Place:p = raw place_of(@d.s, @d.dw, function);
+        Walk:w = p.walk;
+        function.at = raw innermost(d, @w, p.entry, h.address, p.entry.at, true, 0i64);
+    }
+    s.function = function;
+    pass s;
+};
+pub func:condition_fits = bool(Desk->:d, string:condition, uint64:address, DieRef:named) never fails {
+    if (condition.len == 0i64) { pass true; }
+    Tree:t = raw read_expression(d, condition, 0i64, raw scene_at(d, address, named), true);
+    pass !d.failed;
+};
+// Looks where the condition of a stop means something, among the places of the chosen program. `tells` says what changes, as for
+// the command `condition`.
+pub func:check_condition = NIL(Desk->:d, int64:row, bool:tells) never fails {
+    Stop:t = d.s.stops[row];
+    string:c = raw stop_text(d, t.condition);
+    bool:was = d.failed;
+    for (int64:i in 0i64...t.location_count) {
+        Location:l = d.s.locations[t.first_location.i + i];
+        int64:n = raw inferior_numbered(d, l.inferior);
+        if (n >= 0i64) { if (d.run.inferiors[n].space != d.run.here_space) { continue; } }
+        d.failed = false;
+        bool:unfit = !(raw condition_fits(d, c, l.address, l.function));
+        if (tells && l.enabled && unfit != l.unfit) {
+            Buf:o = raw buf_new();
+            if (unfit) {
+                drop put(@o, "failed to validate condition at location ");
+                drop put_signed(@o, t.number);
+                drop put_byte(@o, 46u8);
+                drop put_signed(@o, i + 1i64);
+                drop put(@o, ", disabling:\n  ");
+                drop put(@o, raw buf_view(@d.said));
+                drop warn(d, raw buf_take(@o));
+            } else {
+                drop put(@o, "Breakpoint ");
+                drop put_signed(@o, t.number);
+                drop put(@o, "'s condition is now valid at location ");
+                drop put_signed(@o, i + 1i64);
+                drop put(@o, ", enabling.");
+                drop say_line(d, raw buf_take(@o));
+            }
+        }
+        l.unfit = unfit;
+        d.s.locations[t.first_location.i + i] = l;
+    }
+    d.failed = was;
+    pass NIL;
 };
 
 // The first instruction of a folded function, in its file.
@@ -76,11 +136,12 @@ pub func:folded_begins = uint64(Desk->:d, DieRef:e) never fails {
     Walk:w = p.walk;
     pass raw function_start(@d.dw, @w, p.entry);
 };
-// Whether the code in front of an address isn't in a folded function, but the code at the address is.
+// Whether a folded function begins at an address that it has: the code in front of it isn't in there, or that's where it's gone into.
 pub func:starts_here = bool(Desk->:d, DieRef:e, uint64:address) never fails {
     Place:p = raw place_of(@d.s, @d.dw, e);
     Walk:w = p.walk;
     List<Range>:pieces = raw list_init::<Range>(4i64);
+    if ((raw function_start(@d.dw, @w, p.entry)) == address) { pass true; }
     drop ranges_of(@d.dw.abbrevs, @w, p.entry, @pieces);
     for (int64:i in 0i64...pieces.count) { if (address -% 1u64 >= pieces[i].low && address -% 1u64 < pieces[i].high) { pass false; } }
     pass true;
@@ -136,12 +197,16 @@ pub func:stop_places = List<Spot>(Desk->:d, List<Spot>->:spots, int64:line) neve
         if (seen) { continue; }
         drop list_push(@blocks, block);
         // The next line that has code doesn't count where a folded function begins: nobody meant that by a line above its call
-        if (line > 0i64 && x.line != line && f.entry.of.i != 0i64) {
+        bool:amid = false;                                     // in a folded function that begins elsewhere
+        if (f.entry.of.i != 0i64) {
             DieRef:inner = raw folded_function_at(d, f.entry, h.address);
-            if (inner.of.i != 0i64) { if ((raw folded_begins(d, inner)) == h.address && line < (raw called_at(d, inner))) { continue; } }
+            if (inner.of.i != 0i64) {
+                amid = (raw folded_begins(d, inner)) != h.address;
+                if (!amid && line > 0i64 && x.line != line && line < (raw called_at(d, inner))) { continue; }
+            }
         }
         uint64:address = x.address;
-        if (f.entry.of.i != 0i64 && f.start == h.address) {
+        if (f.entry.of.i != 0i64 && f.start == h.address && !(amid && x.line != line)) {
             // Someone who names a line above a function doesn't mean the function
             Spot:own = raw spot_of_entry(d, x.debug, f.entry);
             int64:declared_at = raw declared_line(d, f.entry);
@@ -193,7 +258,7 @@ pub func:set_locations = NIL(Desk->:d, int64:row, List<Spot>->:places) never fai
             bool:on_ = is (before < t.location_count) : d.s.locations[t.first_location.i + before].enabled : true;
             before = before + 1i64;
             NameId:file = is (x.file > 0i64) : d.src.files[x.file].shown : NO_NAME;
-            drop list_push(@all, Location{ stop: StopId{ i: row }, address: x.address, enabled: on_, inserted: false, fits: false, covered: 0u8, slot: 0i8 - 1i8, inferior: number,
+            drop list_push(@all, Location{ stop: StopId{ i: row }, address: x.address, enabled: on_, inserted: false, fits: false, unfit: false, covered: 0u8, slot: 0i8 - 1i8, inferior: number,
                                            line: x.line, file: file, function: x.entry, resolver: x.resolver });
         }
     }
@@ -204,6 +269,7 @@ pub func:set_locations = NIL(Desk->:d, int64:row, List<Spot>->:places) never fai
         if (n >= 0i64) { if (d.run.inferiors[n].space != d.run.here_space && d.run.inferiors[n].space != 0i64) { drop list_push(@all, l); } }
     }
     drop put_locations(d, row, @all);
+    if (t.condition.i != 0i64) { drop check_condition(d, row, false); }
     pass NIL;
 };
 // Gives a stop these places in the order in which they're counted: by address, and then by program.
@@ -450,14 +516,14 @@ pub func:renew_for_files = NIL(Desk->:d) never fails {
 // --- traps ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 func:counts = bool(Desk->:d, Location:l) never fails {
-    if (l.stop.i == 0i64 || !l.enabled) { pass false; }
+    if (l.stop.i == 0i64 || !l.enabled || l.unfit) { pass false; }
     if ((raw process_that_runs(d, l.inferior)).i == 0i64) { pass false; }
     Stop:t = d.s.stops[l.stop.i];
     pass t.number != 0i64 && t.enabled && (raw is_break(t.kind)) && t.kind != StopKind.HardBreak;
 };
 // The same for a place that a debug register looks after.
 func:counts_in_register = bool(Desk->:d, Location:l) never fails {
-    if (l.stop.i == 0i64 || !l.enabled) { pass false; }
+    if (l.stop.i == 0i64 || !l.enabled || l.unfit) { pass false; }
     Stop:t = d.s.stops[l.stop.i];
     pass t.number > 0i64 && t.enabled && t.kind == StopKind.HardBreak;
 };
@@ -505,7 +571,7 @@ pub func:traps_fit = bool(Desk->:d) never fails {
     }
     for (int64:i in 0i64...d.run.goals.count) { if (!(raw has_memory_at(d, d.run.goals[i].address))) { drop list_push(@bad, raw goal_of_frame(d.run.goals[i].address, 0u64)); } }
     // Debug registers are shared anew each time, for what's watched may lie elsewhere by now
-    for (int64:i in 0i64...d.run.watches.count) { if (d.run.watches[i].is_old && (raw watches_here(d, i))) { drop learn_value(d, i); d.run.watches[i].is_old = false; } }
+    for (int64:i in 0i64...d.run.watches.count) { if (d.run.watches[i].is_old && (raw watches_here(d, i))) { drop learn_value(d, i); drop renew_kind(d, i); d.run.watches[i].is_old = false; } }
     string:lacks = raw share_slots(d);
     if (bad.count == 0i64 && lacks.len == 0i64) { pass true; }
     // By their addresses
@@ -522,7 +588,7 @@ pub func:traps_fit = bool(Desk->:d) never fails {
     drop wrong(d, Code.RunMemory, "Warning:\n");
     drop put(@d.said, raw buf_view(@o));
     drop put(@d.said, lacks);
-    if (!d.run.beginning) { drop put(@d.said, "\nCommand aborted."); }
+    if (!d.run.beginning && !d.run.midway) { drop put(@d.said, "\nCommand aborted."); }
     drop buf_free(@o);
     pass false;
 };
@@ -564,15 +630,25 @@ pub func:traps_are_gone = NIL(Desk->:d) never fails {
 
 // --- hits -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-// Whether the condition of a stop holds in the innermost frame of the thread that hit it. One that can't be worked out holds.
-func:condition_holds = bool(Desk->:d, int64:row) never fails {
+// The frame whose variables a condition has. A function that's folded in right where another one begins isn't the one that was meant.
+func:frame_of_place = FrameId(Desk->:d, DieRef:function) never fails {
+    if (function.of.i == 0i64 || !(raw has_frame(d, 0i64))) { pass NO_FRAME; }
+    int64:row = d.frames[1i64].physical;
+    for (int64:i in 1i64...row) { DieRef:e = d.frames[i].folded_at; if (e.at == function.at && e.of.i == function.of.i) { pass FrameId{ i: i }; } }
+    pass FrameId{ i: row };
+};
+// Whether the condition of a stop holds for the thread that hit it. One that can't be worked out holds.
+func:condition_holds = bool(Desk->:d, int64:row, int64:place) never fails {
     string:words = raw stop_text(d, d.s.stops[row].condition);
     if (words.len == 0i64) { pass true; }
     Mark:m = raw values_mark(d);
     d.failed = false;
     bool:nested = d.run.in_condition;
     d.run.in_condition = true;
+    FrameId:chosen = d.s.here_frame;
+    if (place > 0i64) { d.s.here_frame = raw frame_of_place(d, d.s.locations[d.s.stops[row].first_location.i + place - 1i64].function); }
     ValueId:v = raw value_of_words(d, words);
+    d.s.here_frame = chosen;
     d.run.in_condition = nested;
     bool:yes = false;
     if (!d.failed) { yes = raw is_true(d, v); }
@@ -583,6 +659,7 @@ func:condition_holds = bool(Desk->:d, int64:row) never fails {
         Buf:o = raw buf_new();
         drop put(@o, "Error in testing condition for breakpoint ");
         drop put_signed(@o, d.s.stops[row].number);
+        if (place > 0i64 && d.s.stops[row].location_count > 1i64) { drop put_byte(@o, 46u8); drop put_signed(@o, place); }
         drop put(@o, ":\n");
         drop put(@o, raw buf_view(@d.said));
         drop put_byte(@o, 10u8);
@@ -608,7 +685,7 @@ func:resolver_begins = NIL(Desk->:d, uint64:address) never fails {
     drop list_push(@d.run.resolved_at, back);
     drop list_push(@d.s.stops, Stop{ number: RESOLVED, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64, only_inferior: 0i64,
                                      ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 1i64 });
-    drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: back, enabled: true, inserted: false, fits: false, covered: 0u8, slot: 0i8 - 1i8,
+    drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: back, enabled: true, inserted: false, fits: false, unfit: false, covered: 0u8, slot: 0i8 - 1i8,
                                              inferior: raw inferior_number(d), line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
     pass NIL;
 };
@@ -626,10 +703,10 @@ func:resolver_is_done = NIL(Desk->:d, int64:row, uint64:address) never fails {
 };
 
 // Whether a stop that the chosen thread has met is one: for this thread, with its condition, and not to be ignored. It's counted.
-func:is_hit = bool(Desk->:d, int64:i) never fails {
+func:is_hit = bool(Desk->:d, int64:i, int64:place) never fails {
     Stop:t = d.s.stops[i];
     if (t.only_thread != 0i64 && t.only_thread != d.s.here_thread.i) { pass false; }
-    if (!(raw condition_holds(d, i))) { pass false; }
+    if (!(raw condition_holds(d, i, place))) { pass false; }
     t = d.s.stops[i];
     t.hits = t.hits + 1i64;
     if (t.ignore > 0i64) { t.ignore = t.ignore - 1i64; d.s.stops[i] = t; pass false; }
@@ -661,7 +738,25 @@ pub func:watches_hit = bool(Desk->:d, uint64:slots, bool:by_slots, bool:by_steps
         if (by_slots && !touched) { continue; }
         if (!by_slots && !(raw differs_now(d, i))) { continue; }
         Buf:o = raw buf_new();
-        if ((raw look_again(d, i, touched, @o)) != Seen.Changed || !(raw is_hit(d, row))) { drop buf_free(@o); continue; }
+        Seen:how = raw look_again(d, i, touched, @o);
+        if (how == Seen.Left) {
+            drop buf_free(@o);
+            if (raw tell_gone(d, row, raw gone_words(t.number))) { stays = true; }
+            continue;
+        }
+        if (how == Seen.Lost) {
+            // The compiler has kept its value up to here
+            drop put(@o, "Error evaluating expression for watchpoint ");
+            drop put_signed(@o, t.number);
+            drop put_byte(@o, 10u8);
+            drop put(@o, raw buf_view(@d.said));
+            drop put(@o, "\nWatchpoint ");
+            drop put_signed(@o, t.number);
+            drop put(@o, " deleted.\n");
+            if (raw tell_gone(d, row, raw buf_take(@o))) { stays = true; }
+            continue;
+        }
+        if (how != Seen.Changed || !(raw is_hit(d, row, 0i64))) { drop buf_free(@o); continue; }
         Buf:all = raw buf_new();
         drop put_byte(@all, 10u8);
         if (d.run.most_threads > 1i64) { drop put_who_in(d, @all, d.s.here_thread, ""); drop put(@all, " hit "); }
@@ -713,7 +808,7 @@ pub func:catch_hit = bool(Desk->:d, StopKind:kind, int64:n, string:what) never f
         // Which process or program it was is told in the table too
         if (kind == StopKind.CatchFork || kind == StopKind.CatchVfork) { NameId:own = raw set_stop_text(d, raw numbered("process ", n)); d.s.stops[i].place = own; }
         if (kind == StopKind.CatchExec) { NameId:own = raw set_stop_text(d, d.program_path); d.s.stops[i].place = own; }
-        if (!(raw is_hit(d, i))) { continue; }
+        if (!(raw is_hit(d, i, 0i64))) { continue; }
         while (d.run.hit_words.count < d.run.hits.count) decreases d.run.hits.count - d.run.hit_words.count { drop list_push(@d.run.hit_words, ""); }
         drop list_push(@d.run.hit_words, raw copy_of(what));
         drop list_push(@d.run.hits, i);
@@ -734,6 +829,13 @@ pub func:call_name = string(int64:n) never fails {
 };
 
 // A function has gone back to its caller, and nobody can watch its variables any more. A deeper call of the same one goes back there too.
+// What was watched has gone, and its watchpoint goes too. With an `ignore` it's told as well, but nobody stops for that.
+func:tell_gone = bool(Desk->:d, int64:row, string:words) never fails {
+    bool:stays = d.s.stops[row].ignore == 0i64;
+    if (stays) { d.run.event_words = string_concat(string_from_bytes(d.run.event_words.ptr, d.run.event_words.len), words); } else { drop say(d, words); drop write_out(d); }
+    drop delete_stop(d, row);
+    pass stays;
+};
 func:function_left = bool(Desk->:d, int64:row) never fails {
     bool:some = false;
     int64:n = d.run.watches.count;
@@ -741,9 +843,7 @@ func:function_left = bool(Desk->:d, int64:row) never fails {
         Watched:w = d.run.watches[i];
         if (w.ends_with != row) { continue; }
         if (w.by.i != d.s.here_thread.i || (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first < w.cfa) { pass false; }
-        d.run.event_words = string_concat(string_from_bytes(d.run.event_words.ptr, d.run.event_words.len), raw gone_words(d.s.stops[w.stop].number));
-        drop delete_stop(d, w.stop);
-        some = true;
+        some = raw tell_gone(d, w.stop, raw gone_words(d.s.stops[w.stop].number));
         break;
     }
     pass some;
@@ -763,7 +863,7 @@ pub func:wait_for_end = NIL(Desk->:d, int64:i, FrameId:f) never fails {
     if (!back.good || back.value == 0u64) { pass NIL; }
     drop list_push(@d.s.stops, Stop{ number: LEFT, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64, only_inferior: 0i64,
                                      ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 1i64 });
-    drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: back.value, enabled: true, inserted: false, fits: false, covered: 0u8, slot: 0i8 - 1i8,
+    drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: back.value, enabled: true, inserted: false, fits: false, unfit: false, covered: 0u8, slot: 0i8 - 1i8,
                                              inferior: raw inferior_number(d), line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
     Watched:w = d.run.watches[i];
     w.ends_with = d.s.stops.count - 1i64;
@@ -794,7 +894,7 @@ pub func:hit_at = bool(Desk->:d, uint64:address) never fails {
         Stop:t = d.s.stops[i];
         if (t.number == 0i64 || !t.enabled || !(raw is_break(t.kind))) { continue; }
         int64:place = 0i64;
-        for (int64:k in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + k]; if (l.address == address && l.enabled && l.inferior == number) { place = k + 1i64; break; } }
+        for (int64:k in 0i64...t.location_count) { Location:l = d.s.locations[t.first_location.i + k]; if (l.address == address && l.enabled && !l.unfit && l.inferior == number) { place = k + 1i64; break; } }
         if (place == 0i64) { continue; }
         if (t.number == RESOLVED) { drop resolver_is_done(d, i, address); continue; }
         if (t.number == LEFT) { if (raw function_left(d, i)) { stays = true; } continue; }
@@ -805,7 +905,7 @@ pub func:hit_at = bool(Desk->:d, uint64:address) never fails {
             drop resolver_begins(d, address);
             continue;
         }
-        if (!(raw is_hit(d, i))) { continue; }
+        if (!(raw is_hit(d, i, place))) { continue; }
         if (t.kind == StopKind.Print) {
             drop print_there(d, i);
             if (d.failed) { pass true; }                        // the program stays where that went wrong

@@ -8,6 +8,7 @@ use "../io/block.npk".*;
 use "../live/registers.npk".*;
 use "../value/value_store.npk".*;
 use "../cmd/table.npk".*;
+use "../expr/scene.npk".*;
 
 #[derive(Copy)]
 pub struct:SignalWay = { bool:stops; bool:said; bool:passed; };      // what `handle` says of a signal
@@ -19,6 +20,7 @@ pub enum:Why = {
     Signal;                      // number `signal`
     Trap;                        // the goal of a step or of another command
     Step;                        // one instruction is done
+    Back;                        // a function that we called has come back, and a command waited for that
     Ended;                       // the program is gone
 };
 
@@ -58,7 +60,11 @@ pub struct:Watched = {
     uint64:cfa;
     uint64:function;
     int64:ends_with;             // the row of the stop where that function goes back to, or 0
+    bool:folded;                 // its frame is one of a folded function
+    bool:by_call;                // a function that we called has changed it, and nobody was told
+    bool:only_steps;             // the processor can't look after it: it isn't only memory
     bool:readable;
+    bool:is_gone;                // it isn't readable because the compiler doesn't keep it there
     TypeId:type;                 // the value as it was
     Block:bytes;
     int64:len;
@@ -92,6 +98,8 @@ pub struct:Display = {
     uint8:format;                // a letter, or 0
     uint8:size;                  // not 0 if it's memory that's looked at
     DieRef:block;                // it only means something inside of this one
+    Scene:made_in;               // where its names were looked up
+    bool:is_new;                 // there was no program then that ran, so they're looked up again at its first stop
 };
 
 // What the user says of a part of memory.
@@ -120,6 +128,7 @@ pub struct:Inferior = {
     int64:space;                 // which files it has: a row of `kept`, or 0 if it has given them to its child
     string:path;                 // and what they were called
     int64:connection;            // all that run side by side share one
+    bool:from_core;              // that's one to a core file
     bool:by_fork;                // nobody asked for it, so it goes when its process has gone and another one is chosen
     string:arguments;            // what it's started with, while another one is chosen
     string:folder;
@@ -201,11 +210,16 @@ pub struct:RunStore = {
     List<int64>:left_;           // rows of first threads that have left, while others go on: their process ends later
     List<int64>:early;           // threads and processes that stopped before anybody said that they were made
     List<uint64>:bases;          // fs_base of each thread, for the time when it's gone
+    List<int64>:met;             // rows of Session.stops that stood where the program stopped, also those that weren't the reason
+    bool:no_reason;                // a step ended in code without lines, or a command that was to go on couldn't. `info program` has no reason then
+    bool:goal_too;               // the goal of a command is where a breakpoint was hit
+    bool:goal_met;               // or stands there for another frame
     ThreadId:goal_thread;        // whom the goals are for
     DieRef:goal_function;        // that of the goal which was reached
     bool:goal_was_return;        // it was where `until` and `advance` stop when the function goes back: folded functions there count as gone into
     bool:fresh;                  // the program comes to where it stands for the first time, so a trap there counts
     bool:entered;                // the last step led into the handler of a signal
+    bool:midway;                 // a command that steps has done a part of its way
     bool:beginning;              // the program hasn't run yet
     bool:lent;                   // the memory belongs to a child of `vfork` too
     List<string>:thread_names;   // those that somebody gave, by the rows of Session.threads
@@ -223,6 +237,7 @@ pub struct:RunStore = {
     int64:sharing;               // counts how often `slots` have changed
     List<uint64>:armed;          // debug register 7 of each thread, by the rows of Session.threads
     List<int64>:armed_for;       // and for which `sharing`
+    int64:in_call;               // so many functions of the program are being called by us: what they do to watched values is no news
     bool:in_condition;           // a condition is worked out, and may call functions of the program
     int64:reloaded;              // counts how often the program's files came anew, for places that have to be looked up again
 };
@@ -231,6 +246,6 @@ pub func:run_store_new = RunStore() never fails {
                    hidden_images: raw list_init::<HiddenImage>(1i64), hidden_units: raw list_init::<HiddenUnits>(1i64), together: false, nobody_told: false, made: NOBODY_MADE, last_signal: NO_BLOCK, last_signal_of: NO_THREAD, comes_again: raw list_init::<ComesAgain>(2i64), copies: raw list_init::<Copy_>(1i64), files_at: raw list_init::<FileAt>(1i64), lender: NO_PROC, borrower: NO_PROC, lender_goes: false,
                    regions: raw list_init::<Region_>(2i64), last_region: 0i64, own_regions: false, displays: raw list_init::<Display>(4i64), display_words: raw list_init::<string>(4i64), last_display: 0i64, ways: raw list_init::<SignalWay>(160i64), hits: raw list_init::<int64>(4i64), hit_places: raw list_init::<int64>(4i64), goals: raw list_init::<Goal>(4i64), why: Why.Nothing, signal: 0i64,
                    most_threads: 0i64, condition_failed: false, inside: raw list_init::<DieRef>(4i64), went_in: false, hidden_folded: 0i64, calls: raw list_init::<OpenCall>(2i64), call_regs: raw list_init::<RegBytes>(4i64), skip_files: raw list_init::<string>(2i64), skip_functions: raw list_init::<string>(2i64), skip_glob: raw list_init::<bool>(2i64),
-                   skip_pattern: raw list_init::<bool>(2i64), skip_state: raw list_init::<int64>(2i64), linker: NO_IMAGE, link_list: 0u64, has_probes: false, libraries: raw list_init::<SharedLibrary>(8i64), spaces: 0i64, lost: raw list_init::<int64>(2i64), library_event: false, event_words: "", hit_words: raw list_init::<string>(2i64), left_: raw list_init::<int64>(1i64), early: raw list_init::<int64>(4i64), bases: raw list_init::<uint64>(8i64), goal_thread: NO_THREAD, goal_function: NO_DIE, goal_was_return: false, fresh: false, entered: false, beginning: false, lent: false, thread_names: raw list_init::<string>(2i64), resolvers: raw list_init::<uint64>(2i64), chosen: raw list_init::<uint64>(2i64), resolving: raw list_init::<uint64>(2i64), resolved_at: raw list_init::<uint64>(2i64), for_thread: 0i64, for_inferior: 0i64, first_of_batch: 0i64, in_batch: false,
-                   watches: raw list_init::<Watched>(2i64), watch_places: raw list_init::<WatchPlace>(4i64), slots: raw list_init::<DebugSlot>(4i64), sharing: 1i64, armed: raw list_init::<uint64>(8i64), armed_for: raw list_init::<int64>(8i64), in_condition: false, reloaded: 0i64 };
+                   skip_pattern: raw list_init::<bool>(2i64), skip_state: raw list_init::<int64>(2i64), linker: NO_IMAGE, link_list: 0u64, has_probes: false, libraries: raw list_init::<SharedLibrary>(8i64), spaces: 0i64, lost: raw list_init::<int64>(2i64), library_event: false, event_words: "", hit_words: raw list_init::<string>(2i64), left_: raw list_init::<int64>(1i64), early: raw list_init::<int64>(4i64), bases: raw list_init::<uint64>(8i64), met: raw list_init::<int64>(2i64), no_reason: false, goal_too: false, goal_met: false, goal_thread: NO_THREAD, goal_function: NO_DIE, goal_was_return: false, fresh: false, entered: false, midway: false, beginning: false, lent: false, thread_names: raw list_init::<string>(2i64), resolvers: raw list_init::<uint64>(2i64), chosen: raw list_init::<uint64>(2i64), resolving: raw list_init::<uint64>(2i64), resolved_at: raw list_init::<uint64>(2i64), for_thread: 0i64, for_inferior: 0i64, first_of_batch: 0i64, in_batch: false,
+                   watches: raw list_init::<Watched>(2i64), watch_places: raw list_init::<WatchPlace>(4i64), slots: raw list_init::<DebugSlot>(4i64), sharing: 1i64, armed: raw list_init::<uint64>(8i64), armed_for: raw list_init::<int64>(8i64), in_call: 0i64, in_condition: false, reloaded: 0i64 };
 };
