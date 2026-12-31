@@ -103,10 +103,7 @@ func:put_place_to = NIL(Desk->:d, Buf->:o, uint64:at, Look->:l) never fails {
 pub func:is_utf8 = bool(Desk->:d) never fails {
     string:asked = raw text_value(d, S_TARGET_CHARSET);
     if (!(raw begins(asked, "auto"))) { pass (raw find(asked, "UTF", 0i64)) >= 0i64 || (raw find(asked, "utf", 0i64)) >= 0i64; }
-    string:l = raw from_environment(d, "LC_ALL");
-    if (l.len == 0i64) { l = raw from_environment(d, "LC_CTYPE"); }
-    if (l.len == 0i64) { l = raw from_environment(d, "LANG"); }
-    pass (raw find(l, "UTF-8", 0i64)) >= 0i64 || (raw find(l, "utf8", 0i64)) >= 0i64 || (raw find(l, "utf-8", 0i64)) >= 0i64 || (raw find(l, "UTF8", 0i64)) >= 0i64;
+    pass d.locale_utf8;
 };
 
 #[derive(Copy)]
@@ -508,7 +505,7 @@ func:put_register_flags = NIL(Desk->:d, Buf->:o, TypeId:t, uint128:n) never fail
 
 // --- values -------------------------------------------------------------------------------------------------------------------------------------------------------
 
-pub func:indent = NIL(Buf->:o, int64:n) never fails { drop put_byte(o, 10u8); drop put_times(o, 32u8, n); pass NIL; };
+pub func:indent = NIL(Desk->:d, Buf->:o, int64:n) never fails { drop put_byte(o, 10u8); drop put_times(o, 32u8, n + d.wrap_indent); pass NIL; };
 
 // Says what stands in the way of a part, and goes on with the next one.
 pub func:put_trouble = NIL(Desk->:d, Buf->:o) never fails {
@@ -580,12 +577,12 @@ func:put_unread = NIL(Desk->:d, Buf->:o, TypeId:t, Look->:l, int64:depth) never 
     for (int64:i in 0i64...n) {
         TypePart:x = raw type_part(d, p, i);
         if (i > 0i64) { drop put_byte(o, 44u8); if (!l.pretty) { drop put_byte(o, 32u8); } }
-        if (l.pretty) { drop indent(o, 2i64 + (2i64 * depth)); }
+        if (l.pretty) { drop indent(d, o, 2i64 + (2i64 * depth)); } else if (!l.rust) { drop may_break(d, o, 2i64 + (2i64 * depth)); }
         string:name = raw copy_of(raw name_text(@d.s, x.name));
         if (name.len > 0i64) { drop put(o, name); drop put(o, is (l.rust) : ": " : " = "); }
         drop put_unread(d, o, x.type, l, depth + 1i64);
     }
-    if (l.pretty) { drop indent(o, 2i64 * depth); }
+    if (l.pretty) { drop indent(d, o, 2i64 * depth); }
     drop put_byte(o, 125u8);
     pass NIL;
 };
@@ -622,7 +619,7 @@ pub func:put_array = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
     int64:shown = 0i64;
     while (i < count && shown < most) decreases count - i {
         if (i > 0i64) { drop put_byte(o, 44u8); if (!in_lines) { drop put_byte(o, 32u8); } }
-        if (in_lines) { drop indent(o, 2i64 + (2i64 * depth)); }
+        if (in_lines) { drop indent(d, o, 2i64 + (2i64 * depth)); } else { drop may_break(d, o, 2i64 + (2i64 * depth)); }
         int64:same_ = 1i64;
         bool:unread = i >= there;
         if (unread) { same_ = count - i; }
@@ -648,7 +645,7 @@ pub func:put_array = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
         } else { i = i + 1i64; shown = shown + 1i64; }
     }
     if (i < count) { drop put(o, "..."); }
-    if (in_lines) { drop indent(o, 2i64 * depth); }
+    if (in_lines) { drop indent(d, o, 2i64 * depth); }
     drop put_byte(o, is (l.rust) : 93u8 : 125u8);
     pass NIL;
 };
@@ -690,9 +687,11 @@ func:put_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never
         // A bit field without a name only takes up room
         if (name.len == 0i64 && x.bit_len > 0i32) { continue; }
         if (shown > 0i64) { drop put_byte(o, 44u8); if (l.pretty && bases > 0i64 && !headed) { drop put_byte(o, 32u8); } }
-        if (l.pretty) { drop indent(o, 2i64 + (2i64 * depth)); }
-        if (l.pretty && bases > 0i64 && !x.base && !headed) { headed = true; drop put(o, "members of "); drop put(o, raw type_name(d, p)); drop put_byte(o, 58u8); drop indent(o, 2i64 + (2i64 * depth)); }
+        if (l.pretty) { drop indent(d, o, 2i64 + (2i64 * depth)); }
+        if (l.pretty && bases > 0i64 && !x.base && !headed) { headed = true; drop put(o, "members of "); drop put(o, raw type_name(d, p)); drop put_byte(o, 58u8); drop indent(d, o, 2i64 + (2i64 * depth)); }
         else if (!l.pretty && shown > 0i64) { drop put_byte(o, 32u8); }
+        // A base stays where it is
+        if (!l.pretty && !x.base) { drop may_break(d, o, 2i64 + (2i64 * depth)); }
         shown = shown + 1i64;
         Mark:m = raw values_mark(d);
         if (x.base) { drop put_byte(o, 60u8); drop put(o, raw type_name(d, raw plain_type(d, x.type))); drop put(o, "> = "); }
@@ -715,7 +714,7 @@ func:put_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never
     }
     if (own == 0i64) { if (shown > 0i64) { drop put(o, ", "); } drop put(o, "<No data fields>"); }
     else if (shown == 0i64) { drop put(o, ""); }
-    else if (l.pretty) { drop indent(o, 2i64 * depth); }
+    else if (l.pretty) { drop indent(d, o, 2i64 * depth); }
     drop put_byte(o, 125u8);
     pass NIL;
 };
@@ -749,7 +748,7 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
             pass NIL;
         }
         drop put_byte(o, 123u8);
-        drop put(o, raw type_text(d, t));
+        drop put(o, raw shown_type(d, t));
         drop put(o, "} ");
         drop put_place_to(d, o, d.s.values[v.i].address, l);
         pass NIL;
@@ -824,7 +823,7 @@ pub func:put_value = NIL(Desk->:d, Buf->:o, ValueId:given, Look->:l) never fails
     if (lettered && (raw is_reference_kind(k))) { lettered = !(raw is_struct_kind(d.s.types[(raw plain_type(d, d.s.types[p.i].target)).i].kind)); }
     if (wants && !lettered && !l.quiet_address && d.s.values[v.i].whereabouts != Whereabouts.Gone) {
         drop put_byte(o, 40u8);
-        drop put(o, raw type_text(d, is (raw is_reference_kind(k)) : p : t));
+        drop put(o, raw shown_type(d, is (raw is_reference_kind(k)) : p : t));
         drop put(o, ") ");
     }
     drop put_inner(d, o, v, l, 0i64);

@@ -39,6 +39,9 @@ Options have one dash or two, and a value behind `=` or as the next word.
 - **Commands of a breakpoint** run when it stops the program, and `silent` keeps the stop quiet (`case:commands_run_at_a_breakpoint`).
 - **The line editor** has Emacs' keys and vi's, history in a file, search with Ctrl-R, and completion of commands, settings, names, files and members (`case:completion_lists_what_fits`).
 - **Pages**: long output stops at each screenful at a terminal only.
+- **Typed or not.** Whoever types a command, or gives it with `-ex`, is told what it did (`Continuing.`, `Note: breakpoint 1 also set at pc …`), and asked before something is lost. In a script, in a command of the user's own and in a batch, it's just done. `with`, `eval`, `pipe`, `thread apply` and the like hand on which of the two it is.
+- **Long lines** break between arguments, fields, elements and parameters, and go on further in. `width` and `height` are those of the terminal, also after its size has changed; without a terminal, pages have no end. A batch breaks no lines.
+- **Names of files** can stand in quotes, have a backslash in front of a blank, and begin with `~/`.
 
 **There's no Python.** An interpreter would need a C library in a program that has none. What people use it for has another way here: how a type is shown is a *view* (doc 04 §7), editors and larger tools use MI or DAP, and an agent uses `--report`. `python` says so, and names these.
 
@@ -136,6 +139,7 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:a_line_may_fail_in_several_ways` | C | A division and a product in one line: only at the trap itself is it certain which of them failed. Later `info error-chain` leaves the name out. |
 | `case:without_tables_nitpick_has_names_only` | C | Built with `-O2` a program has no lines, but its traps have names and `info error-chain` names the functions. |
 | `case:a_goal_is_reached_in_the_child` | A | `advance` or `until`, and the program forks on the way: with `follow-fork-mode child`, gdb forgets where it was to stop, and the child runs on. `npkdebug` stops there. |
+| `case:a_file_of_symbols_goes_by_its_short_name_too` | A | `remove-symbol-file` finds a file only by its name with all folders, though `add-symbol-file` was given a shorter one. |
 | `case:nobody_can_go_on_after_vfork` | A | gdb's advice names `set set detach-on-fork`, which isn't a command. |
 | `case:a_copy_is_nobodys_child` | A | gdb's checkpoint is a child of the program. So a program that waits for its children waits for ever, or gets a number that it never saw. `npkdebug`'s is a child of whoever started the program. |
 | `case:a_copy_has_its_own_watched_values` | A | After `restart`, gdb compares a watched value with the one that the other copy had last. |

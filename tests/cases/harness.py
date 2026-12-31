@@ -37,6 +37,9 @@ sys.path.insert(0, str(ROOT / "tests"))
 import turns  # noqa: E402
 
 SOURCES = ROOT / "tests/programs"
+# Who starts the tests in the background may have them ignore Ctrl-C, and all programs would inherit that
+if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+    signal.signal(signal.SIGINT, signal.default_int_handler)
 BUILT = ROOT / "build/programs"
 LIMIT = 40          # seconds for one talk. None needs more than two, but the machine may have other work
 
@@ -87,6 +90,7 @@ PROGRAMS = {
     "registers": ("registers.c", CC + " -g -O0 -no-pie {src} -o {out}"),
     "scopes": ("scopes.c", CC + " -g -O0 -no-pie {src} -o {out}"),
     "scopes-fast": ("scopes.c", CC + " -g -O2 -no-pie {src} -o {out}"),
+    "wide": ("wide.c", CC + " -g -O0 -no-pie {src} -o {out}"),
     "computed": ("computed.c", CC + " -g -O2 -no-pie {src} -o {out}"),
     "scopes-clang": ("scopes.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O2 -no-pie {src} -o {out}"),
     "nested": ("nested.S", CC + " -nostdlib -static -no-pie {src} -o {out}"),

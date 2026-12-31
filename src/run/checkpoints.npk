@@ -216,7 +216,7 @@ pub func:next_copy = NIL(Desk->:d, bool:first) never fails {
     if (next < 0i64) { pass NIL; }
     ProcId:p = d.run.copies[next].process;
     drop exchange(d, inferior, p);
-    if (!d.s.options.batch || !first) { drop say(d, "[Switching to process "); drop say_number(d, d.s.processes[p.i].id); drop say(d, "]\n"); }
+    if (d.by_hand || !first) { drop say(d, "[Switching to process "); drop say_number(d, d.s.processes[p.i].id); drop say(d, "]\n"); }
     drop forget_single(d, number);
     pass NIL;
 };
@@ -252,7 +252,7 @@ func:checkpoint = NIL(Desk->:d) never fails {
     if ((raw copies_of(d, number)) == 0i64) { drop list_push(@d.run.copies, Copy_{ inferior: number, id: 0i64, process: d.s.here_process }); }
     drop list_push(@d.run.copies, Copy_{ inferior: number, id: id + 1i64, process: p });
     drop note_files(d, p);
-    if (!d.s.options.batch) { drop say(d, "Checkpoint "); drop say_number(d, id + 1i64); drop say(d, ": fork returned pid "); drop say_number(d, d.s.processes[p.i].id); drop say(d, ".\n"); }
+    if (d.by_hand) { drop say(d, "Checkpoint "); if (raw has_several(d)) { drop say_number(d, number); drop say(d, "."); } drop say_number(d, id + 1i64); drop say(d, ": fork returned pid "); drop say_number(d, d.s.processes[p.i].id); drop say(d, ".\n"); }
     pass NIL;
 };
 
@@ -352,7 +352,7 @@ func:drop_checkpoint = NIL(Desk->:d, string:words, bool:kills) never fails {
     else { discard(raw t_let_go(@d.s, @d.g, raw first_thread_of(d, x.process), 0i64)); drop let_go_of(@d.s, @d.g, x.process); }
     drop strike_out(d, i);
     drop forget_single(d, x.inferior);
-    if (!d.s.options.batch) { drop say(d, is (kills) : "Killed process " : "Detached process "); drop say_number(d, id); drop say(d, "\n"); }
+    if (d.by_hand) { drop say(d, is (kills) : "Killed process " : "Detached process "); drop say_number(d, id); drop say(d, "\n"); }
     pass NIL;
 };
 

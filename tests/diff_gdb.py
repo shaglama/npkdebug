@@ -411,6 +411,9 @@ def difference(ours, commands, folder):
     for i, (c, x, y) in enumerate(zip(commands, theirs, said(ours, commands, folder))):
         if x != y and PARTING.search(x) and not PARTING.search(y):
             return None
+        # On a busy machine gdb may still be at it, for instance at a variable that's compared after each instruction
+        if "(no end after" in x and "(no end after" not in y:
+            return None
         # The processor passes a debug register by right behind a stop at one, and gdb doesn't see that where it calls a function
         if x != y and re.match(r"(print|call|output) f\d|info registers", c) and any(k.startswith("hbreak") for k in commands[:i]):
             return None

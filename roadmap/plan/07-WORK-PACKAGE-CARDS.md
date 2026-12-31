@@ -527,6 +527,8 @@ Around it these came right as well:
 
 The first time that somebody ran a program at a real terminal, npkdebug ended at the next prompt: the terminal was still the program's. `live/foreground.npk` gives it away and takes it back, with its settings. And Ctrl-C ended npkdebug, when a command worked or when the program had another terminal. A handler of a few instructions notes it now, and passes it on to the program that runs. `tests/terminal.py` types at a program too since then, and `tests/stress.py asked` sends signals at random moments.
 
+All tests had asked in batches, where gdb says less. When the same talks were typed, more than 2,000 answers differed: a "typed" command says what it did and asks before something is lost, one in a script doesn't, and lines break where the screen ends. `Line.typed` in `cmd/table.npk` knows which it is. Who writes a long line says with `may_break` where it can break, and `break_lines` does it when it's written out, by a rule that was measured with 280 lines of chosen lengths. The talks are typed in every run now (`tests/commands.py typed`, `ways`, `narrow`). `exec-file` and `symbol-file` keep the program and its names apart, and names of files can have quotes and options.
+
 ### WP-38 — MI
 
 **Read.** Doc 04 §8. gdb's manual on the machine interface.

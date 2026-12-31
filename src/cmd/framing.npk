@@ -168,6 +168,15 @@ func:is_still = bool(Desk->:d, ValueId:v, TypeId:to, uint64:bits) never fails {
     if (d.failed) { d.failed = false; pass false; }
     pass raw same_bytes(d, now, raw value_of_bits(d, to, bits => uint128));
 };
+
+// Lines break between arguments, and not inside of one.
+func:put_argument = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
+    int64:width = d.wrap_width;
+    d.wrap_width = 0i64;
+    drop put_shown(d, o, v, l, "");
+    d.wrap_width = width;
+    pass NIL;
+};
 // `n=7, m=8`
 func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:asked) never fails {
     List<DieRef>:all = raw list_init::<DieRef>(8i64);
@@ -177,6 +186,7 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
     l.plain_only = raw same(arguments, "scalars");
     for (int64:i in 0i64...all.count) {
         if (i > 0i64) { drop put(o, ", "); }
+        drop may_break(d, o, 4i64);
         string:entries = raw copy_of(asked);
         string:name = raw name_at(d, all[i]);
         if (raw same(arguments, "none")) { drop put(o, name); drop put(o, "=..."); continue; }
@@ -219,10 +229,10 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
             drop put_byte(o, 61u8);
             if (bad) { d.failed = true; drop buf_clear(@d.said); drop put(@d.said, said_); }
             if (!bad && l.plain_only && !(raw is_scalar(d, raw value_type(d, v))) && !(raw is_viewed(d, raw value_type(d, v), @l))) { drop put(o, "..."); }
-            else { drop put_shown(d, o, v, @l, ""); }
+            else { drop put_argument(d, o, v, @l); }
         }
         if (shows_entry) {
-            if (shows) { drop put(o, ", "); }
+            if (shows) { drop put(o, ", "); drop may_break(d, o, 4i64); }
             drop put(o, name);
             drop put(o, "@entry=");
             if (!has_entry) { drop put(o, "<optimized out>"); }
@@ -230,9 +240,9 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
                 drop put_byte(o, 64u8);
                 drop put_hex(o, raw address_in(d, at_entry));
                 drop put(o, ": ");
-                if (!data.known) { drop put(o, "<optimized out>"); } else { drop put_shown(d, o, raw value_of_bits(d, to, data.bits => uint128), @l, ""); }
+                if (!data.known) { drop put(o, "<optimized out>"); } else { drop put_argument(d, o, raw value_of_bits(d, to, data.bits => uint128), @l); }
             }
-            else { drop put_shown(d, o, at_entry, @l, ""); }
+            else { drop put_argument(d, o, at_entry, @l); }
         }
         drop values_drop(d, m);
     }
@@ -267,14 +277,15 @@ pub func:put_frame = NIL(Desk->:d, FrameId:f, bool:level, int64:given, string:ar
         if (address && shows) { drop put_address(@d.out, x.pc); drop put(@d.out, " in "); }
         string:name = raw frame_function(d, f);
         drop put(@d.out, raw either(name.len > 0i64, name, "??"));
+        drop may_break(d, @d.out, 3i64);
         drop put(@d.out, " (");
         drop put_arguments(d, @d.out, f, arguments, entries);
         drop put_byte(@d.out, 41u8);
         if (!(raw same(info, "short-location"))) {
-            if (has_line) { drop put(@d.out, is (at.nearby) : " near " : " at "); drop put(@d.out, raw frame_file(d, at.file)); drop put_byte(@d.out, 58u8); drop put_signed(@d.out, at.line); }
+            if (has_line) { drop may_break(d, @d.out, 3i64); drop put(@d.out, is (at.nearby) : " near " : " at "); drop put(@d.out, raw frame_file(d, at.file)); drop put_byte(@d.out, 58u8); drop put_signed(@d.out, at.line); }
             else {
                 ImageId:i = raw image_at(@d.s, raw look_at(d, f));
-                if (i.i != 0i64) { if (d.s.images[i.i].kind == ImageKind.Library) { drop put(@d.out, " from "); drop put(@d.out, raw name_text(@d.s, d.s.images[i.i].path)); } }
+                if (i.i != 0i64) { if (d.s.images[i.i].kind == ImageKind.Library) { drop may_break(d, @d.out, 2i64); drop put(@d.out, " from "); drop put(@d.out, raw name_text(@d.s, d.s.images[i.i].path)); } }
             }
         }
         drop put_byte(@d.out, 10u8);
@@ -352,7 +363,9 @@ func:put_variable = NIL(Desk->:d, DieRef:e, FrameId:f, int64:indent) never fails
     drop put(@d.out, raw name_at(d, e));
     drop put(@d.out, " = ");
     ValueId:v = is (raw is_parameter(d, e)) : raw value_of_argument(d, e, f) : raw value_of_entry(d, e, f);
+    d.wrap_indent = indent;
     drop put_shown(d, @d.out, v, @l, raw name_at(d, e));
+    d.wrap_indent = 0i64;
     drop put_byte(@d.out, 10u8);
     drop values_drop(d, m);
     pass NIL;
@@ -507,7 +520,7 @@ func:show_stack = NIL(Desk->:d, string:count_words, bool:full, string:arguments,
         }
         level = level + 1i64;
     }
-    if (level > last && !d.s.options.batch && d.s.options.interface == Interface.Text) { if (raw has_frame(d, level)) { drop say_line(d, "(More stack frames follow...)"); } }
+    if (level > last && d.by_hand && d.s.options.interface == Interface.Text) { if (raw has_frame(d, level)) { drop say_line(d, "(More stack frames follow...)"); } }
     else if (d.stack_ends.len > 0i64 && !counted) { drop say(d, "Backtrace stopped: "); drop say_line(d, d.stack_ends); }
     pass NIL;
 };
@@ -640,10 +653,12 @@ func:info_frame = NIL(Desk->:d, int64:level) never fails {
         Named:n = raw symbol_at(@d.s, @d.f, d.s.frames[f.i].pc, false);
         name = raw either(n.symbol.i == 0i64, "", raw known_as(d, n, false));
     }
-    if (name.len > 0i64) { drop say(d, " in "); drop say(d, name); }
+    if (name.len > 0i64) { drop may_break(d, @d.out, 3i64); drop say(d, " in "); drop say(d, name); }
     FrameLine:at = raw frame_line(d, f);
-    if (at.line > 0i64) { drop say(d, is (at.nearby) : " (near " : " ("); drop say(d, raw frame_file(d, at.file)); drop say(d, ":"); drop say_number(d, at.line); drop say(d, ")"); }
-    drop say(d, "; saved rip = ");
+    if (at.line > 0i64) { drop may_break(d, @d.out, 3i64); drop say(d, is (at.nearby) : " (near " : " ("); drop say(d, raw frame_file(d, at.file)); drop say(d, ":"); drop say_number(d, at.line); drop say(d, ")"); }
+    drop say(d, "; ");
+    drop may_break(d, @d.out, 4i64);
+    drop say(d, "saved rip = ");
     // The caller's, whether or not that's a frame that's shown
     FrameMore:up = raw no_frame_more();
     bool:known = raw step_out(d, row, @up);
@@ -713,7 +728,9 @@ func:info_frame = NIL(Desk->:d, int64:level) never fails {
             if (k.how != Kept.InMemory || (jumped && order[i] == RIP) || (kept && order[i] == RSP)) { continue; }
             // Only what this very function has saved, and not what one further in has
             if (((up.pushed >> (order[i] =>! uint64)) & 1u64) == 0u64) { continue; }
-            drop say(d, is (some) : ", " : " Saved registers:\n  ");
+            drop say(d, is (some) : "," : " Saved registers:\n ");
+            drop may_break(d, @d.out, 1i64);
+            drop say(d, " ");
             drop say(d, string_from_bytes(REG_NAMES[order[i]].ptr, REG_NAMES[order[i]].len));
             drop say(d, " at ");
             drop put_at(d, k.value);

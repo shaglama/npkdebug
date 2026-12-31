@@ -497,6 +497,7 @@ pub func:renew_for_files = NIL(Desk->:d) never fails {
             if (here_ < t.location_count) { List<Spot>:nowhere = raw list_init::<Spot>(1i64); drop set_locations(d, i, @nowhere); continue; }
             drop write_out(d);
             Buf:e = raw buf_new();
+            drop put_mark(d, @e, S_STYLE_ERROR_PREFIX);
             drop put(@e, "Error in re-setting breakpoint ");
             drop put_signed(@e, t.number);
             drop put(@e, ": ");
@@ -602,7 +603,7 @@ pub func:traps_fit = bool(Desk->:d) never fails {
     drop wrong(d, Code.RunMemory, "Warning:\n");
     drop put(@d.said, raw buf_view(@o));
     drop put(@d.said, lacks);
-    if (!d.run.beginning && !d.run.midway) { drop put(@d.said, "\nCommand aborted."); }
+    if (!d.run.beginning && !d.run.midway) { drop put(@d.said, "\n"); drop put_mark(d, @d.said, S_STYLE_ERROR_PREFIX); drop put(@d.said, "Command aborted."); }
     drop buf_free(@o);
     pass false;
 };
@@ -671,6 +672,7 @@ func:condition_holds = bool(Desk->:d, int64:row, int64:place) never fails {
         d.run.condition_failed = true;
         drop write_out(d);
         Buf:o = raw buf_new();
+        drop put_mark(d, @o, S_STYLE_ERROR_PREFIX);
         drop put(@o, "Error in testing condition for breakpoint ");
         drop put_signed(@o, d.s.stops[row].number);
         if (place > 0i64 && d.s.stops[row].location_count > 1i64) { drop put_byte(@o, 46u8); drop put_signed(@o, place); }
@@ -761,6 +763,7 @@ pub func:watches_hit = bool(Desk->:d, uint64:slots, bool:by_slots, bool:by_steps
         }
         if (how == Seen.Lost) {
             // The compiler has kept its value up to here
+            drop put_mark(d, @o, S_STYLE_ERROR_PREFIX);
             drop put(@o, "Error evaluating expression for watchpoint ");
             drop put_signed(@o, t.number);
             drop put_byte(@o, 10u8);

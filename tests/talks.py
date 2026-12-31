@@ -775,7 +775,7 @@ def even(name, text):
         # Its printer for streams fails, and then it shows what it would without one
         text = re.sub(r"(?m)(^ *stream = |^\$ = )(Python Exception [^\n]*\n)+<incomplete type>", r"\1<incomplete type>", text)
         # That for std::any fails for a pair, and that for std::optional takes a pair for None
-        text = re.sub(r"(?m)^d = (Python Exception [^\n]*\n|std::any containing std::pair<int, int> = \{\[contained value\] = \{first = 1, second = 2\}\}$)", "d = ?", text)
+        text = re.sub(r"(?m)^d = (Python Exception [^\n]*\n|std::any containing std::pair<int, int> = \{\[contained value\] = \{first = 1,\s+second = 2\}\}$)", "d = ?", text)
         text = re.sub(r"(?m)^(\$|op) = std::optional(?: containing None = (\{first = 1, second = 2\})| = \{\[contained value\] = (\{first = 1, second = 2\})\})", r"\1 = std::optional: \2\3", text)
     if name.endswith("pieces"):
         # The value at the entry, when it's asked for from a call further in

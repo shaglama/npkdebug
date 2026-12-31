@@ -117,7 +117,7 @@ pub func:parameters_from = string(Desk->:d, TypeId:f, bool:whole) never fails {
     for (int64:i in 0i64...n) {
         TypePart:p = raw type_part(d, f, i);
         if (p.shared && !whole) { continue; }
-        if (said_ > 0i64) { drop put(@o, ", "); }
+        if (said_ > 0i64) { drop put(@o, ", "); if (d.types.for_screen) { drop may_break(d, @o, is (whole) : 4i64 : 8i64); } }
         said_ = said_ + 1i64;
         drop put(@o, raw type_text(d, is (p.shared && i == 0i64 && d.s.types[p.type.i].kind == TypeKind.Pointer) : raw with_quality(d, TypeKind.Const, p.type) : p.type));
     }
@@ -162,6 +162,13 @@ func:put_declared = NIL(Buf->:o, string:front, string:base, string:around) never
 
 // `whatis`: the type in one line.
 pub func:type_text = string(Desk->:d, TypeId:t) never fails { if (raw speaks_rust(d)) { pass raw rust_type_text(d, t); } pass raw type_text_of(d, t, ""); };
+// The same for the screen: a long one may break behind the parameters of a function.
+pub func:shown_type = string(Desk->:d, TypeId:t) never fails {
+    d.types.for_screen = true;
+    string:text = raw type_text(d, t);
+    d.types.for_screen = false;
+    pass move(text);
+};
 pub func:type_text_of = string(Desk->:d, TypeId:t, string:name) never fails {
     Declared:x = raw declared(d, t, name, false);
     Buf:o = raw buf_new();

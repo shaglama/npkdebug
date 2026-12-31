@@ -218,15 +218,21 @@ pub func:go_on = NIL(Desk->:d) never fails {
 #[derive(Copy)]
 enum:StartHow = { Freely; ToMain; NotAtAll; };
 func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
-    if (d.program.i == 0i64) { drop wrong(d, Code.RunNoProgram, "No executable file specified.\nUse the \"file\" or \"exec-file\" command."); pass NIL; }
+    if (d.program.i == 0i64) {
+        if (how == StartHow.ToMain) { discard(raw make_break(d, "main", StopKind.Break, true, false)); if (d.failed) { drop write_error(d); d.failed = false; } }
+        if (d.by_hand) { drop say_line(d, "Starting program:  "); }
+        drop wrong(d, Code.RunNoProgram, "No executable file specified.\nUse the \"file\" or \"exec-file\" command.");
+        pass NIL;
+    }
     if (words.len > 0i64) { drop set_value(d, S_ARGS, words); }
     if (raw can_go(d)) {
         if (!(raw yes_if_typed(d, "The program being debugged has been started already.\nStart it from the beginning? "))) { pass NIL; }
         drop kill_it(d);
+        drop drop_stops_of_threads(d);
     }
     drop leave_core(d);
     if (how == StartHow.ToMain) { if ((raw make_break(d, raw main_name(d), StopKind.Break, true, false)) == 0i64) { pass NIL; } }
-    if (!d.s.options.batch) {
+    if (d.by_hand) {
         drop say(d, "Starting program: ");
         drop say(d, d.program_path);
         drop say(d, " ");
@@ -281,18 +287,14 @@ func:continue_ = NIL(Desk->:d, string:words) never fails {
             if (!here_) { continue; }
             t.ignore = is (n > 0i64) : n - 1i64 : 0i64;
             d.s.stops[row] = t;
-            if (d.s.options.batch) { continue; }
+            if (!d.by_hand) { continue; }
             if (told) { drop say_line(d, ""); }
-            drop say(d, "Will ignore next ");
-            drop say_number(d, t.ignore);
-            drop say(d, " crossings of breakpoint ");
-            drop say_number(d, t.number);
-            drop say(d, ".");
+            drop say_ignored(d, t.ignore, t.number);
             told = true;
         }
         if (told) { drop say_line(d, "  Continuing."); }
     }
-    else if (!d.s.options.batch) { drop say_line(d, "Continuing."); }
+    else if (d.by_hand) { drop say_line(d, "Continuing."); }
     drop go_on(d);
     pass NIL;
 };
@@ -422,7 +424,7 @@ func:handle = NIL(Desk->:d, string:words) never fails {
         }
     }
     bool:said_ = false;
-    for (int64:i in 0i64...SIGNAL_ROWS) { if (meant[i] && !d.s.options.batch) { if (!said_) { drop signal_head(d); said_ = true; } drop say_signal_row(d, i); } }
+    for (int64:i in 0i64...SIGNAL_ROWS) { if (meant[i] && d.by_hand) { if (!said_) { drop signal_head(d); said_ = true; } drop say_signal_row(d, i); } }
     pass NIL;
 };
 
@@ -430,7 +432,7 @@ func:signal = NIL(Desk->:d, string:words) never fails {
     if (!(raw needs_process(d))) { pass NIL; }
     int64:number = raw signal_given(d, words);
     if (d.failed) { pass NIL; }
-    if (!d.s.options.batch) {
+    if (d.by_hand) {
         if (number == 0i64) { drop say_line(d, "Continuing with no signal."); }
         else { drop say(d, "Continuing with signal "); drop say(d, raw signal_name(raw signal_row(number))); drop say_line(d, "."); }
     }
@@ -467,8 +469,8 @@ func:info_program = NIL(Desk->:d) never fails {
     drop say(d, ".\nProgram stopped at ");
     drop put_hex(@d.out, raw register_of(d, d.s.here_thread, RIP));
     drop say_line(d, ".");
-    if (d.run.no_reason || d.run.why == Why.Nothing) { pass NIL; }       // gdb doesn't say more there either
-    if (d.run.why == Why.Step) { drop say_line(d, "It stopped after being stepped."); }
+    if (d.run.no_reason || d.run.why == Why.Nothing) { }       // gdb doesn't say more there either
+    else if (d.run.why == Why.Step) { drop say_line(d, "It stopped after being stepped."); }
     else {
         // By their numbers, also those that are gone since
         bool:told = false;
@@ -485,6 +487,7 @@ func:info_program = NIL(Desk->:d) never fails {
         }
         drop say_our_reasons(d, told);
     }
+    if (d.by_hand) { drop say_line(d, "Type \"info stack\" or \"info registers\" for more information."); }
     pass NIL;
 };
 

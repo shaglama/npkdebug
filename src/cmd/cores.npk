@@ -55,13 +55,16 @@ pub func:leave_core = NIL(Desk->:d) never fails {
 
 pub func:core_file = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) {
-        if (raw can_go(d)) { drop wrong(d, Code.CliWords, "GDB can't close a core file while a program runs."); pass NIL; }
-        drop leave_core(d);
+        if (raw is_core(d)) { drop leave_core(d); }
+        if (d.by_hand) { drop say_line(d, "No core file now."); }
         pass NIL;
     }
-    string:path = raw absolute(raw unquoted(words));
+    int64:at = 0i64;
+    string:given = raw next_shell_word(words, @at);
+    if (raw begins(given, "~/")) { given = string_concat(raw from_environment(d, "HOME"), raw from(given, 1i64)); }
+    string:path = is (raw is_absolute(given)) : raw copy_of(given) : raw joined(raw here(), given);
     if (raw can_go(d)) {
-        if (!(raw yes_to(d, "A program is being debugged already.  Kill it? "))) { drop wrong(d, Code.CliWords, "Program not killed."); pass NIL; }
+        if (!(raw yes_if_typed(d, "A program is being debugged already.  Kill it? "))) { drop wrong(d, Code.CliWords, "Program not killed."); pass NIL; }
         drop kill_it(d);
     }
     CoreFile:c = raw open_core(path);
@@ -135,7 +138,8 @@ pub func:core_command = bool(Desk->:d, int64:id, string:words) never fails {
         (C_TARGET_CORE) { drop core_file(d, words); },
         (C_TARGET_NATIVE) {
             // Programs run here in any case. One that runs already is in the way, as it is for gdb
-            if (raw runs(d)) { if (!(raw yes_to(d, "A program is being debugged already.  Kill it? "))) { drop wrong(d, Code.CliWords, "Program not killed."); pass true; } drop kill_it(d); }
+            if (raw runs(d)) { if (!(raw yes_if_typed(d, "A program is being debugged already.  Kill it? "))) { drop wrong(d, Code.CliWords, "Program not killed."); pass true; } drop kill_it(d); }
+            if (d.by_hand) { drop say_line(d, "Done.  Use the \"run\" command to start a process."); }
         },
         (C_ADD_SYMBOL_FILE_FROM_MEMORY) {
             if (words.len == 0i64) { drop wrong(d, Code.CliWords, "add-symbol-file-from-memory requires an expression argument"); pass true; }
