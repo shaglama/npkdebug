@@ -7,7 +7,8 @@ Only cases with one of the WORDs in their name or file are tried, or all. Where 
 has to fail it. With --pending, the cases that FILE names have to fail and all others to pass.
 
 With --dirty, the stack of each program is full of junk when it starts. An answer that's another one then shows a
-variable that has no value yet, and would be another one on another machine too.
+variable that has no value yet, and would be another one on another machine too. Where gdb says something else than
+the case, npkdebug is asked.
 
     tests/cases/run.py --record FILE.talk
 
@@ -91,6 +92,10 @@ def main():
         print(f"there's no {tool[0]}")
         return 2
     pending = set(pathlib.Path(want.pending).read_text().split()) if want.pending else set()
+    if want.dirty and want.tool == "gdb":
+        # What gdb gets wrong shows nothing about the program
+        pending |= set((harness.ROOT / "tests/cases/pending.txt").read_text().split())
+        cases = {n: c for n, c in cases.items() if not (c.differs and n in pending)}
     unknown = pending - harness.load().keys()
     harness.build_all({p for case in cases.values() for p in (case.program, case.beside) if p} | {"plugin.so", "plain.so"})
     if want.dirty:
@@ -100,20 +105,20 @@ def main():
 
     def one(case):
         began = time.monotonic()
-        wrong, _ = harness.try_case(tool, case)
+        wrong, _ = harness.try_case(OURS if want.dirty and want.tool == "gdb" and case.differs else tool, case)
         slow.append((time.monotonic() - began, case.name))
         return wrong
 
     with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", 0)) or len(os.sched_getaffinity(0))) as pool:
         for (name, case), wrong in zip(cases.items(), pool.map(one, cases.values())):
-            should_fail = bool(case.differs) if want.tool == "gdb" else name in pending
+            should_fail = name in pending and not want.dirty if want.tool != "gdb" else bool(case.differs) and not want.dirty
             if wrong and not should_fail:
                 bad.append(f"{case.file}:{case.line}: {name}: {wrong}")
             elif not wrong and should_fail:
                 bad.append(f"{case.file}:{case.line}: {name} passes, and it's said to fail" + (f" ({case.differs})" if want.tool == "gdb" else f": take it off {want.pending}"))
     print("\n".join(bad + [f"{name} takes {t:.1f} seconds" for t, name in sorted(slow, reverse=True)[:3] if t > 10]))
     differ = sum(bool(case.differs) for case in cases.values())
-    note = f", {differ} of them by failing as they say" if want.tool == "gdb" and differ else f", {len(pending)} of them pending" if pending else ""
+    note = f", {differ} of them by failing as they say" if want.tool == "gdb" and differ and not want.dirty else f", {len(pending)} of them pending" if want.pending else ""
     print(f"{len(cases) - len(bad)} of {len(cases)} cases hold{note}")
     return 1 if bad else 0
 

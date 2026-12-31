@@ -20,8 +20,7 @@ struct D : S {
 int main() {
     S s = {7};
     const S c = {8};
-    D d;
-    d.v = 9;
+    D d = {{9}, 1};
     const D cd = d;
     S *p = &s;
     const S *q = &c;
