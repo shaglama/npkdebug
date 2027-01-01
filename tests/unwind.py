@@ -69,6 +69,14 @@ def states(tool, program, steps):
     return list(zip(rows[::3], rows[1::3], rows[2::3])), (r.stdout + r.stderr)[-300:]
 
 
+def shown(tool, program, step):
+    """What's there at a step: the instructions around it, the stack, and what npkdebug makes of it. Another machine's C library is hard to come by."""
+    words = ["set width 0", "set height 0", "set startup-with-shell off", "set backtrace past-main on", "break *main", "run", f"stepi {step}", "info symbol $pc", "x/12i $pc-20", "x/5i $pc",
+             "backtrace 5", "info frame", "info registers", "x/24gx $sp-64"]
+    r = subprocess.run([tool, "-q", "-nx", "-batch", *(w for c in words for w in ("-ex", c)), str(program)], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=300)
+    return "    " + r.stdout[r.stdout.find("Breakpoint 1,"):].strip().replace("\n", "\n    ")
+
+
 def about(tool, name, steps):
     program = harness.build(name)
     rows, last = states(tool, program, steps)
@@ -113,6 +121,9 @@ def main():
     wrong = [w for _, more in results for w in more]
     for name, step, what, more in wrong if a.all else wrong[:20]:
         print(f"{name}, step {step}: {what} {more}".rstrip())
+    for name, step, _, more in wrong[:1]:
+        if not more:
+            print(shown(tool, harness.build(name), step))
     asked = sum(n for n, _ in results)
     print(f"unwind: the caller is right at {asked - len(wrong)} of {asked} instructions in {len(names)} programs")
     return 1 if wrong or not asked else 0
