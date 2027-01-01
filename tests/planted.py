@@ -551,7 +551,7 @@ PLANTED = [
     ("src/value/floats.npk", "        if (apart < 1048576u128) { break; }\n", "        if (apart == 0u128) { break; }\n        if (y.e < 0i64 - 100i64) { k = k + 1i64; }\n", "dwarf numbers"),
     # The stack, and functions by other names
     ("src/stack/frames.npk", "            x.back = x.back +% 8u64;\n", "            x.back = x.back +% 16u64;\n", "unwind values-ruleless"),
-    ("src/stack/rules.npk", "if (kept.count == 0i64) { break; } <-x = raw list_pop(@kept);", "if (kept.count == 0i64) { break; } discard(raw list_pop(@kept));", "unwind pieces-clang", 1),
+    ("src/stack/rules.npk", "if (kept.count == 0i64) { break; } <-x = raw list_pop(@kept);", "if (kept.count == 0i64) { break; } discard(raw list_pop(@kept));", "unwind rusty thrown boxes classes", 1),
     ("src/dwarf/index.npk", "            if (for_linker.what == Said.Text && for_linker.len > 0i64) { name = for_linker; }\n", "", "talks renamed"),
     ("src/run/prologue.npk", "if ((raw begins(raw maker_of(d, h), \"GNU \")) && (raw has_place_lists(@d.s, @d.dw, h.in_unit))) { pass start; }", "", "talks framed"),
     ("src/dwarf/split.npk", "        if (at > whole.len || len > whole.len - at) { pass NO_BLOCK; }\n", "", "malformed split", 1),
