@@ -246,9 +246,17 @@ pub func:stop_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
 
 // Where a step or the end of a function leads to is told by the record alone. What else may stop the program is said in words too.
 func:go = NIL(Desk->:d, string:command, Given->:g) never fails {
+    string:words = raw copy_of(raw trim(string_from_bytes(g.rest.ptr, g.rest.len)));
+    bool:back_ = (raw same(raw word(g, 0i64), "--reverse")) && !(raw same(command, "until "));
+    if (back_) {
+        string:more = raw copy_of(raw trim(raw from(words, 9i64)));
+        if (raw same(more, "--all")) { more = ""; }               // all threads go anyway
+        words = string_concat("reverse-", string_concat(command, more));
+    }
+    else { words = string_concat(command, words); }
     d.front.brief = true;
-    d.run.background = raw is_on(d, S_MI_ASYNC);
-    drop have_done(d, string_concat(command, string_from_bytes(g.rest.ptr, g.rest.len)), true);
+    d.run.background = (raw is_on(d, S_MI_ASYNC)) && !back_;
+    drop have_done(d, words, true);
     d.run.background = false;
     pass NIL;
 };
