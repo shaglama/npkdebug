@@ -232,6 +232,8 @@ def same(theirs, mine):
         return all(k in mine and same(v, mine[k]) for k, v in theirs.items()) and all(k in theirs or k in MORE for k in mine)
     if isinstance(theirs, list) and isinstance(mine, list):
         return len(theirs) == len(mine) and all(map(same, theirs, mine))
+    if isinstance(theirs, str) and isinstance(mine, str) and "(...)" in mine:
+        theirs = theirs.replace("(void)", "(...)")  # gdb says that a function with any parameters has none
     return theirs == mine or (theirs, mine) in WORDS
 
 
