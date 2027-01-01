@@ -34,6 +34,8 @@ use "./gdb_names.npk".*;
 use "./input.npk".*;
 use "./settings.npk".*;
 use "../front/colours.npk".*;
+use "../front/front_store.npk".*;
+use "../front/events.npk".*;
 
 #[derive(Copy)]
 pub enum:LineKind = {
@@ -154,6 +156,7 @@ pub struct:Desk = {
     bool:uncoloured;             // what's said just now has none all the same
     bool:reads_never;            // `file -readnever`
     int64:child_code;            // what the last program ended with, or -1: --return-child-result
+    FrontStore:front;            // who listens: somebody at a terminal, or a program
     int64:page_used;             // lines since the last key
     string:unfinished;           // the last output, if its line has no end yet
     bool:page_left;              // somebody has seen enough of this command
@@ -291,6 +294,7 @@ func:write_log = NIL(Desk->:d, Buf->:o) never fails {
 // Writes what was said. The program that we debug writes to the same place, so this comes before it goes on.
 pub func:write_out = NIL(Desk->:d) never fails {
     if (d.held > 0i64) { pass NIL; }
+    if (d.front.kind != Front.Person) { drop write_for_program(d); pass NIL; }
     if (d.s.options.silent) { drop buf_clear(@d.out); pass NIL; }
     if (d.wrap_width > 0i64) { drop break_lines(d); }
     if (d.log >= 0i64) {
@@ -382,6 +386,7 @@ pub func:say_error = NIL(Desk->:d) never fails {
 };
 // What's wrong goes to standard error, and to the log.
 pub func:write_wrong = NIL(Desk->:d, Buf->:w) never fails {
+    if (d.front.kind != Front.Person) { drop stream(d, 38u8, w); pass NIL; }
     if (d.log >= 0i64) {
         drop write_log(d, w);
         if (d.log_only) { drop buf_clear(w); pass NIL; }
@@ -586,7 +591,7 @@ pub func:desk_new = Desk() never fails {
                said: raw buf_new(), failed: false, code: Code.CliCommand, values: raw list_init::<string>(SETTING_COUNT),
                numbers: raw list_init::<int64>(SETTING_COUNT), lines: raw list_init::<Line>(16i64), quit: false, program: NO_IMAGE, program_path: "",
                environment: raw list_init::<string>(64i64), input: raw input_new(), own: raw list_init::<Own>(8i64), before: "", again: "", history: raw list_init::<string>(64i64), shown_history: 0i64, page: 0i64,
-               page_width: 80i64, screen_columns: 0i64, screen_lines: 0i64, letters: raw list_init::<uint32>(1i64), text_utf8: false, locale_utf8: false, by_hand: false, wrap_width: 0i64, colours: false, uncoloured: false, errors_shown: false, wrap_indent: 0i64, column: 0i64, reads_never: false, child_code: 0i64 - 1i64, page_used: 0i64, unfinished: "", page_left: false,
+               page_width: 80i64, screen_columns: 0i64, screen_lines: 0i64, letters: raw list_init::<uint32>(1i64), text_utf8: false, locale_utf8: false, by_hand: false, wrap_width: 0i64, colours: false, uncoloured: false, errors_shown: false, wrap_indent: 0i64, column: 0i64, reads_never: false, child_code: 0i64 - 1i64, front: raw front_store_new(), page_used: 0i64, unfinished: "", page_left: false,
                goings: 0i64, after_stop: "", depth: 0i64, hooks: 0i64, held: 0i64, log: 0i64 - 1i64, log_name: "", log_only: false };
 };
 // The first row of each list that nobody means.

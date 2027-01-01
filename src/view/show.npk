@@ -29,6 +29,7 @@ use "./built_in.npk".*;
 use "../cmd/running.npk".*;
 use "../lang/short_names.npk".*;
 use "../front/colours.npk".*;
+use "../run/forks.npk".*;
 
 fixed int64:MOST_DEEP = 60i64;                                 // views inside of each other
 
@@ -434,9 +435,51 @@ struct:Parts = {
     bool:full;                   // no more are shown
     int64:shown;
 };
+// Somebody wants the parts of this very value, and no text.
+func:is_collecting = bool(Desk->:d) never fails { pass d.views.collects != 0i64 && d.views.deep == d.views.collects; };
+func:collect = NIL(Desk->:d, string:name, ValueId:v) never fails {
+    int64:n = d.views.seen;
+    d.views.seen = n + 1i64;
+    string:fault = is (d.failed) : raw buf_copy(@d.said) : "";
+    int64:row = 0i64 - 1i64;
+    if (!d.failed && n >= d.views.from_) { if (raw fetched(d, v)) { KeptValue:k = raw keep_value_of(d, v); drop list_push(@d.vals.parts, k); row = d.vals.parts.count - 1i64; } else { fault = raw buf_copy(@d.said); } }
+    d.failed = false;
+    if (n < d.views.from_) { pass NIL; }
+    drop list_push(@d.views.parts, ViewPart{ name: is (name.len > 0i64) : string_concat(name, "") : string_concat(raw numbered("[", n), "]"), kept: row, fault: move(fault) });
+    pass NIL;
+};
+pub func:forget_view_parts = NIL(Desk->:d) never fails {
+    for (int64:i in 0i64...d.vals.parts.count) { Block:b = d.vals.parts[i].bytes; if (b.len > 0i64) { drop block_free(@b); } }
+    drop list_clear(@d.vals.parts);
+    drop list_clear(@d.views.parts);
+    pass NIL;
+};
+// The parts of a value as its view has them, in `d.views.parts`: those from number `from_` on, up to in front of `to`, or all if that's
+// below 0. The answer is what the view says of the whole, or nothing. `known` says whether there's a view at all.
+pub func:parts_by_view = string(Desk->:d, ValueId:v, int64:from_, int64:to, bool->:known) never fails {
+    drop forget_view_parts(d);
+    d.views.from_ = from_;
+    d.views.to = to;
+    d.views.seen = 0i64;
+    d.views.more = false;
+    d.views.label_len = 0i64 - 1i64;
+    d.views.sort = ViewKind.Let;
+    d.views.collects = d.views.deep + 1i64;
+    Look:l = raw look_now(d);
+    Buf:o = raw buf_new();
+    <-known = raw put_view(d, @o, v, @l, 0i64);
+    d.views.collects = 0i64;
+    string:all = raw buf_take(@o);
+    pass raw copy_of(raw part(all, 0i64, is (d.views.label_len < 0i64) : all.len : d.views.label_len));
+};
 // What goes in front of the next part. False if there's no room for it any more.
 func:next_part = bool(Desk->:d, Buf->:o, Parts->:s, Look->:l, int64:depth, bool:named) never fails {
     if (s.full) { pass false; }
+    if (raw is_collecting(d)) {
+        if (!s.open) { d.views.label_len = o.len; s.open = true; }
+        if (d.views.to >= 0i64 && d.views.seen >= d.views.to) { d.views.more = true; s.full = true; pass false; }
+        pass true;
+    }
     if (!s.open) {
         if (s.labelled) { drop put(o, " = "); }
         drop put_byte(o, 123u8);
@@ -452,14 +495,14 @@ func:next_part = bool(Desk->:d, Buf->:o, Parts->:s, Look->:l, int64:depth, bool:
 };
 // After as many parts as are wanted, dots say that there may be more. As in gdb, nobody looks whether there are.
 func:behind_part = NIL(Desk->:d, Buf->:o, Parts->:s, Look->:l, int64:depth) never fails {
-    if (s.full || l.elements < 0i64 || s.shown < l.elements) { pass NIL; }
+    if (s.full || l.elements < 0i64 || s.shown < l.elements || (raw is_collecting(d))) { pass NIL; }
     if (is (s.named) : l.pretty : l.array_lines) { drop indent(d, o, 2i64 + (2i64 * depth)); }
     drop put(o, "...");
     s.full = true;
     pass NIL;
 };
 func:close_parts = NIL(Desk->:d, Buf->:o, Parts->:s, Look->:l, int64:depth) never fails {
-    if (!s.open) { pass NIL; }
+    if (!s.open || (raw is_collecting(d))) { pass NIL; }
     bool:in_lines = is (s.named) : l.pretty : l.array_lines;
     if (in_lines && s.shown > 0i64) { drop indent(d, o, 2i64 * depth); }
     drop put_byte(o, 125u8);
@@ -566,16 +609,36 @@ func:put_parts = bool(Desk->:d, Buf->:o, int64:line, Parts->:s, Look->:l, int64:
             if (!d.failed && !s.open) { Mark:own = raw values_mark(d); discard(raw fetched(d, v)); }
             if (d.failed && !s.open) { drop values_drop(d, m); pass false; }
             if (!(raw next_part(d, o, s, l, depth, kind != ViewKind.Array))) { d.failed = false; drop values_drop(d, m); break; }
-            if (called.root != 0i64) {
+            if (raw is_collecting(d)) {
+                d.views.sort = kind;
+                string:name = "";
+                string:why = is (d.failed) : raw buf_copy(@d.said) : "";
+                bool:bad = d.failed;
+                if (called.root != 0i64) {
+                    d.failed = false;
+                    ValueId:c = raw worked(d, @called, called.root, false);
+                    Buf:t = raw buf_new();
+                    if (!d.failed) { drop put_plainly(d, @t, c, l, depth); }
+                    d.failed = false;
+                    name = string_concat(string_concat("[", raw buf_take(@t)), "]");
+                    if (bad) { drop wrong(d, d.code, why); }
+                }
+                drop collect(d, name, v);
+                if (kind == ViewKind.Map && !(d.views.to >= 0i64 && d.views.seen >= d.views.to)) { ValueId:w = raw worked(d, @other, other.root, false); drop collect(d, "", w); }
+                number = number + 1i64;
+            }
+            else if (called.root != 0i64) {
                 ValueId:c = raw worked(d, @called, called.root, false);
                 drop put_byte(o, 91u8);
                 if (d.failed) { drop put_failure(d, o); } else { drop put_plainly(d, o, c, l, depth); }
                 drop put(o, "] = ");
             }
             else if (kind == ViewKind.Listed || (kind == ViewKind.Array && l.array_indexes)) { drop put_byte(o, 91u8); drop put_signed(o, is (only.len > 0i64) : i : number); drop put(o, "] = "); }
-            if (kind == ViewKind.Map) { drop put_byte(o, 91u8); }
-            if (d.failed) { drop put_failure(d, o); } else { drop put_one_part(d, o, v, l, depth); }
-            if (kind == ViewKind.Map) {
+            if (raw is_collecting(d)) { }
+            else if (kind == ViewKind.Map) { drop put_byte(o, 91u8); }
+            if (raw is_collecting(d)) { }
+            else if (d.failed) { drop put_failure(d, o); } else { drop put_one_part(d, o, v, l, depth); }
+            if (kind == ViewKind.Map && !(raw is_collecting(d))) {
                 drop put(o, "] = ");
                 // A value counts by itself
                 if (l.elements >= 0i64 && s.shown >= l.elements) { drop behind_part(d, o, s, l, depth); }
@@ -585,7 +648,7 @@ func:put_parts = bool(Desk->:d, Buf->:o, int64:line, Parts->:s, Look->:l, int64:
                     if (d.failed) { drop put_failure(d, o); } else { drop put_one_part(d, o, w, l, depth); }
                 }
             }
-            number = number + 1i64;
+            if (!(raw is_collecting(d))) { number = number + 1i64; }
             drop behind_part(d, o, s, l, depth);
         }
         if (chained) {
@@ -594,6 +657,7 @@ func:put_parts = bool(Desk->:d, Buf->:o, int64:line, Parts->:s, Look->:l, int64:
             if (bits == marked) {
                 // It would go on for ever
                 drop values_drop(d, m);
+                if (raw is_collecting(d)) { s.full = true; break; }
                 if (raw next_part(d, o, s, l, depth, true)) { drop put(o, "<it comes back to a part from before>"); }
                 s.full = true;
                 break;
@@ -690,7 +754,7 @@ func:put_by_view = NIL(Desk->:d, Buf->:o, int64:row, ValueId:v, Look->:l, int64:
                 (ViewKind.Let) { ValueId:x = raw work_words(d, words); if (!d.failed) { drop bind(d, name, x, NO_TYPE); } },
                 (ViewKind.TypeIs) { TypeId:t = raw type_of_words(d, words); if (!d.failed) { drop bind(d, name, NO_VALUE, t); } },
                 (ViewKind.Label) { drop put_label(d, o, words, l, depth); s.labelled = true; },
-                (ViewKind.Text) { drop put_view_text(d, o, words, raw copy_of(string_from_bytes(d.views.lines[i].second.ptr, d.views.lines[i].second.len)), l); },
+                (ViewKind.Text) { if (raw is_collecting(d)) { d.views.sort = ViewKind.Text; } drop put_view_text(d, o, words, raw copy_of(string_from_bytes(d.views.lines[i].second.ptr, d.views.lines[i].second.len)), l); },
                 (ViewKind.Instead) {
                     ValueId:x = raw work_words(d, words);
                     if (!d.failed) { drop put_inner(d, o, x, l, depth); }
@@ -699,7 +763,7 @@ func:put_by_view = NIL(Desk->:d, Buf->:o, int64:row, ValueId:v, Look->:l, int64:
                 (ViewKind.Array, ViewKind.Listed, ViewKind.Map) { discard(raw put_parts(d, o, i, @s, l, depth)); },
                 (ViewKind.Child) {
                     ValueId:x = raw work_words(d, words);
-                    if (!d.failed) { if (raw next_part(d, o, @s, l, depth, true)) { drop put(o, name); drop put(o, " = "); drop put_one_part(d, o, x, l, depth); drop behind_part(d, o, @s, l, depth); } }
+                    if (!d.failed) { if (raw next_part(d, o, @s, l, depth, true)) { if (raw is_collecting(d)) { if (d.views.sort == ViewKind.Let) { d.views.sort = ViewKind.Child; } drop collect(d, name, x); continue; } drop put(o, name); drop put(o, " = "); drop put_one_part(d, o, x, l, depth); drop behind_part(d, o, @s, l, depth); } }
                 },
                 (*) { }
             }

@@ -1,0 +1,350 @@
+// MI's commands for the stack and for threads (plan doc 04 §8, WP-38).
+
+mod:mi_stack;
+
+use "../contracts/handles.npk".*;
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+use "./records.npk".*;
+use "./mi.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../dwarf/types.npk".*;
+use "../value/value.npk".*;
+use "../contracts/rows.npk".*;
+use "../value/print_type.npk".*;
+use "../cmd/framing.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../expr/scene.npk".*;
+use "../value/print_value.npk".*;
+use "../cmd/running.npk".*;
+use "../stack/frames.npk".*;
+use "../run/going.npk".*;
+use "../run/spaces.npk".*;
+use "./mi_rows.npk".*;
+use "../cmd/breaks.npk".*;
+use "../cmd/proc.npk".*;
+use "../live/attach.npk".*;
+use "../io/names.npk".*;
+use "./events.npk".*;
+use "./front_store.npk".*;
+
+// What's told of values: nothing, all of them, or those that are only one number. -1 if the words mean something else.
+pub func:values_wanted = int64(Desk->:d, string:w) never fails {
+    if ((raw same(w, "0")) || (raw same(w, "--no-values"))) { pass 0i64; }
+    if ((raw same(w, "1")) || (raw same(w, "--all-values"))) { pass 1i64; }
+    if ((raw same(w, "2")) || (raw same(w, "--simple-values"))) { pass 2i64; }
+    drop wrong(d, Code.CliWords, "Unknown value for PRINT_VALUES: must be: 0 or \"--no-values\", 1 or \"--all-values\", 2 or \"--simple-values\"");
+    pass 0i64 - 1i64;
+};
+// Whether a type is one of those whose values are told with --simple-values.
+pub func:is_simple = bool(Desk->:d, TypeId:t) never fails {
+    TypeId:p = raw plain_type(d, t);
+    if (raw is_reference_kind(d.s.types[p.i].kind)) { p = raw plain_type(d, d.s.types[p.i].target); }
+    pass !(raw is_struct_kind(d.s.types[p.i].kind)) && d.s.types[p.i].kind != TypeKind.Array;
+};
+
+// A variable of a frame: `{name="n",arg="1",type="int",value="1"}`. A name without anything else has no brackets where a list asks for it.
+func:put_named = NIL(Desk->:d, Buf->:o, string:name, string:value, TypeId:type, bool:argument, int64:values, bool:bare) never fails {
+    if (bare && values == 0i64) { drop field(o, "name", name); pass NIL; }
+    drop open_tuple(o, "");
+    drop field(o, "name", name);
+    if (argument) { drop field(o, "arg", "1"); }
+    if (values == 2i64) { drop field(o, "type", raw type_text(d, type)); }
+    if (values == 1i64 || (values == 2i64 && (raw is_simple(d, type)))) { drop field(o, "value", value); }
+    drop close_tuple(o);
+    pass NIL;
+};
+func:put_arguments_of = NIL(Desk->:d, Buf->:o, FrameId:f, int64:values, bool:marks) never fails {
+    List<ShownArgument>:all = raw shown_arguments(d, f, is (values == 0i64) : "none" : "all", raw way(d, S_PRINT_ENTRY_VALUES));
+    for (int64:i in 0i64...all.count) {
+        drop put_named(d, o, raw argument_name(@all[i]), string_from_bytes(all[i].value.ptr, all[i].value.len), all[i].type, marks, values, !marks);
+    }
+    pass NIL;
+};
+func:put_locals_of = NIL(Desk->:d, Buf->:o, FrameId:f, int64:values, bool:bare) never fails {
+    Scene:s = raw scene_of(d, f);
+    List<DieRef>:blocks = raw blocks_of(d, @s);
+    int64:i = blocks.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        List<DieRef>:names = raw list_init::<DieRef>(8i64);
+        drop names_of_block(d, blocks[i], @names);
+        for (int64:k in 0i64...names.count) {
+            if ((raw is_parameter(d, names[k])) || (raw is_elsewhere(d, names[k]))) { continue; }
+            string:name = raw name_at(d, names[k]);
+            if (name.len == 0i64) { continue; }
+            Mark:m = raw values_mark(d);
+            Buf:v = raw buf_new();
+            TypeId:type = raw type_of_entry(d, names[k]);
+            d.failed = false;
+            if (values == 1i64 || (values == 2i64 && (raw is_simple(d, type)))) {
+                Look:l = raw look_now(d);
+                ValueId:x = raw value_of_entry(d, names[k], f);
+                drop put_shown(d, @v, x, @l, "");
+            }
+            drop put_named(d, o, name, raw buf_view(@v), type, false, values, bare);
+            drop buf_free(@v);
+            drop values_drop(d, m);
+        }
+    }
+    pass NIL;
+};
+
+func:skip_options = bool(Desk->:d, Given->:g) never fails {
+    string:value = "";
+    while (true) unbounded {                                   // each round takes an option
+        // What --no-values and the like mean is the next word's affair
+        string:w = raw word(g, g.at);
+        if ((raw ends_in(w, "-values"))) { pass true; }
+        int64:n = raw option_of(d, g, "--no-frame-filters --skip-unavailable", @value);
+        if (n == NOT_THERE) { pass true; }
+        if (n == NOT_CLEAR) { pass false; }
+    }
+    pass true;
+};
+func:needs_stack = bool(Desk->:d) never fails { if (raw runs(d)) { pass true; } drop wrong(d, Code.RunNoProgram, "No registers."); pass false; };
+// The frames from one number to another. -1 as the last one means all.
+struct:Levels = { bool:good; int64:low; int64:high; };
+func:levels_of = Levels(Desk->:d, Given->:g, string:usage) never fails {
+    Levels:l = Levels{ good: false, low: 0i64, high: 0i64 - 1i64 };
+    int64:left = raw left_of(g);
+    if (left != 0i64 && left != 2i64) { drop misused(d, g, usage); pass l; }
+    if (left == 2i64) {
+        l.low = raw number_or(raw next_of(g));
+        l.high = raw number_or(raw next_of(g));
+    }
+    if (!(raw needs_stack(d))) { pass l; }
+    if (!(raw has_frame(d, l.low))) { drop misused(d, g, "Not enough frames in stack."); pass l; }
+    l.good = true;
+    pass l;
+};
+// A number as C's `atoi` reads it: 0 if it's none.
+pub func:number_or = int64(string:w) never fails {
+    bool:minus = (raw byte_at(w, 0i64)) == 45u8;
+    Number:n = raw digits(w, is (minus) : 1i64 : 0i64, 10u64);
+    if (!n.good || n.value > 2147483647u64) { pass 0i64; }
+    pass is (minus) : 0i64 - (n.value =>! int64) : n.value =>! int64;
+};
+
+// --- threads ----------------------------------------------------------------------------------------------------------------------------------
+
+func:put_thread_row = NIL(Desk->:d, Buf->:o, int64:row) never fails {
+    ThreadId:was = d.s.here_thread;
+    FrameId:frame = d.s.here_frame;
+    Thread:t = d.s.threads[row];
+    drop open_tuple(o, "");
+    drop field_number(o, "id", t.overall);
+    Buf:who = raw buf_new();
+    drop put_thread(d, @who, ThreadId{ i: row });
+    drop field(o, "target-id", raw buf_take(@who));
+    string:name = raw thread_name(d, ThreadId{ i: row });
+    if (name.len > 0i64) { drop field(o, "name", name); }
+    if (row != was.i) { drop come_to(d, ThreadId{ i: row }); }
+    if (raw has_frame(d, 0i64)) { drop put_frame_row(d, o, FrameId{ i: 1i64 }, true, true); }
+    d.failed = false;
+    if (row != was.i) { drop come_to(d, was); discard(raw has_frame(d, is (frame.i > 0i64) : frame.i - 1i64 : 0i64)); }
+    d.s.here_frame = frame;
+    drop field(o, "state", "stopped");
+    drop put_core(d, o, row);
+    drop close_tuple(o);
+    pass NIL;
+};
+// The threads of a program, or of all if `inferior` is 0.
+func:put_threads = NIL(Desk->:d, Buf->:o, int64:inferior, int64:only) never fails {
+    drop open_list(o, "threads");
+    for (int64:i in 1i64...d.s.threads.count) {
+        if (!(raw lives(d, i)) || d.s.processes[d.s.threads[i].process.i].resting) { continue; }
+        if (inferior != 0i64 && d.s.processes[d.s.threads[i].process.i].number != inferior) { continue; }
+        if (only != 0i64 && d.s.threads[i].overall != only) { continue; }
+        drop put_thread_row(d, o, i);
+    }
+    drop close_list(o);
+    pass NIL;
+};
+func:put_program_row = NIL(Desk->:d, Buf->:o, int64:i, bool:with_threads) never fails {
+    int64:number = d.run.inferiors[i].number;
+    ProcId:p = d.run.inferiors[i].process;
+    bool:here_ = i == (raw inferior_here(d));
+    drop open_tuple(o, "");
+    drop put_comma(o);
+    drop put(o, "id=\"i");
+    drop put_signed(o, number);
+    drop put_byte(o, 34u8);
+    drop field(o, "type", "process");
+    if (p.i != 0i64) { if (d.s.processes[p.i].id != 0i64) { drop field_number(o, "pid", d.s.processes[p.i].id); } }
+    string:path = is (here_) : string_concat(string_from_bytes(d.program_path.ptr, d.program_path.len), "") : string_concat(string_from_bytes(d.run.inferiors[i].path.ptr, d.run.inferiors[i].path.len), "");
+    if (path.len == 0i64 && p.i != 0i64) { ImageId:program = d.s.processes[p.i].program; if (program.i != 0i64) { path = raw copy_of(raw name_text(@d.s, d.s.images[program.i].path)); } }
+    for (int64:k in 0i64...d.front.inferiors.count) { ToldInferior:x = d.front.inferiors[k]; if (x.number == number && x.exit_code >= 0i64) { drop put(o, ",exit-code=\""); drop put_exit_code(o, x.exit_code); drop put_byte(o, 34u8); } }
+    if (path.len > 0i64) { drop field(o, "executable", path); }
+    if (p.i != 0i64) {
+        // The processors that its threads were on, each one once
+        List<int64>:cores = raw list_init::<int64>(4i64);
+        for (int64:k in 1i64...d.s.threads.count) {
+            if (d.s.threads[k].process.i != p.i || !(raw lives(d, k))) { continue; }
+            int64:c = raw core_of(d, k);
+            if (c >= 0i64 && !(raw is_asked(@cores, c))) { drop list_push(@cores, c); }
+        }
+        if (cores.count > 0i64) {
+            drop open_list(o, "cores");
+            int64:last = 0i64 - 1i64;
+            for (int64:k in 0i64...cores.count) {
+                int64:next = 1000000i64;
+                for (int64:m in 0i64...cores.count) { if (cores[m] > last && cores[m] < next) { next = cores[m]; } }
+                last = next;
+                drop field_number(o, "", next);
+            }
+            drop close_list(o);
+        }
+        if (with_threads) { drop put_threads(d, o, number, 0i64); }
+    }
+    drop close_tuple(o);
+    pass NIL;
+};
+func:groups = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
+    bool:available = false;
+    bool:deep = false;
+    string:value = "";
+    while (true) unbounded {                                   // each round takes an option
+        int64:n = raw option_of(d, g, "--available --recurse=", @value);
+        if (n == NOT_THERE) { break; }
+        if (n == NOT_CLEAR) { pass NIL; }
+        if (n == 0i64) { available = true; continue; }
+        if (raw same(value, "1")) { deep = true; } else if (!(raw same(value, "0"))) { drop wrong(d, Code.CliWords, "only '0' and '1' are valid values for the '--recurse' option"); pass NIL; }
+    }
+    List<int64>:asked = raw list_init::<int64>(4i64);
+    while ((raw left_of(g)) > 0i64) decreases g.words.count - g.at {
+        string:w = raw next_of(g);
+        Number:n = raw digits(w, 1i64, 10u64);
+        if ((raw byte_at(w, 0i64)) != 105u8 || !n.good || n.len + 1i64 != w.len || n.value > 1000000000u64) { drop wrong_name(d, Code.CliWords, "invalid syntax of group id '", w, "'"); pass NIL; }
+        drop list_push(@asked, n.value =>! int64);
+    }
+    if (available) { drop put_processes(d, o, @asked); pass NIL; }
+    if (asked.count == 1i64) {
+        int64:i = raw inferior_numbered(d, asked[0i64]);
+        if (i < 0i64) { drop wrong(d, Code.CliWords, "Non-existent thread group id '"); drop put_signed(@d.said, asked[0i64]); drop put_byte(@d.said, 39u8); pass NIL; }
+        drop put_threads(d, o, asked[0i64], 0i64);
+        pass NIL;
+    }
+    drop open_list(o, "groups");
+    discard(raw inferior_here(d));
+    for (int64:i in 0i64...d.run.inferiors.count) { if (asked.count == 0i64 || (raw is_asked(@asked, d.run.inferiors[i].number))) { drop put_program_row(d, o, i, deep); } }
+    drop close_list(o);
+    pass NIL;
+};
+// All processes that one could attach to.
+func:put_processes = NIL(Desk->:d, Buf->:o, List<int64>->:asked) never fails {
+    drop open_list(o, "groups");
+    List<int64>:all = raw numbers_in_folder("/proc");
+    for (int64:i in 0i64...all.count) {
+        if ((<-asked).count > 0i64 && !(raw is_asked(asked, all[i]))) { continue; }
+        drop open_tuple(o, "");
+        drop field_number(o, "id", all[i]);
+        drop field(o, "type", "process");
+        string:line = raw whole(raw in_proc(all[i], "/cmdline"));
+        Buf:words = raw buf_new();
+        for (int64:k in 0i64...line.len) { uint8:c = raw byte_at(line, k); if (c == 0u8) { if (k + 1i64 < line.len) { drop put_byte(@words, 32u8); } } else { drop put_byte(@words, c); } }
+        if (words.len == 0i64) { drop put_byte(@words, 91u8); drop put(@words, raw trim(raw whole(raw in_proc(all[i], "/comm")))); drop put_byte(@words, 93u8); }
+        drop field(o, "description", raw buf_take(@words));
+        drop close_tuple(o);
+    }
+    drop close_list(o);
+    pass NIL;
+};
+
+pub func:stack_rows_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:name = raw copy_of(string_from_bytes(g.name.ptr, g.name.len));
+    if (raw same(name, "list-thread-groups")) { drop groups(d, g, o); pass true; }
+    if (raw same(name, "thread-info")) {
+        if (g.words.count > 1i64) { drop wrong(d, Code.CliWords, "Invalid MI command"); pass true; }
+        int64:only = is (g.words.count == 1i64) : raw number_or(raw word(g, 0i64)) : 0i64;
+        drop put_threads(d, o, 0i64, is (g.words.count == 1i64 && only == 0i64) : 0i64 - 1i64 : only);
+        if (g.words.count == 0i64 && (raw runs(d))) { drop field_number(o, "current-thread-id", d.s.threads[d.s.here_thread.i].overall); }
+        pass true;
+    }
+    if (raw same(name, "thread-list-ids")) {
+        int64:n = 0i64;
+        drop open_tuple(o, "thread-ids");
+        for (int64:i in 1i64...d.s.threads.count) { if (raw lives(d, i)) { drop field_number(o, "thread-id", d.s.threads[i].overall); n = n + 1i64; } }
+        drop close_tuple(o);
+        if (n > 0i64) { drop field_number(o, "current-thread-id", d.s.threads[d.s.here_thread.i].overall); }
+        drop field_number(o, "number-of-threads", n);
+        pass true;
+    }
+    if (raw same(name, "thread-select")) {
+        if (g.words.count != 1i64) { drop wrong(d, Code.CliWords, "-thread-select: USAGE: threadnum."); pass true; }
+        int64:n = raw number_or(raw word(g, 0i64));
+        int64:row = is (n > 0i64) : raw thread_with(d, n) : 0i64;
+        if (row == 0i64) { drop wrong(d, Code.CliWords, "Thread ID "); drop put_signed(@d.said, n); drop put(@d.said, " not known."); pass true; }
+        drop come_to(d, ThreadId{ i: row });
+        d.s.here_frame = FrameId{ i: 1i64 };
+        drop field_number(o, "new-thread-id", n);
+        if (raw has_frame(d, 0i64)) { drop put_frame_row(d, o, FrameId{ i: 1i64 }, true, true); }
+        pass true;
+    }
+    if (raw same(name, "stack-info-frame")) {
+        if (g.words.count > 0i64) { drop misused(d, g, "No arguments allowed"); pass true; }
+        if (raw needs_stack(d)) { drop put_frame_row(d, o, raw chosen_frame(d), true, false); }
+        pass true;
+    }
+    if (raw same(name, "stack-select-frame")) {
+        if (g.words.count != 1i64) { drop misused(d, g, "Usage: FRAME_SPEC"); pass true; }
+        drop have_done(d, string_concat("select-frame ", string_from_bytes(g.rest.ptr, g.rest.len)), false);
+        pass true;
+    }
+    if (raw same(name, "stack-info-depth")) {
+        if (g.words.count > 1i64) { drop misused(d, g, "Usage: [MAX_DEPTH]"); pass true; }
+        if (!(raw needs_stack(d))) { pass true; }
+        int64:most = is (g.words.count == 1i64) : raw number_or(raw word(g, 0i64)) : 0i64 - 1i64;
+        int64:n = 0i64;
+        while ((most < 0i64 || n < most) && (raw has_frame(d, n))) unbounded { n = n + 1i64; }         // the stack has an end
+        drop field_number(o, "depth", n);
+        pass true;
+    }
+    if (raw same(name, "stack-list-frames")) {
+        if (!(raw skip_options(d, g))) { pass true; }
+        Levels:l = raw levels_of(d, g, "Usage: [--no-frame-filters] [FRAME_LOW FRAME_HIGH]");
+        if (!l.good) { pass true; }
+        drop open_list(o, "stack");
+        int64:n = l.low;
+        while ((l.high < 0i64 || n <= l.high) && (raw has_frame(d, n))) unbounded { drop put_frame_row(d, o, FrameId{ i: n + 1i64 }, true, false); n = n + 1i64; }        // the stack has an end
+        drop close_list(o);
+        pass true;
+    }
+    if (raw same(name, "stack-list-arguments")) {
+        string:usage = "Usage: [--no-frame-filters] [--skip-unavailable] PRINT_VALUES [FRAME_LOW FRAME_HIGH]";
+        if (!(raw skip_options(d, g))) { pass true; }
+        if ((raw left_of(g)) != 1i64 && (raw left_of(g)) != 3i64) { drop misused(d, g, usage); pass true; }
+        int64:values = raw values_wanted(d, raw next_of(g));
+        if (d.failed) { pass true; }
+        Levels:l = raw levels_of(d, g, usage);
+        if (!l.good) { pass true; }
+        drop open_list(o, "stack-args");
+        int64:n = l.low;
+        while ((l.high < 0i64 || n <= l.high) && (raw has_frame(d, n))) unbounded {                    // the stack has an end
+            drop open_tuple(o, "frame");
+            drop field_number(o, "level", n);
+            drop open_list(o, "args");
+            drop put_arguments_of(d, o, FrameId{ i: n + 1i64 }, values, false);
+            drop close_list(o);
+            drop close_tuple(o);
+            n = n + 1i64;
+        }
+        drop close_list(o);
+        pass true;
+    }
+    if ((raw same(name, "stack-list-locals")) || (raw same(name, "stack-list-variables"))) {
+        bool:all = raw same(name, "stack-list-variables");
+        if (!(raw skip_options(d, g))) { pass true; }
+        if ((raw left_of(g)) != 1i64) { drop misused(d, g, is (all) : "Usage: [--no-frame-filters] [--skip-unavailable] PRINT_VALUES" : "Usage: [--no-frame-filters] [--skip-unavailable] PRINT_VALUES"); pass true; }
+        int64:values = raw values_wanted(d, raw next_of(g));
+        if (d.failed) { pass true; }
+        if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "No frame selected."); pass true; }
+        FrameId:f = raw chosen_frame(d);
+        drop open_list(o, is (all) : "variables" : "locals");
+        if (all) { drop put_arguments_of(d, o, f, values, true); }
+        drop put_locals_of(d, o, f, values, !all);
+        drop close_list(o);
+        pass true;
+    }
+    pass false;
+};

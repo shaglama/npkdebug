@@ -39,7 +39,17 @@ pub struct:View = {
 };
 // A name in the expressions of a view that's at work.
 pub struct:BoundName = { string:name; ValueId:value; TypeId:type; };        // a value, or a type
+// A part of a value, for who wants the parts one by one: an editor's list of variables. `fault` says why it can't be read.
+pub struct:ViewPart = { string:name; int64:kept; string:fault; };          // `kept` is a row of `d.vals.parts`, or -1
 pub struct:ViewStore = {
+    int64:collects;              // at this depth parts aren't written but put into `parts`, or 0
+    List<ViewPart>:parts;        // those from number `from_` on, up to in front of `to` if that isn't below 0
+    int64:from_;
+    int64:to;
+    int64:seen;                  // so many have come by
+    bool:more;                   // there are others behind them
+    int64:label_len;             // up to here the text says something of the whole
+    ViewKind:sort;               // what the parts are
     List<View>:views;
     List<ViewLine>:lines;
     bool:ready;                  // the built-in ones were read
@@ -51,6 +61,6 @@ pub struct:ViewStore = {
     bool:reading;                // the expression that's read now is one of a view
 };
 pub func:view_store_new = ViewStore() never fails {
-    pass ViewStore{ views: raw list_init::<View>(64i64), lines: raw list_init::<ViewLine>(256i64), ready: false, of_type: raw list_init::<int32>(256i64), known_for: 0i64,
+    pass ViewStore{ collects: 0i64, parts: raw list_init::<ViewPart>(4i64), from_: 0i64, to: 0i64 - 1i64, seen: 0i64, more: false, label_len: 0i64, sort: ViewKind.Let, views: raw list_init::<View>(64i64), lines: raw list_init::<ViewLine>(256i64), ready: false, of_type: raw list_init::<int32>(256i64), known_for: 0i64,
                     slots: raw list_init::<BoundName>(16i64), base: 0i64, deep: 0i64, reading: false };
 };

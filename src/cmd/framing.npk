@@ -103,7 +103,7 @@ fixed string[6]:INFO_WAYS = ["auto", "source-line", "location", "source-and-loca
 pub func:way = string(Desk->:d, int64:setting) never fails { pass raw copy_of(raw text_value(d, setting)); };
 
 // What's in front of a value of an argument or a variable: errors are said where the value would be.
-func:put_shown = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, string:name) never fails {
+pub func:put_shown = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, string:name) never fails {
     if (!d.failed) {
         int64:was = o.len;
         drop put_inner(d, o, v, l, 0i64);
@@ -136,7 +136,7 @@ func:is_scalar = bool(Desk->:d, TypeId:t) never fails {
 };
 
 // Whether an entry in a function's list is one of its parameters, also a folded one.
-func:is_parameter = bool(Desk->:d, DieRef:e) never fails { pass (raw tag_at(d, e)) == TAG_FORMAL_PARAMETER; };
+pub func:is_parameter = bool(Desk->:d, DieRef:e) never fails { pass (raw tag_at(d, e)) == TAG_FORMAL_PARAMETER; };
 
 func:arguments_of_frame = NIL(Desk->:d, FrameId:f, List<DieRef>->:out) never fails {
     DieRef:e = d.s.frames[f.i].entry;
@@ -148,7 +148,7 @@ func:arguments_of_frame = NIL(Desk->:d, FrameId:f, List<DieRef>->:out) never fai
 };
 
 // What a parameter holds. LLVM may forget that of a folded function, and know it of a variable with the same name beside it.
-func:value_of_argument = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
+pub func:value_of_argument = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
     ValueId:v = raw value_of_entry(d, e, f);
     if (d.failed || d.s.values[v.i].whereabouts != Whereabouts.Gone || (raw tag_at(d, d.s.frames[f.i].entry)) != TAG_INLINED_SUBROUTINE) { pass v; }
     List<DieRef>:all = raw list_init::<DieRef>(8i64);
@@ -178,23 +178,22 @@ func:put_argument = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
     d.wrap_width = width;
     pass NIL;
 };
-// `n=7, m=8`
-func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:asked) never fails {
+// One argument of a frame as it's shown. `entry`: it's what the function began with. Both may be said at once, as in `n=n@entry=7`.
+pub struct:ShownArgument = { string:name; string:value; TypeId:type; bool:entry; bool:both; };
+// The arguments of a frame with their values, as `set print frame-arguments` and `set print entry-values` want them.
+pub func:shown_arguments = List<ShownArgument>(Desk->:d, FrameId:f, string:arguments, string:asked) never fails {
+    List<ShownArgument>:out = raw list_init::<ShownArgument>(4i64);
     List<DieRef>:all = raw list_init::<DieRef>(8i64);
     drop arguments_of_frame(d, f, @all);
-    if ((raw same(arguments, "presence")) && all.count > 0i64) { drop put(o, "..."); pass NIL; }
     Look:l = raw look_now(d);
     l.plain_only = raw same(arguments, "scalars");
     if (raw is_on(d, S_PRINT_RAW_FRAME_ARGUMENTS)) { l.raw_values = true; }
     for (int64:i in 0i64...all.count) {
-        if (i > 0i64) { drop put(o, ", "); }
-        drop may_break(d, o, 4i64);
         string:entries = raw copy_of(asked);
         string:name = raw name_at(d, all[i]);
-        if (raw same(arguments, "none")) { drop put_styled(d, o, STYLE_VARIABLE, name); drop put(o, "=..."); continue; }
+        if (raw same(arguments, "none")) { drop list_push(@out, ShownArgument{ name: move(name), value: "...", type: NO_TYPE, entry: false, both: false }); continue; }
         Mark:m = raw values_mark(d);
         ValueId:v = raw value_of_argument(d, all[i], f);
-        string:why = "";
         bool:bad = d.failed;
         if (!bad && d.s.values[v.i].whereabouts != Whereabouts.Gone) { discard(raw fetched(d, v)); bad = d.failed; }
         bool:gone = bad || d.s.values[v.i].whereabouts == Whereabouts.Gone;
@@ -225,27 +224,52 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
         else if (raw same(entries, "preferred")) { shows = !has_entry && !gone; shows_entry = !shows; }
         else if (raw same(entries, "if-needed")) { shows = !(gone && has_entry); shows_entry = !shows; }
         else if (raw same(entries, "both")) { shows_entry = true; }
+        TypeId:type = raw type_of_entry(d, all[i]);
+        d.failed = false;
         if (shows) {
-            drop put_styled(d, o, STYLE_VARIABLE, is (both_names) : string_concat(string_concat(string_concat(name, "="), name), "@entry") : raw copy_of(name));
-            drop put_byte(o, 61u8);
+            Buf:o = raw buf_new();
             if (bad) { d.failed = true; drop buf_clear(@d.said); drop put(@d.said, said_); }
-            if (!bad && l.plain_only && !(raw is_scalar(d, raw value_type(d, v))) && !(raw is_viewed(d, raw value_type(d, v), @l))) { drop put(o, "..."); }
-            else { d.uncoloured = true; drop put_argument(d, o, v, @l); d.uncoloured = false; }
+            if (!bad && l.plain_only && !(raw is_scalar(d, raw value_type(d, v))) && !(raw is_viewed(d, raw value_type(d, v), @l))) { drop put(@o, "..."); }
+            else { d.uncoloured = true; drop put_argument(d, @o, v, @l); d.uncoloured = false; }
+            drop list_push(@out, ShownArgument{ name: raw copy_of(name), value: raw buf_take(@o), type: type, entry: false, both: both_names });
         }
         if (shows_entry) {
-            if (shows) { drop put(o, ", "); drop may_break(d, o, 4i64); }
-            drop put_styled(d, o, STYLE_VARIABLE, string_concat(name, "@entry"));
-            drop put_byte(o, 61u8);
-            if (!has_entry) { drop put(o, "<optimized out>"); }
+            Buf:o = raw buf_new();
+            if (!has_entry) { drop put(@o, "<optimized out>"); }
             else if (refers && data.said) {
-                drop put_byte(o, 64u8);
-                drop put_hex(o, raw address_in(d, at_entry));
-                drop put(o, ": ");
-                if (!data.known) { drop put(o, "<optimized out>"); } else { d.uncoloured = true; drop put_argument(d, o, raw value_of_bits(d, to, data.bits => uint128), @l); d.uncoloured = false; }
+                drop put_byte(@o, 64u8);
+                drop put_hex(@o, raw address_in(d, at_entry));
+                drop put(@o, ": ");
+                if (!data.known) { drop put(@o, "<optimized out>"); } else { d.uncoloured = true; drop put_argument(d, @o, raw value_of_bits(d, to, data.bits => uint128), @l); d.uncoloured = false; }
             }
-            else { d.uncoloured = true; drop put_argument(d, o, at_entry, @l); d.uncoloured = false; }
+            else { d.uncoloured = true; drop put_argument(d, @o, at_entry, @l); d.uncoloured = false; }
+            drop list_push(@out, ShownArgument{ name: raw copy_of(name), value: raw buf_take(@o), type: type, entry: true, both: false });
         }
         drop values_drop(d, m);
+    }
+    pass out;
+};
+// `n`, `n@entry`, or `n=n@entry` if it still is what it was.
+pub func:argument_name = string(ShownArgument->:x) never fails {
+    string:name = raw copy_of(string_from_bytes(x.name.ptr, x.name.len));
+    if (x.both) { pass string_concat(string_concat(string_concat(name, "="), name), "@entry"); }
+    pass is (x.entry) : string_concat(name, "@entry") : string_concat(name, "");
+};
+// `n=7, m=8`
+func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:asked) never fails {
+    if (raw same(arguments, "presence")) {
+        List<DieRef>:all = raw list_init::<DieRef>(8i64);
+        drop arguments_of_frame(d, f, @all);
+        if (all.count > 0i64) { drop put(o, "..."); }
+        pass NIL;
+    }
+    List<ShownArgument>:all = raw shown_arguments(d, f, arguments, asked);
+    for (int64:i in 0i64...all.count) {
+        if (i > 0i64) { drop put(o, ", "); }
+        drop may_break(d, o, 4i64);
+        drop put_styled(d, o, STYLE_VARIABLE, raw argument_name(@all[i]));
+        drop put_byte(o, 61u8);
+        drop put(o, string_from_bytes(all[i].value.ptr, all[i].value.len));
     }
     pass NIL;
 };
@@ -300,7 +324,7 @@ pub func:put_frame = NIL(Desk->:d, FrameId:f, bool:level, int64:given, string:ar
     if ((what & SAY_LINE) != 0i64) { if (!at.calls) { drop show_line_code(d, f, at.file, at.line); } }
     pass NIL;
 };
-func:frame_file = string(Desk->:d, int64:file) never fails {
+pub func:frame_file = string(Desk->:d, int64:file) never fails {
     string:how = raw text_value(d, S_FILENAME_DISPLAY);
     if (raw same(how, "absolute")) { pass raw full_name(d, file); }
     string:n = raw shown_name(d, file);
@@ -352,7 +376,7 @@ func:wanted = bool(Desk->:d, DieRef:e, Filter:how, Pattern->:name, Pattern->:typ
 };
 
 // Whether a declaration only says that something is elsewhere.
-func:is_elsewhere = bool(Desk->:d, DieRef:e) never fails {
+pub func:is_elsewhere = bool(Desk->:d, DieRef:e) never fails {
     Place:p = raw place_of(@d.s, @d.dw, e);
     Walk:w = p.walk;
     pass raw is_so(@d.dw.abbrevs, @w, p.entry, AT_DECLARATION);

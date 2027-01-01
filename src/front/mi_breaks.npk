@@ -1,0 +1,276 @@
+// MI's commands for breakpoints, and those that let the program go on (plan doc 04 §8, WP-38).
+
+mod:mi_breaks;
+
+use "../contracts/handles.npk".*;
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+use "./records.npk".*;
+use "./mi.npk".*;
+use "./mi_rows.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../run/spaces.npk".*;
+use "../run/forks.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../contracts/rows.npk".*;
+use "../cmd/breaks.npk".*;
+use "../run/stops.npk".*;
+use "../lang/exceptions.npk".*;
+use "../run/watched.npk".*;
+use "../cmd/running.npk".*;
+use "../stack/frames.npk".*;
+
+// The breakpoint that was made last.
+func:newest = int64(Desk->:d) never fails {
+    int64:best = 0i64;
+    for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { if (best == 0i64) { best = i; } else if (d.s.stops[i].number > d.s.stops[best].number) { best = i; } } }
+    pass best;
+};
+func:say_newest = NIL(Desk->:d, Buf->:o) never fails { if (!d.failed) { drop put_stop_row(d, o, raw newest(d)); } pass NIL; };
+
+func:insert = NIL(Desk->:d, Given->:g, Buf->:o, bool:prints) never fails {
+    bool:temporary = false;
+    bool:hardware = false;
+    bool:disabled = false;
+    bool:pending = false;
+    bool:force = false;
+    string:condition = "";
+    string:only_by = "";
+    string:inferior = "";
+    int64:ignore = 0i64;
+    Buf:front = raw buf_new();
+    string:value = "";
+    while (true) unbounded {                                   // each round takes an option
+        int64:n = raw option_of(d, g, "-t -h -c= -i= -p= -f -d -a --qualified --source= --function= --label= --line= --force-condition -g=", @value);
+        if (n == NOT_THERE) { break; }
+        if (n == NOT_CLEAR) { drop buf_free(@front); pass NIL; }
+        pick (n) {
+            (0i64) { temporary = true; },
+            (1i64) { hardware = true; },
+            (2i64) { condition = raw copy_of(value); },
+            (3i64) { Number:x = raw digits(value, 0i64, 10u64); ignore = is (x.good && x.value < 2147483648u64) : x.value =>! int64 : 0i64; },
+            (4i64) { only_by = raw copy_of(value); },
+            (5i64) { pending = true; },
+            (6i64) { disabled = true; },
+            (7i64) { drop wrong(d, Code.CliNotYet, "npkdebug has no tracepoints yet"); drop buf_free(@front); pass NIL; },
+            (8i64) { drop put(@front, "-qualified "); },
+            (9i64) { drop put(@front, "-source "); drop put(@front, value); drop put_byte(@front, 32u8); },
+            (10i64) { drop put(@front, "-function "); drop put(@front, value); drop put_byte(@front, 32u8); },
+            (11i64) { drop put(@front, "-label "); drop put(@front, value); drop put_byte(@front, 32u8); },
+            (12i64) { drop put(@front, "-line "); drop put(@front, value); drop put_byte(@front, 32u8); },
+            (13i64) { force = true; },
+            (*) { inferior = raw copy_of(raw from(value, is (raw begins(value, "i")) : 1i64 : 0i64)); }
+        }
+    }
+    string:place = raw copy_of(raw trim(raw buf_take(@front)));
+    string:explicit_ = raw copy_of(place);
+    if (place.len == 0i64) {
+        if ((raw left_of(g)) < 1i64) { drop misused(d, g, "Missing <location>"); pass NIL; }
+        place = raw next_of(g);
+    }
+    string:format = "";
+    if (prints) {
+        if ((raw left_of(g)) < 1i64) { drop misused(d, g, "Missing <format>"); pass NIL; }
+        Buf:f = raw buf_new();
+        drop put_byte(@f, 34u8);
+        // The words had their escapes worked out, and the command wants them as they were
+        Buf:plain = raw buf_new();
+        drop put_quoted_text(@plain, raw next_of(g));
+        drop buf_clear(@f);
+        drop put(@f, raw buf_view(@plain));
+        drop buf_free(@plain);
+        while ((raw left_of(g)) > 0i64) decreases g.words.count - g.at { drop put_byte(@f, 44u8); drop put(@f, raw next_of(g)); }
+        format = raw buf_take(@f);
+    }
+    if ((raw left_of(g)) > 0i64) { drop misused(d, g, "Garbage following <location>"); pass NIL; }
+    if (only_by.len > 0i64) {
+        Number:n = raw digits(only_by, 0i64, 10u64);
+        int64:row = is (n.good && n.value < 1000000000u64) : raw thread_with(d, n.value =>! int64) : 0i64;
+        if (row == 0i64) { drop wrong_name(d, Code.CliWords, "Unknown thread ", only_by, "."); pass NIL; }
+        place = string_concat(string_concat(place, " thread "), is (raw has_several(d)) : string_concat(raw numbered(raw numbered("", d.s.processes[d.s.threads[row].process.i].number), 0i64), "") : raw numbered("", d.s.threads[row].number));
+    }
+    if (inferior.len > 0i64) { place = string_concat(string_concat(place, " inferior "), inferior); }
+    string:was = raw copy_of(raw text_value(d, S_BREAKPOINT_PENDING));
+    drop set_value(d, S_BREAKPOINT_PENDING, is (pending) : "on" : "off");
+    int64:from_ = d.out.len;
+    int64:row = 0i64;
+    if (prints) {
+        drop have_done(d, string_concat(string_concat(string_concat("dprintf ", place), ","), format), false);
+        if (!d.failed) { row = raw newest(d); }
+        if (row != 0i64 && temporary) { d.s.stops[row].afterwards = Afterwards.Delete; }
+    }
+    else {
+        string:words = string_concat(is (force) : "-force-condition " : "", place);
+        if (condition.len > 0i64) { words = string_concat(string_concat(words, " if "), condition); }
+        row = raw make_break(d, words, is (hardware) : StopKind.HardBreak : StopKind.Break, temporary, true);
+    }
+    drop buf_truncate(@d.out, from_);
+    drop set_value(d, S_BREAKPOINT_PENDING, was);
+    if (d.failed || row == 0i64) { pass NIL; }
+    if (explicit_.len > 0i64) { drop list_push(@d.front.placed, d.s.stops[row].number); drop list_push(@d.front.places, move(explicit_)); }
+    if (ignore > 0i64) { d.s.stops[row].ignore = ignore; }
+    if (disabled) { d.s.stops[row].enabled = false; }
+    drop put_stop_row(d, o, row);
+    pass NIL;
+};
+
+func:watch = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:value = "";
+    string:command = "watch ";
+    string:name = "wpt";
+    while (true) unbounded {                                   // each round takes an option
+        int64:n = raw option_of(d, g, "-r -a", @value);
+        if (n == NOT_THERE) { break; }
+        if (n == NOT_CLEAR) { pass NIL; }
+        command = is (n == 0i64) : "rwatch " : "awatch ";
+        name = is (n == 0i64) : "hw-rwpt" : "hw-awpt";
+    }
+    if ((raw left_of(g)) < 1i64) { drop misused(d, g, "Missing <expression>"); pass NIL; }
+    string:what = raw next_of(g);
+    if ((raw left_of(g)) > 0i64) { drop misused(d, g, "Garbage following <expression>"); pass NIL; }
+    drop have_done(d, string_concat(command, what), false);
+    if (d.failed) { pass NIL; }
+    int64:row = raw newest(d);
+    drop open_tuple(o, name);
+    drop field_number(o, "number", d.s.stops[row].number);
+    drop field(o, "exp", raw stop_text(d, d.s.stops[row].place));
+    drop close_tuple(o);
+    pass NIL;
+};
+
+fixed string[6]:NAMES_OF_COLUMNS = ["number", "type", "disp", "enabled", "addr", "what"];
+fixed string[6]:TITLES_OF_COLUMNS = ["Num", "Type", "Disp", "Enb", "Address", "What"];
+func:list_stops = NIL(Desk->:d, Given->:g, Buf->:o, bool:some) never fails {
+    List<int64>:rows = raw list_init::<int64>(8i64);
+    List<int64>:asked = raw list_init::<int64>(8i64);
+    bool:chooses = some && g.words.count > 0i64;
+    if (chooses) { if (!(raw asked_numbers(d, string_from_bytes(g.rest.ptr, g.rest.len), @asked))) { pass NIL; } }
+    int64:kinds = 14i64;
+    bool:wide = false;
+    for (int64:i in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[i];
+        if (t.number <= 0i64 || (chooses && !(raw is_asked(@asked, t.number)))) { continue; }
+        drop list_push(@rows, i);
+        if (t.kind == StopKind.WatchRead) { kinds = 15i64; }
+        if (t.location_count > 0i64 || (raw is_thrown_somewhere(d, t.kind))) { wide = true; }
+        int64:w = raw watched_by(d, i);
+        if (w >= 0i64 && (raw runs(d))) { if (d.run.watches[w].place_count > 0i64) { wide = true; } }
+    }
+    int64[6]:widths = [7i64, kinds, 4i64, 3i64, is (wide) : 18i64 : 10i64, 40i64];
+    drop open_tuple(o, "BreakpointTable");
+    drop field_number(o, "nr_rows", rows.count);
+    drop field_number(o, "nr_cols", 6i64);
+    drop open_list(o, "hdr");
+    for (int64:i in 0i64...6i64) {
+        drop open_tuple(o, "");
+        drop field_number(o, "width", widths[i]);
+        drop field(o, "alignment", is (i == 5i64) : "2" : "-1");
+        drop field(o, "col_name", NAMES_OF_COLUMNS[i]);
+        drop field(o, "colhdr", TITLES_OF_COLUMNS[i]);
+        drop close_tuple(o);
+    }
+    drop close_list(o);
+    drop open_list(o, "body");
+    for (int64:i in 0i64...rows.count) { drop put_stop_row(d, o, rows[i]); }
+    drop close_list(o);
+    drop close_tuple(o);
+    pass NIL;
+};
+
+func:commands_of = NIL(Desk->:d, Given->:g) never fails {
+    if (g.words.count == 0i64) { drop wrong(d, Code.CliWords, "USAGE: break-commands <BKPT> [<COMMAND> [<COMMAND>...]]"); pass NIL; }
+    string:w = raw next_of(g);
+    Number:n = raw digits(w, 0i64, 10u64);
+    if (!n.good || n.len != w.len || n.value > 1000000000u64) { drop wrong_name(d, Code.CliWords, "breakpoint number argument \"", w, "\" is not a number."); pass NIL; }
+    int64:row = raw stop_with(d, n.value =>! int64);
+    if (row == 0i64) { drop wrong_name(d, Code.StopUnknown, "breakpoint ", w, " not found."); pass NIL; }
+    Buf:all = raw buf_new();
+    while ((raw left_of(g)) > 0i64) decreases g.words.count - g.at { drop put(@all, raw next_of(g)); drop put_byte(@all, 10u8); }
+    NameId:text = raw set_stop_text(d, raw buf_take(@all));
+    d.s.stops[row].commands = text;
+    pass NIL;
+};
+
+func:catch_ = NIL(Desk->:d, Given->:g, Buf->:o, string:what) never fails {
+    bool:library = (raw same(what, "load")) || (raw same(what, "unload"));
+    bool:temporary = false;
+    bool:disabled = false;
+    string:only = "";
+    string:value = "";
+    while (true) unbounded {                                   // each round takes an option
+        int64:n = raw option_of(d, g, is (library) : "-t -d" : "-t -r=", @value);
+        if (n == NOT_THERE) { break; }
+        if (n == NOT_CLEAR) { pass NIL; }
+        if (n == 0i64) { temporary = true; } else if (library) { disabled = true; } else { only = raw copy_of(value); }
+    }
+    if (library) {
+        if ((raw left_of(g)) < 1i64) { drop wrong(d, Code.CliWords, "-catch-load/unload: Missing <library name>"); pass NIL; }
+        only = raw next_of(g);
+    }
+    if ((raw left_of(g)) > 0i64) { drop wrong(d, Code.CliWords, is (library) : "-catch-load/unload: Garbage following <library name>" : "-catch-throw/rethrow/catch: Unexpected arguments"); pass NIL; }
+    drop have_done(d, string_concat(string_concat(string_concat(is (temporary) : "tcatch " : "catch ", what), " "), only), false);
+    if (!d.failed && disabled) { d.s.stops[raw newest(d)].enabled = false; }
+    drop say_newest(d, o);
+    pass NIL;
+};
+
+pub func:stop_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:name = raw copy_of(string_from_bytes(g.name.ptr, g.name.len));
+    if (raw same(name, "break-insert")) { drop insert(d, g, o, false); pass true; }
+    if (raw same(name, "dprintf-insert")) { drop insert(d, g, o, true); pass true; }
+    if (raw same(name, "break-watch")) { drop watch(d, g, o); pass true; }
+    if (raw same(name, "break-list")) { drop list_stops(d, g, o, false); pass true; }
+    if (raw same(name, "break-info")) { drop list_stops(d, g, o, true); pass true; }
+    if (raw same(name, "break-commands")) { drop commands_of(d, g); pass true; }
+    if (raw same(name, "break-after")) {
+        if (g.words.count < 2i64) { drop wrong(d, Code.CliWords, is (g.words.count == 0i64) : "Argument required (a breakpoint number)." : "Second argument (specified ignore-count) is missing."); pass true; }
+        drop have_done(d, string_concat("ignore ", string_from_bytes(g.rest.ptr, g.rest.len)), false);
+        pass true;
+    }
+    if (raw same(name, "break-condition")) {
+        // --force is -force there
+        string:rest = raw copy_of(raw trim(string_from_bytes(g.rest.ptr, g.rest.len)));
+        if (raw begins(rest, "--force ")) { rest = raw copy_of(raw from(rest, 1i64)); }
+        int64:from_ = d.out.len;
+        drop have_done(d, string_concat("condition ", rest), true);
+        drop buf_truncate(@d.out, from_);
+        pass true;
+    }
+    if (raw same(name, "break-passcount")) { drop wrong_name(d, Code.StopUnknown, "Could not find tracepoint ", raw word(g, 0i64), ""); pass true; }
+    if (raw begins(name, "catch-")) { drop catch_(d, g, o, raw copy_of(raw from(name, 6i64))); pass true; }
+    pass false;
+};
+
+// --- going on ---------------------------------------------------------------------------------------------------------------------------------
+
+// Where a step or the end of a function leads to is told by the record alone. What else may stop the program is said in words too.
+func:go = NIL(Desk->:d, string:command, Given->:g) never fails {
+    d.front.brief = true;
+    drop have_done(d, string_concat(command, string_from_bytes(g.rest.ptr, g.rest.len)), true);
+    pass NIL;
+};
+pub func:go_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:name = raw copy_of(raw from(string_from_bytes(g.name.ptr, g.name.len), 5i64));
+    if (raw same(name, "next")) { drop go(d, "next ", g); pass true; }
+    if (raw same(name, "step")) { drop go(d, "step ", g); pass true; }
+    if (raw same(name, "next-instruction")) { drop go(d, "nexti ", g); pass true; }
+    if (raw same(name, "step-instruction")) { drop go(d, "stepi ", g); pass true; }
+    if (raw same(name, "finish")) { drop go(d, "finish ", g); pass true; }
+    if (raw same(name, "until")) { drop go(d, "until ", g); pass true; }
+    if (raw same(name, "continue")) { drop go(d, "continue ", g); pass true; }
+    if (raw same(name, "interrupt")) { pass true; }
+    if (raw same(name, "arguments")) { drop set_value(d, S_ARGS, raw copy_of(raw trim(string_from_bytes(g.rest.ptr, g.rest.len)))); pass true; }
+    if (raw same(name, "run")) {
+        bool:starts = raw same(raw word(g, 0i64), "--start");
+        if (g.words.count > (is (starts) : 1i64 : 0i64)) { drop wrong_name(d, Code.CliWords, "Invalid argument: ", raw word(g, is (starts) : 1i64 : 0i64), ""); pass true; }
+        drop have_done(d, is (starts) : "start" : "run", true);
+        pass true;
+    }
+    if (raw same(name, "return")) {
+        drop have_done(d, string_concat("return ", string_from_bytes(g.rest.ptr, g.rest.len)), false);
+        if (!d.failed) { drop put_frame_row(d, o, raw chosen_frame(d), true, true); }
+        pass true;
+    }
+    pass false;
+};

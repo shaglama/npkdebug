@@ -1,0 +1,383 @@
+// The machine interface: an editor writes commands on standard input, and gets records (plan doc 04 §8, WP-38). `-i=mi` begins it, and
+// gdb's manual has the words. What a command does is the business of the same functions that a person's commands use. Here it's only
+// said otherwise.
+
+mod:mi;
+
+use "../contracts/handles.npk".*;
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+use "./records.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../cmd/interp.npk".*;
+use "./mi_variables.npk".*;
+use "./mi_breaks.npk".*;
+use "./mi_stack.npk".*;
+use "./mi_data.npk".*;
+use "./mi_files.npk".*;
+use "../run/spaces.npk".*;
+use "../stack/frames.npk".*;
+use "../cmd/running.npk".*;
+use "./events.npk".*;
+use "../value/value.npk".*;
+use "./mi_rows.npk".*;
+use "./front_store.npk".*;
+use "../run/going.npk".*;
+use "../cmd/input.npk".*;
+use "../io/calls.npk".*;
+use "../run/run_store.npk".*;
+use "../cmd/gdb_names.npk".*;
+
+// The words behind a command, and where the next one is that nobody has looked at.
+pub struct:Given = { string:name; string:rest; List<string>:words; int64:at; };
+pub func:word = string(Given->:g, int64:i) never fails { pass is (i < g.words.count) : string_concat(string_from_bytes(g.words[i].ptr, g.words[i].len), "") : ""; };
+pub func:left_of = int64(Given->:g) never fails { pass g.words.count - g.at; };
+pub func:next_of = string(Given->:g) never fails { string:w = raw word(g, g.at); g.at = g.at + 1i64; pass w; };
+
+// An error that begins with the command's name, and how it's to be used.
+pub func:misused = NIL(Desk->:d, Given->:g, string:what) never fails {
+    drop wrong(d, Code.CliWords, "-");
+    drop put(@d.said, string_from_bytes(g.name.ptr, g.name.len));
+    drop put(@d.said, ": ");
+    drop put(@d.said, what);
+    pass NIL;
+};
+
+// The next option out of `known`, such as "-t -c= --all", where = says that a value follows. It's the option's place in the list, NOT_THERE
+// if none comes next, and NOT_CLEAR if something is wrong. `value` gets what follows.
+pub func:option_of = int64(Desk->:d, Given->:g, string:known, string->:value) never fails {
+    if (g.at >= g.words.count) { pass NOT_THERE; }
+    string:w = raw word(g, g.at);
+    if ((raw byte_at(w, 0i64)) != 45u8) { pass NOT_THERE; }
+    g.at = g.at + 1i64;
+    if (raw same(w, "--")) { pass NOT_THERE; }
+    int64:at = 0i64;
+    int64:n = 0i64;
+    while (at < known.len) decreases known.len - at {
+        string:k = raw copy_of(raw next_word(known, @at));
+        bool:takes = raw ends_in(k, "=");
+        if (raw same(raw part(k, 0i64, k.len - (is (takes) : 1i64 : 0i64)), w)) {
+            if (!takes) { pass n; }
+            if (g.at >= g.words.count) { drop misused(d, g, string_concat(string_concat("Option ", w), " requires an argument")); pass NOT_CLEAR; }
+            <-value = raw next_of(g);
+            pass n;
+        }
+        n = n + 1i64;
+    }
+    drop misused(d, g, string_concat(string_concat("Unknown option ``", raw from(w, 1i64)), "''"));
+    pass NOT_CLEAR;
+};
+
+// Has a line of a person's commands done, as if a script had it. `aloud`: what it says is heard.
+pub func:have_done = NIL(Desk->:d, string:line, bool:aloud) never fails {
+    int64:from_ = d.out.len;
+    int64:base = d.lines.count;
+    if (!aloud) { d.held = d.held + 1i64; }
+    drop do_next(d, LineKind.Command, line, "", 0i64);
+    drop typed_by_nobody(d);
+    drop do_lines(d, base);
+    if (!aloud) { d.held = d.held - 1i64; drop buf_truncate(@d.out, from_); }
+    pass NIL;
+};
+func:typed_by_nobody = NIL(Desk->:d) never fails { d.lines[d.lines.count - 1i64].typed = false; pass NIL; };
+
+// --- commands ---------------------------------------------------------------------------------------------------------------------------------
+
+// Commands that only have another name for people. `aloud` if what those say is heard.
+func:simple_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:name = raw copy_of(string_from_bytes(g.name.ptr, g.name.len));
+    string:rest = raw copy_of(raw trim(string_from_bytes(g.rest.ptr, g.rest.len)));
+    string:for_people = is (raw same(name, "break-delete")) : "delete" : is (raw same(name, "break-enable")) : "enable" : is (raw same(name, "break-disable")) : "disable"
+        : is (raw same(name, "environment-cd")) : "cd" : is (raw same(name, "exec-jump")) : "jump" : is (raw same(name, "target-attach")) : "attach" : is (raw same(name, "target-detach")) : "detach"
+        : is (raw same(name, "target-disconnect")) : "disconnect" : is (raw same(name, "target-download")) : "load"
+        : is (raw same(name, "file-exec-and-symbols")) : "file" : is (raw same(name, "file-exec-file")) : "exec-file" : is (raw same(name, "file-symbol-file")) : "symbol-file" : "";
+    if (raw same(name, "target-select")) {
+        int64:from_ = d.out.len;
+        drop have_done(d, string_concat("target ", rest), true);
+        if (d.failed) { pass true; }
+        // Where the program stands is a part of the answer
+        int64:at = raw find(raw buf_view(@d.out), "#0  ", from_);
+        if (at >= 0i64) { drop buf_truncate(@d.out, at); }
+        d.front.connected = true;
+        if (raw runs(d)) { drop put_frame_row(d, o, raw chosen_frame(d), true, true); }
+        pass true;
+    }
+    if (for_people.len == 0i64) { pass false; }
+    if (raw same(name, "environment-cd")) {
+        if (rest.len == 0i64) { drop misused(d, g, "Usage DIRECTORY"); pass true; }
+        drop have_done(d, string_concat("cd ", rest), false);
+        pass true;
+    }
+    if ((raw begins(name, "break")) || (raw begins(name, "target"))) { drop have_done(d, string_concat(string_concat(for_people, " "), rest), true); pass true; }
+    if (raw begins(name, "exec")) { d.front.brief = true; drop have_done(d, string_concat(string_concat(for_people, " "), rest), true); pass true; }
+    drop have_done(d, string_concat(string_concat(for_people, " "), rest), false);
+    pass true;
+};
+
+// What a command says, in `o`. False if there's no such command.
+func:command_by_name = bool(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:name = raw copy_of(string_from_bytes(g.name.ptr, g.name.len));
+    if (raw begins(name, "var-")) { pass raw object_command(d, g, o); }
+    if ((raw begins(name, "break-")) || (raw begins(name, "catch-")) || (raw same(name, "dprintf-insert"))) { if (raw stop_command(d, g, o)) { pass true; } }
+    if (raw begins(name, "exec-")) { if (raw go_command(d, g, o)) { pass true; } }
+    if ((raw begins(name, "stack-")) || (raw begins(name, "thread-")) || (raw same(name, "list-thread-groups"))) { if (raw stack_rows_command(d, g, o)) { pass true; } }
+    if (raw begins(name, "data-")) { if (raw data_command(d, g, o)) { pass true; } }
+    if ((raw begins(name, "symbol-")) || (raw begins(name, "file-")) || (raw begins(name, "environment-"))) { if (raw file_command(d, g, o)) { pass true; } }
+    if (raw simple_command(d, g, o)) { pass true; }
+    pass raw other_command(d, g, o);
+};
+fixed string:ALL_COMMANDS = " add-inferior break-after break-commands break-condition break-delete break-disable break-enable break-info break-insert break-list break-passcount break-watch catch-catch catch-load catch-rethrow catch-throw catch-unload complete data-disassemble data-evaluate-expression data-list-changed-registers data-list-register-names data-list-register-values data-read-memory data-read-memory-bytes data-write-memory data-write-memory-bytes dprintf-insert enable-frame-filters enable-pretty-printing enable-timings environment-cd environment-directory environment-path environment-pwd exec-arguments exec-continue exec-finish exec-interrupt exec-jump exec-next exec-next-instruction exec-return exec-run exec-step exec-step-instruction exec-until file-exec-and-symbols file-exec-file file-list-exec-source-file file-list-exec-source-files file-list-shared-libraries file-symbol-file gdb-exit gdb-set gdb-show gdb-version inferior-tty-set inferior-tty-show info-gdb-mi-command info-os interpreter-exec list-features list-target-features list-thread-groups remove-inferior stack-info-depth stack-info-frame stack-list-arguments stack-list-frames stack-list-locals stack-list-variables stack-select-frame symbol-info-functions symbol-info-module-functions symbol-info-module-variables symbol-info-modules symbol-info-types symbol-info-variables symbol-list-lines target-attach target-detach target-disconnect target-download target-select thread-info thread-list-ids thread-select var-assign var-create var-delete var-evaluate-expression var-info-expression var-info-num-children var-info-path-expression var-info-type var-list-children var-set-format var-set-frozen var-set-update-range var-set-visualizer var-show-attributes var-show-format var-update ";
+pub func:is_known = bool(string:name) never fails { pass name.len > 0i64 && (raw find_byte(name, 32u8, 0i64)) < 0i64 && (raw find(ALL_COMMANDS, string_concat(string_concat(" ", name), " "), 0i64)) >= 0i64; };
+
+// `--thread 2 --frame 1 --all --thread-group i1 --language c` in front of whatever else there is.
+struct:Chosen_ = { ThreadId:by; int64:level; bool:changed; bool:good; };
+func:choose_first = Chosen_(Desk->:d, Given->:g) never fails {
+    Chosen_:was = Chosen_{ by: d.s.here_thread, level: raw level_now(d), changed: false, good: true };
+    int64:number = 0i64 - 1i64;
+    int64:frame = 0i64 - 1i64;
+    while (g.at < g.words.count) decreases g.words.count - g.at {
+        string:w = raw word(g, g.at);
+        bool:is_thread = raw same(w, "--thread");
+        bool:is_frame = raw same(w, "--frame");
+        if (raw same(w, "--all")) { g.at = g.at + 1i64; continue; }
+        if (!is_thread && !is_frame && !(raw same(w, "--thread-group")) && !(raw same(w, "--language"))) { break; }
+        if (g.at + 1i64 >= g.words.count) { break; }
+        string:v = raw word(g, g.at + 1i64);
+        g.at = g.at + 2i64;
+        Number:n = raw digits(v, 0i64, 10u64);
+        if (is_thread) { if (!n.good || n.len != v.len || n.value > 1000000000u64) { drop wrong_name(d, Code.CliWords, "Invalid value for the '--thread' option", "", ""); was.good = false; pass was; } number = n.value =>! int64; }
+        if (is_frame) { if (!n.good || n.len != v.len || n.value > 1000000000u64) { drop wrong_name(d, Code.CliWords, "Invalid value for the '--frame' option", "", ""); was.good = false; pass was; } frame = n.value =>! int64; }
+        if (raw same(w, "--language")) { drop have_done(d, string_concat("set language ", v), false); }
+    }
+    if (frame >= 0i64 && number < 0i64) { drop wrong(d, Code.CliWords, "Cannot specify --frame without --thread"); was.good = false; pass was; }
+    if (number >= 0i64) {
+        int64:row = raw thread_with(d, number);
+        if (row == 0i64) { drop wrong(d, Code.CliWords, "Invalid thread id: "); drop put_signed(@d.said, number); was.good = false; pass was; }
+        was.changed = true;
+        if (row != d.s.here_thread.i) { drop come_to(d, ThreadId{ i: row }); }
+        d.s.here_frame = FrameId{ i: 1i64 };
+        if (frame >= 0i64) {
+            if (!(raw has_frame(d, frame))) { drop wrong(d, Code.CliWords, "Invalid frame id: "); drop put_signed(@d.said, frame); was.good = false; drop come_back(d, @was); pass was; }
+            d.s.here_frame = FrameId{ i: frame + 1i64 };
+        }
+    }
+    pass was;
+};
+func:come_back = NIL(Desk->:d, Chosen_->:was) never fails {
+    if (!was.changed || d.front.answered || !(raw runs(d))) { pass NIL; }
+    bool:failed = d.failed;
+    if (was.by.i != d.s.here_thread.i) { drop come_to(d, was.by); }
+    if (raw has_frame(d, was.level)) { d.s.here_frame = FrameId{ i: was.level + 1i64 }; }
+    d.failed = failed;
+    pass NIL;
+};
+// The row of a thread by the number that it has among those of all programs, or 0.
+pub func:thread_with = int64(Desk->:d, int64:number) never fails {
+    for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].overall == number && (raw lives(d, i))) { pass i; } }
+    pass 0i64;
+};
+pub func:level_now = int64(Desk->:d) never fails { int64:i = d.s.here_frame.i; pass is (i > 0i64 && i < d.s.frames.count) : d.s.frames[i].level : 0i64; };
+
+// --- answers ----------------------------------------------------------------------------------------------------------------------------------
+
+func:put_times_taken = NIL(Desk->:d, Buf->:o, int64:began) never fails {
+    int64:took = (raw k_nanoseconds(d.b)) - began;
+    Buf:t = raw buf_new();
+    drop put_signed(@t, took / 1000000000i64);
+    drop put_byte(@t, 46u8);
+    drop put_base(@t, ((took % 1000000000i64) / 10000i64) =>! uint64, 10u64, 5i64);
+    string:words = raw buf_take(@t);
+    drop open_tuple(o, "time");
+    drop field(o, "wallclock", words);
+    drop field(o, "user", words);
+    drop field(o, "system", "0.00000");
+    drop close_tuple(o);
+    pass NIL;
+};
+// The answer of the command that's done now, unless the program went on: then it had one already.
+func:answer = NIL(Desk->:d, Buf->:o, string:code, int64:began) never fails {
+    if (d.front.kind == Front.Person) {
+        if (d.front.brief && (d.run.why == Why.Trap || d.run.why == Why.Step || d.run.why == Why.Back)) { drop buf_clear(@d.out); }
+        drop write_out(d);
+    }
+    else { drop write_for_program(d); }
+    Buf:r = raw buf_new();
+    if (d.failed) {
+        drop put(@r, d.front.token);
+        drop put(@r, "^error");
+        drop field(@r, "msg", raw buf_view(@d.said));
+        if (code.len > 0i64) { drop field(@r, "code", code); }
+        drop write_record(d, @r);
+    }
+    else if (!d.front.answered) {
+        drop put(@r, d.front.token);
+        drop put(@r, is (d.front.connected) : "^connected" : "^done");
+        if (o.len > 0i64) { drop put_byte(@r, 44u8); drop put(@r, raw buf_view(o)); }
+        if (began > 0i64 && d.front.wants_time != 0i64) { drop put_times_taken(d, @r, began); }
+        drop write_record(d, @r);
+    }
+    drop buf_free(@r);
+    pass NIL;
+};
+func:prompt = NIL(Desk->:d) never fails { Buf:o = raw buf_new(); drop put(@o, "(gdb) "); drop write_record(d, @o); drop buf_free(@o); pass NIL; };
+
+// Commands of MI change things without telling, for whoever gave them knows.
+func:is_quiet = bool(string:name) never fails { pass (raw begins(name, "break-")) || (raw begins(name, "catch-")) || (raw begins(name, "dprintf-")) || (raw same(name, "gdb-set")) || (raw same(name, "exec-arguments")) || (raw same(name, "inferior-tty-set")) || (raw begins(name, "environment-")) || (raw same(name, "data-write-memory")) || (raw same(name, "data-write-memory-bytes")) || (raw same(name, "var-assign")); };
+
+// `-break-insert -t main`, without the sign in front.
+pub func:machine_command = NIL(Desk->:d, string:line) never fails {
+    int64:began = is (d.front.wants_time != 0i64) : raw k_nanoseconds(d.b) : 0i64;
+    Given:g = Given{ name: "", rest: "", words: raw list_init::<string>(8i64), at: 0i64 };
+    int64:ends = 0i64;
+    while (ends < line.len) decreases line.len - ends { if (raw is_blank(raw byte_at(line, ends))) { break; } ends = ends + 1i64; }
+    g.name = raw copy_of(raw part(line, 0i64, ends));
+    g.rest = raw copy_of(raw from(line, ends));
+    Buf:o = raw buf_new();
+    string:code = "";
+    Mark:m = raw values_mark(d);
+    d.failed = false;
+    if (!(raw is_known(string_from_bytes(g.name.ptr, g.name.len)))) {
+        drop wrong_name(d, Code.CliCommand, "Undefined MI command: ", string_from_bytes(g.name.ptr, g.name.len), "");
+        code = "undefined-command";
+    }
+    else if (!(raw words_of_line(string_from_bytes(g.rest.ptr, g.rest.len), @g.words)) && !(raw same(string_from_bytes(g.name.ptr, g.name.len), "exec-arguments"))) {
+        drop wrong_name(d, Code.CliWords, "Problem parsing arguments: ", line, "");
+    }
+    else {
+        d.front.quiet = raw is_quiet(string_from_bytes(g.name.ptr, g.name.len));
+        Chosen_:was = raw choose_first(d, @g);
+        if (was.good) {
+            // What the options have taken isn't the command's
+            if (g.at > 0i64) { g.rest = raw rest_behind(string_from_bytes(g.rest.ptr, g.rest.len), g.at); }
+            int64:n = 0i64;
+            while (n < g.at) decreases g.at - n { discard(raw list_remove(@g.words, 0i64)); n = n + 1i64; }
+            g.at = 0i64;
+            if (!(raw command_by_name(d, @g, @o))) { drop wrong_name(d, Code.CliNotYet, "-", string_from_bytes(g.name.ptr, g.name.len), ": npkdebug doesn't do that yet"); }
+            drop come_back(d, @was);
+        }
+    }
+    // A function of the program that was called may have stopped
+    if (d.front.stopped) {
+        bool:bad = d.failed;
+        string:said = raw buf_copy(@d.said);
+        d.failed = false;
+        drop tell_stopped(d);
+        if (bad) { drop wrong(d, d.code, said); }
+    }
+    drop answer(d, @o, code, began);
+    d.front.quiet = false;
+    d.front.brief = false;
+    d.front.connected = false;
+    drop buf_free(@o);
+    drop values_drop(d, m);
+    pass NIL;
+};
+// A text without its first words.
+func:rest_behind = string(string:t, int64:count) never fails {
+    int64:at = 0i64;
+    for (int64:k in 0i64...count) { discard(raw next_word(t, @at)); }
+    pass raw copy_of(raw from(t, at));
+};
+
+// A command for people. It's told that it was heard, and its errors stand in the stream as well.
+func:person_command = NIL(Desk->:d, string:line) never fails {
+    Buf:o = raw buf_new();
+    drop put(@o, line);
+    drop put_byte(@o, 10u8);
+    drop stream(d, 38u8, @o);
+    ThreadId:before = d.s.here_thread;
+    int64:level = raw level_now(d);
+    drop do_next(d, LineKind.Command, line, "", 0i64);
+    drop do_lines(d, 0i64);
+    if (d.failed) {
+        drop write_out(d);
+        if (d.front.passing) { drop put_mark(d, @o, S_STYLE_ERROR_PREFIX); }
+        drop put(@o, raw buf_view(@d.said));
+        drop put_byte(@o, 10u8);
+        drop stream(d, 38u8, @o);
+    }
+    else if (!d.front.answered && (raw runs(d)) && (d.s.here_thread.i != before.i || (raw level_now(d)) != level) && before.i != 0i64) {
+        // Another frame or thread was chosen
+        drop write_for_program(d);
+        drop put(@o, "=thread-selected");
+        drop field_number(@o, "id", d.s.threads[d.s.here_thread.i].overall);
+        drop put_frame_row(d, @o, raw chosen_frame(d), true, true);
+        drop write_record(d, @o);
+    }
+    drop buf_clear(@o);
+    drop answer(d, @o, "", 0i64);
+    drop buf_free(@o);
+    pass NIL;
+};
+
+// An editor wants no colours, and breaks lines itself.
+pub func:machine_begin = NIL(Desk->:d) never fails {
+    d.front.kind = Front.Machine;
+    d.front.version = is (d.s.options.mi_version == 0i64) : 4i64 : d.s.options.mi_version;
+    d.colours = false;
+    d.input.terminal = false;
+    discard(raw inferior_here(d));
+    pass NIL;
+};
+// `interpreter-exec mi "-break-list"`: what an editor would have heard.
+pub func:interpreter_exec = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (interpreter-exec command)."); pass NIL; }
+    List<string>:all = raw list_init::<string>(4i64);
+    discard(raw words_of_line(words, @all));
+    if (all.count < 2i64) { drop wrong(d, Code.CliWords, "Usage: interpreter-exec INTERPRETER COMMAND..."); pass NIL; }
+    string:who = raw copy_of(all[0i64]);
+    bool:person = raw same(who, "console");
+    int64:version = is (raw same(who, "mi2")) : 2i64 : is (raw same(who, "mi3")) : 3i64 : is ((raw same(who, "mi")) || (raw same(who, "mi4"))) : 4i64 : 0i64;
+    if (!person && version == 0i64) { drop wrong_name(d, Code.CliWords, "Could not find interpreter \"", who, "\"."); pass NIL; }
+    for (int64:i in 1i64...all.count) {
+        string:line = raw copy_of(all[i]);
+        if (d.front.kind == Front.Machine && !d.front.passing) { if (person) { drop have_done(d, line, true); } else { drop machine_line(d, line); } if (d.failed) { pass NIL; } continue; }
+        if (person) { drop have_done(d, line, true); if (d.failed) { pass NIL; } continue; }
+        d.front.version = version;
+        d.front.passing = true;
+        bool:colours = d.colours;
+        d.colours = false;
+        d.front.answered = false;
+        // The program goes on and stops for the one at the terminal
+        if (raw begins(line, "-exec-")) { drop write_out(d); d.front.kind = Front.Person; drop machine_line(d, line); drop write_out(d); d.front.kind = Front.Machine; }
+        else { drop write_out(d); d.front.kind = Front.Machine; drop machine_line(d, line); }
+        d.front.kind = Front.Person;
+        d.front.passing = false;
+        d.colours = colours;
+        d.failed = false;
+    }
+    pass NIL;
+};
+// A line as an editor writes it, also a command for people.
+func:machine_line = NIL(Desk->:d, string:line) never fails {
+    if (raw begins(line, "-")) { drop machine_command(d, raw copy_of(raw from(line, 1i64))); } else { drop person_command(d, raw copy_of(line)); }
+    pass NIL;
+};
+// Lines from standard input, until there are no more.
+pub func:serve_machine = NIL(Desk->:d) never fails {
+    Buf:line = raw buf_new();
+    drop write_for_program(d);
+    while (!d.quit) unbounded {                                 // ends with -gdb-exit, or with the input
+        drop settle_all(d);
+        drop write_for_program(d);
+        drop prompt(d);
+        if (!(raw read_line(@d.input, @line))) { if (d.input.left_) { discard(raw was_left(d)); d.failed = false; continue; } d.quit = true; break; }
+        string:text = raw buf_copy(@line);
+        int64:at = 0i64;
+        while (at < text.len) decreases text.len - at { uint8:c = raw byte_at(text, at); if (!(raw is_digit(c)) && !(at == 0i64 && (raw is_blank(c)))) { break; } at = at + 1i64; }
+        int64:first = 0i64;
+        while (first < at) decreases at - first { if (!(raw is_blank(raw byte_at(text, first)))) { break; } first = first + 1i64; }
+        d.front.token = raw copy_of(raw part(text, first, at));
+        d.front.answered = false;
+        d.front.goal = "";
+        d.column = 0i64;
+        string:what = raw copy_of(raw from(text, at));
+        int64:k = 0i64;
+        if (at == first) { while (k < what.len) decreases what.len - k { if (!(raw is_blank(raw byte_at(what, k)))) { break; } k = k + 1i64; } }
+        if ((raw byte_at(what, k)) == 45u8) { drop machine_command(d, raw copy_of(raw from(what, k + 1i64))); }
+        else { drop person_command(d, raw copy_of(raw trim(what))); }
+        d.failed = false;
+    }
+    drop buf_free(@line);
+    pass NIL;
+};

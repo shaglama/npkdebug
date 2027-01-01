@@ -56,6 +56,9 @@ use "./beginning.npk".*;
 use "../live/interrupts.npk".*;
 use "../run/forks.npk".*;
 use "./prompts.npk".*;
+use "../front/events.npk".*;
+use "../front/front_store.npk".*;
+use "../front/mi.npk".*;
 
 // Commands that have parts, but mean something with other words behind them too.
 func:takes_words = bool(int64:id) pure never fails {
@@ -302,6 +305,7 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
     }
     // A prompt has a blank at its end, as a rule
     if (m.id == C_SET) { if ((raw begins(words, "prompt ")) || (raw begins(words, "extended-prompt "))) { words = raw copy_of(raw from(line, m.at)); } drop set(d, words); pass NIL; }
+    if (m.id == C_INTERPRETER_EXEC) { drop interpreter_exec(d, words); pass NIL; }
     if (m.id == C_HELP) { drop help_words(d, words); pass NIL; }
     if (m.id == C_ALIAS) { drop alias(d, words); pass NIL; }
     if (m.id == C_APROPOS) { drop apropos(d, words); pass NIL; }
@@ -389,7 +393,7 @@ func:in_file = NIL(Desk->:d, string:file, int64:number) never fails {
 // their values back.
 // Ctrl-C ends what's done, and all that would have come behind it. The other signals end npkdebug as `quit` does, so that a process that
 // it's attached to goes on without a trace.
-func:was_left = bool(Desk->:d) never fails {
+pub func:was_left = bool(Desk->:d) never fails {
     if (!(raw wants_out(d))) { pass false; }
     int64:signal = raw asked_for(d.asked);
     drop nothing_asked(d.asked);
@@ -429,7 +433,7 @@ pub func:do_lines = NIL(Desk->:d, int64:base) never fails {
         if (l.kind == LineKind.AtStop && l.number != d.goings) { continue; }
         drop values_drop(d, m);
         d.failed = false;
-        d.wrap_width = is (d.s.options.batch) : 0i64 : raw number_of(d, S_WIDTH);
+        d.wrap_width = is (d.s.options.batch || d.front.kind != Front.Person) : 0i64 : raw number_of(d, S_WIDTH);
         if (l.kind == LineKind.AfterCommand) {
             // The commands of the breakpoints where it led to, and then those of where they lead to
             if (d.after_stop.len > 0i64) {
@@ -446,6 +450,7 @@ pub func:do_lines = NIL(Desk->:d, int64:base) never fails {
             if (l.kind == LineKind.Command && !l.hooked) { d.after_stop = ""; drop do_next(d, LineKind.AfterCommand, "", l.file, l.number); }
             d.by_hand = l.typed;
             drop execute(d, @l);
+            if (d.front.stopped || d.front.running) { drop tell_stopped(d); }
         }
         discard(raw was_left(d));                              // Ctrl-C ends all that's left to do
         if (d.ends_loops) { d.ends_loops = false; drop leave_loops(d, base); }

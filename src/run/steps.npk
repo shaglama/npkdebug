@@ -45,6 +45,7 @@ pub struct:Begun_ = {
     int64:line;                  // 0 if any line that begins ends the step
     DieRef:within;               // the innermost folded function that it's in
     bool:out;                    // out of a folded function, whatever lines come first
+    bool:outermost;              // nobody called it, such as `_start`: its frame can't be told by where it lies
 };
 
 func:rip = uint64(Desk->:d) never fails { pass raw register_of(d, d.s.here_thread, RIP); };
@@ -64,13 +65,21 @@ func:left_in = DieRef(Desk->:d, uint64:address) never fails {
     pass NO_DIE;
 };
 
+// Whether the innermost function goes back to nowhere: it's the first one of the program, or the rules of the stack say so.
+func:is_outermost = bool(Desk->:d) never fails {
+    Named:own = raw symbol_at(@d.s, @d.f, raw rip(d), true);
+    if (own.symbol.i != 0i64 && own.address == (raw program_entry(d))) { pass true; }
+    FrameMore:up = raw no_frame_more();
+    if (!(raw step_out(d, d.frames[1i64].physical, @up))) { pass false; }
+    pass up.regs[RIP].how == Kept.Unknown;
+};
 pub func:begin_step = Begun_(Desk->:d) never fails {
     discard(raw has_frame(d, 0i64));
     int64:row = d.frames[1i64].physical;
     uint64:pc = raw rip(d);
     Here:h = raw here_at(d, pc);
     uint64:bias = pc -% h.address;
-    Begun_:b = Begun_{ by: d.s.here_thread, cfa: d.frames[row].cfa, function: d.s.frames[1i64].function, folded: row - 1i64, low: pc, high: pc, file: 0i64, line: 0i64, within: is (row > 1i64) : d.frames[1i64].folded_at : NO_DIE, out: false };
+    Begun_:b = Begun_{ by: d.s.here_thread, cfa: d.frames[row].cfa, function: d.s.frames[1i64].function, folded: row - 1i64, low: pc, high: pc, file: 0i64, line: 0i64, within: is (row > 1i64) : d.frames[1i64].folded_at : NO_DIE, out: false, outermost: raw is_outermost(d) };
     if (h.line.good && h.line.line > 0i64) { b.low = h.line.low +% bias; b.high = h.line.high +% bias; b.file = h.line.file; b.line = h.line.line; }
     if (d.run.hidden_folded > 0i64) {
         FrameLine:l = raw frame_line(d, FrameId{ i: 1i64 });
@@ -356,6 +365,8 @@ pub func:step_line = bool(Desk->:d, StepKind:kind, Begun_->:b, bool:until_) neve
         d.run.midway = true;
         uint64:now = raw rip(d);
         if (d.s.here_thread.i != b.by.i) { pass false; }
+        // Nobody knows where such a function goes on behind a call, so the step ends in what it calls
+        if (!back && b.outermost && kind == StepKind.Over && (raw has_called(d, pc, sp))) { d.run.why = Why.Step; pass true; }
         if (!back && (raw has_called(d, pc, sp))) {
             uint64:home = raw word_at(d, raw rsp(d));
             uint64:above = (raw rsp(d)) +% 8u64;
@@ -407,7 +418,7 @@ pub func:step_line = bool(Desk->:d, StepKind:kind, Begun_->:b, bool:until_) neve
         drop forget_frames(d);
         discard(raw has_frame(d, 0i64));
         int64:row = d.frames[1i64].physical;
-        bool:returned = back || (d.frames[row].has_cfa && d.frames[row].cfa > b.cfa);
+        bool:returned = back || (d.frames[row].has_cfa && d.frames[row].cfa > b.cfa && !(b.outermost && (raw is_outermost(d))));
         back = false;
         int64:folded = row - 1i64;
         // What it was in and has left counts as new when it comes back
@@ -501,15 +512,17 @@ func:run_back = bool(Desk->:d, uint64:back, uint64:above) never fails {
 };
 func:same_frame = bool(Desk->:d, Begun_->:b) never fails {
     // The stack pointer of a function that has returned is above its frame
-    pass b.cfa == 0u64 || (raw rsp(d)) < b.cfa;
+    pass b.cfa == 0u64 || b.outermost || (raw rsp(d)) < b.cfa;
 };
 
 // One instruction further, or with `over` all of a function that it calls. False if something else came first.
 pub func:step_insn = bool(Desk->:d, bool:over) never fails {
     uint64:pc = raw rip(d);
     uint64:sp = raw rsp(d);
+    discard(raw has_frame(d, 0i64));
+    bool:outermost = over && (raw is_outermost(d));
     if (!(raw one_insn(d, raw has_signal(d), false))) { pass false; }
-    if (!over || !(raw has_called(d, pc, sp))) { pass true; }
+    if (!over || outermost || !(raw has_called(d, pc, sp))) { pass true; }
     uint64:back = raw word_at(d, raw rsp(d));
     if (!(raw run_back(d, back, (raw rsp(d)) +% 8u64))) { pass false; }
     if (d.run.caught) { drop forget_frames(d); pass true; }

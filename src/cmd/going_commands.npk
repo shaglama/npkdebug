@@ -44,6 +44,9 @@ use "../lang/exceptions.npk".*;
 use "../lang/language.npk".*;
 use "../lang/npk.npk".*;
 use "../front/colours.npk".*;
+use "../front/events.npk".*;
+use "../run/forks.npk".*;
+use "../front/front_store.npk".*;
 
 // --- what's said at a stop ---------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -75,6 +78,7 @@ func:say_switch = NIL(Desk->:d) never fails {
     pass NIL;
 };
 pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
+    drop note_stopped(d);
     int64:from_ = raw quiet_from(d);
     ThreadId:was = before;
     if (from_ >= 0i64 && !d.failed && d.run.why != Why.Ended && (raw runs(d))) {
@@ -124,7 +128,7 @@ func:report_news = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
             d.after_stop = string_concat(string_from_bytes(d.after_stop.ptr, d.after_stop.len), raw from(own, is (silent) : 7i64 : 0i64));
         }
         if (d.run.told_already) { d.run.told_already = false; d.run.no_reason = false; drop list_clear(@d.run.met); told = 0i64 - 1i64; }
-        if (told < 0i64 && d.run.hits.count > 0i64) { drop delete_hit(d); pass NIL; }
+        if (told < 0i64 && d.run.hits.count > 0i64) { d.front.silent_stop = true; drop delete_hit(d); pass NIL; }
     }
     if (d.s.here_thread.i != before.i && before.i != 0i64) { drop say_switch(d); }
     if ((d.run.why == Why.Trap || d.run.why == Why.Back) && d.run.event_words.len > 0i64) { drop say(d, d.run.event_words); }
@@ -250,7 +254,7 @@ func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
         drop drop_stops_of_threads(d);
     }
     drop leave_core(d);
-    if (how == StartHow.ToMain) { if ((raw make_break(d, raw main_name(d), StopKind.Break, true, false)) == 0i64) { pass NIL; } }
+    if (how == StartHow.ToMain) { if ((raw make_break(d, string_concat(string_concat("-qualified ", raw main_name(d)), raw numbered(" inferior ", raw inferior_number(d))), StopKind.Break, true, d.front.kind != Front.Person && !d.by_hand)) == 0i64) { pass NIL; } }
     if (d.by_hand) {
         drop say(d, "Starting program: ");
         drop say_styled(d, STYLE_FILE, raw copy_of(string_from_bytes(d.program_path.ptr, d.program_path.len)));
@@ -277,6 +281,7 @@ func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
     if (d.s.last_thread_number > d.run.most_threads) { d.run.most_threads = d.s.last_thread_number; }
     // What was hit counts from the start again
     for (int64:i in 1i64...d.s.stops.count) { d.s.stops[i].hits = 0i64; }
+    drop note_stops(d);
     drop place_program(d);
     drop begin_libraries(d);
     drop renew_stops(d);

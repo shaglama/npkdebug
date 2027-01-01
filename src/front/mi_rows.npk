@@ -1,0 +1,362 @@
+// Frames, breakpoints, threads and stops as records of MI (plan doc 04 §8, WP-38).
+
+mod:mi_rows;
+
+use "../io/text.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/paths.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/framing.npk".*;
+use "../cmd/breaks.npk".*;
+use "../cmd/proc.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../run/run_store.npk".*;
+use "../run/spaces.npk".*;
+use "../run/going.npk".*;
+use "../run/stops.npk".*;
+use "../stack/frames.npk".*;
+use "../source/files.npk".*;
+use "../live/signal_names.npk".*;
+use "./front_store.npk".*;
+use "./records.npk".*;
+use "../io/names.npk".*;
+use "../image/symbols.npk".*;
+use "../image/image.npk".*;
+use "../run/forks.npk".*;
+use "../lang/cpp_names.npk".*;
+use "../value/print_value.npk".*;
+use "../source/spots.npk".*;
+use "../lang/exceptions.npk".*;
+use "../live/signals.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "./events.npk".*;
+use "../run/watched.npk".*;
+use "../cmd/running.npk".*;
+
+fixed string:ARCHITECTURE = "i386:x86-64";
+
+// --- files and functions ----------------------------------------------------------------------------------------------------------------------
+
+// A source file by both its names: as the compiler says it, and with all folders.
+pub func:put_file = NIL(Desk->:d, Buf->:o, int64:file) never fails {
+    if (file == 0i64) { pass NIL; }
+    drop field(o, "file", raw frame_file(d, file));
+    drop field(o, "fullname", raw whole_name(d, file));
+    pass NIL;
+};
+// Where the file is, or where it should be.
+pub func:whole_name = string(Desk->:d, int64:file) never fails {
+    string:there = raw whereabouts(d, file);
+    if (there.len > 0i64) { pass there; }
+    string:folder = raw substituted(d, raw copy_of(raw name_text(@d.s, d.src.files[file].folder)));
+    string:name = raw substituted(d, raw shown_name(d, file));
+    if ((raw is_absolute(name)) || folder.len == 0i64) { pass name; }
+    pass raw joined(folder, name);
+};
+pub func:is_code_there = bool(Desk->:d, uint64:at) never fails {
+    Named:n = raw symbol_at(@d.s, @d.f, at, true);
+    if (n.symbol.i == 0i64) { pass false; }
+    SymbolKind:k = d.s.symbols[n.symbol.i].kind;
+    pass (k == SymbolKind.Function || k == SymbolKind.Resolver) && n.offset < d.s.symbols[n.symbol.i].size;
+};
+
+// --- frames -----------------------------------------------------------------------------------------------------------------------------------
+
+// The arguments of a frame, as they stand in a line of the stack.
+func:put_argument_rows = NIL(Desk->:d, Buf->:o, FrameId:f) never fails {
+    List<ShownArgument>:all = raw shown_arguments(d, f, raw way(d, S_PRINT_FRAME_ARGUMENTS), raw way(d, S_PRINT_ENTRY_VALUES));
+    for (int64:i in 0i64...all.count) {
+        drop open_tuple(o, "");
+        drop field(o, "name", raw argument_name(@all[i]));
+        drop field(o, "value", string_from_bytes(all[i].value.ptr, all[i].value.len));
+        drop close_tuple(o);
+    }
+    pass NIL;
+};
+// `frame={level="0",addr="0x…",func="leaf",args=[…],file="calls.c",fullname="…",line="8",arch="i386:x86-64"}`
+pub func:put_frame_row = NIL(Desk->:d, Buf->:o, FrameId:f, bool:level, bool:with_arguments) never fails {
+    Frame:x = d.s.frames[f.i];
+    drop open_tuple(o, "frame");
+    if (level) { drop field_number(o, "level", x.level); }
+    if (x.kind == FrameKind.Called || x.kind == FrameKind.Handler) {
+        drop field_address(o, "addr", x.pc);
+        drop field(o, "func", is (x.kind == FrameKind.Called) : "<function called from gdb>" : "<signal handler called>");
+        if (with_arguments) { drop open_list(o, "args"); drop close_list(o); }
+        drop field(o, "arch", ARCHITECTURE);
+        drop close_tuple(o);
+        pass NIL;
+    }
+    FrameLine:at = raw frame_line(d, f);
+    if (raw is_on(d, S_PRINT_ADDRESS)) { drop field_address(o, "addr", x.pc); }
+    string:name = raw frame_function(d, f);
+    drop field(o, "func", raw either(name.len > 0i64, name, "??"));
+    if (with_arguments) { drop open_list(o, "args"); drop put_argument_rows(d, o, f); drop close_list(o); }
+    if (at.line > 0i64) { drop put_file(d, o, at.file); drop field_number(o, "line", at.line); }
+    else {
+        ImageId:i = raw image_at(@d.s, raw look_at(d, f));
+        if (i.i != 0i64) { if (d.s.images[i.i].kind == ImageKind.Library) { drop field(o, "from", raw copy_of(raw name_text(@d.s, d.s.images[i.i].path))); } }
+    }
+    drop field(o, "arch", ARCHITECTURE);
+    drop close_tuple(o);
+    pass NIL;
+};
+
+// --- threads ----------------------------------------------------------------------------------------------------------------------------------
+
+// On which processor a thread was last: the 37th word behind its name. -1 if nobody knows.
+pub func:core_of = int64(Desk->:d, int64:row) never fails {
+    if (d.s.processes[d.s.threads[row].process.i].core != 0i64) { pass 0i64 - 1i64; }
+    string:t = raw whole(raw in_proc(d.s.processes[d.s.threads[row].process.i].id, string_concat(raw numbered("/task/", d.s.threads[row].task), "/stat")));
+    int64:at = (raw find_last_byte(t, 41u8)) + 2i64;
+    if (at < 2i64) { pass 0i64 - 1i64; }
+    for (int64:i in 0i64...36i64) { int64:next = raw find_byte(t, 32u8, at); if (next < 0i64) { pass 0i64 - 1i64; } at = next + 1i64; }
+    Number:n = raw digits(t, at, 10u64);
+    pass is (n.good) : n.value =>! int64 : 0i64 - 1i64;
+};
+pub func:put_core = NIL(Desk->:d, Buf->:o, int64:row) never fails {
+    int64:core = raw core_of(d, row);
+    if (core >= 0i64) { drop field_number(o, "core", core); }
+    pass NIL;
+};
+
+// --- breakpoints ------------------------------------------------------------------------------------------------------------------------------
+
+func:put_groups = NIL(Desk->:d, Buf->:o, int64:inferior) never fails {
+    drop open_list(o, "thread-groups");
+    for (int64:i in 0i64...d.run.inferiors.count) {
+        if (inferior != 0i64 && d.run.inferiors[i].number != inferior) { continue; }
+        drop put_comma(o);
+        drop put(o, "\"i");
+        drop put_signed(o, d.run.inferiors[i].number);
+        drop put_byte(o, 34u8);
+    }
+    drop close_list(o);
+    pass NIL;
+};
+func:put_place_row = NIL(Desk->:d, Buf->:o, Location:l, string:place) never fails {
+    drop field_address(o, "addr", l.address);
+    // What's at another program's address only its own files know
+    int64:here_ = d.run.here_space;
+    int64:i = raw inferior_numbered(d, l.inferior);
+    if (i >= 0i64) { drop enter_space(d, d.run.inferiors[i].space); }
+    if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) {
+        string:name = is (l.function.of.i != 0i64) : raw function_known_as(d, l.function, false) : "";
+        if (name.len > 0i64) { drop field(o, "func", name); }
+        drop put_file(d, o, raw file_of_place(d, l));
+        drop field_number(o, "line", l.line);
+    }
+    else if (raw begins(place, "-probe")) { drop field(o, "at", place); }
+    else {
+        Buf:at = raw buf_new();
+        discard(raw put_symbol(d, @at, l.address, false, false));
+        drop field(o, "at", raw buf_take(@at));
+    }
+    drop enter_space(d, here_);
+    drop put_groups(d, o, l.inferior);
+    pass NIL;
+};
+// The row of the source file that a place is in.
+func:file_of_place = int64(Desk->:d, Location:l) never fails {
+    int64:at = (raw here_at(d, l.address)).line.file;
+    if (at != 0i64) { if (d.src.files[at].shown.i == l.file.i) { pass at; } }
+    for (int64:i in 1i64...d.src.files.count) { if (d.src.files[i].shown.i == l.file.i) { pass i; } }
+    pass at;
+};
+func:on_word = string(bool:yes) pure never fails { pass is (yes) : "y" : "n"; };
+
+// `bkpt={number="1",type="breakpoint",disp="keep",…}`
+pub func:put_stop_row = NIL(Desk->:d, Buf->:o, int64:row) never fails {
+    Stop:t = d.s.stops[row];
+    drop open_tuple(o, "bkpt");
+    drop field_number(o, "number", t.number);
+    drop field(o, "type", raw kind_word(t.kind));
+    drop field(o, "disp", is (raw is_passing(d, row)) : "dstp" : is (t.afterwards == Afterwards.Keep) : "keep" : is (t.afterwards == Afterwards.Delete) : "del" : "dis");
+    bool:on_ = t.enabled && (t.location_count != 1i64 || d.s.locations[t.first_location.i].enabled) && !(raw is_passing(d, row));
+    drop field(o, "enabled", raw on_word(on_));
+    string:place = raw stop_text(d, t.place);
+    bool:spread = false;
+    bool:groups = true;
+    if (raw is_thrown(t.kind)) {
+        string:kind = raw catch_word(t.kind);
+        drop field(o, "what", is (raw is_npk_catch(t.kind)) : string_concat(kind, "") : string_concat("exception ", kind));
+        drop field(o, "catch-type", kind);
+        if (place.len > 0i64) { drop field(o, "regexp", place); }
+        groups = false;
+    }
+    else if (raw is_break(t.kind)) {
+        groups = false;
+        if (t.location_count == 0i64) { drop field(o, "addr", "<PENDING>"); drop field(o, "pending", place); }
+        else if (!(raw is_spread(d, t))) { drop put_place_row(d, o, d.s.locations[t.first_location.i], place); }
+        else { drop field(o, "addr", "<MULTIPLE>"); spread = true; }
+    }
+    else if ((raw is_catch(t.kind)) || t.kind == StopKind.CatchLoad || t.kind == StopKind.CatchUnload) {
+        string:what = raw what_is_caught(d, t);
+        if (what.len > 0i64) { drop field(o, "what", what); }
+        drop field(o, "catch-type", is (t.kind == StopKind.CatchSignal) : "signal" : is (t.kind == StopKind.CatchCall) : "syscall" : is (t.kind == StopKind.CatchLoad) : "load" : is (t.kind == StopKind.CatchUnload) : "unload" : raw catch_word(t.kind));
+    }
+    else { drop field(o, "what", place); }
+    // What's watched is in a program only while that runs
+    if (groups && (!(raw is_watch(t.kind)) || (raw runs(d)))) { drop put_groups(d, o, is (raw is_watch(t.kind)) : 0i64 : d.run.inferiors[0i64].number); }
+    if (t.condition.i != 0i64) { drop field(o, "cond", raw stop_text(d, t.condition)); }
+    if (t.only_thread != 0i64) { drop field_number(o, "thread", d.s.threads[t.only_thread].overall); }
+    if (t.only_inferior != 0i64) { drop field_number(o, "inferior", t.only_inferior); }
+    drop field_number(o, "times", t.hits);
+    if (t.ignore > 0i64) { drop field_number(o, "ignore", t.ignore); }
+    if (t.enable_count > 1i64) { drop field_number(o, "enable", t.enable_count); }
+    if (t.commands.i != 0i64) {
+        // Versions before 4 have this list in the wrong brackets
+        if (d.front.version > 3i64) { drop open_list(o, "script"); } else { drop open_tuple(o, "script"); }
+        string:all = raw stop_text(d, t.commands);
+        int64:at = 0i64;
+        while (at < all.len) decreases all.len - at {
+            int64:ends = raw find_byte(all, 10u8, at);
+            if (ends < 0i64) { ends = all.len; }
+            drop put_comma(o);
+            drop put_quoted_text(o, raw part(all, at, ends));
+            at = ends + 1i64;
+        }
+        if (d.front.version > 3i64) { drop close_list(o); } else { drop close_tuple(o); }
+    }
+    if ((raw is_break(t.kind)) && !(raw is_thrown(t.kind)) || (raw is_watch(t.kind))) {
+        string:words = raw copy_of(place);
+        for (int64:i in 0i64...d.front.placed.count) { if (d.front.placed[i] == t.number) { words = raw copy_of(string_from_bytes(d.front.places[i].ptr, d.front.places[i].len)); } }
+        drop field(o, "original-location", words);
+    }
+    if (!spread) { drop close_tuple(o); pass NIL; }
+    // Version 2 has the places behind the breakpoint, as if they were others
+    if (d.front.version > 2i64) { drop open_list(o, "locations"); } else { drop close_tuple(o); }
+    for (int64:i in 0i64...t.location_count) {
+        Location:l = d.s.locations[t.first_location.i + i];
+        drop open_tuple(o, "");
+        drop put_comma(o);
+        drop put(o, "number=\"");
+        drop put_signed(o, t.number);
+        drop put_byte(o, 46u8);
+        drop put_signed(o, i + 1i64);
+        drop put_byte(o, 34u8);
+        drop field(o, "enabled", is (l.unfit) : "N" : raw on_word(l.enabled));
+        drop put_place_row(d, o, l, place);
+        drop close_tuple(o);
+    }
+    if (d.front.version > 2i64) { drop close_list(o); drop close_tuple(o); }
+    pass NIL;
+};
+// What a catchpoint waits for, if it's not all that there is.
+func:what_is_caught = string(Desk->:d, Stop:t) never fails {
+    string:words = raw stop_text(d, t.place);
+    if (t.kind == StopKind.CatchSignal) { pass is (words.len == 0i64) : "<standard signals>" : is (raw same(words, "all")) : "<any signal>" : raw signals_listed(words); }
+    if (t.kind == StopKind.CatchCall) { pass is (words.len == 0i64) : "<any syscall>" : raw calls_listed(words, false); }
+    if (t.kind == StopKind.CatchLoad || t.kind == StopKind.CatchUnload) {
+        pass string_concat(is (t.kind == StopKind.CatchLoad) : "load of library" : "unload of library", is (words.len > 0i64) : string_concat(" matching ", words) : "");
+    }
+    // The number of a process is enough
+    if ((t.kind == StopKind.CatchFork || t.kind == StopKind.CatchVfork) && (raw begins(words, "process "))) { pass raw copy_of(raw from(words, 8i64)); }
+    pass words;
+};
+// A watched variable whose function has ended stays up to the next stop.
+func:is_passing = bool(Desk->:d, int64:row) never fails { pass false; };
+
+// --- why it has stopped -----------------------------------------------------------------------------------------------------------------------
+
+func:disposition = NIL(Desk->:d, Buf->:o, Stop:t) never fails {
+    drop field(o, "disp", is (t.afterwards == Afterwards.Delete) : "del" : is (t.afterwards == Afterwards.Disable) : "dis" : "keep");
+    drop field_number(o, "bkptno", t.number);
+    pass NIL;
+};
+// What stands in a text behind some words, up to the end of the line.
+func:words_behind = string(string:t, string:front) never fails {
+    int64:at = raw find(t, front, 0i64);
+    if (at < 0i64) { pass ""; }
+    int64:ends = raw find_byte(t, 10u8, at + front.len);
+    pass raw copy_of(raw part(t, at + front.len, is (ends < 0i64) : t.len : ends));
+};
+func:put_watched = NIL(Desk->:d, Buf->:o, Stop:t, string:said) never fails {
+    string:place = raw stop_text(d, t.place);
+    bool:read_ = t.kind == StopKind.WatchRead;
+    bool:access = t.kind == StopKind.WatchAccess;
+    if (!access) { drop field(o, "reason", is (read_) : "read-watchpoint-trigger" : "watchpoint-trigger"); }
+    drop open_tuple(o, is (read_) : "hw-rwpt" : is (access) : "hw-awpt" : "wpt");
+    drop field_number(o, "number", t.number);
+    drop field(o, "exp", place);
+    drop close_tuple(o);
+    if (access) { drop field(o, "reason", "access-watchpoint-trigger"); }
+    drop open_tuple(o, "value");
+    string:old_ = raw words_behind(said, "\nOld value = ");
+    if (old_.len > 0i64) { drop field(o, "old", old_); drop field(o, "new", raw words_behind(said, "\nNew value = ")); }
+    else { drop field(o, is (read_) : "value" : "new", raw words_behind(said, "\nValue = ")); }
+    drop close_tuple(o);
+    pass NIL;
+};
+func:put_signal = NIL(Buf->:o, string:reason, int64:signal) never fails {
+    int64:row = raw signal_row(signal);
+    drop field(o, "reason", reason);
+    drop field(o, "signal-name", is (signal == 0i64) : "0" : is (row < 0i64) : "?" : raw signal_name(row));
+    drop field(o, "signal-meaning", is (signal == 0i64) : "Signal 0" : is (row < 0i64) : "Unknown signal" : raw signal_words(row));
+    pass NIL;
+};
+func:put_caught = NIL(Desk->:d, Buf->:o, Stop:t, string:said) never fails {
+    if (t.kind == StopKind.CatchSignal) { pass NIL; }
+    if (t.kind == StopKind.CatchCall) {
+        bool:back = raw begins(said, "returned");
+        drop field(o, "reason", is (back) : "syscall-return" : "syscall-entry");
+        drop disposition(d, o, t);
+        int64:n = (raw register_of(d, d.s.here_thread, ORIG_RAX)) =>! int64;
+        drop field_number(o, "syscall-number", n);
+        drop field(o, "syscall-name", raw call_name(n));
+        pass NIL;
+    }
+    drop field(o, "reason", raw catch_word(t.kind));
+    drop disposition(d, o, t);
+    if (t.kind == StopKind.CatchExec) { drop field(o, "new-exec", raw copy_of(d.program_path)); }
+    else { drop field_number(o, "newpid", d.run.made.id); }
+    pass NIL;
+};
+
+// `reason="breakpoint-hit",disp="keep",bkptno="1"`, or what else it is. This is asked before breakpoints go that were hit.
+pub func:put_stop_reason = NIL(Desk->:d, Buf->:o) never fails {
+    if (d.run.why == Why.Ended) {
+        if (d.front.exit_signal != 0i64) { drop put_signal(o, "exited-signalled", d.front.exit_signal); }
+        else if (d.front.exit_code == 0i64) { drop field(o, "reason", "exited-normally"); }
+        else if (d.front.exit_code > 0i64) { drop field(o, "reason", "exited"); drop put(o, ",exit-code=\""); drop put_exit_code(o, d.front.exit_code); drop put_byte(o, 34u8); }
+        pass NIL;
+    }
+    if (d.run.why == Why.Place && d.run.hits.count == 0i64 && d.run.event_words.len > 0i64 && !d.run.library_event) {
+        drop field(o, "reason", "watchpoint-scope");
+        string:said = raw copy_of(string_from_bytes(d.run.event_words.ptr, d.run.event_words.len));
+        int64:at = raw find(said, "atchpoint ", 0i64);
+        if (at >= 0i64) { Number:n = raw digits(said, at + 10i64, 10u64); if (n.good) { drop field_number(o, "wpnum", n.value =>! int64); } }
+    }
+    else if (d.run.why == Why.Place) {
+        if (d.run.library_event) { drop field(o, "reason", "solib-event"); }
+        for (int64:i in 0i64...d.run.hits.count) {
+            Stop:t = d.s.stops[d.run.hits[i]];
+            string:said = is (i < d.run.hit_words.count) : string_concat(string_from_bytes(d.run.hit_words[i].ptr, d.run.hit_words[i].len), "") : "";
+            if (raw is_watch(t.kind)) { drop put_watched(d, o, t, said); continue; }
+            if (t.kind == StopKind.CatchLoad || t.kind == StopKind.CatchUnload) { drop field(o, "reason", "solib-event"); break; }
+            if (raw is_catch(t.kind)) { drop put_caught(d, o, t, said); break; }
+            drop field(o, "reason", "breakpoint-hit");
+            drop disposition(d, o, t);
+            if (t.location_count > 1i64 && d.front.version > 2i64) { drop field_number(o, "locno", d.run.hit_places[i]); }
+            break;
+        }
+    }
+    else if (d.run.why == Why.Signal) { drop put_signal(o, "signal-received", d.run.signal); }
+    else if (!d.run.no_reason) { drop field(o, "reason", is (d.front.goal.len > 0i64) : string_concat(d.front.goal, "") : "end-stepping-range"); }
+    pass NIL;
+};
+// All that stands behind `*stopped`.
+pub func:put_stopped = NIL(Desk->:d, Buf->:o) never fails {
+    if (d.front.silent_stop) { pass NIL; }
+    if (d.front.reason.len > 0i64) { drop put_comma(o); drop put(o, d.front.reason); }
+    if (d.run.why == Why.Ended || !(raw runs(d))) { pass NIL; }
+    drop put_frame_row(d, o, raw chosen_frame(d), false, true);
+    if (d.front.result_name.len > 0i64) { drop field(o, "gdb-result-var", d.front.result_name); drop field(o, "return-value", d.front.returned); }
+    drop field_number(o, "thread-id", d.s.threads[d.s.here_thread.i].overall);
+    drop field(o, "stopped-threads", "all");
+    drop put_core(d, o, d.s.here_thread.i);
+    pass NIL;
+};

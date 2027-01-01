@@ -1,0 +1,88 @@
+// The records of MI: NAME="value", {…} and […] (plan doc 04 §8, WP-38).
+//
+// Whoever writes one doesn't think of commas: there's one in front of whatever isn't the first of its group.
+
+mod:records;
+
+use "../io/text.npk".*;
+use "../io/block.npk".*;
+
+// A text in quotes. What isn't a plain sign of ASCII is written as its number.
+pub func:put_quoted_text = NIL(Buf->:o, string:t) never fails {
+    drop put_byte(o, 34u8);
+    for (int64:i in 0i64...t.len) {
+        uint8:c = raw byte_at(t, i);
+        if (c == 34u8 || c == 92u8) { drop put_byte(o, 92u8); drop put_byte(o, c); }
+        else if (c >= 32u8 && c < 127u8) { drop put_byte(o, c); }
+        else if (c == 10u8) { drop put(o, "\\n"); }
+        else if (c == 9u8) { drop put(o, "\\t"); }
+        else if (c == 13u8) { drop put(o, "\\r"); }
+        else if (c == 27u8) { drop put(o, "\\e"); }
+        else if (c == 7u8) { drop put(o, "\\a"); }
+        else if (c == 8u8) { drop put(o, "\\b"); }
+        else if (c == 12u8) { drop put(o, "\\f"); }
+        else { drop put_byte(o, 92u8); drop put_base(o, c => uint64, 8u64, 3i64); }
+    }
+    drop put_byte(o, 34u8);
+    pass NIL;
+};
+
+pub func:put_comma = NIL(Buf->:o) never fails {
+    if (o.len == 0i64) { pass NIL; }
+    int8:last = o.ptr[o.len - 1i64];
+    if (last != 123i8 && last != 91i8) { drop put_byte(o, 44u8); }
+    pass NIL;
+};
+func:put_name = NIL(Buf->:o, string:name) never fails {
+    drop put_comma(o);
+    if (name.len > 0i64) { drop put(o, name); drop put_byte(o, 61u8); }
+    pass NIL;
+};
+
+pub func:field = NIL(Buf->:o, string:name, string:value) never fails { drop put_name(o, name); drop put_quoted_text(o, value); pass NIL; };
+pub func:field_number = NIL(Buf->:o, string:name, int64:n) never fails { drop put_name(o, name); drop put_byte(o, 34u8); drop put_signed(o, n); drop put_byte(o, 34u8); pass NIL; };
+// An address with all its digits.
+pub func:field_address = NIL(Buf->:o, string:name, uint64:a) never fails { drop put_name(o, name); drop put_byte(o, 34u8); drop put_address(o, a); drop put_byte(o, 34u8); pass NIL; };
+pub func:field_hex = NIL(Buf->:o, string:name, uint64:n) never fails { drop put_name(o, name); drop put_byte(o, 34u8); drop put_hex(o, n); drop put_byte(o, 34u8); pass NIL; };
+pub func:field_yes = NIL(Buf->:o, string:name, bool:yes) never fails { drop field(o, name, is (yes) : "true" : "false"); pass NIL; };
+
+pub func:open_tuple = NIL(Buf->:o, string:name) never fails { drop put_name(o, name); drop put_byte(o, 123u8); pass NIL; };
+pub func:close_tuple = NIL(Buf->:o) never fails { drop put_byte(o, 125u8); pass NIL; };
+pub func:open_list = NIL(Buf->:o, string:name) never fails { drop put_name(o, name); drop put_byte(o, 91u8); pass NIL; };
+pub func:close_list = NIL(Buf->:o) never fails { drop put_byte(o, 93u8); pass NIL; };
+
+// The words behind a command: divided at blanks, but for what's in quotes, which has the escapes of C. False if a quote has no end or
+// goes on without a blank.
+pub func:words_of_line = bool(string:t, List<string>->:out) never fails {
+    int64:i = 0i64;
+    while (i < t.len) decreases t.len - i {
+        uint8:c = raw byte_at(t, i);
+        if (raw is_blank(c)) { i = i + 1i64; continue; }
+        Buf:w = raw buf_new();
+        if (c != 34u8) {
+            while (i < t.len) decreases t.len - i { c = raw byte_at(t, i); if (raw is_blank(c)) { break; } drop put_byte(@w, c); i = i + 1i64; }
+            drop list_push(out, raw buf_take(@w));
+            continue;
+        }
+        i = i + 1i64;
+        bool:ends_ = false;
+        while (i < t.len && !ends_) decreases t.len - i {
+            c = raw byte_at(t, i);
+            i = i + 1i64;
+            if (c == 34u8) { ends_ = true; continue; }
+            if (c != 92u8 || i >= t.len) { drop put_byte(@w, c); continue; }
+            c = raw byte_at(t, i);
+            i = i + 1i64;
+            if (c >= 48u8 && c <= 55u8) {
+                int64:n = (c - 48u8) => int64;
+                for (int64:k in 0i64...2i64) { uint8:x = raw byte_at(t, i); if (x >= 48u8 && x <= 55u8) { n = (n * 8i64) + ((x - 48u8) => int64); i = i + 1i64; } }
+                drop put_byte(@w, (n & 255i64) =>! uint8);
+                continue;
+            }
+            drop put_byte(@w, is (c == 110u8) : 10u8 : is (c == 116u8) : 9u8 : is (c == 114u8) : 13u8 : is (c == 97u8) : 7u8 : is (c == 98u8) : 8u8 : is (c == 102u8) : 12u8 : is (c == 118u8) : 11u8 : is (c == 101u8) : 27u8 : c);
+        }
+        drop list_push(out, raw buf_take(@w));
+        if (!ends_ || (i < t.len && !(raw is_blank(raw byte_at(t, i))))) { pass false; }
+    }
+    pass true;
+};

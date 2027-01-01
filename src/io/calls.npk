@@ -35,6 +35,7 @@ fixed int64:NR_EXIT        = 60i64;
 fixed int64:NR_WAIT4       = 61i64;
 fixed int64:NR_KILL        = 62i64;
 fixed int64:NR_ALARM       = 37i64;
+fixed int64:NR_CLOCK_GETTIME = 228i64;
 fixed int64:NR_FCNTL       = 72i64;
 fixed int64:NR_CHDIR       = 80i64;
 fixed int64:NR_RENAME      = 82i64;
@@ -191,6 +192,11 @@ pub func:k_peek = int64(int64:process, uint64:from, int64:at, int64:n, Block:pai
 };
 
 // A SIGALRM after so many seconds, or never with 0. The answer is what was left of the one before.
+// A clock that only goes forward. `b` has room for 16 bytes.
+pub func:k_nanoseconds = int64(Block:b) never fails {
+    if ((raw ask(NR_CLOCK_GETTIME, 1i64, b.at, 0i64, 0i64, 0i64)) < 0i64) { pass 0i64; }
+    pass (((raw get64(b, 0i64)) =>! int64) * 1000000000i64) + ((raw get64(b, 8i64)) =>! int64);
+};
 pub func:k_alarm = int64(int64:seconds) never fails { pass raw ask(NR_ALARM, seconds, 0i64, 0i64, 0i64, 0i64); };
 pub func:k_kill = int64(int64:process, int64:signal) never fails { pass raw ask(NR_KILL, process, signal, 0i64, 0i64, 0i64); };
 pub func:k_tgkill = int64(int64:process, int64:task, int64:signal) never fails { pass raw ask(NR_TGKILL, process, task, signal, 0i64, 0i64); };

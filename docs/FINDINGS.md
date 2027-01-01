@@ -62,4 +62,5 @@ Two modules may each have a `struct:Slot` of their own that nobody else sees. If
 - Words that are keywords: `end`, `error`, `limit`, `old`, `pid`, `result`, `stack`, `thread`, `tid`, `unit`, `where` and [others](../AGENTS.md#nitpick). `result` in an expression is reported as "expected an expression".
 - `Reader`, `Writer`, `Path` and `write_file` belong to the prelude and the builtins.
 - Writing down what has to be proved takes the compiler more than four seconds, however small the program is.
+- A list of structs that have a text and a `Block` (a struct with an address) was put into one of the stores, and nothing used it yet. From then on the borrow checker refused every line of `main` with `NITPICK-BORROW-015`. With the number of a row in another list in place of the `Block`, it was content ([`src/view/view_store.npk`](../src/view/view_store.npk)).
 - A text or a list in an arm of `is (c) : a : b` is an owner that would be copied, and is refused; `if` does it.

@@ -78,7 +78,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-35` | 6 | `open` | `tests/suite.py`, `scripts/suite.sh` | `PORT-06 -> NONE` | `WP-31` | `AT-15` |
 | `WP-36` | 6 | `open` | `src/view/*`, `scripts/gen_views.py`, `scripts/clangxx.sh`, `src/cmd/viewing.npk`, `src/cmd/exploring.npk`, `src/lang/short_names.npk`, `docs/VIEWS.md` | `PORT-08, PORT-09 -> NONE` | `WP-33`, `WP-34` | `AT-08` |
 | `WP-37` | 7 | `open` | `src/cmd/script.npk`, `src/cmd/logging.npk`, `src/cmd/beginning.npk`, `src/cmd/inside.npk`, `src/live/foreground.npk`, `src/live/interrupts.npk`, `src/cmd/prompts.npk`, `src/value/charset.npk`, `src/value/charset_tables.npk`, `scripts/gen_charsets.py`, `tests/scripts/` | `PORT-09, PORT-13 -> NONE` | `WP-31` | `AT-08` |
-| `WP-38` | 7 | `open` | `src/front/mi.npk`, `src/front/mi_variables.npk`, `tests/mi/` | `PORT-13 -> NONE` | `WP-37` | `AT-17` |
+| `WP-38` | 7 | `open` | `src/front/mi.npk`, `src/front/mi_variables.npk`, `src/front/mi_breaks.npk`, `src/front/mi_stack.npk`, `src/front/mi_data.npk`, `src/front/mi_files.npk`, `src/front/mi_rows.npk`, `src/front/records.npk`, `src/front/events.npk`, `src/front/front_store.npk`, `tests/mi.py`, `tests/mi/` | `PORT-13 -> NONE` | `WP-37` | `AT-17` |
 | `WP-39` | 7 | `open` | `src/front/json.npk`, `src/front/dap.npk`, `tests/dap/` | `PORT-13 -> NONE` | `WP-37` | `AT-18` |
 | `WP-40` | 7 | `open` | `src/front/screen.npk`, `src/front/windows.npk`, `src/front/colours.npk`, `src/front/highlight.npk` | `PORT-13 -> NONE` | `WP-37` | `AT-07` |
 | `WP-41` | 7 | `open` | `src/target/remote.npk`, `src/target/packets.npk`, `src/target/remote_files.npk`, `tests/remote.py` | `PORT-04 -> NONE` | `WP-37` | `AT-19` |

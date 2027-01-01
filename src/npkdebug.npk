@@ -27,6 +27,8 @@ use "./cmd/cores.npk".*;
 use "./cmd/beginning.npk".*;
 use "./source/list.npk".*;
 use "./front/colours.npk".*;
+use "./front/mi.npk".*;
+use "./front/front_store.npk".*;
 
 // Writes one text to standard output or standard error, and ends.
 func:say_and_end = NIL(string:text, int64:file) never fails {
@@ -96,7 +98,9 @@ async func:main = int32(cstring[]:argv) {
     drop environment_begin(@d);
     drop settings_begin(@d);
     drop look_at_terminal(@d);
+    if (d.s.options.interface == Interface.Mi) { drop machine_begin(@d); }
     if (d.s.options.batch) { drop set_value(@d, S_HEIGHT, "unlimited"); drop set_value(@d, S_WIDTH, "unlimited"); } else { drop note_size(@d); }
+    d.front.settled = d.front.kind != Front.Person;
     drop variables_begin(@d);
     if (!d.s.options.quiet && !d.s.options.batch) { drop say_line(@d, GREETING); }
     drop take_options(@d);
@@ -141,7 +145,8 @@ async func:main = int32(cstring[]:argv) {
     d.by_hand = false;
     if (!d.quit) { drop read_settings_here(@d); }
     drop do_work(@d, false);
-    if (!d.s.options.batch && !d.quit) { drop listen(@d); }
+    if (d.front.kind == Front.Machine && !d.quit) { drop serve_machine(@d); }
+    else if (!d.s.options.batch && !d.quit) { drop listen(@d); }
     drop leave_all(@d);
     drop write_out(@d);
     int32:code = is (d.ended_by != 0i64) : (128i64 + d.ended_by) =>! int32 : is (d.s.options.child_result) : (d.child_code & 255i64) =>! int32 : is (d.s.options.batch || d.quit) : d.s.last_result : EXIT_OK;

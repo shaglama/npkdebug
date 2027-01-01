@@ -43,6 +43,7 @@ use "../lang/rust.npk".*;
 use "../lang/rust_work.npk".*;
 use "../lang/npk.npk".*;
 use "../front/colours.npk".*;
+use "../run/forks.npk".*;
 
 func:how_often = int64(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { pass 1i64; }
@@ -137,6 +138,8 @@ func:step_insns = NIL(Desk->:d, string:words, bool:over) never fails {
 func:show_returned = NIL(Desk->:d, ValueId:v) never fails {
     if (!(raw is_on(d, S_PRINT_FINISH))) {
         int64:number = raw put_in_history(d, v);
+        d.front.result_name = raw numbered("$", number);
+        d.front.returned = "<not displayed>";
         if ((raw quiet_from(d)) >= 0i64) { pass NIL; }
         drop say(d, "Value returned is $");
         drop say_number(d, number);
@@ -152,6 +155,8 @@ func:show_returned = NIL(Desk->:d, ValueId:v) never fails {
     d.uncoloured = false;
     if (d.failed) { drop buf_free(@o); pass NIL; }
     int64:n = raw put_in_history(d, v);
+    d.front.result_name = raw numbered("$", n);
+    d.front.returned = raw buf_copy(@o);
     if ((raw quiet_from(d)) >= 0i64) { drop buf_free(@o); pass NIL; }
     drop say(d, "Value returned is $");
     drop say_number(d, n);
@@ -161,6 +166,7 @@ func:show_returned = NIL(Desk->:d, ValueId:v) never fails {
 };
 
 func:finish = NIL(Desk->:d) never fails {
+    d.front.goal = "function-finished";
     if (!(raw needs_process(d))) { pass NIL; }
     ThreadId:before = d.s.here_thread;
     FrameId:f = raw chosen_frame(d);
@@ -268,6 +274,7 @@ func:finish_call = NIL(Desk->:d, DieRef:function, TypeId:t, ThreadId:before) nev
 
 // `until PLACE` stops there only in the same frame, and `advance PLACE` in any.
 func:until_place = NIL(Desk->:d, string:words, bool:anywhere) never fails {
+    d.front.goal = "location-reached";
     if (!(raw needs_process(d))) { pass NIL; }
     ThreadId:before = d.s.here_thread;
     FrameId:f = raw chosen_frame(d);

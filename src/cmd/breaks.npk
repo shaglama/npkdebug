@@ -50,6 +50,7 @@ use "../lang/npk.npk".*;
 use "./input.npk".*;
 use "../run/forks.npk".*;
 use "../front/colours.npk".*;
+use "../front/front_store.npk".*;
 
 // --- break -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -360,7 +361,7 @@ func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:tempor
             bool:by_number = (raw is_digit(first)) || first == 43u8 || first == 45u8;
             if (d.code != Code.NameUnknown && d.code != Code.NamePlace || (raw begins(raw buf_view(@d.said), "malformed")) || first == 42u8) { pass 0i64; }
             if (by_number && (raw begins(raw buf_view(@d.said), "No symbol table"))) { pass 0i64; }
-            string:how = raw text_value(d, S_BREAKPOINT_PENDING);
+            string:how = raw copy_of(raw text_value(d, S_BREAKPOINT_PENDING));
             if (raw same(how, "off")) { pass 0i64; }
             d.failed = false;
             drop write_error(d);
@@ -395,6 +396,8 @@ func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:tempor
     d.run.for_thread = o.only_thread;
     d.run.for_inferior = o.only_inferior;
     int64:row = raw new_stop(d, kind, place, @places);
+    // An editor wants it as it was written
+    if (o.front.len > 0i64 && d.front.kind != Front.Person) { drop list_push(@d.front.placed, d.s.stops[row].number); drop list_push(@d.front.places, string_concat(string_from_bytes(o.front.ptr, o.front.len), place)); }
     d.run.for_thread = 0i64;
     d.run.for_inferior = 0i64;
     if (o.only_thread == 0i64 && o.only_inferior == 0i64 && places.count > 0i64) { drop renew_elsewhere(d, row); }
@@ -925,7 +928,7 @@ func:condition_at = int64(string:t, int64:from_) never fails {
     pass 0i64 - 1i64;
 };
 
-func:kind_word = string(StopKind:k) pure never fails {
+pub func:kind_word = string(StopKind:k) pure never fails {
     if (k == StopKind.Break) { pass "breakpoint"; }
     if (k == StopKind.HardBreak) { pass "hw breakpoint"; }
     if (k == StopKind.Print) { pass "dprintf"; }
@@ -1007,7 +1010,7 @@ func:say_what = NIL(Desk->:d, Stop:t, int64:row) never fails {
     pass NIL;
 };
 // The names of signals or system calls whose numbers a catchpoint has.
-func:signals_listed = string(string:numbers) never fails {
+pub func:signals_listed = string(string:numbers) never fails {
     Buf:o = raw buf_new();
     int64:at = 0i64;
     while (at < numbers.len) unbounded {                       // each round takes a number
@@ -1019,7 +1022,7 @@ func:signals_listed = string(string:numbers) never fails {
     }
     pass raw buf_take(@o);
 };
-func:calls_listed = string(string:numbers, bool:full) never fails {
+pub func:calls_listed = string(string:numbers, bool:full) never fails {
     Buf:o = raw buf_new();
     int64:at = 0i64;
     while (at < numbers.len) unbounded {                       // each round takes a number
@@ -1045,7 +1048,7 @@ func:is_resolver = bool(Desk->:d, Stop:t) never fails {
     pass is_one;
 };
 // Whether the places of a stop have rows of their own: several, or one that has something the matter with it.
-func:is_spread = bool(Desk->:d, Stop:t) never fails { if (t.location_count != 1i64) { pass t.location_count > 1i64; } pass d.s.locations[t.first_location.i].unfit; };
+pub func:is_spread = bool(Desk->:d, Stop:t) never fails { if (t.location_count != 1i64) { pass t.location_count > 1i64; } pass d.s.locations[t.first_location.i].unfit; };
 func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails {
     Stop:t = d.s.stops[row];
     int64:from_ = d.out.len;
@@ -1133,7 +1136,7 @@ func:info_breakpoints = NIL(Desk->:d, string:words, bool:only_watches) never fai
     }
     bool:wide = false;
     for (int64:i in 0i64...rows.count) {
-        if (d.s.stops[rows[i]].location_count > 0i64 || (raw is_thrown(d.s.stops[rows[i]].kind))) { wide = true; }
+        if (d.s.stops[rows[i]].location_count > 0i64 || (raw is_thrown_somewhere(d, d.s.stops[rows[i]].kind))) { wide = true; }
         // What's watched lies somewhere too, if it's memory
         int64:w = raw watched_by(d, rows[i]);
         if (w >= 0i64 && (raw runs(d))) { if (d.run.watches[w].place_count > 0i64) { wide = true; } }
@@ -1229,7 +1232,7 @@ func:format_of_print = string(string:all) never fails {
     pass raw copy_of(raw part(all, is (raw begins(all, "printf ")) : 7i64 : 0i64, is (ends < 0i64) : all.len : ends));
 };
 
-func:catch_word = string(StopKind:k) pure never fails {
+pub func:catch_word = string(StopKind:k) pure never fails {
     if (k == StopKind.CatchSignal) { pass "signal"; }
     if (k == StopKind.CatchCall) { pass "syscall"; }
     if (k == StopKind.CatchFork) { pass "fork"; }
@@ -1293,7 +1296,7 @@ pub func:catch_library = NIL(Desk->:d, string:words, bool:load, bool:temporary) 
     t.waits = false;
     if (temporary) { t.afterwards = Afterwards.Delete; }
     d.s.stops[row] = t;
-    drop say(d, is (temporary) : "Temporary catchpoint " : "Catchpoint ");
+    drop say(d, "Catchpoint ");
     drop say_number(d, t.number);
     drop say_line(d, is (load) : " (load)" : " (unload)");
     pass NIL;
