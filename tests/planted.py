@@ -570,6 +570,7 @@ PLANTED = [
     ("src/tape/player.npk", "    if (!(raw same_regs(b, raw regs_in(e.before)))) { pass false; }\n", "", "reverse"),
     ("src/tape/player.npk", "        if (e.kind == EventKind.Asked && s.code == 11i64) { drop comes_about(l, x); pass raw is_done(l, x, n); }\n", "", "tape ticking"),
     ("src/tape/task.npk", "if (k == U_FLAGS) { u = u & ~65792u64; v = v & ~65792u64; }", "", "tape sorting"),
+    ("src/tape/task.npk", "    drop put8(code, 10i64, 144u8);\n", "    drop put8(code, 10i64, raw get8(code, 2i64));\n", "reverse"),
     ("src/tape/task.npk", "is (live_from > p.from_ && live_from < p.to) : live_from : p.from_;", "p.from_;", "reverse"),
     ("src/tape/task.npk", "if (other >= 0i64 || calls) { pass other; }", "if (other >= 0i64) { pass other; }", "reverse"),
     ("src/tape/player.npk", "if (what != U_RIP) { x.missed = what; }", "", "reverse"),

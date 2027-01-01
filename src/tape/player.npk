@@ -206,8 +206,11 @@ func:goes_wrong = bool(Tape->:x, News->:n, int64:number) never fails {
     Buf:b = raw buf_new();
     drop put(@b, "system call ");
     drop put_signed(@b, number);
-    drop put(@b, " where the tape has ");
-    if (x.next < (raw section_end(x, x.section))) { TapeEvent:e = x.events[x.next]; drop put(@b, is (e.kind == EventKind.Call) : "system call " : "signal "); drop put_signed(@b, e.number); }
+    int64:last = raw section_end(x, x.section);
+    bool:passed = x.next >= (raw goal_event(x));
+    drop put(@b, is (passed && x.next < last) : " behind the place that was looked for" : " where the tape has ");
+    if (passed && x.next < last) { if (x.missed != SAME) { drop put(@b, ", with "); drop put(@b, raw difference_said(x, x.missed)); } }
+    else if (x.next < last) { TapeEvent:e = x.events[x.next]; drop put(@b, is (e.kind == EventKind.Call) : "system call " : "signal "); drop put_signed(@b, e.number); }
     else {
         drop put(@b, "its end");
         if (x.missed != SAME) { drop put(@b, ", with "); drop put(@b, raw difference_said(x, x.missed)); }

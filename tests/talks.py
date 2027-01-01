@@ -797,7 +797,7 @@ ALLOWED_IN = {
     "tape 8": [(r"reverse-stepi|info registers rip", "what the debugger changes is a step of its own here, and so is another `$pc`")],
     "tape asked 1": [(r"info record", "nothing is thrown away here, however much it is")],
     "tape asked 2": [(r"info record|reverse-continue|print leaf\(5\)", "what a called function does isn't part of the recording here")],
-    "tape asked 4": [(r"info record", "what a called function does isn't part of the recording here")],
+    "tape asked 4": [(r"info record|reverse-continue", "what a called function does isn't part of the recording here")],
     "constness": [(r"print d\.get\(\)", "gdb takes the method for constant objects, and this one isn't"), (r"print s\.(two|S::get)\(\)", "C++ takes the one that isn't constant, and gdb the other one or none")],
     "named": [(r"(print|whatis) ?(b ?\+ ?b|b<<b|5>>b)", "in C these are numbers"), (r"print sizeof\(\*\(long\)&l\)", "gdb knows its type, and not its size")],
 }

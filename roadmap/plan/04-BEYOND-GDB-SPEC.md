@@ -50,7 +50,7 @@ A fault inside made code, for instance through a null pointer in the condition, 
 | `io_uring` | it's said that there's no such call, and programs do without |
 | several threads, memory shared with others | not yet: refused by name (`NPKDEBUG-TAPE-002`), and the program goes on without a tape |
 
-**Copies.** When the recording begins, the program makes a copy of itself (`fork`, by a call that's put in), which stands still. So the tape needs no image of its memory. Copies share memory with each other.
+**Copies.** When the recording begins, the program makes a copy of itself (`fork`, by a call that's put in), which stands still. The call goes in with a `nop` behind it: the kernel looks at the next instruction before each step, and takes the trap flag for the program's own if that looks like a `popf` (`case:a_recording_leaves_no_trap_flag`). So the tape needs no image of its memory. Copies share memory with each other.
 
 **Playing** is letting a copy of such a copy run. Its system calls aren't made (`PTRACE_SYSEMU`): their results are put in. Only those that change what memory there is are made, at the places that the tape knows. After every 0.3 seconds of playing another copy is kept. There are at most 48, dense near the end.
 

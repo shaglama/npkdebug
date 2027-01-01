@@ -150,16 +150,20 @@ pub func:call_here = int64(Live->:l, Tape->:x, int64:task, int64:number, uint64[
     Block:code = Block{ at: x.work.at + 41472i64, len: 16i64 };
     if (!(raw get_regs(task, regs))) { pass 0i64 - ESRCH; }
     uint64:pc = raw get64(regs, U_RIP);
-    if ((raw read_memory(l, task, pc, code, 0i64, 2i64)) != 2i64) { pass 0i64 - EFAULT; }
+    // With a `nop` behind it. Before each step the kernel looks at what stands there, and if it looks like a `popf`, the trap flag is the
+    // program's own from then on, and everybody sees it
+    int64:len = 3i64;
+    if ((raw read_memory(l, task, pc, code, 0i64, len)) != len) { len = 2i64; if ((raw read_memory(l, task, pc, code, 0i64, len)) != len) { pass 0i64 - EFAULT; } }
     drop put16(code, 8i64, 1295u16);                             // 0f 05
-    if ((raw write_memory(l, task, pc, code, 8i64, 2i64)) != 2i64) { pass 0i64 - EFAULT; }
+    drop put8(code, 10i64, 144u8);
+    if ((raw write_memory(l, task, pc, code, 8i64, len)) != len) { pass 0i64 - EFAULT; }
     int64:r = raw call_in(l, x, task, regs, number, args, made);
-    discard(raw write_memory(l, task, pc, code, 0i64, 2i64));
+    discard(raw write_memory(l, task, pc, code, 0i64, len));
     int64:n = <-made;
     if (n != 0i64) {
         // The copy has our instruction too, and the registers of the call. Its first stop is its own
         if ((raw k_wait(n, l.words, WALL)) == n) { }
-        discard(raw write_memory(l, n, pc, code, 0i64, 2i64));
+        discard(raw write_memory(l, n, pc, code, 0i64, len));
         drop block_copy(Block{ at: x.work.at + 40960i64, len: REGS_LEN }, 0i64, regs, 0i64, REGS_LEN);
         drop no_call_anew(Block{ at: x.work.at + 40960i64, len: REGS_LEN });
         discard(raw set_regs(n, Block{ at: x.work.at + 40960i64, len: REGS_LEN }));
