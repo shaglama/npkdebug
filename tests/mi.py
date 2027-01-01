@@ -104,6 +104,8 @@ OWN = [
     (r'pid="\d+"', 'pid="N"'), (r"process \d+", "process N"), (r'what="\d+"', 'what="N"'), (r"LWP \d+", "LWP N"), (r',core="\d+"', ""), (r',cores=\["[^]]*"\]', ""), (r'(wallclock|user|system)="[\d.]+"', r'\1="T"'),
     # The dynamic linker may choose other places for what has none of its own
     (r'"libthread-db[^"]*"', '""'),
+    # pl3_ssp is only there where the processor has a shadow stack, and npkdebug doesn't know it yet
+    (r'(\^done,changed-registers=\[.*)"152",', r"\1"), (r'(\^done,register-names=\[.*)"pl3_ssp"', r'\1""'),
 ]
 NOT_OURS = re.compile(r'^[~&]"(\[Thread debugging using|Using host libthread_db|warning: Missing auto-load script|warning: Unexpected size of section `\.reg-xstate|of file |Use `info auto-load|/\S*rusty\.\\n|python-scripts)')
 
