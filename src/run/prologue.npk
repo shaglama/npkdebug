@@ -16,6 +16,7 @@ use "../source/spots.npk".*;
 use "../cmd/table.npk".*;
 use "../cmd/running.npk".*;
 use "../contracts/dwarf_spec.npk".*;
+use "../dwarf/entries.npk".*;
 
 // Behind what a function with a frame pointer begins with: endbr64, push %rbp, mov %rsp,%rbp. Without these, its beginning.
 pub func:behind_push = uint64(Desk->:d, uint64:at) never fails {
@@ -72,6 +73,8 @@ pub func:after_prologue = uint64(Desk->:d, uint64:start) never fails {
     Here:h = raw here_at(d, start);
     uint64:bias = start -% h.address;
     if (raw by_assembler(d, h)) { pass start; }
+    // GCC follows a variable everywhere if it follows any, so its values are right from the first instruction on
+    if (h.in_unit.i != 0i64) { if ((raw begins(raw maker_of(d, h), "GNU ")) && (raw has_place_lists(@d.s, @d.dw, h.in_unit))) { pass start; } }
     FunctionRow:f = raw function_here(d, h);
     if (h.line.good && h.in_unit.i != 0i64) {
         // LLVM says itself where that is, or it's the second row of lines if Clang has used it

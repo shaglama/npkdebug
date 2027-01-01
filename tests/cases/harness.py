@@ -84,6 +84,16 @@ PROGRAMS = {
        for n, how in (("", "-g3"), ("-4", "-g3 -gdwarf-4"), ("-old", "-g3 -gdwarf-4 -gstrict-dwarf"), ("-split", "-g3 -gsplit-dwarf"))},
     "definitions-clang": ("definitions.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -fdebug-macro -O0 -no-pie -w -DFROM_LINE=3 -DBARE '-DWITH_ARGUMENTS(a, b)=a + b' {src} -o {out}"),
     "tongues": ("tongues.cc", "sh -c '" + CC + " -g -O0 -c tongues_part.c -o {out}.o && " + CC.replace("gcc", "g++") + " -g -O0 -no-pie {src} {out}.o -o {out}'"),
+    "oddities": ("oddities.c", CC + " -g -O0 -no-pie {src} -o {out}"),
+    "renamed": ("renamed.c", CC + " -g -O0 -no-pie {src} -o {out}"), "renamed-fast": ("renamed.c", CC + " -g -O2 -no-pie {src} -o {out}"),
+    "renamed-clang": ("renamed.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O0 -no-pie -w {src} -o {out}"),
+    # With a frame pointer, where the compiler follows each variable, and where it doesn't
+    **{f"framed{n}": ("framed.c", CC + f" -g {how} -no-pie {{src}} framed_lists.c framed_plain.c -o {{out}}") for n, how in (("", "-O2 -fno-omit-frame-pointer"), ("-4", "-O1 -gdwarf-4 -fno-omit-frame-pointer"), ("-2", "-O2 -gdwarf-2 -fno-omit-frame-pointer"), ("-blind", "-O2 -fno-omit-frame-pointer -fno-var-tracking"), ("-less", "-O2"), ("-O0", "-O0"))},
+    "framed-clang": ("framed.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O2 -fno-omit-frame-pointer -no-pie -w {src} framed_lists.c framed_plain.c -o {out}"),
+    # Without any rules for the stack
+    "calls-ruleless": ("calls.c", CC + " -g -O0 -fno-asynchronous-unwind-tables -fno-unwind-tables -no-pie {src} -o {out}"),
+    "values-ruleless": ("values.c", CC + " -O2 -fno-omit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -no-pie -w {src} -o {out}"),
+    "fast-ruleless": ("fast.c", CC + " -O2 -fno-asynchronous-unwind-tables -fno-unwind-tables -no-pie {src} -o {out}"),
     "rooms": ("south/room.c", CC + " -g -O0 -no-pie {src} north/room.c -o {out}"),
     "macros": ("macros.c", CC + " -g3 -O0 -no-pie {src} -o {out}"),
     "classes": ("classes.cc", CXX + " -g -O0 -no-pie {src} -o {out}"),

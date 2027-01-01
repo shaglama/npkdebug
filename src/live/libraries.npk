@@ -227,6 +227,28 @@ func:forget_with_debug = NIL(Desk->:d, ImageId:i) never fails {
     pass NIL;
 };
 
+// Whether each row of the linker's list knows the one before it. One that doesn't may lead anywhere, also back to where it came from.
+func:is_whole_list = bool(Desk->:d, uint64:first) never fails {
+    uint64:m = first;
+    uint64:before = 0u64;
+    for (int64:n in 0i64...65536i64) {
+        if (m == 0u64) { break; }
+        uint64:said = raw word(d, m +% 32u64);
+        if (said != before) {
+            Buf:b = raw buf_new();
+            drop put(@b, "Corrupted shared library list: ");
+            drop put_hex(@b, before);
+            drop put(@b, " != ");
+            drop put_hex(@b, said);
+            drop warn(d, raw buf_take(@b));
+            pass false;
+        }
+        before = m;
+        m = raw word(d, m +% 24u64);
+    }
+    pass true;
+};
+
 // The linker says that its list has changed. The answer is whether the program has to stay, for a catchpoint.
 pub func:libraries_changed = bool(Desk->:d) never fails {
     uint64:r = d.run.link_list;
@@ -243,6 +265,7 @@ pub func:libraries_changed = bool(Desk->:d) never fails {
     // Each `dlmopen` with a list of its own puts another one behind the first: the linker says so with version 2
     while (r != 0u64 && space < 16i64) decreases 16i64 - space {
         uint64:m = raw word(d, r +% 8u64);
+        if (!(raw is_whole_list(d, m))) { m = 0u64; }
         if (m != 0u64) { d.run.spaces = d.run.spaces + 1i64; }
         int64:first = n;
         while (m != 0u64 && n < 65536i64) decreases 65536i64 - n {

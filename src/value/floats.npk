@@ -68,7 +68,7 @@ pub func:real_from = Real(uint128:raw_bits, Format:f) pure never fails {
     int64:e = ((raw_bits >> ((sign_at - f.exponent_bits) =>! uint128)) =>! int64) & most;
     uint128:fraction = raw_bits & fraction_mask;
     uint128:first = is (f.first_bit) : ((raw_bits >> (f.fraction_bits =>! uint128)) & 1u128) : is (e == 0i64) : 0u128 : 1u128;
-    if (f.first_bit && (e != 0i64) != (first == 1u128)) { pass Real{ kind: RealKind.Broken, minus: minus, exponent: 0i64, bits: 0u128 }; }
+    if (f.first_bit && (e != 0i64) != (first == 1u128)) { pass Real{ kind: RealKind.Broken, minus: minus, exponent: is (e == 0i64) : 0i64 - 1i64 : 0i64, bits: 0u128 }; }
     if (e == most) {
         if (fraction == 0u128) { pass Real{ kind: RealKind.Infinite, minus: minus, exponent: 0i64, bits: 0u128 }; }
         // With its first bit, if it's written down: gdb shows it
@@ -120,8 +120,8 @@ pub func:real_of_signed = Real(int128:n) pure never fails {
 };
 // Without what's behind the point. One that doesn't fit gives what the processor gives: the lowest number of 64 bits.
 pub func:whole_of = int128(Real:r) pure never fails {
-    if (r.kind == RealKind.Zero || (r.kind == RealKind.Finite && r.exponent < 0i64)) { pass 0i128; }
-    if (r.kind != RealKind.Finite || r.exponent > 126i64) { pass is (r.minus && r.kind != RealKind.NoNumber) : 0i128 - (1i128 << 63i128) : 9223372036854775807i128; }
+    if (r.kind == RealKind.Zero || ((r.kind == RealKind.Finite || r.kind == RealKind.Broken) && r.exponent < 0i64)) { pass 0i128; }
+    if (r.kind != RealKind.Finite || r.exponent > 126i64) { pass is (r.minus && r.kind != RealKind.NoNumber && r.kind != RealKind.Broken) : 0i128 - (1i128 << 63i128) : 9223372036854775807i128; }
     int128:n = (r.bits >> ((127i64 - r.exponent) =>! uint128)) =>! int128;
     pass is (r.minus) : 0i128 - n : n;
 };
@@ -269,9 +269,66 @@ func:big_is_nothing = bool(List<uint32>->:a) never fails { for (int64:i in 0i64.
 
 pub struct:Digits = { string:text; int64:exponent; };                 // 1.25 is "125" and 0
 
+// A number near to the one that's meant: `m`, whose highest bit is set, times 2 to the `e`.
+#[derive(Copy)]
+struct:Near = { uint128:m; int64:e; };
+// What doesn't fit falls out, so it's too small by less than 1 in `m`, and by what was missing in both.
+func:near_product = Near(Near:a, Near:b) pure never fails {
+    uint128:low_half = (~0u64) => uint128;
+    uint128:a1 = a.m >> 64u128;
+    uint128:a0 = a.m & low_half;
+    uint128:b1 = b.m >> 64u128;
+    uint128:b0 = b.m & low_half;
+    uint128:hl = a1 * b0;
+    uint128:lh = a0 * b1;
+    uint128:ll = a0 * b0;
+    uint128:mid = (ll >> 64u128) + (hl & low_half) + (lh & low_half);
+    uint128:high = (a1 * b1) + (hl >> 64u128) + (lh >> 64u128) + (mid >> 64u128);
+    int64:e = a.e + b.e + 128i64;
+    if ((high >> 127u128) == 0u128) { high = (high << 1u128) | ((mid >> 63u128) & 1u128); e = e - 1i64; }
+    pass Near{ m: high, e: e };
+};
+// 10 to the n, for n from -8000 to 8000, too small by less than 65536 in `m`: what's missing doubles with each of 13 squares.
+func:near_ten_to = Near(int64:n) pure never fails {
+    Near:r = Near{ m: 1u128 << 127u128, e: 0i64 - 127i64 };
+    Near:square = is (n >= 0i64) : Near{ m: 10u128 << 124u128, e: 0i64 - 124i64 } : Near{ m: ((~0u128) / 5u128) * 4u128, e: 0i64 - 131i64 };
+    int64:left_ = is (n >= 0i64) : n : 0i64 - n;
+    for (int64:i in 0i64...13i64) {
+        if ((left_ & 1i64) == 1i64) { r = raw near_product(r, square); }
+        left_ = left_ >> 1i64;
+        if (left_ > 0i64) { square = raw near_product(square, square); }
+    }
+    pass r;
+};
+// The digits by such numbers, in a hundredth of the time. Empty if they don't tell on which side of a half the rest is.
+func:quick_digits = Digits(Real:r, int64:count) never fails {
+    int64:k = (r.exponent * 30103i64) / 100000i64;
+    if (r.exponent < 0i64) { k = k - 1i64; }
+    uint128:most = 1u128;
+    for (int64:i in 0i64...count) { most = most * 10u128; }
+    for (int64:turn in 0i64...3i64) {
+        Near:y = raw near_product(Near{ m: r.bits, e: r.exponent - 127i64 }, raw near_ten_to((count - 1i64) - k));
+        int64:behind = 0i64 - y.e;
+        if (behind < 50i64 || behind > 127i64) { break; }
+        uint128:rest = y.m & ((1u128 << (behind =>! uint128)) - 1u128);
+        uint128:half = 1u128 << ((behind - 1i64) =>! uint128);
+        uint128:apart = is (rest > half) : rest - half : half - rest;
+        if (apart < 1048576u128) { break; }
+        uint128:n = (y.m >> (behind =>! uint128)) + (is (rest > half) : 1u128 : 0u128);
+        if (n >= most) { k = k + 1i64; continue; }
+        if (n < most / 10u128) { k = k - 1i64; continue; }
+        Buf:o = raw buf_new();
+        uint64:high = (n / 1000000000000000000u128) =>! uint64;
+        if (high > 0u64) { drop put_unsigned(@o, high); drop put_base(@o, (n % 1000000000000000000u128) =>! uint64, 10u64, 18i64); } else { drop put_unsigned(@o, n =>! uint64); }
+        pass Digits{ text: raw buf_take(@o), exponent: k };
+    }
+    pass Digits{ text: "", exponent: 0i64 };
+};
+
 // The first digits of a finite number that isn't 0, rounded: `count` of them, or as many as there are up to `behind` places
 // behind the point if `count` is 0.
 pub func:digits_of = Digits(Real:r, int64:count, int64:behind) never fails {
+    if (count > 0i64 && count <= 21i64 && r.exponent < 20000i64 && r.exponent > 0i64 - 20000i64) { Digits:quick = raw quick_digits(r, count); if (quick.text.len > 0i64) { pass move(quick); } }
     List<uint32>:top_ = raw big_of(r.bits);
     List<uint32>:under = raw big_of(1u128);
     int64:e = r.exponent - 127i64;

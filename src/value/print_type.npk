@@ -56,6 +56,7 @@ pub func:declared = Declared(Desk->:d, TypeId:t, string:name, bool:opened) never
     int64:carried = 0i64;                      // qualities in front of a name that has given way
     // Each round goes to a type that this one is made of. A damaged file may lead round in a circle
     string:nick = "";
+    bool:gave_way = false;                     // the last step went through a name
     for (int64:turn in 0i64...200i64) {
         TypeId:own = raw unqualified(d, x);
         Type:k = d.s.types[own.i];
@@ -74,7 +75,9 @@ pub func:declared = Declared(Desk->:d, TypeId:t, string:name, bool:opened) never
             string:star = raw copy_of(is (k.kind == TypeKind.Pointer || to_member) : "*" : is (k.kind == TypeKind.Reference) : "&" : "&&");
             if (to_member) { star = string_concat(raw type_name(d, d.types.more[own.i].owner), "::*"); }
             uint8:next = raw byte_at(inner, 0i64);
-            bool:apart = q.len > 0i64 && inner.len > 0i64 && next != 91u8 && next != 41u8 && next != 38u8;
+            // What a name stood for and what's around it have no blank in between
+            bool:apart = q.len > 0i64 && inner.len > 0i64 && next != 91u8 && next != 41u8 && next != 38u8 && !(gave_way && next == 42u8);
+            gave_way = false;
             string:with_star = string_concat(string_concat(star, q), string_concat(is (apart) : " " : "", inner));
             TypeId:to = raw unqualified(d, k.target);
             TypeKind:tk = d.s.types[to.i].kind;
@@ -102,7 +105,7 @@ pub func:declared = Declared(Desk->:d, TypeId:t, string:name, bool:opened) never
             x = k.target;
             continue;
         }
-        if (k.kind == TypeKind.Named && opened) { carried = carried | (raw quality_bits(d, x)); x = k.target; continue; }
+        if (k.kind == TypeKind.Named && opened) { carried = carried | (raw quality_bits(d, x)); x = k.target; gave_way = true; continue; }
         break;
     }
     pass Declared{ base: raw unqualified(d, x), front: raw qualities(d, carried | (raw quality_bits(d, x)), false), around: move(inner), nick: move(nick) };

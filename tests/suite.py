@@ -39,11 +39,17 @@ EXPLAINED = [
 ]
 
 
+# What npkcee doesn't take, and why
+NOT_TAKEN = {"renamed.c": "a static inline function has the name that the linker knows another one by"}
+
+
 def made_by_npkcee():
     """The programs that GCC compiles from C alone, as npkcee makes them: a name, and what a program is in the harness."""
     ld = harness.ROOT / ".tools/suite/npkld/build/npkld"
     out = {}
     for name, (source, command) in harness.PROGRAMS.items():
+        if source.split("/")[-1] in NOT_TAKEN:
+            continue
         if source.endswith(".c") and command.startswith(harness.CC) and " c++ " not in command and not name.endswith(".so"):
             out[name] = source, command.replace(harness.CC, NPKCEE.format(ld=ld)).replace(" -Wall", " -w")
     return out

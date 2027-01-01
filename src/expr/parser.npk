@@ -743,10 +743,10 @@ pub func:meaning_node = int64(Desk->:d, Reading->:r, string:name, Meaning:m, Fra
     pass n;
 };
 
-// The innermost frame of a function, folded in or not.
+// The innermost frame of a function, folded in or not, from the chosen one on.
 func:frame_with = FrameId(Desk->:d, string:function) never fails {
     if (!(raw runs(d))) { pass NO_FRAME; }
-    int64:level = 0i64;
+    int64:level = is (d.s.here_frame.i > 0i64) : d.s.here_frame.i - 1i64 : 0i64;
     while (raw has_frame(d, level)) unbounded { if (raw same(raw frame_function(d, FrameId{ i: level + 1i64 }), function)) { pass FrameId{ i: level + 1i64 }; } level = level + 1i64; }        // until the stack ends
     pass NO_FRAME;
 };
@@ -903,6 +903,12 @@ func:scoped_node = int64(Desk->:d, Reading->:r) never fails {
     pass 0i64;
 };
 
+// `__typeof__(x)` is the type of x, and `decltype(x)` in C++ too.
+func:is_type_asker = bool(Reading->:r) never fails {
+    if (r.token != Token.Name) { pass false; }
+    string:w = raw word_here(r);
+    pass (raw same(w, "typeof")) || (raw same(w, "__typeof__")) || (r.cpp && ((raw same(w, "decltype")) || (raw same(w, "__decltype"))));
+};
 func:name = int64(Desk->:d, Reading->:r) never fails {
     string:w = raw word_here(r);
     if ((raw same(w, "sizeof")) || (raw same(w, "_Alignof")) || (r.cpp && (raw same(w, "alignof")))) {
@@ -929,13 +935,17 @@ func:name = int64(Desk->:d, Reading->:r) never fails {
         if (d.failed) { pass 0i64; }
         pass raw add_node(r, k, x, 0i64);
     }
-    if ((raw same(w, "typeof")) || (raw same(w, "__typeof__")) || (raw same(w, "decltype")) || (raw same(w, "__decltype"))) {
+    if (raw is_type_asker(r)) {
+        bool:place = (raw find(w, "decltype", 0i64)) >= 0i64 && !d.views.reading;         // a view wants the type of what's there
         drop step(r);
         if (!(raw expect(d, r, "("))) { pass 0i64; }
         if (raw type_here(d, r)) { TypeId:t = raw whole_type(d, r); if (!(raw expect(d, r, ")"))) { pass 0i64; } pass raw add_type(r, NodeKind.TypeName, t, 0i64); }
         int64:x = raw comma(d, r);
         if (!(raw expect(d, r, ")"))) { pass 0i64; }
-        pass raw add_node(r, NodeKind.TypeOf, x, 0i64);
+        int64:n = raw add_node(r, NodeKind.TypeOf, x, 0i64);
+        r.tree.nodes[n].flag = place;
+        if (r.token != Token.Done && !(raw is_sign(r, ")"))) { pass raw syntax(d, r); }          // it stands alone, or before a value
+        pass n;
     }
     if (r.cpp) {
         bool:cast_word = (raw same(w, "static_cast")) || (raw same(w, "reinterpret_cast")) || (raw same(w, "const_cast")) || (raw same(w, "dynamic_cast"));
@@ -1179,6 +1189,19 @@ func:prefix = int64(Desk->:d, Reading->:r) never fails {
                 }
             }
             if (d.failed) { pass 0i64; }
+            if (raw is_type_asker(r)) {
+                int64:n = raw name(d, r);
+                if (d.failed) { pass 0i64; }
+                if (raw is_sign(r, ")")) {
+                    drop step(r);
+                    if (!(raw begins_operand(r))) { pass n; }            // `sizeof (decltype(x))`
+                    int64:x = raw prefix(d, r);
+                    if (d.failed) { pass 0i64; }
+                    int64:cast = raw add_type(r, NodeKind.Cast, r.tree.nodes[n].type, x);
+                    r.tree.nodes[cast].c = n;
+                    pass cast;
+                }
+            }
             r.to = open;
             drop step(r);
             pass raw postfix(d, r);

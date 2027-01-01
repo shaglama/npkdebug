@@ -174,7 +174,9 @@ func:add_place = NIL(Desk->:d, List<Spot>->:out, Spot:given, uint64:address, Die
     x.debug = h.debug;
     x.in_unit = h.in_unit;
     x.entry = (raw function_here(d, h)).entry;
-    if (h.line.good && h.line.line > 0i64 && !(given.by_line && given.address == address)) { x.file = h.line.file; x.line = h.line.line; }
+    // What chooses a function isn't what anybody means, and is only said to be there
+    if (given.resolver) { x.entry = NO_DIE; x.file = 0i64; x.line = 0i64; }
+    else if (h.line.good && h.line.line > 0i64 && !(given.by_line && given.address == address)) { x.file = h.line.file; x.line = h.line.line; }
     // A function that begins with another one folded into it: what counts is the line that calls that
     if (!given.by_address && given.address != address && x.entry.of.i != 0i64) {
         DieRef:outer = raw outermost_folded(d, x.entry, h.address);
@@ -228,6 +230,11 @@ pub func:stop_places = List<Spot>(Desk->:d, List<Spot>->:spots, int64:line) neve
             int64:declared_at = raw declared_line(d, f.entry);
             if (line > 0i64 && x.line != line && line < (is (declared_at > 0i64) : declared_at : own.line)) { continue; }
             address = raw after_prologue(d, address);
+        }
+        else if (f.entry.of.i != 0i64 && f.start != 0u64 && f.start < h.address) {
+            // A line between a function's beginning and the end of what it sets up
+            uint64:ready = raw after_prologue(d, f.start +% (address -% h.address));
+            if (ready > address) { address = ready; }
         }
         drop add_place(d, @out, x, address, NO_DIE);
     }

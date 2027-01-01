@@ -201,6 +201,8 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** 100,000 damaged inputs cause no crash, no hang and no more memory than allowed.
 
+**As built.** Each number makes one input, always the same, so that a failure can be had again with `--keep`. A damaged program is never run; for the stack a whole one runs, with the rules of a damaged one. Random types found what no talk had: complex numbers within something and in formats, `char x[]` at the end of a structure, members of arrays of structures in `ptype/o`, `(__typeof__(x))y`, and bits that are no `long double`. gdb itself crashes when it casts a number to `_Complex double` by another name. Systems don't have libraries with debug information any more, so the gate has none.
+
 **Checkpoint CP-2.** Follow doc 06 §5.5.
 
 ---
@@ -215,7 +217,7 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** a million random `float`, `double` and `long double` look as gdb's `printf` and `print` say, in a comparison with `printf` of the C library.
 
-**As built so far.** `tests/talks.py` has long talks with gdb and with npkdebug and compares every word: 75 of them, with over 24,000 answers. It found more in a day than reading gdb's manual did in a week of planning. What stays different is listed there with its reason. Of all characters behind a number in hexadecimal only the first is written as a number too. A million random numbers against `printf` are still to come.
+**As built so far.** `tests/talks.py` has long talks with gdb and with npkdebug and compares every word: 75 of them, with over 24,000 answers. It found more in a day than reading gdb's manual did in a week of planning. What stays different is listed there with its reason. Of all characters behind a number in hexadecimal only the first is written as a number too. 1.5 million random numbers are printed as the C library prints them (gate `dwarf`), by numbers near to the exact ones and with a bound for the error; only where that leaves a doubt the exact way is taken.
 
 ### WP-16 — From text to a tree
 
@@ -225,7 +227,7 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** the unit test has 300 expressions with their trees, and 100,000 random texts end with a tree or an error.
 
-**As built so far.** The tree is built by precedence, and names are looked up on the way, for only they tell a cast from a product. `sizeof` takes a type in brackets only. Unit tests of trees and random texts are still to come.
+**As built so far.** The tree is built by precedence, and names are looked up on the way, for only they tell a cast from a product. `sizeof` takes a type in brackets only. 400,000 random texts end with a tree or an error (gate `malformed`); they found that an expression that changes memory twice lost its frames.
 
 ### WP-17 — From a tree to a value
 
@@ -299,7 +301,7 @@ The talks for this package go through whole programs by instructions, and most o
 
 **Done when** the caller is right at every single instruction of the tests' programs, prologues, epilogues, stubs and handlers included.
 
-**As built so far.** The rules of both sections are read, and code without any is seen through by its first instructions, as gdb does: registers pushed, room made once, or a frame pointer. `tests/programs/beginnings.S` has one of each kind. The gate `unwind` is still to come.
+**As built so far.** The rules of both sections are read, and code without any is seen through by its first instructions, as gdb does: registers pushed, room made once, or a frame pointer. `tests/programs/beginnings.S` has one of each kind. The gate `unwind` steps through 26 programs, into the C library too, and a shadow stack knows the caller: all of 57,000 places are right, in programs without any rules too. For those, what leads from here to the next `ret` is followed first, since that's certain, and only then the function's beginning. With the C library's debug information the gate also showed that gdb calls a function in C as the linker does, that `break malloc` has to find it all the same, and that a breakpoint stands at the very first instruction if GCC has followed the variables of that file.
 
 ### WP-23 — Frames
 

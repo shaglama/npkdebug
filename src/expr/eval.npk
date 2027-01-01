@@ -64,7 +64,16 @@ func:model_of = ValueId(Desk->:d, TypeId:t) never fails {
 
 func:symbol_value = ValueId(Desk->:d, Node:x, bool:quiet, bool:only_place) never fails {
     Symbol:y = d.s.symbols[x.meaning.symbol.symbol.i];
+    // Another name of a function that debug information tells of has its type
+    if (y.kind == SymbolKind.Function) {
+        FunctionRow:f = raw function_here(d, raw here_at(d, x.meaning.symbol.address));
+        if (f.entry.of.i != 0i64) { if (f.start +% (raw bias_of(d, raw file_of(@d.s, @d.dw, f.entry.of))) == x.meaning.symbol.address) { pass raw value_of_entry(d, f.entry, NO_FRAME); } }
+    }
     if (y.kind == SymbolKind.Function || y.kind == SymbolKind.Resolver || (y.kind == SymbolKind.Other && (raw is_code_symbol(d, x.meaning.symbol)))) { pass raw value_at(d, raw known_type(d, is (y.kind == SymbolKind.Resolver) : T_RESOLVER : T_TEXT), x.meaning.symbol.address); }
+    if (y.kind == SymbolKind.Object) {
+        DieRef:e = raw data_by_another_name(d, x.meaning.symbol.image, x.meaning.symbol.symbol);
+        if (e.of.i != 0i64) { pass raw value_of_entry(d, e, NO_FRAME); }
+    }
     if (!only_place && !quiet) {
         drop wrong_name(d, Code.ExprTypes, "'", raw name_text(@d.s, x.name), "' has unknown type; cast it to its declared type");
         pass NO_VALUE;
@@ -210,7 +219,11 @@ pub func:type_of_node = TypeId(Desk->:d, Tree->:t, int64:n) never fails {
         if (own.i != 0i64) { pass own; }
         ValueId:v = raw worked(d, t, x.a, true);
         if (d.failed) { pass NO_TYPE; }
-        pass raw value_type(d, v);
+        TypeId:is_ = raw value_type(d, v);
+        // `decltype` of a part, or of what a pointer points to, is a reference
+        NodeKind:k = t.nodes[x.a].kind;
+        bool:place = x.flag && (k == NodeKind.Contents || k == NodeKind.Index || k == NodeKind.Field || k == NodeKind.Arrow) && !(raw is_reference_kind(d.s.types[(raw plain_type(d, is_)).i].kind));
+        pass is (place) : raw reference_to(d, is_, TypeKind.Reference) : is_;
     }
     pass NO_TYPE;
 };
@@ -714,6 +727,7 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
     if (d.failed || n == 0i64) { pass NO_VALUE; }
     if (t.rust) { d.cpp_now = false; bool:done = false; ValueId:own = raw rust_worked(d, t, n, quiet, @done); if (done || d.failed) { pass own; } }
     Node:x = t.nodes[n];
+    if (!(raw frame_again(d, x.frame))) { pass NO_VALUE; }
     bool:cpp = t.scoped;
     d.cpp_now = cpp;
     if (quiet) { if (raw is_refused(d, t, x)) { pass NO_VALUE; } }
@@ -747,7 +761,7 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
         (NodeKind.Convenience) { pass raw convenience(d, raw copy_of(raw name_text(@d.s, x.name))); },
         (NodeKind.History) { pass raw history_value(d, x.number, x.flag); },
         (NodeKind.TypeName) { pass raw trouble(d, "Attempt to use a type name as an expression"); },
-        (NodeKind.TypeOf) { pass raw trouble(d, "Attempt to use a type name as an expression"); },
+        (NodeKind.TypeOf) { pass raw trouble(d, "Attempt to use a type as an expression"); },
         (NodeKind.Unary) {
             ValueId:v = raw worked(d, t, x.a, quiet);
             if (d.failed) { pass NO_VALUE; }
@@ -867,6 +881,8 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
         },
         (NodeKind.Listed) { pass raw listed_value(d, t, n, quiet); },
         (NodeKind.Cast) {
+            // `(__typeof__(x))y` says only now what the type is
+            if (x.type.i == 0i64 && x.c != 0i64) { x.type = raw type_of_node(d, t, x.c); if (d.failed) { pass NO_VALUE; } }
             if (raw is_unknown_data(d, t, x.a)) {
                 ValueId:v = raw symbol_value(d, t.nodes[x.a], quiet, true);
                 if (d.failed) { pass NO_VALUE; }

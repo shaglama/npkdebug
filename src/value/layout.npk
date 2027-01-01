@@ -37,7 +37,14 @@ func:put_hole = NIL(Desk->:d, Buf->:o, int64:bits, string:what) never fails {
     pass NIL;
 };
 
-func:put_members = NIL(Desk->:d, Buf->:o, TypeId:b, int64:level, int64:base, bool:hex) never fails {
+// Whether a type is an array of a structure without a name, which is opened where it stands.
+func:opens_in_rows = bool(Desk->:d, TypeId:t) never fails {
+    if (d.s.types[(raw unqualified(d, t)).i].kind != TypeKind.Array) { pass false; }
+    TypeId:b = raw unqualified(d, (raw declared(d, t, "", false)).base);
+    pass (raw is_struct_kind(d.s.types[b.i].kind)) && d.s.types[b.i].name.i == 0i64;
+};
+// `within`: it's a part of an array. Then places count from the element, and only what has no name is opened.
+func:put_members = NIL(Desk->:d, Buf->:o, TypeId:b, int64:level, int64:base, bool:hex, bool:within) never fails {
     int64:n = raw part_count(d, b);
     bool:union_ = d.s.types[b.i].kind == TypeKind.Union;
     if (n == 0i64) { drop put_times(o, 32u8, COLUMN + level + 4i64); drop put_styled(d, o, STYLE_METADATA, "<no data fields>"); drop put_byte(o, 10u8); }
@@ -69,13 +76,15 @@ func:put_members = NIL(Desk->:d, Buf->:o, TypeId:b, int64:level, int64:base, boo
         drop put_times(o, 32u8, level + 4i64);
         TypeKind:k = d.s.types[p.type.i].kind;
         // One that goes by another name in this class stays closed
-        if ((raw is_struct_kind(k)) && (raw declared(d, p.type, "", false)).nick.len == 0i64) { drop put_laid_out(d, o, p.type, name, level + 4i64, base + (is (union_) : 0i64 : at), hex); }
-        else { drop put_opened(d, o, p.type, name, level + 4i64, 0i64); }
+        if ((raw is_struct_kind(k)) && (raw declared(d, p.type, "", false)).nick.len == 0i64 && !(within && d.s.types[(raw unqualified(d, p.type)).i].name.i != 0i64)) { drop put_laid_out(d, o, p.type, name, level + 4i64, base + (is (union_) : 0i64 : at), hex, within); }
+        else if (!within && (raw opens_in_rows(d, p.type))) { drop put_laid_out(d, o, p.type, name, level + 4i64, 0i64, hex, true); }
+        else { drop put_opened(d, o, p.type, name, level + 4i64, is (within) : 0i64 - 1i64 : 0i64); }
         if (p.bit_len != 0i32) { drop put(o, " : "); drop put_signed(o, p.bit_len => int64); }
         drop put(o, ";\n");
     }
     int64:whole = raw type_size(d, b);
     if (scoped) { bool:kept = d.types.no_methods; d.types.no_methods = true; drop put_nested(d, o, b, level, COLUMN); d.types.no_methods = kept; }
+    if (within) { pass NIL; }
     if (!union_ && ends > 0i64) { drop put_hole(d, o, (whole * 8i64) - ends, "padding"); }
     drop put_byte(o, 10u8);
     drop put_times(o, 32u8, COLUMN + level + 4i64);
@@ -133,7 +142,7 @@ func:put_rust_layout = NIL(Desk->:d, Buf->:o, TypeId:b, bool:hex) never fails {
 };
 
 // `struct NAME { ... } name`, all of whose structures are opened.
-pub func:put_laid_out = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:level, int64:base, bool:hex) never fails {
+pub func:put_laid_out = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:level, int64:base, bool:hex, bool:within) never fails {
     if (raw speaks_rust(d)) { drop put_rust_layout(d, o, raw plain_type(d, t), hex); pass NIL; }
     Declared:x = raw declared(d, t, name, level == 0i64);
     TypeId:b = x.base;
@@ -150,7 +159,7 @@ pub func:put_laid_out = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:leve
         drop put_bases(d, o, b);
     }
     drop put(o, "{\n");
-    drop put_members(d, o, b, level, base, hex);
+    drop put_members(d, o, b, level, base, hex, within);
     if (made_nicks) { drop end_nicks(d); }
     drop put_times(o, 32u8, is (level == 0i64) : COLUMN + 2i64 : COLUMN + level);
     drop put_byte(o, 125u8);

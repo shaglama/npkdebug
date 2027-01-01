@@ -365,8 +365,10 @@ pub func:open_split = NIL(Session->:s, NameTable->:t, Files->:f, DebugInfo->:g, 
             Loaded:l = raw load_image(s, t, f, path, ImageKind.Debug, bias);
             p = raw list_of_package(s, f, l.image, ".debug_cu_index");
             alone = raw list_of_package(s, f, l.image, ".debug_tu_index");
-            if (p.image.i != 0i64) { packed = raw sections_of(s, f, p.image, own.about, true); }
-            drop keep_bytes_only(s, f, g, b, own.about, p.image.i != 0i64);
+            // A damaged one may have only one of the two
+            ImageId:from_ = is (p.image.i != 0i64) : p.image : alone.image;
+            if (from_.i != 0i64) { packed = raw sections_of(s, f, from_, own.about, true); }
+            drop keep_bytes_only(s, f, g, b, own.about, from_.i != 0i64);
         }
         if (p.image.i != 0i64) {
             int64:row = raw row_in_package(@p, x.split_id);

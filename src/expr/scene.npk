@@ -336,6 +336,28 @@ pub func:look_up_symbol = Meaning(Desk->:d, string:name) never fails {
     m.symbol = n;
     pass m;
 };
+// The variable that stands where a symbol does, under another name of its own: `alias` and the like. NO_DIE if nobody knows one.
+pub func:data_by_another_name = DieRef(Desk->:d, ImageId:i, SymbolId:y) never fails {
+    Image:m = d.s.images[i.i];
+    uint64:at = d.s.symbols[y.i].address;
+    List<Found>:found = raw list_init::<Found>(2i64);
+    for (int64:way in 0i64...2i64) {
+        int64:k = y.i;
+        while (true) unbounded {                               // it ends with the image's symbols
+            k = is (way == 0i64) : k - 1i64 : k + 1i64;
+            if (k < m.first_symbol || k >= m.first_symbol + m.symbol_count) { break; }
+            if (d.s.symbols[k].address != at) { break; }
+            string:name = raw symbol_name(@d.s, @d.f, i, SymbolId{ i: k });
+            for (int64:f in 1i64...d.dw.files.count) {
+                if (d.dw.files[f].unit_count == 0i64 || (d.dw.files[f].about.i != i.i && d.dw.files[f].image.i != i.i)) { continue; }
+                drop list_clear(@found);
+                drop find_names_in(@d.s, @d.dw, f, name, true, @found);
+                for (int64:n in 0i64...found.count) { if (found[n].kind == NameKind.Variable && (found[n].flags & NAME_DECLARED) == 0u64) { pass found[n].entry; } }
+            }
+        }
+    }
+    pass NO_DIE;
+};
 // `set case-sensitive off`: the name that's really there, if one is the same but for small and capital letters.
 pub func:any_case = bool(Desk->:d) never fails { pass raw same(raw text_value(d, S_CASE_SENSITIVE), "off"); };
 pub func:in_its_case = string(Desk->:d, Scene->:s, string:name) never fails {

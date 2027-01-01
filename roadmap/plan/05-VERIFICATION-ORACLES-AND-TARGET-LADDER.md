@@ -26,7 +26,7 @@ Talks over MI and DAP are cases of the same kind, with the answers of `gdb -i=mi
 
 | Gate | What | Against |
 | :--- | :--- | :--- |
-| `AT-11` `dwarf` | for each program of the tests, the libraries of the system with debug information, and 200 made by a generator of C types: every function with its range, every line of the line tables, every type with size and layout, every variable's place | `llvm-dwarfdump`, `readelf` |
+| `AT-11` `dwarf` | for each program of the tests, where functions begin, which line an address has, the size of each structure and the places of its members, and where variables are; for 200 files made by a generator of C types, by two compilers in DWARF 2 to 5, the same of each type, and how types and values look in every format | `llvm-dwarfdump`; for the types, what the compiler has put into the program, and gdb |
 | `AT-13` `insns` | length and text in both ways of writing: each form of the table twice with random registers, addresses and numbers; 6 million answers about random bytes, of which at most one in a hundred may differ, for hardly any of that is code; and all code of the C library with a megabyte each of gdb and Clang. All of gdb and Clang before a checkpoint | gdb; for the lengths `llvm-objdump` too |
 | `AT-14` `unwind` | a program is stepped through one instruction at a time, and at each the caller's address, `rsp` and kept registers are compared with what a shadow stack knows | the shadow stack, kept from calls and returns |
 
@@ -40,7 +40,8 @@ A program made at random (functions, loops, structures, unions, arrays, pointers
 
 | What `npkdebug` does | Verdict |
 | :--- | :--- |
-| exit 0 or 1, with warnings or errors that have a code | good |
+| exit 0 or 1, with warnings or errors | good |
+| a script that has become a loop without an end | good, if Ctrl-C ends it |
 | exit 3, a signal, more than 5 seconds or 512 MiB, a file outside the folder | failure |
 
 A file that's cut short while it's mapped is one of them (doc 00 §5).

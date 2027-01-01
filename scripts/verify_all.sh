@@ -5,7 +5,8 @@
 #
 #   scripts/verify_all.sh [--quick] [--skip GATE]... [GATE...]
 #
-#   --quick      leave out what takes long, and have only 300 random talks; before a push this is enough
+#   --quick      leave out what takes long, and have only 300 random talks and 700 damaged files;
+#                before a push this is enough
 #   --skip GATE  leave this one out
 #   --list       name the gates
 #   GATE...      run only these
@@ -36,6 +37,9 @@ gates=(
     "commands|tests/commands.py|AT-08: commands, settings and errors have gdb's words"
     "mi|tests/mi.py|AT-17: an editor gets the same records as from gdb"
     "dap|tests/dap.py|AT-18: an editor that speaks DAP gets gdb's answers, in messages that fit the protocol"
+    "malformed|tests/malformed.py|AT-12: damaged files end with an answer or an error"
+    "dwarf|tests/dwarf.py|AT-11: functions, lines, types and places are those that llvm-dwarfdump and the compiler know"
+    "unwind|tests/unwind.py|AT-14: who called a function is known at every single instruction"
     "talks|tests/diff_gdb.py|AT-15: random commands to random programs have gdb's answers"
     "suite|tests/suite.py|AT-15: programs of npkcee, npkasm and npkld can be debugged as well as GCC's"
     "stress|tests/stress.py|AT-16: threads, signals, processes, coming and going, all at once"
@@ -52,7 +56,7 @@ long=(self-test planted)
 list=0 only=() skip=()
 while [ $# -gt 0 ]; do
     case $1 in
-        --quick) skip+=("${long[@]}"); RANDOM_TALKS=300 ;;
+        --quick) skip+=("${long[@]}"); RANDOM_TALKS=300; export MALFORMED_COUNT=700 ;;
         --list) list=1 ;;
         --skip) [ $# -gt 1 ] || { echo "--skip needs the name of a gate" >&2; exit 2; }; shift; skip+=("$1") ;;
         -h|--help) sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 0 ;;

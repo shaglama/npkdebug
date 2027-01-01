@@ -467,9 +467,20 @@ def disassembled(program):
         for f in sorted(n for n in set(names) if names.count(n) == 1):
             yield from (f"disassemble {how}{f}" for how in ("", "/r ", "/b ", "/m ", "/s ", "/rs "))
         yield from ["set disassembly-flavor intel", *(f"disassemble /s {f}" for f in sorted(set(names) & {"main", "again", "_start", "last"})), "set disassembly-flavor att", "break main", "run", "disassemble", "disassemble /s", "set disassemble-next-line on"]
-        # What the first function of an assembler program was called by, gdb guesses from junk on the stack
-        yield from ["step", "stepi", "next", "stepi", "stepi", *([] if program == "beginnings" else ["up", "down"]), "finish"] * 5
+        # At the end of a function without rules for the stack gdb doesn't know the caller (doc 02 §9)
+        if program != "beginnings":
+            yield from ["step", "stepi", "next", "stepi", "stepi", "up", "down", "finish"] * 5
     return talk
+
+
+def beginnings():
+    """Functions that say nothing of their stack, by single instructions up to the last one in front of the `nop` where they've set
+    themselves up. From there on npkdebug sees how they end, and gdb doesn't."""
+    out = subprocess.run(["objdump", "-d", "--no-show-raw-insn", harness.build("beginnings")], capture_output=True, text=True, check=True).stdout
+    yield from ["break main", "run"]
+    for name, body in re.findall(r"<(f\d+)>:\n(.*?)\n\n", out, re.S):
+        steps = [line.split("\t")[1].strip() for line in body.splitlines()].index("nop")
+        yield from [f"tbreak *{name}", "continue", "bt", "info frame", *(["stepi", "bt", "info frame", "up", "info frame", "down"] * (steps - 1))]
 
 
 def instructions():
@@ -681,7 +692,9 @@ TALKS = {
     **{f"views {w}": ("containers", questions(f"views-{w}")) for w in ("values", "settings", "methods", "types", "arguments", "damaged", "names")}, "views inside": ("wrapped", questions("views-inside")),
     "LLVM's library": ("containers-libcxx", questions("llvm-library")),
     "parted-many": ("parted-many", questions("many")),
-    "rooms": ("rooms", questions("rooms")),
+    **{p: (p, questions("renamed")) for p in ("renamed", "renamed-fast", "renamed-clang")},
+    **{p: (p, questions("framed")) for p in ("framed", "framed-4", "framed-2", "framed-blind", "framed-less", "framed-O0", "framed-clang")},
+    "rooms": ("rooms", questions("rooms")), "oddities": ("oddities", questions("oddities")),
     **{p: (p, questions("definitions")) for p in ("definitions", "definitions-4", "definitions-old", "definitions-split", "definitions-clang")},
     "tongues": ("tongues", questions("tongues")),
     **{p: (p, questions("parted")) for p in ("parted", "parted-fast", "parted-4", "parted-types", "parted-types5", "parted-packed", "parted-packed4", "parted-shared", "parted-alone")},
@@ -699,7 +712,7 @@ TALKS = {
     "handlers": ("handled", handlers), "by signal": ("signals", by_signal), "no memory": ("calls", no_memory), "moved": ("calls-pie", moved), "tails": ("tails", tails), "doubles": ("doubles", doubles),
     "files": ("calls", files), "broken calls": ("signals", broken_calls),
     "names parts": ("parts", names), "libraries": ("loads", libraries), "red zone": ("calls", red_zone), "layouts": ("layouts", layouts), "texts": ("values", texts), "regions": ("values", regions), "files of memory": ("values", files_of_memory), "displays": ("calls", displays), "elsewhere": ("calls", elsewhere), "next folded": ("folded", by_lines("again", 14, "next")), "next folded-2": ("folded-2", by_lines("again", 14, "next")),
-    "insns beginnings": ("beginnings", by_instructions("*main", 75, "info frame", "up", "info frame")),
+    "insns beginnings": ("beginnings", beginnings),
     **{f"folded {p}": (p, folded) for p in ("folded", "folded-1", "folded-2", "folded-clang")}, "registers": ("registers", registers),
     **{f"insns {p}": (p, by_instructions("*main", 150, "info args", "info frame")) for p in ("folded-1", "folded-2", "folded-clang")}, **{f"step {p}": (p, by_lines("main", 40, "step")) for p in ("folded", "folded-1", "folded-2", "folded-clang")},
     **{f"addresses {p}": (p, addresses(p)) for p in ("folded-2", "folded-clang")},
@@ -747,6 +760,8 @@ ALLOWED = [
 ]
 # And in one talk only
 ALLOWED_IN = {
+    "renamed-fast": [(r"info scope sum_of", "it's in several places, and gdb takes any")],
+    "oddities": [(r"print/[ac] (wave|waves\[1\])", "gdb begins with an answer and then finds that there's none (doc 02 §9)")],
     **{n: [(r"info macro (-all )?[DKE]", "gdb doesn't find what `macro define` has defined, though `print` takes it"), (r"macro expand L\(1\)", "`#x ## y` is good C")]
        for n in ("definitions", "definitions-4", "definitions-old", "definitions-split", "definitions-clang")},
     "rooms": [(r"info address number|print 'room.c'::number", "gdb takes any of the two"), (r"info sources", "gdb begins with the file that it has read last")],

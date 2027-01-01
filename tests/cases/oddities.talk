@@ -1,0 +1,79 @@
+# Values and types that one seldom meets, where gdb goes wrong (plan doc 02 §9).
+
+== a_complex_number_by_another_name
+program: oddities
+differs: B a number that's cast to a complex type by a name of `typedef`: gdb crashes
+> print (Wave)0
+$1 = 0 + 0i
+> print (Wave)2.5
+$2 = 2.5 + 0i
+
+== text_in_front_of_a_broken_character_is_whole
+program: oddities
+differs: A gdb loses the character in front of one that's cut short at the end
+> print cut
+$1 = "abcd ", <incomplete sequence \305>
+> print cut_early
+$2 = "a", <incomplete sequence \305>
+
+== a_bit_field_in_nine_bytes
+program: oddities
+differs: D gdb reads at most eight bytes at once
+> print wide
+$1 = {a = 1, b = -5, c = 7}
+> print wide.b
+$2 = -5
+
+== a_structure_with_an_open_end_has_a_layout
+program: oddities
+differs: D for gdb this is a type whose size changes, and it has no layout for it
+> ptype/o struct open
+/* offset      |    size */  type = struct open {
+/*      0      |       4 */    int count;
+/*      4      |       1 */    char kind;
+/*      5      |       0 */    char text[];
+/* XXX  3-byte padding   */
+
+                               /* total size (bytes):    8 */
+                             }
+
+== places_in_an_array_of_structures_count_from_its_element
+program: oddities
+differs: A if a structure stands in front of it, gdb counts on from that one
+> ptype/o struct rows
+/* offset      |    size */  type = struct rows {
+/*      0      |       4 */    int first;
+/*      4      |      16 */    struct {
+/*      4      |       4 */        int a;
+/*      8      |       8 */        struct {
+/*      8      |       1 */            char q;
+/* XXX  3-byte hole      */
+/*     12      |       4 */            int r;
+
+                                       /* total size (bytes):    8 */
+                                   } in;
+/*     16      |       1 */        char b;
+/* XXX  3-byte padding   */
+
+                                   /* total size (bytes):   16 */
+                               } one;
+/*     20      |      64 */    struct {
+/*      0      |       4 */        int a;
+/*      4      |      24 */        struct {...} in[3];
+/*     28      |       1 */        struct {
+/*     28      |       1 */            char s;
+                                   } last;
+/*     29: 0   |       1 */        char b : 3;
+                               } many[2];
+/*     84      |      12 */    union {
+/*                     4 */        int u;
+/*                     2 */        short w;
+                               } either[3];
+/*     96      |       4 */    struct {
+/*     96      |       4 */        int l;
+
+                                   /* total size (bytes):    4 */
+                               } last;
+
+                               /* total size (bytes):  100 */
+                             }
