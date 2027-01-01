@@ -132,7 +132,12 @@ func:play_on = int64(Live->:l, Tape->:x) never fails {
     bool:stands = at != 0u64 && (raw get64(b, U_RIP)) == at;
     if (stands) {
         if (raw is_there(l, x)) { x.stood = true; pass raw tell(x, raw event_status(TAPE_END)); }
-        if (raw signal_due(l, x)) { pass raw tell(x, raw signal_comes(l, x)); }
+        if (raw signal_due(l, x)) {
+            // A breakpoint right behind an event is told first
+            Block:c = Block{ at: x.work.at + 45568i64, len: 16i64 };
+            if (x.steps || (raw read_memory(l, x.player, at, c, 0i64, 1i64)) != 1i64 || (raw get8(c, 0i64)) != 204u8) { pass raw tell(x, raw signal_comes(l, x)); }
+            stands = false;
+        }
     }
     if (x.steps) { pass raw k_ptrace(PTRACE_SYSEMU_SINGLESTEP, x.player, 0i64, 0i64); }
     if (stands) { x.over = true; pass raw k_ptrace(PTRACE_SYSEMU_SINGLESTEP, x.player, 0i64, 0i64); }
@@ -256,7 +261,9 @@ pub func:play_hears = bool(Live->:l, Tape->:x, News->:n) never fails {
         if (by_trap) { drop put64(b, U_RIP, at); discard(raw set_regs(x.player, b)); }
         if (by_trap || pc == at) {
             if (raw is_there(l, x)) { n.status = raw event_status(TAPE_END); pass false; }
-            if (raw signal_due(l, x)) { n.status = raw signal_comes(l, x); pass false; }
+            // What stops there is told first. A step ends there if somebody stood there when the signal came
+            bool:stops_first = x.next < (raw goal_event(x)) && (is (by_trap) : raw is_shared_trap(x) : x.steps && !was_over && x.events[x.next].stood);
+            if (!stops_first && (raw signal_due(l, x))) { n.status = raw signal_comes(l, x); pass false; }
         }
         if (by_trap) {
             if (!(raw is_shared_trap(x))) { pass (raw play_on(l, x)) >= 0i64; }
@@ -289,5 +296,25 @@ pub func:play_hears = bool(Live->:l, Tape->:x, News->:n) never fails {
         }
     }
     pass false;
+};
+// The signal whose handler has just gone back to where it came, if somebody stood there then. Else 0.
+pub func:is_back_from = int64(Tape->:x, uint64:pc) never fails {
+    bool:plays = x.mode == TapeMode.Plays;
+    int64:last = (is (plays) : x.next : x.events.count) - 1i64;
+    int64:first = x.sections[is (plays) : x.section : x.sections.count - 1i64].first;
+    if (last <= first) { pass 0i64; }
+    TapeEvent:e = x.events[last];
+    if (e.kind != EventKind.Call || e.number != 15i64) { pass 0i64; }          // rt_sigreturn
+    Block:b = raw player_regs(x);
+    if (!(raw get_regs(is (plays) : x.player : x.task, b))) { pass 0i64; }
+    drop put64(b, U_RIP, pc);
+    if (!(raw same_regs(b, raw regs_in(e.after)))) { pass 0i64; }
+    for (int64:k in 1i64...(last - first + 1i64)) {
+        TapeEvent:s = x.events[last - k];
+        if (s.kind == EventKind.Call || s.kind == EventKind.Asked || !s.handled || s.in_call) { continue; }
+        Block:there = raw regs_in(s.before);
+        if ((raw get64(there, U_RIP)) == pc && (raw get64(there, U_RSP)) == (raw get64(b, U_RSP))) { pass is (s.stood) : s.number : 0i64; }
+    }
+    pass 0i64;
 };
 func:is_shared_trap = bool(Tape->:x) never fails { pass x.arrival_shared; };

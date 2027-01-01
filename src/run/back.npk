@@ -561,7 +561,9 @@ func:first_to_pass = int64(Desk->:d) never fails {
     pass is (e.kind == EventKind.Signal && !e.handled && (raw stands_behind(x, e))) : x.next - 1i64 : x.next;
 };
 func:is_signal_first = bool(Desk->:d, int64:event) never fails { pass event > d.g.tape.next || (event == d.g.tape.next && !d.g.tape.at_signal); };
-func:to_the_signal = NIL(Desk->:d, Way->:w, int64:event) never fails {
+// The program goes there, and is given the signal when it goes on. But if there's a breakpoint, only that is told, and the signal comes
+// when the program goes on: then it's -1.
+func:to_the_signal = int64(Desk->:d, Way->:w, int64:event) never fails {
     Stand:to = w.here;
     while (to.section > 0i64 && event < d.g.tape.sections[to.section].first) decreases to.section { to = raw end_of_part(@d.g.tape, to.section - 1i64); }
     w.good = raw play_to_signal(@d.g.live, @d.g.tape, event, to);
@@ -570,7 +572,16 @@ func:to_the_signal = NIL(Desk->:d, Way->:w, int64:event) never fails {
     d.run.history_ends = false;
     d.run.in_line = false;
     drop forget_hits(d);
-    pass NIL;
+    if (!w.good || d.g.tape.events[event].in_call) { pass event; }
+    drop another_plays(d);
+    uint64:pc = raw register_of(d, d.s.here_thread, RIP);
+    if (!(raw wants_trap(d, d.s.here_thread, pc))) { pass event; }
+    if (!(raw hit_at(d, pc))) { pass event; }
+    d.g.tape.at_signal = false;
+    d.g.live.said_signal = 0i64;
+    d.run.signal = 0i64;
+    d.run.why = Why.Place;
+    pass 0i64 - 1i64;
 };
 // The way has ended there, and the program is given the signal when it goes on, as it was.
 func:takes_it_again = NIL(Desk->:d, Way->:w, int64:event, int64:behind) never fails {
@@ -578,8 +589,11 @@ func:takes_it_again = NIL(Desk->:d, Way->:w, int64:event, int64:behind) never fa
     // Those that are only told of were passed on the way
     int64:now = d.run.signal;
     for (int64:k in 0i64...(behind - d.g.tape.next)) {
-        TapeEvent:e = d.g.tape.events[behind - 1i64 - k];
+        int64:i = behind - 1i64 - k;
+        TapeEvent:e = d.g.tape.events[i];
         if (e.kind != EventKind.Signal && e.kind != EventKind.Fault) { continue; }
+        // Where it came is a breakpoint, and that's what's told
+        if (i == d.g.tape.next && d.run.why == Why.Place && (raw stands_in_front(@d.g.tape, e))) { continue; }
         SignalWay:s = raw way_of(d, e.number);
         if (s.said && !s.stops) { d.run.signal = e.number; drop say_signal(d, d.s.here_thread); }
     }
@@ -616,7 +630,9 @@ pub func:continue_back = bool(Desk->:d) never fails {
             if (part_ends) { to = raw end_of_part(@d.g.tape, from_.section); }
             // At the beginning of the tape it ends, and doesn't stop
             if (part_ends && from_.section == 0i64 && from_.next == to.next) { if (raw same_state(@d.g.live, @d.g.tape, from_.process, to.process)) { break; } }
-            found = raw last_stop(d, @w, from_, from_.next > d.g.tape.sections[from_.section].first, to, part_ends);
+            // A copy may have been made right here, and then there's nothing in between
+            bool:is_here = !part_ends && from_.next == to.next && (raw same_state(@d.g.live, @d.g.tape, from_.process, to.process));
+            if (!is_here) { found = raw last_stop(d, @w, from_, from_.next > d.g.tape.sections[from_.section].first, to, part_ends); }
             if (!found && w.good && from_.next > signal_ && from_.next == d.g.tape.sections[from_.section].first) { found = raw stops_behind_change(d, @w, from_.section); }
             if (found || from_.next <= signal_) { break; }
             to = from_;
@@ -625,7 +641,7 @@ pub func:continue_back = bool(Desk->:d) never fails {
         }
     }
     if (found) { if (raw is_signal_first(d, signal_)) { drop counts_back(d, @c, false); found = false; } else { signal_ = 0i64 - 1i64; } }
-    if (!found && w.good && signal_ >= 0i64) { drop to_the_signal(d, @w, signal_); }
+    if (!found && w.good && signal_ >= 0i64) { signal_ = raw to_the_signal(d, @w, signal_); }
     else if (!found && w.good) { w.good = raw play_from(@d.g.live, @d.g.tape, raw stand_of_copy(@d.g.tape, 0i64), NOWHERE); d.run.why = Why.Tape; d.run.tape_news = TAPE_END; d.run.history_ends = true; drop forget_hits(d); }
     drop way_ends(d, @w);
     drop leave_here(d, w.here, w.good);
@@ -728,7 +744,7 @@ pub func:go_back_by = bool(Desk->:d, BackBy:how, int64:count, uint64:function, u
             if (from_.process != d.g.tape.player) { drop end_copy(@d.g.live, from_.process); }
         }
     }
-    if (w.good && signal_ >= 0i64) { drop to_the_signal(d, @w, signal_); }
+    if (w.good && signal_ >= 0i64) { signal_ = raw to_the_signal(d, @w, signal_); }
     drop way_ends(d, @w);
     drop leave_here(d, w.here, w.good);
     drop takes_it_again(d, @w, signal_, w.here.next);

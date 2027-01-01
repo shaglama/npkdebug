@@ -780,7 +780,7 @@ func:one_step = Verdict(Desk->:d, ThreadId:t, bool:wanted, bool:came_now) never 
         if (d.run.why == Why.Ended) { pass Verdict.Stay; }
         if (h.status.told == Told.Stopped && h.status.code == SIGTRAP && !wanted && d.run.slots.count == 0i64) {
             int64:code = is (raw read_signal(@d.g.live, d.s.threads[t.i].task)) : raw signal_code(@d.g.live) : 0i64;
-            if (code == ENTERED && came_now) { drop come_again(d, t, pc, sp); }
+            if (code == ENTERED && came_now && !(raw is_taped(@d.g, d.s.threads[t.i].task))) { drop come_again(d, t, pc, sp); }
             if (code == TRAP_TRACE || code == ENTERED || code == TRAP_BRKPT) { pass Verdict.Done; }
         }
         Verdict:v = raw judged(d, h, true);
@@ -793,6 +793,15 @@ func:one_step = Verdict(Desk->:d, ThreadId:t, bool:wanted, bool:came_now) never 
 // A thread was about to get over a trap when a signal led it into a handler. It comes back to that trap, and that's no news.
 func:come_again = NIL(Desk->:d, ThreadId:t, uint64:pc, uint64:sp) never fails { drop list_push(@d.run.comes_again, ComesAgain{ by: t, pc: pc, sp: sp }); pass NIL; };
 func:has_come_again = bool(Desk->:d, ThreadId:t, uint64:pc) never fails {
+    // While there's a tape, that knows it better: whoever goes back in time leaves the handler by another way
+    if (raw is_taped(@d.g, d.s.threads[t.i].task)) {
+        if (d.run.looks_back) { pass false; }                    // seen from behind it's a place like any other
+        int64:signal = raw is_back_from(@d.g.tape, pc);
+        if (signal == 0i64) { pass false; }
+        // One that has stopped the program lay in between
+        SignalWay:w = raw way_of(d, signal);
+        pass !w.stops;
+    }
     int64:n = d.run.comes_again.count;
     if (n == 0i64) { pass false; }
     uint64:sp = raw register_of(d, t, RSP);

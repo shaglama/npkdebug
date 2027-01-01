@@ -615,7 +615,7 @@ leaf (n=0) at calls.c:8
 == a_signal_comes_in_the_same_round_again
 program: rounds
 >> handle SIGALRM stop print
->> break main
+>> break setitimer
 >> run
 >> record
 > continue
@@ -636,6 +636,50 @@ $1 = 1
 >> continue
 > print $rbx == $was && $pc == $at
 $2 = 1
+
+== a_breakpoint_comes_before_the_signal_that_found_it_there
+program: rounds
+>> handle SIGALRM nostop noprint pass
+>> break setitimer
+>> run
+>> record
+>> break 15
+>> break rings
+> continue
+Breakpoint 2, main () at rounds.c:15
+15	    __asm__ volatile("mov $0, %%ebx\n1: .rept 3000\n\tpause\n\t.endr\n\tinc %0\n\tcmpl $0, %1\n\tje 1b" : "+r"(rounds) : "m"(rang) : "cc");
+>> shell sleep 0.1
+> continue
+Breakpoint 3, rings (s=14) at rounds.c:8
+8	static void rings(int s) { rang = s; }
+> reverse-continue
+Breakpoint 2, main () at rounds.c:15
+15	    __asm__ volatile("mov $0, %%ebx\n1: .rept 3000\n\tpause\n\t.endr\n\tinc %0\n\tcmpl $0, %1\n\tje 1b" : "+r"(rounds) : "m"(rang) : "cc");
+>> reverse-continue
+> continue
+Breakpoint 2, main () at rounds.c:15
+15	    __asm__ volatile("mov $0, %%ebx\n1: .rept 3000\n\tpause\n\t.endr\n\tinc %0\n\tcmpl $0, %1\n\tje 1b" : "+r"(rounds) : "m"(rang) : "cc");
+
+== a_breakpoint_where_a_handler_comes_back_to_is_passed_once
+program: rounds
+>> handle SIGALRM stop print
+>> break setitimer
+>> run
+>> record
+>> continue
+>> set $at = $pc
+>> handle SIGALRM nostop noprint
+>> tbreak 16
+>> continue
+>> break *$at if rang != 0
+> reverse-continue
+Breakpoint 3, {addr} in main () at rounds.c:15
+15	    __asm__ volatile("mov $0, %%ebx\n1: .rept 3000\n\tpause\n\t.endr\n\tinc %0\n\tcmpl $0, %1\n\tje 1b" : "+r"(rounds) : "m"(rang) : "cc");
+> print rang
+$1 = 14
+>> reverse-continue
+> print rang
+$2 = 0
 
 == a_signal_waits_while_somebody_looks_back
 program: rounds

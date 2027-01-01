@@ -179,7 +179,7 @@ func:note_lent_pages = NIL(Live->:l, Tape->:x) never fails {
 // --- events --------------------------------------------------------------------------------------------------------------------------------------
 
 func:event_of = TapeEvent(EventKind:kind, int64:number) pure never fails {
-    pass TapeEvent{ kind: kind, number: number, in_call: false, handled: false, before: 0i64, first_place: 0i64, place_count: 0i64, after: 0i64, wide: 0i64, wide_len: 0i64, first_write: 0i64, write_count: 0i64, info: 0i64, a: 0u64, b: 0u64, c: 0u64, e: 0u64 };
+    pass TapeEvent{ kind: kind, number: number, in_call: false, handled: false, stood: false, before: 0i64, first_place: 0i64, place_count: 0i64, after: 0i64, wide: 0i64, wide_len: 0i64, first_write: 0i64, write_count: 0i64, info: 0i64, a: 0u64, b: 0u64, c: 0u64, e: 0u64 };
 };
 pub func:kept_regs = int64(Tape->:x) never fails { Block:b = raw tape_room(x, REGS_LEN); pass is (raw get_regs(x.task, b)) : b.at : 0i64; };
 func:push_event = NIL(Tape->:x, TapeEvent:given, int64:first) never fails {
@@ -286,6 +286,15 @@ func:goes_on = int64(Live->:l, Tape->:x, int64:signal) never fails {
     pass raw k_ptrace(request, x.task, 0i64, signal);
 };
 
+// The registers with which the program went on the last time without a signal.
+func:went_from = Block(Tape->:x) never fails { pass Block{ at: x.work.at + 47360i64, len: REGS_LEN }; };
+// Whether the program has just come to a trap that it's about to run into.
+func:is_trap_ahead = bool(Live->:l, Tape->:x) never fails {
+    Block:b = Block{ at: x.work.at + 36864i64, len: REGS_LEN };
+    if (!(raw get_regs(x.task, b)) || (raw same_regs(b, raw went_from(x)))) { pass false; }
+    Block:c = Block{ at: x.work.at + 45568i64, len: 16i64 };
+    pass (raw read_memory(l, x.task, raw get64(b, U_RIP), c, 0i64, 1i64)) == 1i64 && (raw get8(c, 0i64)) == 204u8;
+};
 // A signal reaches the program now. One that has a handler is taken with one step, which ends in front of the handler's first instruction.
 // One without leaves no trace in the program, or is its end. But if somebody was told of it, `told`, the tape knows where that was.
 func:takes_signal = int64(Live->:l, Tape->:x, int64:signal, bool:told) never fails {
@@ -304,7 +313,11 @@ func:takes_signal = int64(Live->:l, Tape->:x, int64:signal, bool:told) never fai
     int64:code = raw int32_at(info, 8i64);
     bool:is_fault = code > 0i64 && code <= 128i64 && (raw may_be_a_fault(signal)) && !was_call;
     if (is_fault) { if (!handled) { pass raw goes_on(l, x, signal); } e.kind = EventKind.Fault; }
-    else if (!was_call) { drop note_place(l, x, @e); first = x.writes.count; }
+    else if (!was_call) {
+        e.stood = raw same_regs(raw regs_in(e.before), raw went_from(x));
+        drop note_place(l, x, @e);
+        first = x.writes.count;
+    }
     if (!handled) {
         e.after = e.before;
         if (was_call) {
@@ -348,6 +361,7 @@ pub func:record_go = int64(Live->:l, Tape->:x, bool:steps, bool:wants_calls, int
     bool:told = x.told;
     x.told = false;
     if (signal != 0i64) { pass raw takes_signal(l, x, signal, told); }
+    if (!(raw get_regs(x.task, raw went_from(x)))) { drop put64(raw went_from(x), U_RIP, 0u64); }
     pass raw goes_on(l, x, 0i64);
 };
 // A signal from outside finds the program at some place that's hard to find again. So it waits a moment for the next system call, and
@@ -550,14 +564,15 @@ pub func:record_hears = bool(Live->:l, Tape->:x, News->:n) never fails {
         // It has waited, and comes now with what it came with
         x.held_signal = 0i64;
         drop block_copy(l.words, W_SIGNAL, Block{ at: x.held_info, len: 128i64 }, 0i64, 128i64);
+        if (!x.in_call && !x.steps && (raw is_trap_ahead(l, x))) { pass raw holds_back(l, x, s.code); }
         discard(raw write_signal(l, x.task));
         pass false;
     }
     if (x.in_call || x.steps || x.held_signal != 0i64 || !(raw read_signal(l, x.task))) { pass false; }
     int64:code = raw signal_code(l);
     if (code > 0i64 && code <= 128i64 && (raw may_be_a_fault(s.code))) { pass false; }
-    // Right behind a system call it's easy to find
-    if (x.events.count > 0i64) {
+    // Right behind a system call it's easy to find. But a breakpoint there comes first
+    if (x.events.count > 0i64 && !(raw is_trap_ahead(l, x))) {
         TapeEvent:e = x.events[x.events.count - 1i64];
         Block:regs = Block{ at: x.work.at + 36864i64, len: REGS_LEN };
         if (e.kind == EventKind.Call && (raw get_regs(x.task, regs))) { if (raw same_regs(regs, raw regs_in(e.after))) { pass false; } }
