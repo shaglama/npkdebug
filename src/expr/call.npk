@@ -43,6 +43,7 @@ use "../io/calls.npk".*;
 use "../live/interrupts.npk".*;
 use "../run/forks.npk".*;
 use "../run/spaces.npk".*;
+use "../tape/changes.npk".*;
 
 // What an argument becomes for a parameter: of its type, or by C's rules if nobody knows the parameter.
 func:ready_argument = ValueId(Desk->:d, ValueId:given, TypeId:wanted) never fails {
@@ -266,6 +267,13 @@ func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<
     pass is (d.failed) : NO_VALUE : v;
 };
 func:called_plainly = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<ValueId>->:given) never fails {
+    int64:before = d.run.calls.count;
+    bool:taped = raw call_begins(d);
+    ValueId:v = raw called_untaped(d, f, target, back_, given);
+    if (taped) { drop call_ends(d, d.run.calls.count <= before); }
+    pass v;
+};
+func:called_untaped = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<ValueId>->:given) never fails {
     if (!(raw can_go(d))) { drop no_look(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass NO_VALUE; }
     if (!(raw is_on(d, S_MAY_CALL_FUNCTIONS))) { drop wrong(d, Code.RunCall, "Cannot call functions in the program: may-call-functions is off."); pass NO_VALUE; }
     TypeId:ft = raw plain_type(d, raw value_type(d, f));

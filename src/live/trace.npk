@@ -46,6 +46,11 @@ pub struct:Live = {
     bool:has_shadow;             // it can keep a shadow stack. A program that doesn't use it has no value for its pointer
     Foreground:front;            // whose the terminal is
     List<int64>:children;        // process, place in the runtime's table of children, and file, in threes
+    int64:real;                  // a program that's recorded, and the copy of it that plays its part while the tape is played, or 0:
+    int64:actor;                 // nobody above knows of that one
+    int64:said_signal;           // where the siginfo of a signal is that the tape has, or 0
+    int64:said_for;              // the thread that it came to
+    int64:said_call;             // the copy has stopped at the beginning of a system call, 1, or at its end, 2
 };
 
 pub fixed int64:PAGES = 64i64;
@@ -62,8 +67,11 @@ pub func:live_new = Live() never fails {
     for (int64:i in 0i64...PAGES) { drop list_push(@p, 1u64); }
     pass Live{ words: w, news: news, stores: raw list_init::<RegStore>(8i64), memory_file: 0i64 - 1i64, memory_of: 0i64,
                pages: raw block_new(PAGES * PAGE_LEN), page_at: move(p), layout: X_OLD, layout_known: false, has_shadow: false, front: raw foreground_new(),
-               children: raw list_init::<int64>(6i64) };
+               children: raw list_init::<int64>(6i64), real: 0i64, actor: 0i64, said_signal: 0i64, said_for: 0i64, said_call: 0i64 };
 };
+
+// Who is asked when `task` is meant.
+pub func:actor_of = int64(Live->:l, int64:task) never fails { pass is (l.actor != 0i64 && task == l.real) : l.actor : task; };
 
 // What was read of the program's memory isn't good any more.
 pub func:forget_memory = NIL(Live->:l) never fails {
@@ -96,7 +104,7 @@ pub func:all_options = int64(bool:ours) pure never fails {
 // What an event has to say: the new process, the exit code, or who the thread was before `execve`.
 pub func:event_message = int64(Live->:l, int64:task) never fails {
     drop put_int(l.words, W_MESSAGE, 0i64);
-    int64:r = raw k_ptrace(PTRACE_GETEVENTMSG, task, 0i64, l.words.at + W_MESSAGE);
+    int64:r = raw k_ptrace(PTRACE_GETEVENTMSG, raw actor_of(l, task), 0i64, l.words.at + W_MESSAGE);
     if (r < 0i64) { pass r; }
     pass raw int64_at(l.words, W_MESSAGE);
 };
@@ -104,14 +112,15 @@ pub func:event_message = int64(Live->:l, int64:task) never fails {
 // Why a signal came: `siginfo` goes to W_SIGNAL. False if there's none.
 pub func:read_signal = bool(Live->:l, int64:task) never fails {
     drop block_clear(l.words, W_SIGNAL, 128i64);
-    pass (raw k_ptrace(PTRACE_GETSIGINFO, task, 0i64, l.words.at + W_SIGNAL)) >= 0i64;
+    if (l.said_signal != 0i64 && task == l.said_for) { drop block_copy(l.words, W_SIGNAL, Block{ at: l.said_signal, len: 128i64 }, 0i64, 128i64); pass true; }
+    pass (raw k_ptrace(PTRACE_GETSIGINFO, raw actor_of(l, task), 0i64, l.words.at + W_SIGNAL)) >= 0i64;
 };
 // Whether a signal waits for this very thread, which it hasn't stopped for yet.
 pub func:has_waiting = bool(Live->:l, int64:task, int64:signal) never fails {
     Block:b = raw block_new(24i64 + (128i64 * 16i64));
     drop put64(b, 0i64, 0u64);                                   // from the first one on, of its own, and at most 16
     drop put64(b, 8i64, 16u64 << 32u64);
-    int64:n = raw k_ptrace(PTRACE_PEEKSIGINFO, task, b.at, b.at + 24i64);
+    int64:n = raw k_ptrace(PTRACE_PEEKSIGINFO, raw actor_of(l, task), b.at, b.at + 24i64);
     bool:yes = false;
     for (int64:i in 0i64...(is (n > 16i64) : 16i64 : is (n < 0i64) : 0i64 : n)) { if ((raw int32_at(b, 24i64 + (i * 128i64))) == signal) { yes = true; } }
     drop block_free(@b);
@@ -127,15 +136,20 @@ pub func:signal_code = int64(Live->:l) never fails { pass raw int32_at(l.words, 
 pub func:signal_address = uint64(Live->:l) never fails { pass raw get64(l.words, W_SIGNAL + 16i64); };
 
 pub func:write_signal = int64(Live->:l, int64:task) never fails {
-    pass raw k_ptrace(PTRACE_SETSIGINFO, task, 0i64, l.words.at + W_SIGNAL);
+    pass raw k_ptrace(PTRACE_SETSIGINFO, raw actor_of(l, task), 0i64, l.words.at + W_SIGNAL);
 };
 
-pub func:interrupt = int64(int64:task) never fails { pass raw k_ptrace(PTRACE_INTERRUPT, task, 0i64, 0i64); };
+pub func:interrupt = int64(Live->:l, int64:task) never fails { pass raw k_ptrace(PTRACE_INTERRUPT, raw actor_of(l, task), 0i64, 0i64); };
 
 // Which system call a thread has stopped at: its number, or -1 if it isn't at one. `begins` says which of its two ends that is.
 pub func:call_stopped_at = int64(Live->:l, int64:task, bool->:begins) never fails {
     drop block_clear(l.words, W_SIGNAL, 128i64);
-    int64:r = raw k_ptrace(PTRACE_GET_SYSCALL_INFO, task, 88i64, l.words.at + W_SIGNAL);
+    if (l.actor != 0i64 && task == l.real) {
+        (<-begins) = l.said_call == 1i64;
+        if (l.said_call != 1i64 || (raw k_ptrace(PTRACE_PEEKUSER, l.actor, 120i64, l.words.at + W_SMALL)) < 0i64) { pass 0i64 - 1i64; }
+        pass raw int64_at(l.words, W_SMALL);
+    }
+    int64:r = raw k_ptrace(PTRACE_GET_SYSCALL_INFO, raw actor_of(l, task), 88i64, l.words.at + W_SIGNAL);
     if (r <= 0i64) { pass 0i64 - 1i64; }
     uint8:op = raw get8(l.words, W_SIGNAL);
     (<-begins) = op == 1u8;
@@ -148,10 +162,10 @@ pub func:call_stopped_at = int64(Live->:l, int64:task, bool->:begins) never fail
 
 pub func:debug_register = uint64(Live->:l, int64:task, int64:n) never fails {
     drop put_int(l.words, W_SMALL, 0i64);
-    int64:r = raw k_ptrace(PTRACE_PEEKUSER, task, DEBUG_REGS_AT + (n * 8i64), l.words.at + W_SMALL);
+    int64:r = raw k_ptrace(PTRACE_PEEKUSER, raw actor_of(l, task), DEBUG_REGS_AT + (n * 8i64), l.words.at + W_SMALL);
     if (r < 0i64) { pass 0u64; }
     pass raw get64(l.words, W_SMALL);
 };
-pub func:set_debug_register = int64(int64:task, int64:n, uint64:v) never fails {
-    pass raw k_ptrace(PTRACE_POKEUSER, task, DEBUG_REGS_AT + (n * 8i64), v =>! int64);
+pub func:set_debug_register = int64(Live->:l, int64:task, int64:n, uint64:v) never fails {
+    pass raw k_ptrace(PTRACE_POKEUSER, raw actor_of(l, task), DEBUG_REGS_AT + (n * 8i64), v =>! int64);
 };

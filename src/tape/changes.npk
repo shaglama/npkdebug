@@ -1,0 +1,106 @@
+// When the debugger changes a program that's recorded, or calls a function in it (plan doc 04 §3, WP-47).
+//
+// A change of the program itself ends one part of the tape and begins another. In the past it means that nothing behind it is true any
+// more, so the user is asked. A function can be called there without any harm: a copy does that, and is thrown away afterwards.
+
+mod:changes;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../target/target.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/typed.npk".*;
+use "../run/run_store.npk".*;
+use "../run/stops.npk".*;
+use "../run/going.npk".*;
+use "./tape_store.npk".*;
+use "./task.npk".*;
+use "./handling.npk".*;
+use "../cmd/running.npk".*;
+
+func:is_here = bool(Desk->:d) never fails { pass d.g.tape.mode != TapeMode.Off && d.s.processes[d.s.here_process.i].id == d.g.tape.task; };
+
+// Before something in the program is changed by hand: `what` is the question's first half, and its second one. False if it isn't to be.
+pub func:tape_allows = bool(Desk->:d, string:what, string:which) never fails {
+    if (!(raw is_here(d)) || d.g.tape.paused) { pass true; }
+    if (d.g.tape.mode == TapeMode.Plays) {
+        drop tape_recovers(d);
+        string:q = string_concat(string_concat("Because GDB is in replay mode, ", what), " will make the execution log unusable from this point onward.  ");
+        if (!(raw yes_or_else(d, string_concat(q, which), "Process record canceled the operation."))) { pass false; }
+        drop settle_all(d);
+        discard(raw become_the_copy(@d.g.live, @d.g.tape, true, 0i64));
+        drop another_plays(d);
+        pass true;
+    }
+    drop put_traps(d, false, 0u64);
+    drop settle_all(d);
+    // Each change is a part of its own, so that it can be undone alone
+    drop tape_anew(@d.g.live, @d.g.tape);
+    drop tape_makes_room(d);
+    drop tape_cut(@d.g.live, @d.g.tape);
+    pass true;
+};
+// Each part needs two processes at least. The oldest one goes when there are too many, as in gdb's log when it's full.
+fixed int64:MOST_PARTS = 64i64;
+func:tape_makes_room = NIL(Desk->:d) never fails {
+    while (d.g.tape.sections.count >= MOST_PARTS) decreases d.g.tape.sections.count {
+        drop first_part_goes(@d.g.live, @d.g.tape);
+        int64:kept = 0i64;
+        for (int64:i in 0i64...d.run.bookmarks.count) {
+            Bookmark:b = d.run.bookmarks[i];
+            if (b.section == 0i64) { drop end_copy(@d.g.live, b.process); continue; }
+            b.section = b.section - 1i64;
+            d.run.bookmarks[kept] = b;
+            kept = kept + 1i64;
+        }
+        drop list_truncate(@d.run.bookmarks, kept);
+    }
+    pass NIL;
+};
+// The program goes on, and if it was changed the next part of the tape begins here.
+pub func:tape_goes_on = NIL(Desk->:d) never fails {
+    if (d.g.tape.mode != TapeMode.Records || d.g.tape.paused) { pass NIL; }
+    if (d.g.tape.sections[d.g.tape.sections.count - 1i64].last < 0i64) { pass NIL; }
+    drop put_traps(d, false, 0u64);
+    drop settle_all(d);
+    drop tape_anew(@d.g.live, @d.g.tape);
+    pass NIL;
+};
+
+// Around a function that the debugger calls. Nothing of it belongs on the tape.
+pub func:call_begins = bool(Desk->:d) never fails {
+    if (!(raw is_here(d)) || d.g.tape.paused) { pass false; }
+    if (d.g.tape.mode == TapeMode.Records) { discard(raw tape_allows(d, "", "")); }
+    else if (d.g.tape.spare == 0i64) {
+        drop put_traps(d, false, 0u64);
+        drop settle_all(d);
+        drop spare_copy(@d.g.live, @d.g.tape);
+    }
+    d.g.tape.paused = true;
+    pass true;
+};
+// `done`: it has come back. If it has stopped on the way, the program stays there, and that's another life than the one on the tape.
+pub func:call_ends = NIL(Desk->:d, bool:done) never fails {
+    if (d.g.tape.mode == TapeMode.Off) { pass NIL; }
+    d.g.tape.paused = false;
+    if (done || d.g.tape.mode != TapeMode.Plays || !(raw runs(d))) { pass NIL; }
+    drop put_traps(d, false, 0u64);
+    drop settle_all(d);
+    int64:before = d.g.tape.spare;                               // it stands where the function was called, and there the tape ends
+    d.g.tape.spare = 0i64;
+    discard(raw become_the_copy(@d.g.live, @d.g.tape, true, before));
+    drop another_plays(d);
+    drop say_line(d, "What the recording had behind this place is given up.");
+    pass NIL;
+};
+// The copy that did that is thrown away.
+pub func:tape_recovers = NIL(Desk->:d) never fails {
+    if (d.g.tape.spare == 0i64 || d.g.tape.paused) { pass NIL; }
+    drop take_spare(@d.g.live, @d.g.tape);
+    drop another_plays(d);
+    pass NIL;
+};

@@ -66,8 +66,9 @@ func:page_place = int64(Live->:l, int64:process, uint64:at) never fails {
 };
 
 // `n` bytes from the program to place `at` of a block. The answer is how many could be read, from the first one on.
-pub func:read_memory = int64(Live->:l, int64:process, uint64:from, Block:to, int64:at, int64:n) never fails {
+pub func:read_memory = int64(Live->:l, int64:of_, uint64:from, Block:to, int64:at, int64:n) never fails {
     if (n <= 0i64 || at < 0i64 || n > to.len || at > (to.len - n)) { pass 0i64; }
+    int64:process = raw actor_of(l, of_);
     if (n > (PAGE_LEN * 16i64)) {
         int64:got = raw fetch(l, process, from, to.at + at, n);
         pass is (got < 0i64) : 0i64 : got;
@@ -87,8 +88,9 @@ pub func:read_memory = int64(Live->:l, int64:process, uint64:from, Block:to, int
 };
 
 // Writes to anything that's there, also to code. The answer is how many bytes were written.
-pub func:write_memory = int64(Live->:l, int64:process, uint64:to, Block:b, int64:at, int64:n) never fails {
+pub func:write_memory = int64(Live->:l, int64:of_, uint64:to, Block:b, int64:at, int64:n) never fails {
     if (n <= 0i64 || at < 0i64 || n > b.len || at > (b.len - n)) { pass 0i64; }
+    int64:process = raw actor_of(l, of_);
     int64:file = raw memory_file(l, process);
     if (file < 0i64) { pass 0i64; }
     drop forget_memory(l);

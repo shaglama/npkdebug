@@ -1,0 +1,399 @@
+// A tape begins and ends, and copies of the program come and go (plan doc 04 §3, WP-46 and WP-47).
+//
+// The program is changed a little while it's recorded, and that's taken back at the end: its functions for the time are system calls
+// (they'd read a page of the kernel's otherwise, which no tape knows of), `rdtsc` stops it, and the kernel doesn't write the number of
+// the processor into its memory.
+
+mod:handling;
+
+use "../contracts/linux_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../live/memory.npk".*;
+use "./tape_store.npk".*;
+use "./task.npk".*;
+use "./inputs.npk".*;
+use "./player.npk".*;
+use "./recorder.npk".*;
+
+// --- beginning and ending --------------------------------------------------------------------------------------------------------------------------------
+
+pub func:shares_memory = bool(int64:task) never fails {
+    List<Piece>:all = raw pieces_of(task);
+    for (int64:i in 0i64...all.count) { Piece:p = all[i]; if (p.shared_ && p.writes_) { pass true; } }
+    pass false;
+};
+// Begins a tape where the thread stands. False if that can't be.
+pub func:tape_begin = bool(Live->:l, Tape->:x, int64:task, uint64:vdso) never fails {
+    if (x.work.len == 0i64) { x.work = raw block_new(65536i64); }
+    drop tape_clear(x);
+    x.live_waits = false;
+    x.task = task;
+    bool:begins_ = false;
+    if ((raw call_stopped_at(l, task, @begins_)) >= 0i64 && begins_) { x.in_call = true; x.call_regs = raw kept_regs(x); }
+    int64:kept = raw out_of_the_call(l, x);
+    // What can't be recorded stops the program at its beginning. So it goes there once more
+    if (kept != 0i64 && (raw hindrance(l, x, raw int64_at(raw regs_in(kept), U_ORIG), raw regs_in(kept))).len > 0i64) { kept = 0i64; }
+    drop no_numbers_of_processors(l, x);
+    drop stays_on_one(l, x, task);
+    drop watch_the_clock(l, x);
+    drop copies_have_all(l, x, task);
+    x.traps_cpuid = raw cpuid_goes(l, x, task, false);
+    drop time_by_calls(l, x, vdso);
+    int64:first = raw copy_of_task(l, x, task);
+    if (kept != 0i64 && first != 0i64) { discard(raw set_regs(first, raw regs_in(kept))); }
+    if (first == 0i64) { drop as_before(l, x, task); drop into_the_call(l, x, kept); drop tape_clear(x); pass false; }
+    drop into_the_call(l, x, kept);
+    drop list_push(@x.sections, TapeSection{ first: 0i64, last: 0i64 - 1i64, end_process: 0i64, end_state: 0i64 });
+    drop list_push(@x.copies, TapeCopy{ process: first, section: 0i64, next: 0i64, state: raw state_now(x) });
+    x.mode = TapeMode.Records;
+    pass true;
+};
+// Ends the copies. What's played now is over too, and the program itself is there again.
+pub func:tape_end = NIL(Live->:l, Tape->:x) never fails {
+    if (x.mode == TapeMode.Off) { pass NIL; }
+    l.actor = 0i64;
+    l.real = 0i64;
+    l.said_signal = 0i64;
+    drop end_copy(l, x.player);
+    drop end_copy(l, x.spare);
+    for (int64:i in 0i64...x.copies.count) { drop end_copy(l, x.copies[i].process); }
+    drop near_goes(l, x, 0i64);
+    for (int64:i in 0i64...x.sections.count) { drop end_copy(l, x.sections[i].end_process); }
+    drop memory_is_new(l);
+    pass NIL;
+};
+// The program goes on without a tape, as it was before.
+pub func:tape_leaves = NIL(Live->:l, Tape->:x) never fails {
+    if (x.mode == TapeMode.Plays) { x.in_call = x.live_in_call; x.interrupted = x.live_interrupted; }
+    drop tape_end(l, x);
+    int64:kept = raw out_of_the_call(l, x);
+    drop as_before(l, x, x.task);
+    drop copies_have_less(l, x, x.task);
+    drop into_the_call(l, x, kept);
+    drop tape_clear(x);
+    pass NIL;
+};
+
+// A system call of ours takes the place of one that the program stands in. So it goes out of that first, and into it once more afterwards.
+// The answer is where its registers are, or 0 if it stands in none.
+func:out_of_the_call = int64(Live->:l, Tape->:x) never fails {
+    if (!x.in_call || x.interrupted) { pass 0i64; }
+    int64:kept = raw kept_regs(x);
+    if (kept != 0i64) { drop before_the_call(l, x); }
+    pass kept;
+};
+func:into_the_call = NIL(Live->:l, Tape->:x, int64:kept) never fails {
+    if (kept == 0i64) { pass NIL; }
+    int64:late = 0i64;
+    // ends at the beginning of the call, and only a signal can come before that
+    for (int64:turn in 0i64...8i64) {
+        if ((raw k_ptrace(PTRACE_SYSCALL, x.task, 0i64, 0i64)) < 0i64) { pass NIL; }
+        int64:who = raw k_wait(x.task, l.words, WALL);
+        while (who == 0i64 - EINTR) unbounded { who = raw k_wait(x.task, l.words, WALL); }          // signals to us don't end it
+        if (who <= 0i64) { pass NIL; }
+        Status:s = raw status_of(raw wait_word(l.words));
+        if (s.told == Told.SystemCall) { break; }
+        if (s.told == Told.Stopped && s.code != SIGTRAP) { late = s.code; }
+    }
+    discard(raw set_regs(x.task, raw regs_in(kept)));
+    if (late != 0i64) { discard(raw k_tgkill(x.task, x.task, late)); }
+    x.in_call = true;
+    x.call_waits = true;
+    x.blurred = false;
+    drop forget_memory(l);
+    pass NIL;
+};
+// A copy of the program itself, wherever it stands.
+pub func:copy_of_program = int64(Live->:l, Tape->:x) never fails {
+    int64:kept = raw out_of_the_call(l, x);
+    int64:made = raw copy_of_task(l, x, x.task);
+    drop into_the_call(l, x, kept);
+    if (kept != 0i64 && made != 0i64) { discard(raw set_regs(made, raw regs_in(kept))); }
+    pass made;
+};
+
+// --- who plays --------------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:plays_now = NIL(Live->:l, Tape->:x, int64:process, int64:section, int64:next) never fails {
+    if (x.mode == TapeMode.Records) { x.live_in_call = x.in_call; x.live_interrupted = x.interrupted; }
+    x.player = process;
+    x.section = section;
+    x.next = next;
+    x.in_call = false;
+    x.at_signal = false;
+    x.over = false;
+    x.arrival = 0u64;
+    x.kept_news = 0i64 - 1i64;
+    x.copied_at = raw now(x);
+    x.near_for = 0i64;
+    x.mode = TapeMode.Plays;
+    l.real = x.task;
+    l.actor = process;
+    l.said_signal = 0i64;
+    drop memory_is_new(l);
+    pass NIL;
+};
+pub func:state_now = int64(Tape->:x) never fails { pass is (x.at_signal || (x.mode == TapeMode.Records && x.interrupted)) : AT_SIGNAL : is (x.in_call) : IN_CALL : 0i64; };
+// The player stands as somebody stood before.
+pub func:takes_state = NIL(Live->:l, Tape->:x, int64:state) never fails {
+    x.at_signal = state == AT_SIGNAL && x.next < x.events.count;
+    x.in_call = state == IN_CALL;
+    l.said_call = is (x.in_call) : 1i64 : 0i64;
+    if (x.at_signal) { l.said_signal = x.events[x.next].info; l.said_for = x.task; }
+    pass NIL;
+};
+// Those that are near the player are given up, but for so many.
+pub func:near_goes = NIL(Live->:l, Tape->:x, int64:kept) never fails {
+    for (int64:i in kept...x.near.count) { drop end_copy(l, x.near[i].stand.process); }
+    drop list_truncate(@x.near, kept);
+    if (kept == 0i64) { x.near_for = 0i64; drop list_clear(@x.trail.pcs); drop list_clear(@x.trail.sps); x.trail.from_ = NOWHERE; }
+    pass NIL;
+};
+// Where the program stands now, be it itself or a copy.
+pub func:stand_now = Stand(Tape->:x) never fails {
+    if (x.mode == TapeMode.Plays) { pass Stand{ process: x.player, section: x.section, next: x.next, exact: false, state: raw state_now(x) }; }
+    pass Stand{ process: x.task, section: x.sections.count - 1i64, next: x.events.count, exact: false, state: raw state_now(x) };
+};
+pub func:stand_of_copy = Stand(Tape->:x, int64:row) never fails { TapeCopy:c = x.copies[row]; pass Stand{ process: c.process, section: c.section, next: c.next, exact: true, state: c.state }; };
+// Where a part of the tape ends. The last one ends with the program itself.
+pub func:end_of_part = Stand(Tape->:x, int64:section) never fails {
+    int64:p = x.sections[section].end_process;
+    pass Stand{ process: is (p != 0i64) : p : x.task, section: section, next: raw section_end(x, section), exact: false, state: x.sections[section].end_state };
+};
+// Plays from a place on, up to another one. Whoever played before is gone, unless it stands at one of these.
+pub func:play_from = bool(Live->:l, Tape->:x, Stand:from_, Stand:to) never fails {
+    int64:made = raw copy_of_task(l, x, from_.process);
+    if (made == 0i64) { pass false; }
+    if (x.player != 0i64 && x.player != from_.process && x.player != to.process && x.player != x.keeps) { drop end_copy(l, x.player); }
+    drop plays_now(l, x, made, from_.section, from_.next);
+    drop takes_state(l, x, from_.state);
+    x.goal = to.process;
+    x.goal_section = to.section;
+    x.goal_next = to.next;
+    pass true;
+};
+// The last copy that's not behind an event, in some part of the tape.
+pub func:copy_before = int64(Tape->:x, int64:section, int64:next) never fails {
+    int64:r = 0i64;
+    for (int64:i in 0i64...x.copies.count) { TapeCopy:c = x.copies[i]; if (c.section < section || (c.section == section && c.next <= next)) { r = i; } }
+    pass r;
+};
+// Only the last of so many copies are close to each other, the others further and further apart.
+fixed int64:MOST_COPIES = 48i64;
+pub func:thin_out = NIL(Live->:l, Tape->:x) never fails {
+    while (x.copies.count > MOST_COPIES) unbounded { if (!(raw thin_by_one(l, x))) { break; } }          // each round takes one away
+    pass NIL;
+};
+func:thin_by_one = bool(Live->:l, Tape->:x) never fails {
+    // The one whose neighbours are closest, seen from the end
+    int64:worst = 0i64 - 1i64;
+    int64:least = 0i64;
+    int64:n = x.copies.count;
+    for (int64:i in 1i64...(n - 1i64)) {
+        TapeCopy:c = x.copies[i];
+        if (c.section != x.copies[i - 1i64].section) { continue; }          // the beginning of a part stays
+        int64:far = (x.copies[i + 1i64].next - x.copies[i - 1i64].next) * 64i64 / ((n - i) + 1i64);
+        if (worst < 0i64 || far < least) { worst = i; least = far; }
+    }
+    if (worst < 0i64) { pass false; }
+    drop end_copy(l, x.copies[worst].process);
+    for (int64:i in worst...(n - 1i64)) { TapeCopy:c = x.copies[i + 1i64]; x.copies[i] = c; }
+    drop list_truncate(@x.copies, n - 1i64);
+    pass true;
+};
+// Keeps a copy of the player, which stands right behind an event.
+pub func:copy_now = NIL(Live->:l, Tape->:x) never fails {
+    x.copied_at = raw now(x);
+    for (int64:i in 0i64...x.copies.count) { TapeCopy:c = x.copies[i]; if (c.section == x.section && c.next == x.next) { pass NIL; } }
+    int64:made = raw copy_of_task(l, x, x.player);
+    if (made == 0i64) { pass NIL; }
+    int64:at = (raw copy_before(x, x.section, x.next)) + 1i64;
+    drop list_push(@x.copies, TapeCopy{ process: made, section: x.section, next: x.next, state: 0i64 });
+    int64:i = x.copies.count - 1i64;
+    while (i > at) decreases i - at { TapeCopy:c = x.copies[i - 1i64]; x.copies[i] = c; i = i - 1i64; }
+    x.copies[at] = TapeCopy{ process: made, section: x.section, next: x.next, state: 0i64 };
+    x.copied_at = raw now(x);
+    pass NIL;
+};
+// The player has come to the end of its part, and the next one begins.
+pub func:next_part = bool(Live->:l, Tape->:x) never fails {
+    for (int64:i in 0i64...x.copies.count) { if (x.copies[i].section == x.section + 1i64) { pass raw play_from(l, x, raw stand_of_copy(x, i), is (x.goal == 0i64) : NOWHERE : Stand{ process: x.goal, section: x.goal_section, next: x.goal_next, exact: false, state: 0i64 }); } }
+    pass false;
+};
+// The program itself goes on from here.
+pub func:back_to_the_program = NIL(Live->:l, Tape->:x) never fails {
+    if (x.mode != TapeMode.Plays) { pass NIL; }
+    l.actor = 0i64;
+    l.real = 0i64;
+    l.said_signal = 0i64;
+    // The program stands behind everybody, so those that were near the player are near it too if it came as far
+    if (x.near_for == x.player) { x.near_for = x.task; } else { drop near_goes(l, x, 0i64); }
+    drop end_copy(l, x.player);
+    drop end_copy(l, x.spare);
+    x.spare = 0i64;
+    x.player = 0i64;
+    x.goal = 0i64;
+    x.kept_news = 0i64 - 1i64;
+    x.at_signal = false;
+    x.in_call = x.live_in_call;
+    x.interrupted = x.live_interrupted;
+    x.over = false;
+    x.mode = TapeMode.Records;
+    drop memory_is_new(l);
+    pass NIL;
+};
+
+// Before the player does something that isn't on the tape.
+pub func:spare_copy = NIL(Live->:l, Tape->:x) never fails {
+    x.spare = raw copy_of_task(l, x, x.player);
+    x.spare_state = raw state_now(x);
+    pass NIL;
+};
+pub func:take_spare = NIL(Live->:l, Tape->:x) never fails {
+    int64:p = x.spare;
+    x.spare = 0i64;
+    drop end_copy(l, x.player);
+    drop plays_now(l, x, p, x.section, x.next);
+    drop takes_state(l, x, x.spare_state);
+    pass NIL;
+};
+
+// --- when the debugger changes the program itself -----------------------------------------------------------------------------------------------------------
+
+// Before that: this part of the tape ends here.
+pub func:tape_cut = NIL(Live->:l, Tape->:x) never fails {
+    if (x.mode != TapeMode.Records) { pass NIL; }
+    drop near_goes(l, x, 0i64);
+    int64:made = raw copy_of_program(l, x);
+    if (made == 0i64) { pass NIL; }
+    int64:i = x.sections.count - 1i64;
+    TapeSection:c = x.sections[i];
+    int64:state = raw state_now(x);
+    x.sections[i] = TapeSection{ first: c.first, last: x.events.count, end_process: made, end_state: state };
+    pass NIL;
+};
+// And behind it: another one begins.
+pub func:tape_anew = NIL(Live->:l, Tape->:x) never fails {
+    if (x.mode != TapeMode.Records) { pass NIL; }
+    if (x.sections[x.sections.count - 1i64].last < 0i64) { pass NIL; }
+    int64:made = raw copy_of_program(l, x);
+    if (made == 0i64) { pass NIL; }
+    drop list_push(@x.sections, TapeSection{ first: x.events.count, last: 0i64 - 1i64, end_process: 0i64, end_state: 0i64 });
+    drop list_push(@x.copies, TapeCopy{ process: made, section: x.sections.count - 1i64, next: x.events.count, state: raw state_now(x) });
+    pass NIL;
+};
+// The oldest part of the tape is given up, and the one behind it is the first.
+pub func:first_part_goes = NIL(Live->:l, Tape->:x) never fails {
+    if (x.mode != TapeMode.Records || x.sections.count < 2i64) { pass NIL; }
+    drop near_goes(l, x, 0i64);
+    drop end_copy(l, x.sections[0i64].end_process);
+    for (int64:i in 1i64...x.sections.count) { TapeSection:c = x.sections[i]; x.sections[i - 1i64] = c; }
+    drop list_truncate(@x.sections, x.sections.count - 1i64);
+    int64:kept = 0i64;
+    for (int64:i in 0i64...x.copies.count) {
+        TapeCopy:c = x.copies[i];
+        if (c.section == 0i64) { drop end_copy(l, c.process); continue; }
+        x.copies[kept] = TapeCopy{ process: c.process, section: c.section - 1i64, next: c.next, state: c.state };
+        kept = kept + 1i64;
+    }
+    drop list_truncate(@x.copies, kept);
+    pass NIL;
+};
+
+// The program itself becomes what its copy is now: its memory and its registers. What the kernel knows of it stays, such as its place in
+// each file. What comes behind this on the tape isn't true any more. If that's because the program is changed here, this part of the tape
+// ends where the process `ends_at` stands, or with the copy itself for 0.
+pub func:become_the_copy = bool(Live->:l, Tape->:x, bool:is_changed, int64:ends_at) never fails {
+    if (x.mode != TapeMode.Plays) { pass false; }
+    drop near_goes(l, x, 0i64);
+    int64:from_ = x.player;
+    int64:section = x.section;
+    int64:next = x.next;
+    int64:state = raw state_now(x);
+    l.actor = 0i64;
+    l.real = 0i64;
+    l.said_signal = 0i64;
+    drop memory_is_new(l);
+    bool:was_in_call = state == IN_CALL;
+    bool:at_signal = state == AT_SIGNAL;
+    x.in_call = x.live_in_call;
+    x.interrupted = x.live_interrupted;
+    discard(raw out_of_the_call(l, x));
+    x.blurred = false;
+    List<Piece>:all = raw pieces_of(from_);
+    List<Piece>:there = raw pieces_of(x.task);
+    Block:one = raw block_new(65536i64);
+    Block:two = raw block_new(65536i64);
+    Block:pair = Block{ at: x.work.at + 42240i64, len: 64i64 };
+    for (int64:i in 0i64...all.count) {
+        Piece:p = all[i];
+        if (!p.writes_ || p.shared_) { continue; }
+        bool:is_mapped = false;
+        for (int64:k in 0i64...there.count) { if (p.from_ >= there[k].from_ && p.from_ < there[k].to) { is_mapped = true; } }
+        if (!is_mapped) {
+            int64:made = 0i64;
+            uint64[6]:args = [p.from_, p.to -% p.from_, is (p.runs_) : 7u64 : 3u64, 50u64, ~0u64, 0u64];
+            discard(raw call_here(l, x, x.task, 9i64, args, @made));
+        }
+        uint64:at = p.from_;
+        while (at < p.to) decreases p.to -% at {
+            int64:n = is (p.to -% at < 65536u64) : (p.to -% at) =>! int64 : 65536i64;
+            int64:got = raw k_peek(from_, at, one.at, n, pair);
+            bool:other = got != (raw k_peek(x.task, at, two.at, n, pair));
+            for (int64:k in 0i64...(is (got > 0i64) : got / 8i64 : 0i64)) { if (!other) { other = (<-(#wild_ptr<uint64>(one.at + (k * 8i64)))) != (<-(#wild_ptr<uint64>(two.at + (k * 8i64)))); } }
+            if (other && got > 0i64) { discard(raw write_memory(l, x.task, at, one, 0i64, got)); }
+            at = at +% (n =>! uint64);
+        }
+    }
+    drop block_free(@one);
+    drop block_free(@two);
+    int64:len = 0i64;
+    Block:wide = raw block_new(32768i64);
+    drop put_int(l.words, W_VECTOR, wide.at);
+    drop put_int(l.words, W_VECTOR + 8i64, 32768i64);
+    if ((raw k_ptrace(PTRACE_GETREGSET, from_, 514i64, l.words.at + W_VECTOR)) >= 0i64) { len = raw int64_at(l.words, W_VECTOR + 8i64); discard(raw set_wide(l, x.task, wide.at, len)); }
+    drop block_free(@wide);
+    Block:b = Block{ at: x.work.at + 41728i64, len: REGS_LEN };
+    if (raw get_regs(from_, b)) {
+        // In the middle of a system call it goes back to its instruction, for this kernel doesn't know of it
+        int64:gave = raw int64_at(b, U_RAX);
+        if ((was_in_call || (at_signal && (raw is_restarted(gave)))) && (raw int64_at(b, U_ORIG)) >= 0i64) {
+            drop put64(b, U_RIP, (raw get64(b, U_RIP)) -% 2u64);
+            drop put64(b, U_RAX, raw get64(b, U_ORIG));
+        }
+        drop put_int(b, U_ORIG, 0i64 - 1i64);
+        discard(raw set_regs(x.task, b));
+    }
+    x.live_in_call = false;
+    x.live_interrupted = false;
+    x.live_signal = is (at_signal) : x.events[next].number : 0i64;
+    x.told = at_signal;
+    // Who stands at the end of this part from now on
+    int64:end_ = is (!is_changed) : 0i64 : is (ends_at != 0i64) : ends_at : from_;
+    if (end_ != from_) { drop end_copy(l, from_); }
+    for (int64:i in section...x.sections.count) { TapeSection:c = x.sections[i]; if (i == section || c.end_process != 0i64) { drop end_copy(l, c.end_process); } }
+    TapeSection:own = x.sections[section];
+    drop list_truncate(@x.sections, section);
+    drop list_push(@x.sections, TapeSection{ first: own.first, last: is (is_changed) : next : 0i64 - 1i64, end_process: end_, end_state: is (is_changed) : state : 0i64 });
+    int64:kept = 0i64;
+    for (int64:i in 0i64...x.copies.count) {
+        TapeCopy:c = x.copies[i];
+        if (c.section < section || (c.section == section && c.next <= next)) { x.copies[kept] = c; kept = kept + 1i64; } else { drop end_copy(l, c.process); }
+    }
+    drop list_truncate(@x.copies, kept);
+    drop list_truncate(@x.events, next);
+    x.player = 0i64;
+    x.goal = 0i64;
+    x.kept_news = 0i64 - 1i64;
+    x.at_signal = false;
+    x.in_call = false;
+    x.interrupted = false;
+    x.over = false;
+    x.mode = TapeMode.Records;
+    drop forget_memory(l);
+    pass true;
+};

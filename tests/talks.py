@@ -690,6 +690,7 @@ TALKS = {
     **{f"casts {part}": ("casts", questions(f"casts-{part}")) for part in ("table", "arrays", "lists", "operators")}, "placeless": ("placeless", questions("placeless-values")),
     **alone("numbers", "scopes", "numbers"), "displays scopes": ("scopes", questions("displays")), **alone("stopped", "scopes", "stopped"),
     "signals": ("signals", questions("signals")), "system calls": ("watched", questions("system-calls")),
+    **alone("tape", "calls", "tape"), **alone("tape asked", "calls", "tape-asked"), **alone("tape back", "backs", "back"), **alone("tape signals", "signals", "back-signals"), **alone("tape library", "twins", "back-library"), **alone("tape sudden", "sudden", "back-sudden"),
     # C++
     **{f"objects {w}": ("objects", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names", "demangled", "completion")}, "completion": ("values", questions("completion")), "languages": ("objects", questions("languages")),
     **{p: (p, questions(p.split("-")[0])) for p in ("shapes", "shapes-types", "members", "tables", "tables-clang", "thrown", "given", "overloads", "references-fast")},
@@ -787,6 +788,12 @@ ALLOWED_IN = {
     "views damaged": [(r"print (text|ages|chain|numbers|no_queue|anything)", "npkdebug says that a length can't be right, and that a list comes back to itself, where gdb shows what lies there")],
     "views names": [(r"print &std::_Function_handler<.*", "gdb can't read the name that it says itself")],
     "views inside": [(r"print d", "gdb's printer for std::any fails for a pair")],
+    **{f"tape {n}": [(r"print \$rax", "gdb takes back a change of memory, and leaves one of a register")] for n in (1, 2, 5)},
+    "tape 6": [(r"info record", "what the debugger changes is a step of its own here, and so is a jump")],
+    "tape 8": [(r"reverse-stepi|info registers rip", "what the debugger changes is a step of its own here, and so is another `$pc`")],
+    "tape asked 1": [(r"info record", "nothing is thrown away here, however much it is")],
+    "tape asked 2": [(r"info record|reverse-continue|print leaf\(5\)", "what a called function does isn't part of the recording here")],
+    "tape asked 4": [(r"info record", "what a called function does isn't part of the recording here")],
     "constness": [(r"print d\.get\(\)", "gdb takes the method for constant objects, and this one isn't"), (r"print s\.(two|S::get)\(\)", "C++ takes the one that isn't constant, and gdb the other one or none")],
     "named": [(r"(print|whatis) ?(b ?\+ ?b|b<<b|5>>b)", "in C these are numbers"), (r"print sizeof\(\*\(long\)&l\)", "gdb knows its type, and not its size")],
 }
