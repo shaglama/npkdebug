@@ -171,7 +171,9 @@ pub func:member_value = ValueId(Desk->:d, ValueId:given, string:name, bool:quiet
         if (!d.cpp_now) { drop wrong_name(d, Code.NameUnknown, "There is no member named ", name, "."); pass NO_VALUE; }
         // A function of the class, without calling it
         List<Candidate>:all = raw members_named(d, raw value_type(d, v), name, 0i64);
-        if (all.count == 0i64) { drop wrong_name(d, Code.NameUnknown, "There is no member or method named ", name, "."); pass NO_VALUE; }
+        // Only where the class itself has functions, one of them could have been meant
+        bool:has_some = (raw methods_of(d, raw plain_type(d, raw value_type(d, v)))).count > 0i64;
+        if (all.count == 0i64) { drop wrong_name(d, Code.NameUnknown, is (has_some) : "There is no member or method named " : "There is no member named ", name, "."); pass NO_VALUE; }
         if (all.count > 1i64) { drop wrong_name(d, Code.ExprTypes, "cannot resolve overloaded method `", name, "': no arguments supplied"); pass NO_VALUE; }
         uint64:at = raw method_address(d, all[0i64].entry);
         if (at == 0u64) { drop wrong_name(d, Code.ExprTypes, "Cannot take address of method ", name, "."); pass NO_VALUE; }

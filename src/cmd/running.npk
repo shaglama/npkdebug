@@ -33,6 +33,7 @@ use "../run/forks.npk".*;
 use "../run/going.npk".*;
 use "../run/watched.npk".*;
 use "../run/checkpoints.npk".*;
+use "../front/colours.npk".*;
 
 pub func:runs = bool(Desk->:d) never fails { pass d.s.here_process.i != 0i64; };
 // Whether it's a core file that stands for the program, and whether the program can go on.
@@ -76,6 +77,13 @@ pub func:from_environment = string(Desk->:d, string:name) never fails {
     }
     pass "";
 };
+pub func:in_environment = bool(Desk->:d, string:name) never fails {
+    for (int64:i in 0i64...d.environment.count) {
+        string:e = string_from_bytes(d.environment[i].ptr, d.environment[i].len);
+        if ((raw begins(e, name)) && (raw byte_at(e, name.len)) == 61u8) { pass true; }
+    }
+    pass false;
+};
 pub func:shell_path = string(Desk->:d) never fails {
     string:s = raw from_environment(d, "SHELL");
     if (s.len == 0i64) { pass "/bin/sh"; }
@@ -85,7 +93,7 @@ pub func:shell_path = string(Desk->:d) never fails {
 // --- places --------------------------------------------------------------------------------------------------------------------
 
 pub func:put_place = NIL(Desk->:d, uint64:at) never fails {
-    drop put_hex(@d.out, at);
+    drop put_styled_address(d, @d.out, at);
     Named:n = raw symbol_at(@d.s, @d.f, at, false);
     // Data without a size may be anything: a name there says nothing
     if (n.symbol.i != 0i64) {

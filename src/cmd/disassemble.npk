@@ -34,6 +34,7 @@ use "./table.npk".*;
 use "./settings.npk".*;
 use "./running.npk".*;
 use "../dwarf/ranges.npk".*;
+use "../front/colours.npk".*;
 
 // --- one instruction ------------------------------------------------------------------------------------------------------------------
 
@@ -47,12 +48,80 @@ pub func:insn_at = Insn(Desk->:d, uint64:at) never fails {
     if (got <= 0i64) { x.len = 0i64; drop no_access(d, at); }
     pass x;
 };
+fixed string:PREFIXES = " rep repz repnz repe repne lock notrack bnd data16 data32 addr32 addr16 cs ds es fs gs ss xacquire xrelease rex rex2 {vex} {vex3} {evex} {rex2} {nf} ";
+fixed string:REGISTERS = " rax rbx rcx rdx rsi rdi rbp rsp rip eax ebx ecx edx esi edi ebp esp eip ax bx cx dx si di bp sp al bl cl dl ah bh ch dh sil dil bpl spl cs ds es fs gs ss st eiz riz mxcsr ";
+// Whether a word is a register as Intel writes it.
+func:is_register_word = bool(string:w) never fails {
+    if ((raw find(REGISTERS, string_concat(string_concat(" ", w), " "), 0i64)) >= 0i64) { pass true; }
+    int64:n = is ((raw begins(w, "xmm")) || (raw begins(w, "ymm")) || (raw begins(w, "zmm")) || (raw begins(w, "tmm")) || (raw begins(w, "bnd"))) : 3i64
+            : is ((raw begins(w, "mm")) || (raw begins(w, "cr")) || (raw begins(w, "dr")) || (raw begins(w, "db"))) : 2i64 : is ((raw begins(w, "r")) || (raw begins(w, "k"))) : 1i64 : 0i64;
+    if (n == 0i64) { pass false; }
+    Number:x = raw digits(w, n, 10u64);
+    if (x.len == 0i64) { pass false; }
+    string:rest = raw from(w, n + x.len);
+    pass rest.len == 0i64 || (n == 1i64 && rest.len == 1i64 && ((raw same(rest, "d")) || (raw same(rest, "w")) || (raw same(rest, "b"))));
+};
+// The text of an instruction in colours: what it does, registers, and numbers.
+func:put_in_colours = NIL(Desk->:d, Buf->:o, string:t) never fails {
+    if (!(raw has_colours(d)) || !(raw is_on(d, S_STYLE_DISASSEMBLER_ENABLED))) { drop put(o, t); pass NIL; }
+    int64:i = 0i64;
+    bool:does = true;                                          // a prefix or the name of the instruction comes now
+    while (i < t.len) unbounded {                              // each round goes on by a byte or more
+        uint8:c = raw byte_at(t, i);
+        int64:e = i + 1i64;
+        if (c == 32u8) { drop put_byte(o, c); i = e; continue; }
+        if (does) {
+            e = raw find_byte(t, 32u8, i);
+            if (e < 0i64) { e = t.len; }
+            string:word = raw part(t, i, e);
+            drop put_styled(d, o, STYLE_MNEMONIC, word);
+            does = (raw find(PREFIXES, string_concat(string_concat(" ", word), " "), 0i64)) >= 0i64 || (raw begins(word, "rex."));
+            i = e;
+            continue;
+        }
+        bool:signed_ = c == 45u8 && (raw is_digit(raw byte_at(t, i + 1i64)));
+        if (c == 36u8 || (raw is_digit(c)) || signed_) {
+            if (c == 36u8 && (raw byte_at(t, e)) == 45u8) { e = e + 1i64; }
+            while (e < t.len) decreases t.len - e { if (!(raw is_word(raw byte_at(t, e)))) { break; } e = e + 1i64; }
+            // As gdb has it, `fs:0x28` of Intel has none for the number
+            bool:behind = (raw byte_at(t, i - 1i64)) == 58u8 && (raw find_byte(t, 37u8, 0i64)) < 0i64;
+            drop put_styled(d, o, is (behind) : STYLE_NONE : STYLE_IMMEDIATE, raw part(t, i, e));
+            i = e;
+            continue;
+        }
+        if (c == 37u8 || (raw is_word(c))) {
+            while (e < t.len) decreases t.len - e { if (!(raw is_word(raw byte_at(t, e)))) { break; } e = e + 1i64; }
+            string:word = raw part(t, i, e);
+            bool:is_one = c == 37u8 || (raw is_register_word(word));
+            // %st(1)
+            if (is_one && (raw ends_in(word, "st")) && (raw byte_at(t, e)) == 40u8) { e = e + 3i64; }
+            drop put_styled(d, o, is (is_one) : STYLE_REGISTER : STYLE_NONE, raw part(t, i, e));
+            i = e;
+            continue;
+        }
+        drop put_byte(o, c);
+        i = e;
+    }
+    pass NIL;
+};
 // `mov    %eax,%edx`, with the names of addresses behind them.
 pub func:put_insn = NIL(Desk->:d, Buf->:o, Insn->:x, uint64:at) never fails {
     InsnText:t = raw text_of_insn(x, at, !(raw same(raw text_value(d, S_DISASSEMBLY_FLAVOR), "intel")));
-    drop put(o, t.text);
+    drop put_in_colours(d, o, t.text);
     if (t.has_target) { discard(raw put_symbol(d, o, t.target, true, true)); }
-    if (t.has_comment) { drop put(o, "        # "); drop put_hex(o, t.comment); discard(raw put_symbol(d, o, t.comment, true, true)); }
+    if (t.has_comment) {
+        drop put(o, "        ");
+        bool:asked = raw is_on(d, S_STYLE_DISASSEMBLER_ENABLED);
+        if (asked) { drop begin_style(d, o, STYLE_COMMENT); }
+        // It has one colour, with the name in it
+        bool:before = d.uncoloured;
+        d.uncoloured = true;
+        drop put(o, "# ");
+        drop put_hex(o, t.comment);
+        discard(raw put_symbol(d, o, t.comment, true, true));
+        d.uncoloured = before;
+        if (asked) { drop end_style(d, o); }
+    }
     pass NIL;
 };
 // The place that the chosen frame stands at, or 0.
@@ -112,7 +181,7 @@ pub func:show_insns = uint64(Desk->:d, uint64:begins_, int64:given, uint64->:las
     bool:stands = raw runs(d);
     for (int64:i in 0i64...count) {
         drop say(d, is (stands && at == pc) : "=> " : "   ");
-        drop put_hex(@d.out, at);
+        drop put_styled_address(d, @d.out, at);
         discard(raw put_symbol(d, @d.out, at, true, true));
         drop say(d, ":\t");
         drop may_break(d, @d.out, 4i64);
@@ -144,7 +213,7 @@ func:put_bytes = NIL(Desk->:d, Buf->:o, uint64:at, int64:n) never fails {
 // One line, and how long the instruction is. 0 if there's no memory.
 func:one_line = int64(Desk->:d, uint64:at, uint64:start, Ways->:how, uint64:pc) never fails {
     drop say(d, is (at == pc && (raw runs(d))) : "=> " : "   ");
-    drop put_address(@d.out, at);
+    drop put_styled_long(d, @d.out, at);
     if (how.function && at >= how.ends) { }
     else if (how.function) {
         drop say(d, " <");
@@ -233,7 +302,7 @@ func:with_source = NIL(Desk->:d, uint64:low, uint64:high, uint64:start, Ways->:h
     for (int64:i in 0i64...all.count) {
         Stretch:s = all[i];
         if (i > 0i64) { drop say(d, "\n"); }
-        if (s.file != file && s.file != 0i64) { drop say(d, raw shown_name(d, s.file)); drop say(d, ":\n"); }
+        if (s.file != file && s.file != 0i64) { drop say_styled(d, STYLE_FILE, raw shown_name(d, s.file)); drop say(d, ":\n"); }
         if (s.file == 0i64 || s.line == 0i64) { drop say(d, "unknown:\n"); }
         else {
             int64:first = s.line;
@@ -343,7 +412,7 @@ pub func:disassemble = NIL(Desk->:d, string:given) never fails {
         uint64:bias = at -% h.address;
         name = raw function_known_as(d, f.entry, true);
         drop say(d, "Dump of assembler code for function ");
-        drop say(d, name);
+        drop say_styled(d, STYLE_FUNCTION, name);
         drop say(d, ":\n");
         Place:p = raw place_of(@d.s, @d.dw, f.entry);
         Walk:w = p.walk;
@@ -364,7 +433,7 @@ pub func:disassemble = NIL(Desk->:d, string:given) never fails {
     uint64:start = at -% n.offset;
     uint64:high = is (size > 0u64) : start +% size : raw next_symbol(d, start);
     drop say(d, "Dump of assembler code for function ");
-    drop say(d, raw known_as(d, n, true));
+    drop say_styled(d, STYLE_FUNCTION, raw known_as(d, n, true));
     drop say(d, ":\n");
     how.ends = high;
     drop show_range(d, start, high, start, @how);
@@ -400,9 +469,9 @@ func:show_stretch = NIL(Desk->:d, uint64:low, string:rest, Ways->:how) never fai
     if (d.failed) { pass NIL; }
     if (length) { high = high +% low; }
     drop say(d, "Dump of assembler code from ");
-    drop say_hex(d, low);
+    drop put_styled_address(d, @d.out, low);
     drop say(d, " to ");
-    drop say_hex(d, high);
+    drop put_styled_address(d, @d.out, high);
     drop say(d, ":\n");
     drop show_range(d, low, high, low, how);
     if (!d.failed) { drop say(d, "End of assembler dump.\n"); }

@@ -26,6 +26,7 @@ use "./run/forks.npk".*;
 use "./cmd/cores.npk".*;
 use "./cmd/beginning.npk".*;
 use "./source/list.npk".*;
+use "./front/colours.npk".*;
 
 // Writes one text to standard output or standard error, and ends.
 func:say_and_end = NIL(string:text, int64:file) never fails {
@@ -94,6 +95,7 @@ async func:main = int32(cstring[]:argv) {
     d.s.options = move(a.options);
     drop environment_begin(@d);
     drop settings_begin(@d);
+    drop look_at_terminal(@d);
     if (d.s.options.batch) { drop set_value(@d, S_HEIGHT, "unlimited"); drop set_value(@d, S_WIDTH, "unlimited"); } else { drop note_size(@d); }
     drop variables_begin(@d);
     if (!d.s.options.quiet && !d.s.options.batch) { drop say_line(@d, GREETING); }
@@ -104,7 +106,7 @@ async func:main = int32(cstring[]:argv) {
         string:program = raw copy_of(string_from_bytes(d.s.options.program.ptr, d.s.options.program.len));
         d.by_hand = !d.s.options.batch;
         if (d.s.options.only_exec) { drop only_program(@d, program); } else { drop load_program(@d, program); }
-        if (!d.failed && d.s.options.reads_now && d.by_hand) { drop say(@d, "Expanding full symbols from "); drop say(@d, program); drop say_line(@d, "..."); }
+        if (!d.failed && d.s.options.reads_now && d.by_hand) { drop say(@d, "Expanding full symbols from "); drop say_styled(@d, STYLE_FILE, program); drop say_line(@d, "..."); }
         d.by_hand = false;
         (await prepare(@d)) ?! MachineFault;
         drop end_of_start(@d);

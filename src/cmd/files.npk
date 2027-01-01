@@ -31,6 +31,7 @@ use "../run/spaces.npk".*;
 use "../target/core.npk".*;
 use "../source/spots.npk".*;
 use "./dump.npk".*;
+use "../front/colours.npk".*;
 
 pub func:has_symbols = bool(Desk->:d) never fails {
     for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].symbol_count > 0i64) { pass true; } }
@@ -101,7 +102,7 @@ pub func:find_debug = NIL(Desk->:d, ImageId:i) never fails {
 pub func:say_reading = NIL(Desk->:d, string:given) never fails {
     if (!(raw tells_reading(d, true))) { pass NIL; }
     drop say(d, "Reading symbols from ");
-    drop say(d, given);
+    drop say_styled(d, STYLE_FILE, given);
     drop say(d, "...\n");
     drop write_out(d);
     pass NIL;
@@ -149,7 +150,7 @@ func:may_exchange_names = bool(Desk->:d, string:given) never fails {
     pass raw yes_if_typed(d, string_concat(string_concat("Load new symbol table from \"", given), "\"? "));
 };
 func:say_if_bare = NIL(Desk->:d, string:given) never fails {
-    if ((raw tells_reading(d, true)) && !(raw has_debug(@d.s, @d.f))) { drop say(d, "(No debugging symbols found in "); drop say(d, given); drop say(d, ")\n"); }
+    if ((raw tells_reading(d, true)) && !(raw has_debug(@d.s, @d.f))) { drop say(d, "(No debugging symbols found in "); drop say_styled(d, STYLE_FILE, given); drop say(d, ")\n"); }
     pass NIL;
 };
 
@@ -281,7 +282,7 @@ func:read_file_words = FileWords(Desk->:d, string:words, bool:may_move) never fa
     if (!x.good) { drop wrong(d, Code.CliWords, is (may_move) : "no symbol file name was specified" : "No executable file name was specified"); }
     pass x;
 };
-func:say_read_now = NIL(Desk->:d, FileWords->:x) never fails { if (d.by_hand && x.now) { drop say(d, "Expanding full symbols from "); drop say(d, x.path); drop say_line(d, "..."); } pass NIL; };
+func:say_read_now = NIL(Desk->:d, FileWords->:x) never fails { if (d.by_hand && x.now) { drop say(d, "Expanding full symbols from "); drop say_styled(d, STYLE_FILE, raw copy_of(string_from_bytes(x.path.ptr, x.path.len))); drop say_line(d, "..."); } pass NIL; };
 
 // `-s FILE`
 pub func:only_symbols = NIL(Desk->:d, string:path) never fails {
@@ -379,7 +380,7 @@ func:add_symbol_file = NIL(Desk->:d, string:words) never fails {
     }
     if (path.len == 0i64) { drop wrong(d, Code.CliWords, "You must provide a filename to be loaded."); pass NIL; }
     drop say(d, "add symbol table from file \"");
-    drop say(d, given);
+    drop say_styled(d, STYLE_FILE, given);
     drop say(d, "\"");
     if (has_start || said_.len > 0i64) { drop say(d, " at"); }
     else if (moved != 0u64) { drop say(d, " with all sections offset by "); drop say_hex(d, moved); }
@@ -443,7 +444,7 @@ func:say_sections = NIL(Desk->:d, ImageId:i, bool:with_name) never fails {
         drop put_address(@d.out, at +% (c.len =>! uint64));
         drop say(d, " is ");
         drop say(d, raw section_name(@d.s, @d.f, k));
-        if (with_name) { drop say(d, " in "); drop say(d, raw name_text(@d.s, d.s.images[i.i].path)); }
+        if (with_name) { drop say(d, " in "); drop say_styled(d, STYLE_FILE, raw copy_of(raw name_text(@d.s, d.s.images[i.i].path))); }
         drop say(d, "\n");
     }
     pass NIL;
@@ -468,13 +469,13 @@ func:info_files = NIL(Desk->:d) never fails {
     }
     if (d.s.images[with_symbols.i].symbol_count > 0i64) {
         drop say(d, "Symbols from \"");
-        drop say(d, raw name_text(@d.s, d.s.images[with_symbols.i].path));
+        drop say_styled(d, STYLE_FILE, raw copy_of(raw name_text(@d.s, d.s.images[with_symbols.i].path)));
         drop say(d, "\".\n");
     }
     if (raw is_core(d)) {
         int64:row = d.s.processes[d.s.here_process.i].core;
         drop say(d, "Local core dump file:\n\t`");
-        drop say(d, string_from_bytes(d.g.cores[row].path.ptr, d.g.cores[row].path.len));
+        drop say_styled(d, STYLE_FILE, raw copy_of(string_from_bytes(d.g.cores[row].path.ptr, d.g.cores[row].path.len)));
         drop say(d, "', ");
     drop may_break(d, @d.out, 8i64);
     drop say(d, "file type elf64-x86-64.\n");
@@ -494,7 +495,7 @@ func:info_files = NIL(Desk->:d) never fails {
     }
     if (d.program.i == 0i64) { pass NIL; }
     drop say(d, "Local exec file:\n\t`");
-    drop say(d, raw name_text(@d.s, d.s.images[d.program.i].path));
+    drop say_styled(d, STYLE_FILE, raw copy_of(raw name_text(@d.s, d.s.images[d.program.i].path)));
     drop say(d, "', ");
     drop may_break(d, @d.out, 8i64);
     drop say(d, "file type elf64-x86-64.\n\tEntry point: ");

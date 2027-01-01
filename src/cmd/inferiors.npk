@@ -40,6 +40,7 @@ use "../io/calls.npk".*;
 use "../run/checkpoints.npk".*;
 use "./cores.npk".*;
 use "./breaks.npk".*;
+use "../front/colours.npk".*;
 
 // --- choosing one ----------------------------------------------------------------------------------------------------------------------
 
@@ -100,9 +101,11 @@ func:info_inferiors = NIL(Desk->:d, string:words) never fails {
     // As wide as the widest one, but not less than this
     int64:widest = 17i64;
     for (int64:k in 0i64...rows.count) { if (raw is_live(d, rows[k])) { Buf:b = raw buf_new(); drop put_signed(@b, d.s.processes[d.run.inferiors[rows[k]].process.i].id); if (b.len + 8i64 > widest) { widest = b.len + 8i64; } drop buf_free(@b); } }
-    drop say(d, "  Num  Description");
-    drop put_times(@d.out, 32u8, widest - 11i64);
-    drop say_line(d, " Connection           Executable        ");
+    Buf:titles = raw buf_new();
+    drop put(@titles, "  Num  Description");
+    drop put_times(@titles, 32u8, widest - 11i64);
+    drop put(@titles, " Connection           Executable        ");
+    drop say_titles(d, raw buf_take(@titles));
     for (int64:k in 0i64...rows.count) {
         int64:i = rows[k];
         drop say(d, is (i == d.run.here_inferior) : "* " : "  ");
@@ -119,7 +122,7 @@ func:info_inferiors = NIL(Desk->:d, string:words) never fails {
         drop pad(@d.out, from_, 20i64);
         drop say(d, " ");
         from_ = d.out.len;
-        drop say(d, raw path_of(d, i));
+        drop say_styled(d, STYLE_FILE, raw path_of(d, i));
         drop pad(@d.out, from_, 17i64);
         drop say_line(d, " ");
         ProcId:p = d.run.inferiors[i].process;

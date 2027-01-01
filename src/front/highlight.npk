@@ -1,0 +1,469 @@
+// Source text in colours: words of the language, types, numbers, texts and comments (plan doc 02 §2, WP-40).
+//
+// For C and C++ each letter has the colour that gdb gives it, which was measured with some hundred lines of all kinds. gdb knows less of
+// other languages: in assembly no comment behind a #, and in Rust no number with its type, such as 200u8. Those have rules of our own
+// here, and Nitpick too, which gdb doesn't know.
+//
+// A comment or a text may go on in the next line. So each line has a state that it begins in, and a file is gone through once up to the
+// line that's wanted.
+
+mod:highlight;
+
+use "../cmd/table.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "./colours.npk".*;
+
+#[derive(Copy)]
+pub enum:Tongue = { Plain; C; Cpp; Rust; Assembly; Nitpick; };
+
+// What a line begins in. Otherwise it's the sign that ends a text: " or ' or `, or 128 and the number of # behind the quote in Rust.
+fixed uint8:NOWHERE = 0u8;
+fixed uint8:COMMENT = 1u8;
+fixed uint8:DOCUMENT = 2u8;                      // a comment that describes something, with @param and the like
+fixed uint8:NESTED = 64u8;                       // a comment of Rust, and in how many others it is
+
+fixed string:WORDS_OF_C = " auto break case const continue default do else enum extern for goto if register restrict return sizeof static struct switch typedef union volatile while _Alignas _Alignof _Atomic _Generic _Noreturn _Static_assert _Thread_local asm __asm catch cdecl pascal __cdecl __stdcall __fastcall __export __declspec __finally __try __except __pascal __fortran __import __rtti _asm _cdecl _export _import _pascal _stdcall _fastcall _fortran ";
+fixed string:TYPES_OF_C = " char double float int long short signed unsigned void _Bool _Complex _Imaginary bool wchar_t ";
+fixed string:WORDS_OF_CPP = " auto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while constexpr false static_assert true asm __asm catch class const_cast decltype delete dynamic_cast explicit export friend mutable namespace new noexcept operator private protected public reinterpret_cast static_cast template this throw try typeid typename using virtual override final cdecl pascal __cdecl __stdcall __fastcall __export __declspec __finally __try __except __pascal __fortran __import __rtti _asm _cdecl _export _import _pascal _stdcall _fastcall _fortran ";
+fixed string:TYPES_OF_CPP = " char double float int long short signed unsigned void bool char16_t char32_t wchar_t ";
+fixed string:WORDS_OF_RUST = " as async await box break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self static struct super trait true type union unsafe use where while ";
+fixed string:TYPES_OF_RUST = " bool char str String i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 Self ";
+fixed string:WORDS_OF_NITPICK = " wild wildx stack defer relaxed acquire release acq_rel seq_cst if else while for loop till when then end pick fall where give break continue return pass fail exit raw drop nodrop defaults discard move relay prove assert_static requires ensures acquires gives invariant fails on with never old result pure decreases unbounded async await thread joins use mod pub extern cfg as comptime inline noinline macro derive sealed hidden struct enum assoc opaque error unit trait impl Rules limit fixed func is in is_err true false NULL ";
+fixed string:TYPES_OF_NITPICK = " Self int8 int16 int32 int64 int128 int256 int512 int1024 int2048 int4096 uint8 uint16 uint32 uint64 uint128 uint256 uint512 uint1024 uint2048 uint4096 tbb8 tbb16 tbb32 tbb64 tbb128 tbb256 frac8 frac16 frac32 frac64 tfp32 tfp64 tfp128 tfp256 dim256 flt32 flt64 flt128 flt256 flt512 bool char8 char16 char32 string cstring fd pid tid uid gid oflags prot mflags fmode dyn any Result Optional Handle arena shared_arena atomic Future Channel Mutex Guard RwLock RGuard CondVar Barrier OwnedFd simd complex array range trit tryte nit nyte buffer NIL ";
+
+func:starts_word = bool(uint8:c) pure never fails { pass (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8; };
+func:is_word_byte = bool(uint8:c) pure never fails { pass (raw starts_word(c)) || (raw is_digit(c)); };
+func:is_hex = bool(uint8:c) pure never fails { pass (raw is_digit(c)) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8); };
+func:is_among = bool(string:list, string:word) never fails { pass (raw find(list, string_concat(string_concat(" ", word), " "), 0i64)) >= 0i64; };
+func:blanks_end = int64(string:t, int64:from_) never fails { int64:i = from_; while (i < t.len) decreases t.len - i { if (!(raw is_blank(raw byte_at(t, i)))) { break; } i = i + 1i64; } pass i; };
+func:word_end = int64(string:t, int64:from_) never fails { int64:i = from_; while (i < t.len) decreases t.len - i { if (!(raw is_word_byte(raw byte_at(t, i)))) { break; } i = i + 1i64; } pass i; };
+func:digits_end = int64(string:t, int64:from_) never fails { int64:i = from_; while (i < t.len) decreases t.len - i { if (!(raw is_digit(raw byte_at(t, i)))) { break; } i = i + 1i64; } pass i; };
+
+// Where a line is written to, or nowhere if only its end counts.
+func:piece = NIL(Desk->:d, Buf->:o, bool:shows, int64:style, string:text) never fails {
+    if (!shows || text.len == 0i64) { pass NIL; }
+    if (style == STYLE_NONE) { drop put(o, text); } else { drop put_styled(d, o, style, text); }
+    pass NIL;
+};
+
+// --- numbers ------------------------------------------------------------------------------------------------------------------------------------
+
+// Behind a number in C may be u, then L or the width that a type has: 10uL, 10uint8. The end, or -1 if something else hangs on to it.
+func:suffix_end = int64(string:t, int64:from_) never fails {
+    int64[2]:begins_ = [from_, from_];
+    if ((raw byte_at(t, from_)) == 117u8) { begins_[0i64] = from_ + 1i64; }
+    for (int64:k in 0i64...2i64) {
+        int64:i = begins_[k];
+        string:rest = raw from(t, i);
+        int64:n = is (raw begins(rest, "L")) : 1i64 : is ((raw begins(rest, "int16")) || (raw begins(rest, "int32")) || (raw begins(rest, "int64"))) : 5i64 : is (raw begins(rest, "int8")) : 4i64 : 0i64;
+        if (!(raw is_word_byte(raw byte_at(t, i + n)))) { pass i + n; }
+        if (n > 0i64 && !(raw is_word_byte(raw byte_at(t, i)))) { pass i; }
+    }
+    pass 0i64 - 1i64;
+};
+// The end of the number that begins at `at`, or `at` if there's none.
+func:number_of_c = int64(string:t, int64:at) never fails {
+    if ((raw begins(raw from(t, at), "0x"))) {
+        int64:i = at + 2i64;
+        while (i < t.len) decreases t.len - i { if (!(raw is_hex(raw byte_at(t, i)))) { break; } i = i + 1i64; }
+        if (i > at + 2i64) { int64:ends = raw suffix_end(t, i); if (ends >= 0i64) { pass ends; } }
+    }
+    int64:whole = raw digits_end(t, at);
+    int64[2]:tries = [whole, whole];
+    if ((raw byte_at(t, whole)) == 46u8 && (raw is_digit(raw byte_at(t, whole + 1i64)))) { tries[0i64] = raw digits_end(t, whole + 1i64); }
+    for (int64:k in 0i64...2i64) {
+        int64:i = tries[k];
+        if (((raw byte_at(t, i)) | 32u8) == 101u8) {
+            int64:e = i + 1i64;
+            if ((raw byte_at(t, e)) == 43u8 || (raw byte_at(t, e)) == 45u8) { e = e + 1i64; }
+            int64:last = raw digits_end(t, e);
+            if (last > e) { int64:ends = raw suffix_end(t, last); if (ends >= 0i64) { pass ends; } }
+        }
+        int64:ends = raw suffix_end(t, i);
+        if (ends >= 0i64) { pass ends; }
+    }
+    pass at;
+};
+// In the other languages a number may have its type behind it, and _ in between.
+func:number_of_others = int64(string:t, int64:at) never fails {
+    int64:i = raw word_end(t, at);
+    bool:hex = raw begins(raw from(t, at), "0x");
+    if ((raw byte_at(t, i)) == 46u8 && (raw is_digit(raw byte_at(t, i + 1i64)))) { i = raw word_end(t, i + 1i64); }
+    uint8:sign = raw byte_at(t, i);
+    if (!hex && (sign == 43u8 || sign == 45u8) && ((raw byte_at(t, i - 1i64)) | 32u8) == 101u8 && (raw is_digit(raw byte_at(t, i + 1i64)))) { i = raw word_end(t, i + 1i64); }
+    pass i;
+};
+
+// --- comments ----------------------------------------------------------------------------------------------------------------------------------
+
+func:is_alpha = bool(uint8:c) pure never fails { pass (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8); };
+func:letters_end = int64(string:t, int64:from_) never fails { int64:i = from_; while (i < t.len) decreases t.len - i { if (!(raw is_alpha(raw byte_at(t, i)))) { break; } i = i + 1i64; } pass i; };
+func:is_of_address = bool(uint8:c) pure never fails { pass (raw is_word_byte(c)) || c == 46u8 || c == 45u8; };
+func:run_end = int64(string:t, int64:from_) never fails { int64:i = from_; while (i < t.len) decreases t.len - i { if (!(raw is_of_address(raw byte_at(t, i)))) { break; } i = i + 1i64; } pass i; };
+// The end of somebody's address, `name@some.where`, or of a page's, `http://some.where/there`, that begins at `at` and has its name up to
+// `run`. -1 if it's neither.
+func:address_end = int64(string:t, int64:at, int64:run) never fails {
+    if ((raw byte_at(t, run)) == 64u8 && run > at) {
+        // The last point with something in front and a word behind it
+        int64:e = raw run_end(t, run + 1i64);
+        int64:k = e - 1i64;
+        while (k > run + 1i64) decreases k { if ((raw byte_at(t, k)) == 46u8 && (raw is_word_byte(raw byte_at(t, k + 1i64)))) { pass raw word_end(t, k + 1i64); } k = k - 1i64; }
+    }
+    if ((raw begins(raw from(t, run), "://")) && run > at && (raw letters_end(t, at)) == run) {
+        int64:i = run + 3i64;
+        while (i < t.len) decreases t.len - i { uint8:c = raw byte_at(t, i); if (!((raw is_of_address(c)) || c == 47u8 || c == 126u8)) { break; } i = i + 1i64; }
+        if (i > run + 3i64) { pass i; }
+    }
+    pass 0i64 - 1i64;
+};
+// TODO, FIXME or BUG, with a colon behind it, anywhere in a word: where it begins and ends. -1 if there's none before `to`.
+#[derive(Copy)]
+struct:Spread = { int64:from_; int64:to; };
+func:next_reminder = Spread(string:t, int64:from_, int64:to) never fails {
+    for (int64:i in from_...to) {
+        string:rest = raw from(t, i);
+        int64:n = is (raw begins(rest, "TODO")) : 4i64 : is (raw begins(rest, "FIXME")) : 5i64 : is (raw begins(rest, "BUG")) : 3i64 : 0i64;
+        if (n > 0i64) { pass Spread{ from_: i, to: i + n + (is ((raw byte_at(t, i + n)) == 58u8) : 1i64 : 0i64) }; }
+    }
+    pass Spread{ from_: 0i64 - 1i64, to: 0i64 };
+};
+// Text inside of a comment. Addresses are links; and a comment that describes something may have words such as @param, and marks of HTML.
+func:put_comment = NIL(Desk->:d, Buf->:o, bool:shows, string:t, bool:document) never fails {
+    if (!shows) { pass NIL; }
+    int64:from_ = 0i64;                                        // up to where all is written
+    int64:i = 0i64;
+    while (i < t.len) unbounded {                              // each round goes on by a byte or more
+        uint8:c = raw byte_at(t, i);
+        int64:begins_ = i;
+        int64:ends = 0i64 - 1i64;
+        int64:style = CODE_LINK;
+        int64:next = i + 1i64;
+        if (raw is_of_address(c)) {
+            next = raw run_end(t, i);
+            ends = raw address_end(t, i, next);
+            // `x.http://`: only letters count in front of the colon
+            if (ends < 0i64 && (raw byte_at(t, next)) == 58u8) {
+                begins_ = next;
+                while (begins_ > i) decreases begins_ { if (!(raw is_alpha(raw byte_at(t, begins_ - 1i64)))) { break; } begins_ = begins_ - 1i64; }
+                ends = raw address_end(t, begins_, next);
+            }
+            if (ends < 0i64) {
+                Spread:x = raw next_reminder(t, i, next);
+                if (x.from_ >= 0i64) { begins_ = x.from_; ends = x.to; style = STYLE_NONE; }
+            }
+        }
+        else if (c == 60u8) {
+            ends = raw address_end(t, i + 1i64, raw run_end(t, i + 1i64));
+            uint8:first = raw byte_at(t, i + 1i64);
+            bool:has_sign = first == 47u8 || first == 33u8 || first == 63u8;
+            if (ends < 0i64 && document && (raw is_alpha(raw byte_at(t, is (has_sign) : i + 2i64 : i + 1i64)))) {
+                int64:shut = raw mark_end(t, i);
+                if (shut > 0i64) {
+                    drop piece(d, o, true, CODE_COMMENT, raw part(t, from_, i));
+                    drop put_mark_of_html(d, o, raw part(t, i, shut + 1i64));
+                    i = shut + 1i64;
+                    from_ = i;
+                    continue;
+                }
+            }
+        }
+        else if (document && c == 64u8) { int64:e = raw letters_end(t, i + 1i64); if (e > i + 1i64) { ends = e; style = CODE_TYPE; } }
+        else if (document && c == 38u8) { int64:e = raw letters_end(t, i + 1i64); if (e > i + 1i64 && (raw byte_at(t, e)) == 59u8) { ends = e + 1i64; style = CODE_WORD; } }
+        if (ends < 0i64) { i = next; continue; }
+        if (style == CODE_LINK && (raw byte_at(t, ends)) == 62u8) { ends = ends + 1i64; }
+        drop piece(d, o, true, CODE_COMMENT, raw part(t, from_, begins_));
+        drop piece(d, o, true, style, raw part(t, begins_, ends));
+        i = ends;
+        from_ = i;
+    }
+    drop piece(d, o, true, CODE_COMMENT, raw from(t, from_));
+    pass NIL;
+};
+// Where a mark of HTML ends that begins at `at`, or -1. A > between quotes doesn't end it.
+func:mark_end = int64(string:t, int64:at) never fails {
+    int64:i = at;
+    while (i < t.len) unbounded {                              // each round goes on by a byte or more
+        uint8:c = raw byte_at(t, i);
+        if (c == 62u8) { pass i; }
+        int64:shut = is (c == 34u8) : raw find_byte(t, c, i + 1i64) : i;
+        i = (is (shut < 0i64) : i : shut) + 1i64;
+    }
+    pass 0i64 - 1i64;
+};
+func:is_of_name = bool(uint8:c) pure never fails { pass (raw is_word_byte(c)) || c == 58u8 || c == 45u8 || c == 46u8; };
+// `<a href="x">`
+func:put_mark_of_html = NIL(Desk->:d, Buf->:o, string:t) never fails {
+    int64:i = is (raw is_alpha(raw byte_at(t, 1i64))) : 1i64 : 2i64;
+    while (i < t.len) decreases t.len - i { if (!(raw is_of_name(raw byte_at(t, i)))) { break; } i = i + 1i64; }
+    drop piece(d, o, true, CODE_WORD, raw part(t, 0i64, i));
+    while (i < t.len - 1i64) unbounded {                       // each round goes on by a byte or more
+        uint8:c = raw byte_at(t, i);
+        int64:e = i + 1i64;
+        if (raw is_alnum(c)) {
+            while (e < t.len) decreases t.len - e { uint8:x = raw byte_at(t, e); if (!(raw is_alnum(x)) && x != 45u8) { break; } e = e + 1i64; }
+            drop piece(d, o, true, CODE_TYPE, raw part(t, i, e));
+        }
+        else if (c == 34u8 || c == 61u8) {
+            // A value without quotes goes up to the end
+            int64:from_ = is (c == 34u8) : i : i + 1i64;
+            int64:shut = is ((raw byte_at(t, from_)) == 34u8) : raw find_byte(t, 34u8, from_ + 1i64) : t.len - 2i64;
+            e = is (shut < i) : t.len - 1i64 : shut + 1i64;
+            drop piece(d, o, true, CODE_SIGN, raw part(t, i, e));
+        }
+        else { drop piece(d, o, true, is ((c == 47u8 || c == 63u8) && i == t.len - 2i64) : CODE_WORD : STYLE_NONE, raw part(t, i, e)); }
+        i = e;
+    }
+    drop piece(d, o, true, CODE_WORD, ">");
+    pass NIL;
+};
+
+// --- a line -----------------------------------------------------------------------------------------------------------------------------------------
+
+// Text up to the sign that ends it. A backslash takes the letter behind it along. The answer is where the line goes on, and `state` says whether
+// the text does so in the next one.
+func:put_literal = int64(Desk->:d, Buf->:o, bool:shows, string:t, int64:at, int64:begins_, uint8:ends_with, uint8->:state) never fails {
+    int64:from_ = begins_;
+    int64:i = at;
+    bool:is_raw = ends_with >= 128u8;
+    while (i < t.len) unbounded {                              // each round goes on by a byte or more
+        uint8:c = raw byte_at(t, i);
+        if (is_raw) {
+            // r#"..."#
+            int64:signs = (ends_with - 128u8) => int64;
+            if (c == 34u8) {
+                int64:k = 0i64;
+                while (k < signs) decreases signs - k { if ((raw byte_at(t, i + 1i64 + k)) != 35u8) { break; } k = k + 1i64; }
+                if (k == signs) { drop piece(d, o, shows, CODE_SIGN, raw part(t, from_, i + 1i64 + signs)); (<-state) = NOWHERE; pass i + 1i64 + signs; }
+            }
+            i = i + 1i64;
+            continue;
+        }
+        if (c == 92u8 && i + 1i64 < t.len) {
+            drop piece(d, o, shows, CODE_SIGN, raw part(t, from_, i));
+            int64:e = i + 2i64;
+            while (e < t.len) decreases t.len - e { if (((raw byte_at(t, e)) & 192u8) != 128u8) { break; } e = e + 1i64; }     // the letter may have several bytes
+            drop piece(d, o, shows, CODE_NUMBER, raw part(t, i, e));
+            i = e;
+            from_ = i;
+            continue;
+        }
+        i = i + 1i64;
+        if (c == ends_with) { drop piece(d, o, shows, CODE_SIGN, raw part(t, from_, i)); (<-state) = NOWHERE; pass i; }
+    }
+    drop piece(d, o, shows, CODE_SIGN, raw from(t, from_));
+    (<-state) = ends_with;
+    pass t.len;
+};
+// A comment up to its end. The same as above.
+func:put_block = int64(Desk->:d, Buf->:o, bool:shows, string:t, int64:at, int64:begins_, uint8:kind, uint8->:state) never fails {
+    int64:shut = raw find(t, "*/", at);
+    int64:ends = is (shut < 0i64) : t.len : shut + 2i64;
+    drop put_comment(d, o, shows, raw part(t, begins_, ends), kind == DOCUMENT);
+    (<-state) = is (shut < 0i64) : kind : NOWHERE;
+    pass ends;
+};
+// In Rust a comment may be inside of another one.
+func:put_nested_comment = int64(Desk->:d, Buf->:o, bool:shows, string:t, int64:at, int64:begins_, uint8:depth, uint8->:state) never fails {
+    int64:i = at;
+    uint8:deep = depth;
+    while (i < t.len && deep > 0u8) unbounded {                // each round goes on by a byte or more
+        uint8:c = raw byte_at(t, i);
+        uint8:next = raw byte_at(t, i + 1i64);
+        if (c == 47u8 && next == 42u8 && deep < 60u8) { deep = deep + 1u8; i = i + 2i64; }
+        else if (c == 42u8 && next == 47u8) { deep = deep - 1u8; i = i + 2i64; }
+        else { i = i + 1i64; }
+    }
+    drop put_comment(d, o, shows, raw part(t, begins_, i), false);
+    (<-state) = is (deep == 0u8) : NOWHERE : NESTED + deep;
+    pass i;
+};
+func:is_sign = bool(uint8:c) pure never fails {
+    pass (c >= 37u8 && c <= 47u8 && c != 39u8) || c == 33u8 || (c >= 58u8 && c <= 63u8) || (c >= 91u8 && c <= 94u8) || (c >= 123u8 && c <= 126u8);
+};
+func:is_alnum = bool(uint8:c) pure never fails { pass (raw is_alpha(c)) || (raw is_digit(c)); };
+// Whether something stands behind blanks that isn't a letter or a number. A line has to go on for that.
+func:sign_follows = bool(string:t, int64:at) never fails {
+    int64:i = raw blanks_end(t, at);
+    if (i >= t.len) { pass false; }
+    uint8:c = raw byte_at(t, i);
+    pass c < 128u8 && !(raw is_alnum(c));                      // an underscore counts as a sign
+};
+// The end of a type that somebody made, whose name goes from `at` to `e`, or `e` if it looks like something else.
+func:made_type_end = int64(string:t, int64:at, int64:e, Tongue:tongue) never fails {
+    if ((raw byte_at(t, e)) == 60u8) {
+        // Up to the last bracket with a name behind it
+        int64:k = t.len - 1i64;
+        while (k > e) decreases k {
+            if ((raw byte_at(t, k)) == 62u8 && (raw is_blank(raw byte_at(t, k + 1i64)))) {
+                int64:name = raw blanks_end(t, k + 1i64);
+                while (name < t.len) decreases t.len - name { uint8:c = raw byte_at(t, name); if (c != 42u8 && c != 38u8) { break; } name = name + 1i64; }
+                int64:last = raw word_end(t, name);
+                if (last > name) { if (raw sign_follows(t, last)) { pass k + 1i64; } }
+            }
+            k = k - 1i64;
+        }
+        pass e;
+    }
+    int64:two = raw blanks_end(t, e);
+    int64:two_end = raw word_end(t, two);
+    int64:three = raw blanks_end(t, two_end);
+    if (two == e || three == two_end || !(raw starts_word(raw byte_at(t, two))) || !(raw is_alpha(raw byte_at(t, three)))) { pass e; }
+    string:second = raw part(t, two, two_end);
+    if ((raw same(second, "struct")) || (raw same(second, "enum")) || (raw same(second, "union")) || (tongue == Tongue.Cpp && ((raw same(second, "class")) || (raw same(second, "typename"))))) { pass e; }
+    int64:last = three;
+    while (last < t.len) decreases t.len - last { if (!(raw is_alnum(raw byte_at(t, last)))) { break; } last = last + 1i64; }
+    pass is (raw sign_follows(t, last)) : two_end : e;
+};
+// Writes a line, or only finds out how it ends. The answer is what the next one begins in.
+pub func:put_code = uint8(Desk->:d, Buf->:o, bool:shows, string:t, Tongue:tongue, uint8:begins_in) never fails {
+    if (tongue == Tongue.Plain) { drop piece(d, o, shows, STYLE_NONE, t); pass NOWHERE; }
+    if (tongue == Tongue.Assembly) { drop put_assembly(d, o, shows, t); pass NOWHERE; }
+    bool:of_c = tongue == Tongue.C || tongue == Tongue.Cpp;
+    uint8:state = begins_in;
+    int64:i = 0i64;
+    if (state == COMMENT || state == DOCUMENT) { i = raw put_block(d, o, shows, t, 0i64, 0i64, state, @state); }
+    else if (state > NESTED && state < 128u8 && tongue == Tongue.Rust) { i = raw put_nested_comment(d, o, shows, t, 0i64, 0i64, state - NESTED, @state); }
+    else if (state != NOWHERE) { i = raw put_literal(d, o, shows, t, 0i64, 0i64, state, @state); }
+    // `again:` and other marks in a line of their own have no colour, and in C neither has `default:`
+    if (i == 0i64 && of_c) {
+        int64:name = raw blanks_end(t, 0i64);
+        int64:e = name;
+        while (e < t.len) decreases t.len - e { if (!(raw is_alnum(raw byte_at(t, e)))) { break; } e = e + 1i64; }
+        if (e > name && (raw byte_at(t, e)) == 58u8 && (raw blanks_end(t, e + 1i64)) == t.len && !(tongue == Tongue.Cpp && (raw is_among(WORDS_OF_CPP, raw part(t, name, e))))) { drop piece(d, o, shows, STYLE_NONE, t); pass NOWHERE; }
+    }
+    // Behind #include only what's included counts, and comments
+    bool:includes = false;
+    if (i == 0i64 && of_c) {
+        int64:first = raw blanks_end(t, 0i64);
+        if ((raw byte_at(t, first)) == 35u8) {
+            int64:word = raw blanks_end(t, first + 1i64);
+            i = raw word_end(t, word);
+            if (i == word) { i = first + 1i64; }
+            includes = raw begins(raw part(t, word, i), "include");
+            // #include_next is one too, and only the first part of it counts
+            if (includes) { i = word + 7i64; }
+            drop piece(d, o, shows, STYLE_NONE, raw part(t, 0i64, first));
+            drop piece(d, o, shows, CODE_WORD, raw part(t, first, i));
+            if (includes) {
+                int64:what = raw blanks_end(t, raw word_end(t, i));
+                int64:shut = is ((raw byte_at(t, what)) == 60u8) : raw find_byte(t, 62u8, what) : 0i64 - 1i64;
+                if (shut > 0i64) { drop piece(d, o, shows, STYLE_NONE, raw part(t, i, what)); drop piece(d, o, shows, CODE_SIGN, raw part(t, what, shut + 1i64)); i = shut + 1i64; }
+            }
+        }
+    }
+    string:words = is (tongue == Tongue.C) : raw copy_of(WORDS_OF_C) : is (tongue == Tongue.Cpp) : raw copy_of(WORDS_OF_CPP) : is (tongue == Tongue.Rust) : raw copy_of(WORDS_OF_RUST) : raw copy_of(WORDS_OF_NITPICK);
+    string:types = is (tongue == Tongue.C) : raw copy_of(TYPES_OF_C) : is (tongue == Tongue.Cpp) : raw copy_of(TYPES_OF_CPP) : is (tongue == Tongue.Rust) : raw copy_of(TYPES_OF_RUST) : raw copy_of(TYPES_OF_NITPICK);
+    while (i < t.len) unbounded {                              // each round goes on by a byte or more
+        uint8:c = raw byte_at(t, i);
+        uint8:next = raw byte_at(t, i + 1i64);
+        if (c == 47u8 && next == 47u8) {
+            // Of the comments of one line, only those with three strokes describe something
+            if ((raw byte_at(t, i + 2i64)) == 47u8) { drop put_comment(d, o, shows, raw from(t, i), true); } else { drop piece(d, o, shows, CODE_COMMENT, raw from(t, i)); }
+            break;
+        }
+        if (c == 47u8 && next == 42u8) {
+            if (tongue == Tongue.Rust) { i = raw put_nested_comment(d, o, shows, t, i + 2i64, i, 1u8, @state); continue; }
+            bool:document = (raw byte_at(t, i + 2i64)) == 42u8 && (raw byte_at(t, i + 3i64)) != 47u8;
+            i = raw put_block(d, o, shows, t, i + 2i64, i, is (document) : DOCUMENT : COMMENT, @state);
+            continue;
+        }
+        if (c == 34u8 || (c == 96u8 && tongue == Tongue.Nitpick)) { i = raw put_literal(d, o, shows, t, i + 1i64, i, c, @state); continue; }
+        if (c == 39u8) {
+            // In Rust, 'a without an end is the name of a lifetime
+            bool:is_letter_ = of_c || next == 92u8;
+            if (!is_letter_) { int64:e = i + 2i64; while (e < t.len) decreases t.len - e { if (((raw byte_at(t, e)) & 192u8) != 128u8) { break; } e = e + 1i64; } is_letter_ = (raw byte_at(t, e)) == 39u8 && next != 39u8; }
+            if (is_letter_) { i = raw put_literal(d, o, shows, t, i + 1i64, i, c, @state); if (!of_c) { state = NOWHERE; } continue; }
+            int64:e = raw word_end(t, i + 1i64);
+            drop piece(d, o, shows, STYLE_NONE, raw part(t, i, is (e == i + 1i64) : e : e));
+            i = e;
+            continue;
+        }
+        if (raw is_digit(c)) {
+            int64:e = is (of_c) : raw number_of_c(t, i) : raw number_of_others(t, i);
+            if (e > i) { drop piece(d, o, shows, is (includes) : STYLE_NONE : CODE_NUMBER, raw part(t, i, e)); i = e; continue; }
+            e = raw word_end(t, i);
+            drop piece(d, o, shows, STYLE_NONE, raw part(t, i, e));
+            i = e;
+            continue;
+        }
+        if (raw starts_word(c)) {
+            int64:e = raw word_end(t, i);
+            string:word = raw part(t, i, e);
+            if (tongue == Tongue.Rust && ((raw same(word, "r")) || (raw same(word, "br")) || (raw same(word, "b")) || (raw same(word, "c")))) {
+                int64:signs = 0i64;
+                while ((raw byte_at(t, e + signs)) == 35u8 && signs < 100i64) decreases 100i64 - signs { signs = signs + 1i64; }
+                if ((raw byte_at(t, e + signs)) == 34u8) { i = raw put_literal(d, o, shows, t, e + signs + 1i64, i, is (raw ends_in(word, "r")) : 128u8 + (signs =>! uint8) : 34u8, @state); continue; }
+                if (raw same(word, "b") && (raw byte_at(t, e)) == 39u8) { i = raw put_literal(d, o, shows, t, e + 1i64, i, 39u8, @state); state = NOWHERE; continue; }
+            }
+            if (!shows || includes) { drop piece(d, o, shows, STYLE_NONE, word); i = e; continue; }
+            if (raw is_among(words, word)) {
+                drop piece(d, o, shows, CODE_WORD, word);
+                i = e;
+                // The name behind it is a type's
+                if (of_c && ((raw same(word, "struct")) || (raw same(word, "enum")) || (raw same(word, "union")) || (raw same(word, "class")) || (raw same(word, "typename")))) {
+                    int64:name = raw blanks_end(t, e);
+                    int64:last = raw word_end(t, name);
+                    if (last > name && name > e) { drop piece(d, o, shows, STYLE_NONE, raw part(t, e, name)); drop piece(d, o, shows, CODE_TYPE, raw part(t, name, last)); i = last; }
+                }
+                continue;
+            }
+            if (raw is_among(types, word)) { drop piece(d, o, shows, CODE_TYPE, word); i = e; continue; }
+            // What gdb takes for a type that somebody made has no colour: `size_type const x;` with all of its second word, and `map<int, int> x;`
+            // with all between the brackets
+            if (of_c) {
+                int64:made = raw made_type_end(t, i, e, tongue);
+                if (made > e) { drop piece(d, o, shows, STYLE_NONE, raw part(t, i, made)); i = made; continue; }
+            }
+            // println!( and vec![ in Rust
+            bool:is_macro = tongue == Tongue.Rust && (raw byte_at(t, e)) == 33u8 && (raw byte_at(t, e + 1i64)) != 61u8;
+            bool:is_call = (raw byte_at(t, raw blanks_end(t, e))) == 40u8 || is_macro;
+            drop piece(d, o, shows, is (is_call) : CODE_CALL : STYLE_NONE, word);
+            i = e;
+            continue;
+        }
+        int64:e = i + 1i64;
+        bool:sign = raw is_sign(c);
+        while (e < t.len) decreases t.len - e {
+            uint8:x = raw byte_at(t, e);
+            if ((raw is_sign(x)) != sign || (raw is_word_byte(x)) || x == 34u8 || x == 39u8 || x == 96u8) { break; }
+            if (x == 47u8 && ((raw byte_at(t, e + 1i64)) == 47u8 || (raw byte_at(t, e + 1i64)) == 42u8)) { break; }
+            e = e + 1i64;
+        }
+        drop piece(d, o, shows, is (sign && !includes) : CODE_SIGN : STYLE_NONE, raw part(t, i, e));
+        i = e;
+    }
+    pass state;
+};
+
+// One instruction in each line, as the GNU assembler and ours have it.
+func:put_assembly = NIL(Desk->:d, Buf->:o, bool:shows, string:t) never fails {
+    if (!shows) { pass NIL; }
+    int64:i = 0i64;
+    bool:first = true;                                         // an instruction or a directive may stand here
+    while (i < t.len) unbounded {                              // each round goes on by a byte or more
+        uint8:c = raw byte_at(t, i);
+        if (c == 35u8 || (c == 47u8 && ((raw byte_at(t, i + 1i64)) == 47u8 || (raw byte_at(t, i + 1i64)) == 42u8))) { drop piece(d, o, true, CODE_COMMENT, raw from(t, i)); break; }
+        if (c == 34u8) { uint8:state = NOWHERE; i = raw put_literal(d, o, true, t, i + 1i64, i, c, @state); continue; }
+        if (c == 37u8) { int64:e = raw word_end(t, i + 1i64); drop piece(d, o, true, is (e > i + 1i64) : CODE_TYPE : CODE_SIGN, raw part(t, i, e)); i = e; continue; }
+        // $1 and $-1
+        int64:digits_ = is (c == 36u8 && (raw byte_at(t, i + 1i64)) == 45u8) : i + 2i64 : is (c == 36u8) : i + 1i64 : i;
+        if (raw is_digit(raw byte_at(t, digits_))) { int64:e = raw word_end(t, digits_); drop piece(d, o, true, CODE_NUMBER, raw part(t, i, e)); i = e; continue; }
+        if ((raw starts_word(c)) || c == 46u8) {
+            int64:e = i;
+            while (e < t.len) decreases t.len - e { uint8:x = raw byte_at(t, e); if (!((raw is_word_byte(x)) || x == 46u8 || x == 36u8)) { break; } e = e + 1i64; }
+            bool:is_label = (raw byte_at(t, e)) == 58u8;
+            drop piece(d, o, true, is (is_label && first) : CODE_CALL : is (first) : CODE_WORD : STYLE_NONE, raw part(t, i, e));
+            // Behind a prefix comes the instruction itself
+            string:word = raw part(t, i, e);
+            bool:is_prefix = (raw same(word, "lock")) || (raw begins(word, "rep")) || (raw same(word, "notrack")) || (raw same(word, "bnd")) || (raw same(word, "data16"));
+            if (!is_label && !is_prefix) { first = false; }
+            i = e;
+            continue;
+        }
+        if (c == 59u8) { first = true; }
+        drop piece(d, o, true, is (raw is_sign(c)) : CODE_SIGN : STYLE_NONE, raw part(t, i, i + 1i64));
+        i = i + 1i64;
+    }
+    pass NIL;
+};

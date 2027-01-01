@@ -682,7 +682,8 @@ TALKS = {
     "LLVM's library": ("containers-libcxx", questions("llvm-library")),
     **{p: (p, questions(p)) for p in ("constness", "named", "explored", "explored-too")},
     **{p: (p, questions("arguments")) for p in ("arguments", "arguments-clang")},
-    **alone("mixed", "mixed", "mixed"),
+    **alone("mixed", "mixed", "mixed"), "unreadable": ("unreadable", questions("unreadable")), "coloured": ("coloured", questions("colours")), **alone("styles", "calls", "styles"),
+    "coloured in C++": ("coloured-cpp", lambda: ["set listsize unlimited", "list tokens.cc:1,400"]),
     **alone("settings values", "values", "settings-values"), **alone("settings calls", "calls", "settings-calls"), **alone("settings boxes", "boxes", "settings-boxes"),
     **alone("settings objects", "objects", "settings-objects"), **alone("settings containers", "containers", "settings-containers"), **alone("settings parts", "parts", "settings-parts"),
     # Rust

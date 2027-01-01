@@ -34,6 +34,7 @@ use "./breaks.npk".*;
 use "./printing.npk".*;
 use "./interp.npk".*;
 use "./plain.npk".*;
+use "../front/colours.npk".*;
 
 func:own_name = string(Desk->:d, int64:i) never fails { pass raw copy_of(string_from_bytes(d.own[i].name.ptr, d.own[i].name.len)); };
 func:own_text = string(Desk->:d, int64:i) never fails { pass raw copy_of(string_from_bytes(d.own[i].text.ptr, d.own[i].text.len)); };
@@ -421,7 +422,7 @@ func:define = NIL(Desk->:d, string:words, Line->:l) never fails {
             if (!(raw yes_or_else(d, "Proceed? ", "Not confirmed."))) { pass NIL; }
         }
     }
-    drop tell_how(d, l, string_concat(string_concat("Type commands for definition of \"", words), "\"."));
+    drop tell_how(d, l, string_concat(string_concat("Type commands for definition of \"", raw styled(d, STYLE_COMMAND, words)), "\"."));
     Lines_:b = raw block_behind(d, l, 0i64, false);
     if (!b.good) { pass NIL; }
     int64:i = raw defined_as(d, n.name);
@@ -452,7 +453,7 @@ func:document = NIL(Desk->:d, string:words, Line->:l) never fails {
     if (!n.good) { pass NIL; }
     if (n.id < 0i64) { drop wrong_name(d, Code.CliCommand, "Undefined command: \"", words, "\"."); pass NIL; }
     if (n.id < COMMAND_COUNT) { drop wrong_name(d, Code.CliWords, "Command \"", words, "\" is built-in."); pass NIL; }
-    drop tell_how(d, l, string_concat(string_concat("Type documentation for \"", words), "\"."));
+    drop tell_how(d, l, string_concat(string_concat("Type documentation for \"", raw styled(d, STYLE_COMMAND, words)), "\"."));
     Lines_:b = raw block_behind(d, l, 0i64, true);
     string:t = raw copy_of(b.text);
     if (raw ends_in(t, "\n")) { t = raw copy_of(raw part(t, 0i64, t.len - 1i64)); }
@@ -480,7 +481,7 @@ pub func:sorted_own = List<int64>(Desk->:d) never fails {
 };
 func:show_own = NIL(Desk->:d, int64:i) never fails {
     drop say(d, is (d.own[i].prefix) : "User prefixcommand \"" : "User command \"");
-    drop say(d, raw own_name(d, i));
+    drop say_styled(d, STYLE_COMMAND, raw own_name(d, i));
     drop say(d, "\":\n");
     if (d.own[i].prefix && d.own[i].text.len == 0i64) { pass NIL; }
     drop say_lines(d, raw own_text(d, i), 2i64);
@@ -611,7 +612,7 @@ func:pipe = NIL(Desk->:d, string:words) never fails {
     if (command.len == 0i64) { command = raw copy_of(string_from_bytes(d.before.ptr, d.before.len)); }
     if (command.len == 0i64) { drop wrong(d, Code.CliWords, "No previous command to relaunch"); pass NIL; }
     drop write_out(d);
-    string:said = raw said_by_command(d, command);
+    string:said = raw said_by_command(d, command, false);
     if (d.failed && said.len == 0i64) { pass NIL; }
     int64:file = raw k_memory_file();
     if (file < 0i64) { drop wrong_name(d, Code.FileAccess, "Can't keep what the command said: ", raw errno_words(0i64 - file), "."); pass NIL; }
@@ -630,8 +631,10 @@ func:pipe = NIL(Desk->:d, string:words) never fails {
     drop note_shell(d, r);
     pass NIL;
 };
-// Does a command, and gives what it says instead of writing it.
-pub func:said_by_command = string(Desk->:d, string:command) never fails {
+// Does a command, and gives what it says instead of writing it. What another program gets has no colours.
+pub func:said_by_command = string(Desk->:d, string:command, bool:coloured) never fails {
+    bool:before = d.uncoloured;
+    d.uncoloured = before || !coloured;
     int64:from_ = d.out.len;
     int64:base = d.lines.count;
     d.held = d.held + 1i64;
@@ -639,6 +642,7 @@ pub func:said_by_command = string(Desk->:d, string:command) never fails {
     drop hand_on(d);
     drop do_lines(d, base);
     d.held = d.held - 1i64;
+    d.uncoloured = before;
     string:said = raw unbroken(raw from(raw buf_view(@d.out), from_));
     d.out.len = from_;
     pass said;

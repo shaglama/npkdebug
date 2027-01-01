@@ -27,6 +27,7 @@ use "./settings.npk".*;
 use "./table.npk".*;
 use "../dwarf/forms.npk".*;
 use "../io/calls.npk".*;
+use "../front/colours.npk".*;
 
 // --- sections -----------------------------------------------------------------------------------------------------------------------------
 
@@ -143,13 +144,15 @@ func:line_tables = NIL(Desk->:d, string:words) never fails {
             if (of.i != d.s.units[u].image.i) {
                 of = d.s.units[u].image;
                 drop say(d, "objfile: ");
-                drop say_line(d, raw name_text(@d.s, d.s.images[of.i].path));
+                drop say_styled(d, STYLE_FILE, raw copy_of(raw name_text(@d.s, d.s.images[of.i].path)));
+                drop say_line(d, "");
             }
             drop say(d, "compunit_symtab: ");
             drop say_line(d, raw said_text(n.name));
             drop say(d, "symtab: ");
-            drop say_line(d, full);
-            drop say(d, "INDEX  LINE   REL-ADDRESS        UNREL-ADDRESS      IS-STMT PROLOGUE-END EPILOGUE-BEGIN \n");
+            drop say_styled(d, STYLE_FILE, full);
+            drop say_line(d, "");
+            drop say_titles(d, "INDEX  LINE   REL-ADDRESS        UNREL-ADDRESS      IS-STMT PROLOGUE-END EPILOGUE-BEGIN ");
             int64:index = 0i64;
             for (int64:r in l.first...(l.first + l.count)) {
                 LineRow:x = d.src.rows[r];
@@ -221,7 +224,7 @@ func:add_to_path = NIL(Desk->:d, string:words) never fails {
         if (one.len == 0i64) { continue; }
         if (raw begins(one, "~")) { one = string_concat(raw from_environment(d, "HOME"), raw from(one, 1i64)); }
         one = raw absolute(one);
-        if (!(raw is_folder(raw k_facts(one, d.b)))) { drop warn(d, string_concat(raw copy_of(one), ": No such file or directory")); }
+        if (!(raw is_folder(raw k_facts(one, d.b)))) { drop warn(d, string_concat(raw styled(d, STYLE_FILE, one), ": No such file or directory")); }
         if (front.len > 0i64) { front = string_concat(front, ":"); }
         front = string_concat(front, one);
     }

@@ -49,6 +49,7 @@ use "../lang/exceptions.npk".*;
 use "../lang/npk.npk".*;
 use "./input.npk".*;
 use "../run/forks.npk".*;
+use "../front/colours.npk".*;
 
 // --- break -----------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -195,10 +196,10 @@ pub func:say_stop = NIL(Desk->:d, int64:row) never fails {
     if (t.location_count == 0i64) { drop say(d, " ("); drop say(d, raw stop_text(d, t.place)); drop say_line(d, ") pending."); pass NIL; }
     Location:l = d.s.locations[t.first_location.i];
     drop say(d, is (raw is_resolver(d, t)) : " at gnu-indirect-function resolver at " : " at ");
-    drop say_hex(d, l.address);
+    drop put_styled_address(d, @d.out, l.address);
     if (t.location_count > 1i64 && l.line == 0i64) { drop say(d, " ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
     if (t.location_count > 1i64) { drop say(d, ": "); drop say(d, d.place_front); drop say(d, raw stop_text(d, t.place)); drop say(d, ". ("); drop say_number(d, t.location_count); drop say_line(d, " locations)"); pass NIL; }
-    if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) { drop say(d, is (raw is_nearby(d, l.address)) : ": near file " : ": file "); drop say(d, raw name_text(@d.s, l.file)); drop say(d, ", line "); drop say_number(d, l.line); drop say(d, "."); }
+    if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) { drop say(d, is (raw is_nearby(d, l.address)) : ": near file " : ": file "); drop say_styled(d, STYLE_FILE, raw copy_of(raw name_text(@d.s, l.file))); drop say(d, ", line "); drop put_styled_line(d, @d.out, l.line); drop say(d, "."); }
     drop say_line(d, "");
     pass NIL;
 };
@@ -348,7 +349,7 @@ func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:tempor
                         last = raw make_break_there(d, string_concat(string_concat(front, choice[i]), rest), kind, temporary, quiet);
                         if (last == 0i64) { pass 0i64; }
                     }
-                    if (choice.count > 1i64) { drop warn(d, "Multiple breakpoints were set.\nUse the \"delete\" command to delete unwanted breakpoints."); }
+                    if (choice.count > 1i64) { drop warn(d, string_concat(string_concat("Multiple breakpoints were set.\nUse the \"", raw styled(d, STYLE_COMMAND, "delete")), "\" command to delete unwanted breakpoints.")); }
                     pass last;
                 }
             }
@@ -453,7 +454,7 @@ func:say_others = NIL(Desk->:d, int64:row, Location:at) never fails {
         if (!t.enabled) { drop say(d, " (disabled)"); }
     }
     drop say(d, " also set at pc ");
-    drop say_hex(d, address);
+    drop put_styled_address(d, @d.out, address);
     drop say_line(d, ".");
     pass NIL;
 };
@@ -935,7 +936,7 @@ func:kind_word = string(StopKind:k) pure never fails {
     pass "catchpoint";
 };
 func:put_location = NIL(Desk->:d, Location:l, string:place) never fails {
-    drop put_address(@d.out, l.address);
+    drop put_styled_long(d, @d.out, l.address);
     drop put_byte(@d.out, 32u8);
     // What's at another program's address only its own files know
     int64:here_ = d.run.here_space;
@@ -953,21 +954,24 @@ func:put_spot = NIL(Desk->:d, Location:l, string:place) never fails {
         string:name = is (l.function.of.i != 0i64) : raw function_known_as(d, l.function, false) : is (nearby) : raw function_of_code(d, l.address) : "";
         if (name.len > 0i64) { 
             // Where it's too long, it goes on below in the same column
-            int64:column = d.out.len - 1i64 - (raw find_last_byte(raw buf_view(@d.out), 10u8));
+            int64:column = raw shown_len(@d.out, (raw find_last_byte(raw buf_view(@d.out), 10u8)) + 1i64);
             drop say(d, "in ");
-            drop say(d, name);
+            drop say_styled(d, STYLE_FUNCTION, name);
             drop say(d, " ");
             drop may_break(d, @d.out, column);
             drop say(d, is (nearby) : "near " : "at ");
         }
-        drop say(d, raw name_text(@d.s, l.file));
+        drop say_styled(d, STYLE_FILE, raw copy_of(raw name_text(@d.s, l.file)));
         drop say(d, ":");
-        drop say_number(d, l.line);
+        drop put_styled_line(d, @d.out, l.line);
         pass NIL;
     }
     // A probe is known by its name
     if (raw begins(place, "-probe")) { drop say(d, place); pass NIL; }
+    // As with gdb, a place that's only an address has no colours
+    d.uncoloured = true;
     discard(raw put_symbol(d, @d.out, l.address, false, false));
+    d.uncoloured = false;
     pass NIL;
 };
 // What a stop that has no address is about.
@@ -980,13 +984,13 @@ func:say_what = NIL(Desk->:d, Stop:t, int64:row) never fails {
     }
     if (t.kind == StopKind.CatchSignal) {
         drop say(d, is ((raw find_byte(words, 32u8, 0i64)) > 0i64) : "signals \"" : "signal \"");
-        drop say(d, is (words.len == 0i64) : "<standard signals>" : is (raw same(words, "all")) : "<any signal>" : raw signals_listed(words));
+        drop say_styled(d, is (words.len == 0i64 || (raw same(words, "all"))) : STYLE_METADATA : STYLE_NONE, is (words.len == 0i64) : "<standard signals>" : is (raw same(words, "all")) : "<any signal>" : raw signals_listed(words));
         drop say(d, "\" ");
         pass NIL;
     }
     if (t.kind == StopKind.CatchCall) {
         drop say(d, is ((raw find_byte(words, 32u8, 0i64)) > 0i64) : "syscalls \"" : "syscall \"");
-        drop say(d, is (words.len == 0i64) : "<any syscall>" : raw calls_listed(words, false));
+        if (words.len == 0i64) { drop say_styled(d, STYLE_METADATA, "<any syscall>"); } else { drop say(d, raw calls_listed(words, false)); }
         drop say(d, "\" ");
         pass NIL;
     }
@@ -1065,9 +1069,9 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails 
         }
     }
     else if (raw is_break(t.kind)) {
-        if (t.location_count == 0i64) { from_ = d.out.len; drop say(d, "<PENDING>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say(d, raw stop_text(d, t.place)); }
+        if (t.location_count == 0i64) { from_ = d.out.len; drop say_styled(d, STYLE_METADATA, "<PENDING>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say(d, raw stop_text(d, t.place)); }
         else if (!(raw is_spread(d, t))) { drop put_location(d, d.s.locations[t.first_location.i], raw copy_of(raw stop_text(d, t.place))); }
-        else { from_ = d.out.len; drop say(d, "<MULTIPLE>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); }
+        else { from_ = d.out.len; drop say_styled(d, STYLE_METADATA, "<MULTIPLE>"); drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); }
     }
     else { from_ = d.out.len; drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say_what(d, t, row); }
     drop say_line(d, "");
@@ -1138,9 +1142,10 @@ func:info_breakpoints = NIL(Desk->:d, string:words, bool:only_watches) never fai
     int64:kinds = 15i64;
     for (int64:i in 0i64...rows.count) { if (d.s.stops[rows[i]].kind == StopKind.WatchRead) { kinds = 16i64; } }
     for (int64:i in 0i64...rows.count) { if (raw is_resolver(d, d.s.stops[rows[i]])) { kinds = 23i64; } }
-    drop say(d, "Num     Type");
-    drop put_times(@d.out, 32u8, kinds - 4i64);
-    drop say_line(d, is (wide) : "Disp Enb Address            What" : "Disp Enb Address    What");
+    string[6]:titles = ["Num", "Type", "Disp", "Enb", "Address", "What"];
+    int64[6]:widths = [8i64, kinds, 5i64, 4i64, is (wide) : 19i64 : 11i64, 0i64];
+    for (int64:i in 0i64...6i64) { int64:from_ = d.out.len; drop say_styled(d, STYLE_TITLE, titles[i]); drop pad(@d.out, from_, widths[i]); }
+    drop say_line(d, "");
     uint64:last = 0u64;
     bool:some = false;
     bool:unfit = false;

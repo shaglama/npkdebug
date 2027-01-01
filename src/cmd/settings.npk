@@ -25,6 +25,7 @@ use "./breaks.npk".*;
 use "../io/paths.npk".*;
 use "./plain.npk".*;
 use "./files.npk".*;
+use "../front/colours.npk".*;
 
 pub fixed int64:NO_LIMIT = 0i64 - 1i64;
 
@@ -74,6 +75,9 @@ func:keep = NIL(Desk->:d, int64:id, string:value, int64:number) never fails {
         if (id == S_CHARSET || id == S_TARGET_CHARSET) { drop learn_charset(d, value); }
     }
     if (id == S_LOGGING_ENABLED && d.values.count == SETTING_COUNT) { drop switch_log(d, number == 1i64); }
+    if (id == S_STYLE_ENABLED && number == 1i64 && d.values.count == SETTING_COUNT && !(raw may_be_styled(d))) {
+        drop warn(d, "The current terminal doesn't support styling.  Styled output might not appear as expected.");
+    }
     // How far the stack goes depends on these, so it's asked again
     if (id == S_BACKTRACE_LIMIT || id == S_BACKTRACE_PAST_ENTRY || id == S_BACKTRACE_PAST_MAIN) {
         FrameId:here = d.s.here_frame;
@@ -203,6 +207,14 @@ func:list_words = NIL(Buf->:o, string:words, string:mark) never fails {
     pass NIL;
 };
 
+// The terminal may not have the colour: then it's the one it has instead. What a setting begins with stays as it is.
+func:keep_colour = NIL(Desk->:d, int64:id, int64:colour) never fails {
+    int64:c = is (d.values.count == SETTING_COUNT) : raw colour_that_fits(d, colour) : colour;
+    Buf:shown = raw buf_new();
+    drop put_colour_setting(@shown, c);
+    drop keep(d, id, raw buf_take(@shown), c);
+    pass NIL;
+};
 // A colour: a name, a number of the terminal's table, or #RRGGBB.
 func:set_colour = NIL(Desk->:d, int64:id, string:v, string:names) never fails {
     if (v.len == 0i64) {
@@ -214,7 +226,7 @@ func:set_colour = NIL(Desk->:d, int64:id, string:v, string:names) never fails {
     if ((raw byte_at(v, 0i64)) == 35u8) {
         Number:h = raw digits(v, 1i64, 16u64);
         if (v.len != 7i64 || h.len != 6i64) { drop wrong(d, Code.CliWords, "Argument required (invalid RGB hex triplet format)."); pass NIL; }
-        drop keep(d, id, v, 16777216i64 + (h.value =>! int64));
+        drop keep_colour(d, id, MIXED + (h.value =>! int64));
         pass NIL;
     }
     if ((raw begins(v, "-")) && (raw is_digit(raw byte_at(v, 1i64)))) {
@@ -229,13 +241,13 @@ func:set_colour = NIL(Desk->:d, int64:id, string:v, string:names) never fails {
         Number:n = raw digits(v, 0i64, 10u64);
         if (n.len != v.len) { drop wrong_name(d, Code.CliWords, "Expected integer at: ", v, ""); pass NIL; }
         if (!n.good || n.value > 255u64) { drop wrong_name(d, Code.CliWords, "integer ", v, " out of range"); pass NIL; }
-        drop keep(d, id, v, n.value =>! int64);
+        drop keep_colour(d, id, NUMBERED + (n.value =>! int64));
         pass NIL;
     }
     int64:c = raw choice_of(names, v);
     if (c == NOT_THERE) { drop wrong_name(d, Code.CliWords, "Expected integer at: ", v, ""); pass NIL; }
     if (c == NOT_CLEAR) { drop wrong_name(d, Code.CliWords, "Ambiguous item \"", v, "\"."); pass NIL; }
-    drop keep(d, id, raw choice_named(names, c), c - 1i64);
+    drop keep_colour(d, id, c - 1i64);
     pass NIL;
 };
 
@@ -324,9 +336,7 @@ pub func:settings_begin = NIL(Desk->:d) never fails {
     // The folder where npkdebug was started has its history
     drop set_value(d, S_HISTORY_FILENAME, raw absolute(".npkdebug_history"));
     // Colours and signs are for a terminal that has them, and for who wants them
-    string:kind = raw from_environment(d, "TERM");
-    bool:styled = !d.s.options.batch && kind.len > 0i64 && !(raw same(kind, "dumb")) && (raw from_environment(d, "NO_COLOR")).len == 0i64;
-    drop set_value(d, S_STYLE_ENABLED, is (styled) : "on" : "off");
+    drop set_value(d, S_STYLE_ENABLED, is (!d.s.options.batch && (raw may_be_styled(d)) && (raw from_environment(d, "NO_COLOR")).len == 0i64) : "on" : "off");
     pass NIL;
 };
 
@@ -474,8 +484,17 @@ pub func:say_sentence = NIL(Desk->:d, int64:id) never fails {
         at = next;
     }
     int64:hole = raw find_byte(s, 1u8, 0i64);
-    drop say(d, raw part(s, 0i64, hole));
-    if ((raw has_escapes(id)) && id != S_STYLE_ERROR_PREFIX && id != S_STYLE_WARNING_PREFIX) { drop put_escaped(@d.out, value); } else { drop say(d, value); }
+    int64:style = raw style_of_setting(id);
+    int64:shows = is (style == STYLE_NONE) : 0i64 - 1i64 : raw find(s, "\" style", 0i64);
+    if (shows > 4i64) {
+        // `The "address" style` looks like one
+        drop say(d, raw part(s, 0i64, 4i64));
+        drop say_styled(d, style, raw part(s, 4i64, shows + 7i64));
+        drop say(d, raw part(s, shows + 7i64, hole));
+    }
+    else { drop say(d, raw part(s, 0i64, hole)); }
+    if (id == S_HISTORY_FILENAME || id == S_EXEC_WRAPPER || id == S_LOGGING_FILE || id == S_SYSROOT) { drop say_styled(d, STYLE_FILE, value); }
+    else if ((raw has_escapes(id)) && id != S_STYLE_ERROR_PREFIX && id != S_STYLE_WARNING_PREFIX) { drop put_escaped(@d.out, value); } else { drop say(d, value); }
     drop say_line(d, raw part(s, hole + 1i64, ends));
     pass NIL;
 };
@@ -500,7 +519,7 @@ pub func:show_setting = bool(Desk->:d, string:words) never fails {
     // A group: all that's in it, each behind its name
     for (int64:i in 0i64...SETTING_COUNT) {
         string:n = raw setting_name(i);
-        if (raw begins(n, raw buf_view(@name))) { drop say(d, n); drop say(d, ":  "); drop say_sentence(d, i); }
+        if (raw begins(n, raw buf_view(@name))) { drop say_styled(d, STYLE_COMMAND, n); drop say(d, ":  "); drop say_sentence(d, i); }
     }
     pass true;
 };

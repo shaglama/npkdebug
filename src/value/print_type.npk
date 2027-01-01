@@ -15,6 +15,7 @@ use "../dwarf/entries.npk".*;
 use "../contracts/dwarf_spec.npk".*;
 use "../lang/language.npk".*;
 use "../lang/rust.npk".*;
+use "../front/colours.npk".*;
 
 // How a type is said: a name such as `int`, and around the thing that has it, stars, brackets and parameters.
 pub struct:Declared = { TypeId:base; string:front; string:around; string:nick; };           // `front` has const and the like; `nick` is another name for the base, or empty
@@ -186,7 +187,7 @@ pub func:put_values = NIL(Desk->:d, Buf->:o, TypeId:t) never fails {
         TypePart:p = raw type_part(d, t, i);
         if (i > 0i64) { drop put(o, ", "); }
         if (d.types.for_screen) { drop may_break(d, o, 4i64); }
-        drop put(o, raw name_text(@d.s, p.name));
+        drop put_styled(d, o, STYLE_VARIABLE, raw name_text(@d.s, p.name));
         if (p.at != due) {
             drop put(o, " = ");
             if (d.s.types[t.i].has_sign) { drop put_signed(o, p.at); } else { drop put_unsigned(o, p.at =>! uint64); }
@@ -228,11 +229,11 @@ pub func:put_opened = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:indent
     else {
         drop put(o, "{\n");
         int64:n = raw part_count(d, b);
-        if (k.declared_only) { drop put_times(o, 32u8, indent + 4i64); drop put(o, "<incomplete type>\n"); }
+        if (k.declared_only) { drop put_times(o, 32u8, indent + 4i64); drop put_styled(d, o, STYLE_METADATA, "<incomplete type>"); drop put_byte(o, 10u8); }
         int64:fields = 0i64;
         for (int64:i in 0i64...n) { if (!(is_class && (raw is_left_out(d, raw type_part(d, b, i))))) { fields = fields + 1i64; } }
         int64:start = o.len;
-        if (n == 0i64 && !k.declared_only && !is_class) { drop put_times(o, 32u8, indent + 4i64); drop put(o, "<no data fields>\n"); }
+        if (n == 0i64 && !k.declared_only && !is_class) { drop put_times(o, 32u8, indent + 4i64); drop put_styled(d, o, STYLE_METADATA, "<no data fields>"); drop put_byte(o, 10u8); }
         for (int64:i in 0i64...n) {
             TypePart:p = raw type_part(d, b, i);
             if (is_class) {
@@ -242,14 +243,14 @@ pub func:put_opened = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:indent
             drop put_times(o, 32u8, indent + 4i64);
             if (k.kind == TypeKind.Flags) {
                 drop put(o, raw type_name(d, p.type));
-                if (p.name.i != 0i64) { drop put_byte(o, 32u8); drop put(o, raw name_text(@d.s, p.name)); }
+                if (p.name.i != 0i64) { drop put_byte(o, 32u8); drop put_styled(d, o, STYLE_VARIABLE, raw name_text(@d.s, p.name)); }
                 drop put(o, " @");
                 drop put_signed(o, p.bit_at => int64);
                 drop put(o, ";\n");
                 continue;
             }
             if (p.shared) { drop put(o, "static "); }
-            drop put_opened(d, o, p.type, raw copy_of(raw name_text(@d.s, p.name)), indent + 4i64, depth - 1i64);
+            drop put_opened(d, o, p.type, raw styled(d, STYLE_VARIABLE, raw name_text(@d.s, p.name)), indent + 4i64, depth - 1i64);
             if (p.bit_len != 0i32) { drop put(o, " : "); drop put_signed(o, p.bit_len => int64); }
             drop put(o, ";\n");
         }
@@ -257,7 +258,7 @@ pub func:put_opened = NIL(Desk->:d, Buf->:o, TypeId:t, string:name, int64:indent
             if (!d.types.no_methods) { drop put_methods(d, o, b, indent, @section); }
             drop put_nested(d, o, b, indent, 0i64);
             if (!d.types.no_typedefs) { drop put_typedefs(d, o, b, indent, @section); }
-            if (o.len == start) { drop put_times(o, 32u8, indent + 4i64); drop put(o, "<no data fields>\n"); }
+            if (o.len == start) { drop put_times(o, 32u8, indent + 4i64); drop put_styled(d, o, STYLE_METADATA, "<no data fields>"); drop put_byte(o, 10u8); }
         }
         if (made_nicks) { drop end_nicks(d); }
         drop put_times(o, 32u8, indent);

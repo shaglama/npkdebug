@@ -42,6 +42,7 @@ use "../lang/rust_call.npk".*;
 use "../lang/rust.npk".*;
 use "../lang/rust_work.npk".*;
 use "../lang/npk.npk".*;
+use "../front/colours.npk".*;
 
 func:how_often = int64(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { pass 1i64; }
@@ -139,12 +140,16 @@ func:show_returned = NIL(Desk->:d, ValueId:v) never fails {
         if ((raw quiet_from(d)) >= 0i64) { pass NIL; }
         drop say(d, "Value returned is $");
         drop say_number(d, number);
-        drop say_line(d, " = <not displayed>");
+        drop say(d, " = ");
+        drop say_styled(d, STYLE_METADATA, "<not displayed>");
+        drop say_line(d, "");
         pass NIL;
     }
     Look:l = raw look_now(d);
     Buf:o = raw buf_new();
+    d.uncoloured = true;
     drop put_value(d, @o, v, @l);
+    d.uncoloured = false;
     if (d.failed) { drop buf_free(@o); pass NIL; }
     int64:n = raw put_in_history(d, v);
     if ((raw quiet_from(d)) >= 0i64) { drop buf_free(@o); pass NIL; }
@@ -496,7 +501,7 @@ func:info_skip = NIL(Desk->:d, string:words) never fails {
         if (words.len == 0i64) { drop say_line(d, "Not skipping any files or functions."); } else { drop say(d, "No skiplist entries found with number "); drop say(d, words); drop say_line(d, "."); }
         pass NIL;
     }
-    drop say_line(d, "Num   Enb Glob File                 RE Function");
+    drop say_titles(d, "Num   Enb Glob File                 RE Function");
     for (int64:k in 0i64...rows.count) {
         int64:i = rows[k];
         string:file = raw copy_of(string_from_bytes(d.run.skip_files[i].ptr, d.run.skip_files[i].len));
@@ -507,10 +512,11 @@ func:info_skip = NIL(Desk->:d, string:words) never fails {
         drop say(d, is (d.run.skip_state[i] == 1i64) : "y" : "n");
         drop say(d, is (d.run.skip_glob[i]) : "      y " : "      n ");
         from_ = d.out.len;
-        drop say(d, raw either(file.len > 0i64, file, "<none>"));
+        drop say_styled(d, is (file.len > 0i64) : STYLE_FILE : STYLE_METADATA, raw either(file.len > 0i64, file, "<none>"));
         drop pad(@d.out, from_, 20i64);
         drop say(d, is (d.run.skip_pattern[i]) : "  y " : "  n ");
-        drop say_line(d, raw either(function.len > 0i64, function, "<none>"));
+        drop say_styled(d, is (function.len > 0i64) : STYLE_FUNCTION : STYLE_METADATA, raw either(function.len > 0i64, function, "<none>"));
+        drop say_line(d, "");
     }
     pass NIL;
 };

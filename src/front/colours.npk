@@ -1,0 +1,288 @@
+// Colours at a terminal: what's an address, a name or the number of a line is told by them, and parts of a source line too (plan doc 02
+// §2, WP-40).
+//
+// Whoever writes a text says what its parts are: a mark of three bytes stands in front of a part and another one behind it. No text has
+// such bytes, and nothing that counts columns counts them. They're made what the terminal understands when the text is written out, as
+// the settings `style ...` say then. Without colours nobody puts any marks.
+
+mod:colours;
+
+use "../cmd/gdb_names.npk".*;
+use "../cmd/plain.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/table.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../cmd/running.npk".*;
+use "../io/region.npk".*;
+
+// What a part is. The first ones have settings, in this order; those behind belong to source text and to nothing else.
+pub fixed int64:STYLE_NONE      = 0i64;          // the mark behind a part
+pub fixed int64:STYLE_ADDRESS   = 1i64;
+pub fixed int64:STYLE_COMMAND   = 2i64;
+pub fixed int64:STYLE_FILE      = 3i64;
+pub fixed int64:STYLE_FUNCTION  = 4i64;
+pub fixed int64:STYLE_HIGHLIGHT = 5i64;
+pub fixed int64:STYLE_LINE      = 6i64;
+pub fixed int64:STYLE_METADATA  = 7i64;
+pub fixed int64:STYLE_TITLE     = 8i64;
+pub fixed int64:STYLE_VARIABLE  = 9i64;
+pub fixed int64:STYLE_VERSION   = 10i64;
+pub fixed int64:STYLE_COMMENT   = 11i64;         // of instructions
+pub fixed int64:STYLE_IMMEDIATE = 12i64;
+pub fixed int64:STYLE_MNEMONIC  = 13i64;
+pub fixed int64:STYLE_REGISTER  = 14i64;
+pub fixed int64:STYLE_BORDER    = 15i64;         // around a window of the full screen, and around the one that gets the keys
+pub fixed int64:STYLE_ACTIVE    = 16i64;
+fixed int64:LAST_WITH_SETTINGS  = 16i64;
+pub fixed int64:CODE_WORD       = 17i64;         // of source text, as gdb has it
+pub fixed int64:CODE_TYPE       = 18i64;
+pub fixed int64:CODE_SIGN       = 19i64;         // also a text
+pub fixed int64:CODE_NUMBER     = 20i64;
+pub fixed int64:CODE_COMMENT    = 21i64;
+pub fixed int64:CODE_CALL       = 22i64;         // a name with a bracket behind it
+pub fixed int64:CODE_LINK       = 23i64;
+
+fixed int64[17]:FRONT = [0i64, S_STYLE_ADDRESS_FOREGROUND, S_STYLE_COMMAND_FOREGROUND, S_STYLE_FILENAME_FOREGROUND, S_STYLE_FUNCTION_FOREGROUND, S_STYLE_HIGHLIGHT_FOREGROUND, S_STYLE_LINE_NUMBER_FOREGROUND,
+    S_STYLE_METADATA_FOREGROUND, S_STYLE_TITLE_FOREGROUND, S_STYLE_VARIABLE_FOREGROUND, S_STYLE_VERSION_FOREGROUND, S_STYLE_DISASSEMBLER_COMMENT_FOREGROUND, S_STYLE_DISASSEMBLER_IMMEDIATE_FOREGROUND,
+    S_STYLE_DISASSEMBLER_MNEMONIC_FOREGROUND, S_STYLE_DISASSEMBLER_REGISTER_FOREGROUND,
+    S_STYLE_TUI_BORDER_FOREGROUND, S_STYLE_TUI_ACTIVE_BORDER_FOREGROUND];
+fixed int64[17]:BEHIND = [0i64, S_STYLE_ADDRESS_BACKGROUND, S_STYLE_COMMAND_BACKGROUND, S_STYLE_FILENAME_BACKGROUND, S_STYLE_FUNCTION_BACKGROUND, S_STYLE_HIGHLIGHT_BACKGROUND, S_STYLE_LINE_NUMBER_BACKGROUND,
+    S_STYLE_METADATA_BACKGROUND, S_STYLE_TITLE_BACKGROUND, S_STYLE_VARIABLE_BACKGROUND, S_STYLE_VERSION_BACKGROUND, S_STYLE_DISASSEMBLER_COMMENT_BACKGROUND, S_STYLE_DISASSEMBLER_IMMEDIATE_BACKGROUND,
+    S_STYLE_DISASSEMBLER_MNEMONIC_BACKGROUND, S_STYLE_DISASSEMBLER_REGISTER_BACKGROUND,
+    S_STYLE_TUI_BORDER_BACKGROUND, S_STYLE_TUI_ACTIVE_BORDER_BACKGROUND];
+fixed int64[17]:STRENGTH = [0i64, S_STYLE_ADDRESS_INTENSITY, S_STYLE_COMMAND_INTENSITY, S_STYLE_FILENAME_INTENSITY, S_STYLE_FUNCTION_INTENSITY, S_STYLE_HIGHLIGHT_INTENSITY, S_STYLE_LINE_NUMBER_INTENSITY,
+    S_STYLE_METADATA_INTENSITY, S_STYLE_TITLE_INTENSITY, S_STYLE_VARIABLE_INTENSITY, S_STYLE_VERSION_INTENSITY, S_STYLE_DISASSEMBLER_COMMENT_INTENSITY, S_STYLE_DISASSEMBLER_IMMEDIATE_INTENSITY,
+    S_STYLE_DISASSEMBLER_MNEMONIC_INTENSITY, S_STYLE_DISASSEMBLER_REGISTER_INTENSITY,
+    0i64 - 1i64, 0i64 - 1i64];
+
+pub fixed uint8:STYLED = 250u8;                  // the second byte of a mark; the third is the style and 64
+
+// Whether what's said now has colours.
+pub func:has_colours = bool(Desk->:d) never fails { pass d.numbers[S_STYLE_ENABLED] == 1i64 && d.colours && !d.uncoloured; };
+pub func:begin_style = NIL(Desk->:d, Buf->:o, int64:style) never fails {
+    if (!(raw has_colours(d))) { pass NIL; }
+    drop put_byte(o, MARKED);
+    drop put_byte(o, STYLED);
+    drop put_byte(o, (64i64 + style) =>! uint8);
+    pass NIL;
+};
+pub func:end_style = NIL(Desk->:d, Buf->:o) never fails { drop begin_style(d, o, STYLE_NONE); pass NIL; };
+pub func:put_styled = NIL(Desk->:d, Buf->:o, int64:style, string:text) never fails {
+    if (style == STYLE_NONE) { drop put(o, text); pass NIL; }
+    drop begin_style(d, o, style);
+    drop put(o, text);
+    drop end_style(d, o);
+    pass NIL;
+};
+// The same as a text, for a name that something is put around.
+pub func:styled = string(Desk->:d, int64:style, string:text) never fails {
+    if (text.len == 0i64 || !(raw has_colours(d))) { pass raw copy_of(text); }
+    Buf:o = raw buf_new();
+    drop put_styled(d, @o, style, text);
+    pass raw buf_take(@o);
+};
+// The first line of a table: what its columns are.
+pub func:say_titles = NIL(Desk->:d, string:line) never fails {
+    int64:i = 0i64;
+    while (i < line.len) unbounded {                           // each round goes on by a byte or more
+        int64:e = i;
+        while (e < line.len) decreases line.len - e { if ((raw byte_at(line, e)) == 32u8) { break; } e = e + 1i64; }
+        if (e > i) { drop say_styled(d, STYLE_TITLE, raw part(line, i, e)); }
+        while (e < line.len) decreases line.len - e { if ((raw byte_at(line, e)) != 32u8) { break; } drop put_byte(@d.out, 32u8); e = e + 1i64; }
+        i = e;
+    }
+    drop put_byte(@d.out, 10u8);
+    pass NIL;
+};
+pub func:say_styled = NIL(Desk->:d, int64:style, string:text) never fails { drop put_styled(d, @d.out, style, text); pass NIL; };
+// An address, one with all its digits, and the number of a line.
+pub func:put_styled_address = NIL(Desk->:d, Buf->:o, uint64:a) never fails { drop begin_style(d, o, STYLE_ADDRESS); drop put_hex(o, a); drop end_style(d, o); pass NIL; };
+pub func:put_styled_long = NIL(Desk->:d, Buf->:o, uint64:a) never fails { drop begin_style(d, o, STYLE_ADDRESS); drop put_address(o, a); drop end_style(d, o); pass NIL; };
+pub func:put_styled_line = NIL(Desk->:d, Buf->:o, int64:n) never fails { drop begin_style(d, o, STYLE_LINE); drop put_signed(o, n); drop end_style(d, o); pass NIL; };
+
+// The style that a setting is about, or none.
+pub func:style_of_setting = int64(int64:id) never fails {
+    for (int64:i in 1i64...(LAST_WITH_SETTINGS + 1i64)) { if (FRONT[i] == id || BEHIND[i] == id || STRENGTH[i] == id) { pass i; } }
+    pass STYLE_NONE;
+};
+
+// --- what a terminal can do ---------------------------------------------------------------------------------------------------------------
+
+// How many colours a kind of terminal has, from the files that describe them. Those say it in the number 13 of a list.
+func:colours_of = int64(Desk->:d, string:kind) never fails {
+    if (kind.len == 0i64) { pass 0i64; }
+    string[5]:folders = ["/etc/terminfo/", "/lib/terminfo/", "/usr/share/terminfo/", "", ""];
+    for (int64:i in 0i64...5i64) {
+        string:folder = is (i < 3i64) : string_concat(folders[i], "") : is (i == 3i64) : string_concat(raw from_environment(d, "HOME"), "/.terminfo/") : string_concat(raw from_environment(d, "TERMINFO"), "/");
+        FileBytes:f = raw file_bytes(string_concat(string_concat(string_concat(folder, raw part(kind, 0i64, 1i64)), "/"), kind));
+        if (f.fault != 0i64) { continue; }
+        int64:n = 0i64;
+        if (f.len > 12i64) {
+            int64:magic = (raw get16(f.held, 0i64)) => int64;
+            int64:size = is (magic == 542i64) : 4i64 : 2i64;
+            // The names, and the switches of one byte each, fill an even number of bytes
+            int64:numbers = 12i64 + ((raw get16(f.held, 2i64)) => int64) + ((raw get16(f.held, 4i64)) => int64);
+            numbers = numbers + (numbers & 1i64);
+            int64:count = (raw get16(f.held, 6i64)) => int64;
+            if ((magic == 282i64 || magic == 542i64) && count > 13i64 && numbers + (14i64 * size) <= f.len) {
+                n = is (size == 4i64) : (raw int32_at(f.held, numbers + 52i64)) => int64 : ((raw get16(f.held, numbers + 26i64)) =>! int16) => int64;
+            }
+        }
+        drop file_free(@f);
+        pass n;
+    }
+    pass 0i64;
+};
+// Looks where the answers go. A pipe has no colours.
+pub func:look_at_terminal = NIL(Desk->:d) never fails {
+    d.colours = (raw k_ioctl(1i64, 21505i64, d.b.at)) >= 0i64;
+    d.errors_shown = (raw k_ioctl(2i64, 21505i64, d.b.at)) >= 0i64;
+    pass NIL;
+};
+// Whether the terminal is one that can be told of colours.
+pub func:may_be_styled = bool(Desk->:d) never fails {
+    pass (raw in_environment(d, "TERM")) && !(raw same(raw from_environment(d, "TERM"), "dumb"));
+};
+
+// --- what a colour is ---------------------------------------------------------------------------------------------------------------------
+
+// The setting of a colour is -1 for none, 0 to 7 for one with a name, 8 to 15 for a bright one of a terminal with 16, from here on for one
+// with a number, 0 to 255, …
+pub fixed int64:NUMBERED = 256i64;
+// … and from here on for red, green and blue, a byte each.
+pub fixed int64:MIXED = 16777216i64;
+
+// What the names look like, and what the numbers do: 16 for the names and their bright kinds, a cube of 6 to each side, and 24 greys.
+fixed int64[8]:NAMED = [65793i64, 14563371i64, 3781962i64, 16762630i64, 28600i64, 7743089i64, 2930153i64, 13421772i64];
+fixed int64[16]:FIRST_NUMBERS = [0i64, 13434880i64, 52480i64, 13487360i64, 238i64, 13435085i64, 52685i64, 15066597i64,
+                                 8355711i64, 16711680i64, 65280i64, 16776960i64, 6053119i64, 16711935i64, 65535i64, 16777215i64];
+func:mixed = int64(int64:colour) never fails {
+    if (colour >= MIXED) { pass colour - MIXED; }
+    if (colour < 8i64) { pass NAMED[colour]; }
+    if (colour < NUMBERED) { pass FIRST_NUMBERS[colour]; }
+    int64:n = colour - NUMBERED;
+    if (n < 16i64) { pass FIRST_NUMBERS[n]; }
+    if (n >= 232i64) { pass (8i64 + ((n - 232i64) * 10i64)) * 65793i64; }
+    int64[6]:step = [0i64, 95i64, 135i64, 175i64, 215i64, 255i64];
+    int64:c = n - 16i64;
+    pass (step[c / 36i64] * 65536i64) + (step[(c / 6i64) % 6i64] * 256i64) + step[c % 6i64];
+};
+// The one that's nearest to another, among `many` from `first` on.
+func:nearest = int64(int64:colour, int64:first, int64:many) never fails {
+    int64:rgb = raw mixed(colour);
+    int64:best = first;
+    int64:least = 1000000i64;
+    for (int64:n in first...(first + many)) {
+        int64:x = raw mixed(n);
+        int64:r = (x >> 16i64) - (rgb >> 16i64);
+        int64:g = ((x >> 8i64) & 255i64) - ((rgb >> 8i64) & 255i64);
+        int64:b = (x & 255i64) - (rgb & 255i64);
+        int64:far = (r * r) + (g * g) + (b * b);
+        if (far < least) { least = far; best = n; }
+    }
+    pass best;
+};
+// A terminal with 16 has the first of the numbers, and the first 8 of those by their names.
+func:colour_among_16 = int64(int64:colour) never fails { pass (raw nearest(colour, NUMBERED, 16i64)) - NUMBERED; };
+// The colour that the terminal has for one that it may not have: the same if it can, mixed if it can that, or else the nearest.
+pub func:colour_that_fits = int64(Desk->:d, int64:colour) never fails {
+    if (colour < 0i64) { pass colour; }
+    int64:count = raw colours_of(d, raw from_environment(d, "TERM"));
+    string:more = raw from_environment(d, "COLORTERM");
+    bool:mixes = (raw same(more, "truecolor")) || (raw same(more, "24bit"));
+    if (is (colour >= MIXED) : mixes : is (colour >= NUMBERED) : count >= 256i64 : count >= 8i64) { pass colour; }
+    if (mixes) { pass MIXED + (raw mixed(colour)); }
+    if (count >= 16i64 && count < 256i64 && colour >= NUMBERED && colour < NUMBERED + 16i64) { pass colour - NUMBERED; }
+    if (count >= 256i64) { pass raw nearest(colour, NUMBERED, 256i64); }
+    pass is (count >= 16i64) : raw colour_among_16(colour) : is (count >= 8i64) : raw nearest(colour, 0i64, 8i64) : -1i64;
+};
+// Writes a number below 256 with two digits of 16.
+func:put_pair = NIL(Buf->:o, int64:n) never fails {
+    string:digits_ = "0123456789ABCDEF";
+    drop put_byte(o, raw byte_at(digits_, n >> 4i64));
+    drop put_byte(o, raw byte_at(digits_, n & 15i64));
+    pass NIL;
+};
+// A colour as its setting is shown.
+pub func:put_colour_setting = NIL(Buf->:o, int64:colour) never fails {
+    if (colour >= MIXED) {
+        int64:rgb = colour - MIXED;
+        drop put_byte(o, 35u8);
+        drop put_pair(o, rgb >> 16i64);
+        drop put_pair(o, (rgb >> 8i64) & 255i64);
+        drop put_pair(o, rgb & 255i64);
+        pass NIL;
+    }
+    if (colour > 7i64) { drop put_signed(o, is (colour >= NUMBERED) : colour - NUMBERED : colour); pass NIL; }
+    string[9]:names = ["none", "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
+    drop put(o, names[colour + 1i64]);
+    pass NIL;
+};
+// A colour of a setting as the terminal is told of it.
+func:put_colour = NIL(Buf->:o, int64:colour, bool:behind) never fails {
+    int64:base = is (behind) : 40i64 : 30i64;
+    if (colour < 0i64) { drop put_signed(o, base + 9i64); pass NIL; }
+    if (colour < NUMBERED) { drop put_signed(o, is (colour < 8i64) : base + colour : base + 52i64 + colour); pass NIL; }
+    drop put_signed(o, base + 8i64);
+    if (colour < MIXED) { drop put(o, ";5;"); drop put_signed(o, colour - NUMBERED); pass NIL; }
+    int64:rgb = colour - MIXED;
+    drop put(o, ";2;");
+    drop put_signed(o, rgb >> 16i64);
+    drop put_byte(o, 59u8);
+    drop put_signed(o, (rgb >> 8i64) & 255i64);
+    drop put_byte(o, 59u8);
+    drop put_signed(o, rgb & 255i64);
+    pass NIL;
+};
+fixed string[7]:OF_SOURCE = ["\x1b[01;34m", "\x1b[32m", "\x1b[31m", "\x1b[35m", "\x1b[36m", "\x1b[01m", "\x1b[04;34m"];
+func:put_style = NIL(Desk->:d, Buf->:o, int64:style) never fails {
+    if (style == STYLE_NONE) { drop put(o, "\x1b[m"); pass NIL; }
+    if (style > LAST_WITH_SETTINGS) { drop put(o, string_from_bytes(OF_SOURCE[style - LAST_WITH_SETTINGS - 1i64].ptr, OF_SOURCE[style - LAST_WITH_SETTINGS - 1i64].len)); pass NIL; }
+    drop put(o, "\x1b[");
+    drop put_colour(o, d.numbers[FRONT[style]], false);
+    drop put_byte(o, 59u8);
+    drop put_colour(o, d.numbers[BEHIND[style]], true);
+    int64:strong = is (STRENGTH[style] < 0i64) : 0i64 : d.numbers[STRENGTH[style]];
+    drop put(o, is (strong == 1i64) : ";1;23;24;27m" : is (strong == 2i64) : ";2;23;24;27m" : ";22;23;24;27m");
+    pass NIL;
+};
+// Whether a style changes anything.
+func:is_plain = bool(Desk->:d, int64:style) never fails {
+    if (style > LAST_WITH_SETTINGS) { pass false; }
+    pass d.numbers[FRONT[style]] < 0i64 && d.numbers[BEHIND[style]] < 0i64 && (STRENGTH[style] < 0i64 || d.numbers[STRENGTH[style]] == 0i64);
+};
+// How many bytes of a piece of text are to be seen: what the terminal takes for colours isn't.
+pub func:width_shown = int64(string:t, int64:from_, int64:to) never fails {
+    int64:n = 0i64;
+    int64:i = from_;
+    while (i < to) decreases to - i {
+        if ((raw byte_at(t, i)) != 27u8) { n = n + 1i64; i = i + 1i64; continue; }
+        while (i < to) decreases to - i { i = i + 1i64; if ((raw byte_at(t, i - 1i64)) == 109u8) { break; } }
+    }
+    pass n;
+};
+// Makes the marks what the terminal understands. For anything else they go.
+pub func:show_colours = NIL(Desk->:d, Buf->:o, bool:to_terminal) never fails {
+    int64:at = raw find_byte(raw buf_view(o), MARKED, 0i64);
+    if (at < 0i64) { pass NIL; }
+    string:t = raw buf_copy(o);
+    drop buf_clear(o);
+    int64:from_ = 0i64;
+    bool:open_ = false;
+    while (at >= 0i64) unbounded {                             // each round goes on by a byte or more
+        if ((raw byte_at(t, at + 1i64)) != STYLED) { at = raw find_byte(t, MARKED, at + 1i64); continue; }
+        drop put(o, raw part(t, from_, at));
+        int64:style = ((raw byte_at(t, at + 2i64)) => int64) - 64i64;
+        // Nothing in between is nothing to show
+        bool:empty = style != STYLE_NONE && (raw byte_at(t, at + 3i64)) == MARKED && (raw byte_at(t, at + 4i64)) == STYLED && (raw byte_at(t, at + 5i64)) == 64u8;
+        if (!to_terminal) { }
+        else if (style == STYLE_NONE) { if (open_) { drop put_style(d, o, style); open_ = false; } }
+        else if (!empty) { if (!(raw is_plain(d, style))) { drop put_style(d, o, style); open_ = true; } }
+        from_ = at + 3i64;
+        at = raw find_byte(t, MARKED, from_);
+    }
+    drop put(o, raw from(t, from_));
+    pass NIL;
+};

@@ -58,6 +58,9 @@ GATES = {
     "ways": OURS + "tests/commands.py ways",
     "narrow": OURS + "tests/commands.py narrow",
     "options": OURS + "tests/commands.py options",
+    "headers": OURS + "tests/commands.py headers",
+    "own": OURS + "tests/commands.py own",
+    "terminals": OURS + "tests/commands.py terminals",
     "refused": OURS + "tests/commands.py refused",
     "set": OURS + "tests/commands.py --only settings talks",
     "typed": OURS + "tests/terminal.py a_program ctrl_c a_function the_program",
@@ -153,7 +156,7 @@ PLANTED = [
     ("src/value/print_type.npk", "        due = due +% 1i64;\n", "", "talks"),
     ("src/value/floats.npk", "first_bit: true, digits: 21i64", "first_bit: true, digits: 20i64", "floats", FEW),
     ("src/value/floats.npk", "scale = scale - 4i64; }", "scale = scale - 1i64; }", "talks"),
-    ("src/value/layout.npk", "if (ends > 0i64 && ends < at) { drop put_hole(o, at - ends, \"hole\"); }", "", "talks layouts", FEW),
+    ("src/value/layout.npk", "if (ends > 0i64 && ends < at) { drop put_hole(d, o, at - ends, \"hole\"); }", "", "talks layouts", FEW),
     ("src/value/layout.npk", "base + (is (union_) : 0i64 : at), hex); }", "base, hex); }", "talks"),
     # WP-12
     ("src/dwarf/places.npk", "pc >= low && pc < high) { pass e; }", "pc >= low && pc <= high) { pass e; }", "talks"),
@@ -465,6 +468,17 @@ PLANTED = [
     ("src/cmd/line_editor.npk", "        last_line = i + 1i64;\n", "", "terminal prompt"),
     # WP-29, threads that stand right in front of a breakpoint
     ("src/run/going.npk", "d.s.threads[i].told_at == at && ", "", "stress threads", FEW),
+    # WP-40, colours
+    ("src/front/highlight.npk", "is (raw begins(rest, \"L\")) : 1i64 : ", "", "headers", FEW),
+    ("src/front/highlight.npk", "|| !(raw is_alpha(raw byte_at(t, three)))) { pass e; }", "|| !(raw starts_word(raw byte_at(t, three)))) { pass e; }", "headers"),
+    ("src/front/highlight.npk", "deep = deep + 1u8; i = i + 2i64; }", "i = i + 2i64; }", "own"),
+    ("src/front/colours.npk", "    if (mixes) { pass MIXED + (raw mixed(colour)); }\n", "", "terminals", FEW),
+    ("src/front/colours.npk", "        if (far < least) {", "        if (far <= least) {", "terminals"),
+    ("src/front/colours.npk", "raw colour_among_16(colour)", "raw nearest(colour, 0i64, 16i64)", "terminals"),
+    ("src/front/colours.npk", "                n = is (size == 4i64) : (raw int32_at(f.held, numbers + 52i64)) => int64 : ", "                n = ", "terminals"),
+    ("src/source/files.npk", "    drop show_controls(d, from_);\n", "", "talks coloured"),
+    ("src/expr/helpers.npk", "        d.uncoloured = true;\n", "", "hand placeless"),
+    ("src/io/text.npk", "width - (raw shown_len(b, from))", "width - (b.len - from)", "hand styles"),
 ]
 
 

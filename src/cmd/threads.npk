@@ -24,6 +24,7 @@ use "./breaks.npk".*;
 use "./running.npk".*;
 use "./script.npk".*;
 use "../run/spaces.npk".*;
+use "../front/colours.npk".*;
 
 // --- which threads -----------------------------------------------------------------------------------------------------------------
 
@@ -234,11 +235,13 @@ func:info_threads = NIL(Desk->:d, string:words) never fails {
     if (rows.count == 0i64) { drop say_line(d, is ((all && !only_running) || there.count == 0i64) : "No threads." : "No threads matched."); pass NIL; }
     int64:widest = 17i64;
     for (int64:k in 0i64...rows.count) { string:t = raw thread_words(d, ThreadId{ i: rows[k] }); if (t.len > widest) { widest = t.len; } }
-    drop say(d, is (global) : "  Id   GId  " : "  Id   ");
-    int64:from_ = d.out.len;
-    drop say(d, "Target Id");
-    drop pad(@d.out, from_, widest);
-    drop say_line(d, " Frame ");
+    Buf:titles = raw buf_new();
+    drop put(@titles, is (global) : "  Id   GId  " : "  Id   ");
+    int64:from_ = titles.len;
+    drop put(@titles, "Target Id");
+    drop pad(@titles, from_, widest);
+    drop put(@titles, " Frame ");
+    drop say_titles(d, raw buf_take(@titles));
     ThreadId:here_ = d.s.here_thread;
     int64:came_from = raw inferior_here(d);
     int64:level = is (d.s.here_frame.i > 0i64) : d.s.here_frame.i - 1i64 : 0i64;
@@ -301,7 +304,7 @@ func:read_apply = Apply(Desk->:d, string:words, string:who, bool:frames) never f
 #[derive(Copy)]
 enum:Head = { OfThread; OfFrame; };
 func:do_here = bool(Desk->:d, Apply->:a, Head:head, int64:which) never fails {
-    string:said = raw said_by_command(d, a.command);
+    string:said = raw said_by_command(d, a.command, true);
     bool:bad = d.failed;
     if (a.silent) { d.failed = false; if (bad || said.len == 0i64) { pass true; } }
     if (!a.quiet) {

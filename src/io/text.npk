@@ -193,7 +193,17 @@ pub func:put_hex = NIL(Buf->:b, uint64:n) never fails { drop put(b, "0x"); drop 
 pub func:put_address = NIL(Buf->:b, uint64:n) never fails { drop put(b, "0x"); drop put_base(b, n, 16u64, 16i64); pass NIL; };
 
 // Blanks until the text that began at `from` has `width`.
-pub func:pad = NIL(Buf->:b, int64:from, int64:width) never fails { drop put_times(b, 32u8, width - (b.len - from)); pass NIL; };
+// A mark of three bytes says something about the text behind it, and isn't shown: this one, then what it says, then more of that. No text
+// in UTF-8 has such a byte.
+pub fixed uint8:MARKED = 255u8;
+// How many bytes from a place on are shown.
+pub func:shown_len = int64(Buf->:b, int64:from) never fails {
+    int64:n = b.len - from;
+    int64:i = from;
+    while (i < b.len) decreases b.len - i { if ((b.ptr[i] =>! uint8) == MARKED) { n = n - 3i64; i = i + 3i64; } else { i = i + 1i64; } }
+    pass n;
+};
+pub func:pad = NIL(Buf->:b, int64:from, int64:width) never fails { drop put_times(b, 32u8, width - (raw shown_len(b, from))); pass NIL; };
 
 pub func:buf_view = string(Buf->:b) never fails { pass string_from_bytes(b.ptr, b.len); };
 pub func:buf_copy = string(Buf->:b) never fails { pass string_concat(string_from_bytes(b.ptr, b.len), ""); };

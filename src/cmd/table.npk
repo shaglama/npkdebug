@@ -33,6 +33,7 @@ use "../target/target.npk".*;
 use "./gdb_names.npk".*;
 use "./input.npk".*;
 use "./settings.npk".*;
+use "../front/colours.npk".*;
 
 #[derive(Copy)]
 pub enum:LineKind = {
@@ -73,6 +74,7 @@ pub struct:OpenSource = {
     FileBytes:bytes;
     List<int64>:starts;          // where each line begins, and one more behind the last
     string:path;                 // where it was found
+    List<uint8>:states;          // what each line begins in: a comment, a text or neither (front/highlight.npk)
 };
 // Where `list` goes on. `file` is 0 as long as nothing was shown.
 #[derive(Copy)]
@@ -147,6 +149,9 @@ pub struct:Desk = {
     int64:wrap_width;            // so many characters go into a line, or 0 or less for any number
     int64:wrap_indent;           // so many blanks more, for values inside of something
     int64:column;                // how many of them the last line has already
+    bool:colours;                // the answers go to a terminal: front/colours.npk
+    bool:errors_shown;           // standard error is a terminal too
+    bool:uncoloured;             // what's said just now has none all the same
     bool:reads_never;            // `file -readnever`
     int64:child_code;            // what the last program ended with, or -1: --return-child-result
     int64:page_used;             // lines since the last key
@@ -171,21 +176,20 @@ pub func:say_line = NIL(Desk->:d, string:text) never fails { drop put(@d.out, te
 
 // A line that's longer than the screen breaks where its parts end, and goes on below, a few blanks further in. Whoever writes such a line
 // says where it may break: two bytes that no text has, and one for the number of blanks. When it's written out, they're gone.
-fixed uint8:BREAK = 255u8;
 fixed uint8:HERE = 252u8;
 pub func:may_break = NIL(Desk->:d, Buf->:o, int64:blanks) never fails {
     if (d.wrap_width <= 0i64) { pass NIL; }
-    drop put_byte(o, BREAK);
+    drop put_byte(o, MARKED);
     drop put_byte(o, HERE);
     int64:n = blanks + d.wrap_indent;
     drop put_byte(o, (32i64 + (is (n > 90i64) : 90i64 : n)) =>! uint8);
     pass NIL;
 };
 func:break_at = int64(string:t, int64:from_) never fails {
-    int64:i = raw find_byte(t, BREAK, from_);
+    int64:i = raw find_byte(t, MARKED, from_);
     while (i >= 0i64) unbounded {                              // each round goes on
         if ((raw byte_at(t, i + 1i64)) == HERE) { pass i; }
-        i = raw find_byte(t, BREAK, i + 1i64);
+        i = raw find_byte(t, MARKED, i + 1i64);
     }
     pass 0i64 - 1i64;
 };
@@ -209,7 +213,8 @@ func:break_lines = NIL(Desk->:d) never fails {
     int64:i = 0i64;
     while (i < t.len) unbounded {                              // each round takes a byte or more
         uint8:c = raw byte_at(t, i);
-        if (c == BREAK && (raw byte_at(t, i + 1i64)) == HERE) {
+        if (c == MARKED && (raw byte_at(t, i + 1i64)) == STYLED) { drop put(@d.out, raw part(t, i, i + 3i64)); i = i + 3i64; continue; }
+        if (c == MARKED && (raw byte_at(t, i + 1i64)) == HERE) {
             // At the very beginning of a line of the screen there's nothing to gain
             place = is (d.column > 0i64) : d.out.len : 0i64 - 1i64;
             blanks = ((raw byte_at(t, i + 2i64)) => int64) - 32i64;
@@ -251,7 +256,8 @@ func:write_pages = NIL(Desk->:d) never fails {
         int64:ends = raw find_byte(all, 10u8, at);
         bool:whole = ends >= 0i64;
         if (!whole) { ends = all.len; }
-        int64:rows = is (ends - at <= d.page_width) : 1i64 : ((ends - at) + d.page_width - 1i64) / d.page_width;
+        int64:wide = raw width_shown(all, at, ends);
+        int64:rows = is (wide <= d.page_width) : 1i64 : (wide + d.page_width - 1i64) / d.page_width;
         if (d.page > 0i64 && d.page_used + rows >= d.page) {
             drop put(@d.out, "--Type <RET> for more, q to quit, c to continue without paging--");
             discard(raw flush_to(@d.out, 1i64));
@@ -272,15 +278,26 @@ func:write_pages = NIL(Desk->:d) never fails {
 // what's still said isn't shown, and `Quit` is the answer of the command.
 pub func:wants_out = bool(Desk->:d) never fails { if (d.asked.len == 0i64) { pass false; } pass (raw get32(d.asked, 0i64)) != 0u32; };
 
+// The log has no colours.
+func:write_log = NIL(Desk->:d, Buf->:o) never fails {
+    if (!d.colours || (raw find_byte(raw buf_view(o), MARKED, 0i64)) < 0i64) { discard(raw k_write_text(d.log, raw buf_view(o))); pass NIL; }
+    Buf:plain = raw buf_new();
+    drop put(@plain, raw buf_view(o));
+    drop show_colours(d, @plain, false);
+    discard(raw k_write_text(d.log, raw buf_view(@plain)));
+    drop buf_free(@plain);
+    pass NIL;
+};
 // Writes what was said. The program that we debug writes to the same place, so this comes before it goes on.
 pub func:write_out = NIL(Desk->:d) never fails {
     if (d.held > 0i64) { pass NIL; }
     if (d.s.options.silent) { drop buf_clear(@d.out); pass NIL; }
     if (d.wrap_width > 0i64) { drop break_lines(d); }
     if (d.log >= 0i64) {
-        discard(raw k_write_text(d.log, raw buf_view(@d.out)));
+        drop write_log(d, @d.out);
         if (d.log_only) { drop buf_clear(@d.out); pass NIL; }
     }
+    if (d.colours) { drop show_colours(d, @d.out, true); }
     if (d.page_left || (raw wants_out(d))) { drop buf_clear(@d.out); pass NIL; }
     if (d.page > 0i64) { drop write_pages(d); }
     // What's behind the last end of a line
@@ -366,9 +383,10 @@ pub func:say_error = NIL(Desk->:d) never fails {
 // What's wrong goes to standard error, and to the log.
 pub func:write_wrong = NIL(Desk->:d, Buf->:w) never fails {
     if (d.log >= 0i64) {
-        discard(raw k_write_text(d.log, raw buf_view(w)));
+        drop write_log(d, w);
         if (d.log_only) { drop buf_clear(w); pass NIL; }
     }
+    if (d.colours) { drop show_colours(d, w, d.errors_shown); }
     discard(raw flush_to(w, 2i64));
     pass NIL;
 };
@@ -568,7 +586,7 @@ pub func:desk_new = Desk() never fails {
                said: raw buf_new(), failed: false, code: Code.CliCommand, values: raw list_init::<string>(SETTING_COUNT),
                numbers: raw list_init::<int64>(SETTING_COUNT), lines: raw list_init::<Line>(16i64), quit: false, program: NO_IMAGE, program_path: "",
                environment: raw list_init::<string>(64i64), input: raw input_new(), own: raw list_init::<Own>(8i64), before: "", again: "", history: raw list_init::<string>(64i64), shown_history: 0i64, page: 0i64,
-               page_width: 80i64, screen_columns: 0i64, screen_lines: 0i64, letters: raw list_init::<uint32>(1i64), text_utf8: false, locale_utf8: false, by_hand: false, wrap_width: 0i64, wrap_indent: 0i64, column: 0i64, reads_never: false, child_code: 0i64 - 1i64, page_used: 0i64, unfinished: "", page_left: false,
+               page_width: 80i64, screen_columns: 0i64, screen_lines: 0i64, letters: raw list_init::<uint32>(1i64), text_utf8: false, locale_utf8: false, by_hand: false, wrap_width: 0i64, colours: false, uncoloured: false, errors_shown: false, wrap_indent: 0i64, column: 0i64, reads_never: false, child_code: 0i64 - 1i64, page_used: 0i64, unfinished: "", page_left: false,
                goings: 0i64, after_stop: "", depth: 0i64, hooks: 0i64, held: 0i64, log: 0i64 - 1i64, log_name: "", log_only: false };
 };
 // The first row of each list that nobody means.

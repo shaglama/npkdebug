@@ -31,6 +31,7 @@ use "../run/stops.npk".*;
 use "../run/going.npk".*;
 use "./signals.npk".*;
 use "../run/spaces.npk".*;
+use "../front/colours.npk".*;
 
 func:word = uint64(Desk->:d, uint64:at) never fails {
     Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
@@ -104,9 +105,9 @@ func:tell_some = bool(Desk->:d, bool:typed) never fails {
 };
 func:tell_read = NIL(Desk->:d, string:path, int64:image) never fails {
     drop say(d, "Reading symbols from ");
-    drop say(d, path);
+    drop say_styled(d, STYLE_FILE, path);
     drop say_line(d, "...");
-    if (d.s.images[image].unit_count == 0i64 && d.s.images[d.s.images[image].debug.i].unit_count == 0i64) { drop say(d, "(No debugging symbols found in "); drop say(d, path); drop say_line(d, ")"); }
+    if (d.s.images[image].unit_count == 0i64 && d.s.images[d.s.images[image].debug.i].unit_count == 0i64) { drop say(d, "(No debugging symbols found in "); drop say_styled(d, STYLE_FILE, path); drop say_line(d, ")"); }
     drop write_out(d);
     pass NIL;
 };
@@ -391,11 +392,11 @@ func:list_libraries = int64(Desk->:d, Pattern->:p, bool:all, int64:space) never 
         string:path = raw copy_of(raw name_text(@d.s, x.path));
         if (space >= 0i64 && x.space != space) { continue; }
         if (!all) { if (!(raw fits(p, path))) { continue; } }
-        if (n == 0i64) { drop say_line(d, is (tells_space) : "From                To                  Linker NS Syms Read   Shared Object Library" : "From                To                  Syms Read   Shared Object Library"); }
+        if (n == 0i64) { drop say_titles(d, is (tells_space) : "From                To                  Linker NS Syms Read   Shared Object Library" : "From                To                  Syms Read   Shared Object Library"); }
         n = n + 1i64;
-        drop put_address(@d.out, x.low);
+        drop put_styled_long(d, @d.out, x.low);
         drop say(d, "  ");
-        drop put_address(@d.out, x.high);
+        drop put_styled_long(d, @d.out, x.high);
         drop say(d, "  ");
         if (tells_space) { int64:from_ = d.out.len; drop say_number(d, x.space); drop pad(@d.out, from_, 10i64); }
         bool:has = false;
@@ -406,7 +407,8 @@ func:list_libraries = int64(Desk->:d, Pattern->:p, bool:all, int64:space) never 
             if (!has) { bare = true; }
         }
         drop say(d, is (x.image == 0i64) : "No          " : is (has) : "Yes         " : "Yes (*)     ");
-        drop say_line(d, path);
+        drop say_styled(d, STYLE_FILE, path);
+        drop say_line(d, "");
     }
     if (bare) { drop say_line(d, "(*): Shared library is missing debugging information."); }
     pass n;
@@ -467,7 +469,7 @@ func:read_libraries = NIL(Desk->:d, string:words) never fails {
         string:path = raw copy_of(raw name_text(@d.s, x.path));
         if (words.len > 0i64) { if (!(raw fits(@p, path))) { continue; } }
         found = true;
-        if (x.image != 0i64) { if (d.by_hand && words.len > 0i64) { drop say(d, "Symbols already loaded for "); drop say_line(d, path); } continue; }
+        if (x.image != 0i64) { if (d.by_hand && words.len > 0i64) { drop say(d, "Symbols already loaded for "); drop say_styled(d, STYLE_FILE, path); drop say_line(d, ""); } continue; }
         x.image = (raw read_library(d, path, x.bias)).i;
         if (one_by_one) { drop tell_read(d, path, x.image); }
         for (int64:k in 0i64...d.run.libraries.count) { SharedLibrary:y = d.run.libraries[k]; if (y.bias == x.bias && y.low == x.low) { y.image = x.image; d.run.libraries[k] = y; } }

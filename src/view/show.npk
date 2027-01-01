@@ -28,6 +28,7 @@ use "./bound.npk".*;
 use "./built_in.npk".*;
 use "../cmd/running.npk".*;
 use "../lang/short_names.npk".*;
+use "../front/colours.npk".*;
 
 fixed int64:MOST_DEEP = 60i64;                                 // views inside of each other
 
@@ -332,6 +333,14 @@ func:put_time = NIL(Buf->:o, int64:seconds) never fails {
 // One that stands in braces: `{n}` is a number without any letter, `{n!}` a value as `print` shows it, `{n~one~several}` a choice, and
 // `{n!month}`, `{n!weekday}` and `{n!time}` are what they say. `{n!04}` has four digits at least.
 func:put_inserted = NIL(Desk->:d, Buf->:o, string:given, Look->:l, int64:depth) never fails {
+    // What's put into a text is a part of it, and has no colours of its own
+    bool:before = d.uncoloured;
+    d.uncoloured = true;
+    drop put_filling(d, o, given, l, depth);
+    d.uncoloured = before;
+    pass NIL;
+};
+func:put_filling = NIL(Desk->:d, Buf->:o, string:given, Look->:l, int64:depth) never fails {
     if (raw same(given, "template")) {
         string:name = raw type_name(d, raw plain_type(d, raw value_type(d, d.views.slots[d.views.base].value)));
         int64:open = raw find_byte(name, 60u8, 0i64);
@@ -458,9 +467,7 @@ func:close_parts = NIL(Desk->:d, Buf->:o, Parts->:s, Look->:l, int64:depth) neve
 };
 func:put_failure = NIL(Desk->:d, Buf->:o) never fails {
     d.failed = false;
-    drop put(o, "<error reading variable: ");
-    drop put(o, raw buf_view(@d.said));
-    drop put_byte(o, 62u8);
+    drop put_styled(d, o, STYLE_METADATA, string_concat(string_concat("<error reading variable: ", raw buf_copy(@d.said)), ">"));
     pass NIL;
 };
 func:put_one_part = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never fails {
@@ -633,8 +640,11 @@ func:put_view_text = NIL(Desk->:d, Buf->:o, string:place, string:length, Look->:
     defer { drop block_free(@b); }
     int64:got = raw memory(d, at, b, 0i64, n * width);
     if (got < n * width) {
-        drop put(o, "<error: Cannot access memory at address ");
-        drop put_hex(o, at +% ((got - (got % width)) =>! uint64));
+        Buf:why = raw buf_new();
+        drop put(@why, "Cannot access memory at address ");
+        drop put_hex(@why, at +% ((got - (got % width)) =>! uint64));
+        drop put(o, "<error: ");
+        drop put_styled(d, o, STYLE_METADATA, raw buf_take(@why));
         drop put_byte(o, 62u8);
         pass NIL;
     }

@@ -15,6 +15,7 @@ use "../cmd/table.npk".*;
 use "./print_type.npk".*;
 use "./value.npk".*;
 use "../lang/rust.npk".*;
+use "../front/colours.npk".*;
 
 fixed int64:COLUMN = 27i64;                                    // how wide the notes in front are
 
@@ -27,26 +28,26 @@ func:put_wide_number = NIL(Buf->:o, int64:v, int64:width, bool:hex) never fails 
     drop put(o, s);
     pass NIL;
 };
-func:put_hole = NIL(Buf->:o, int64:bits, string:what) never fails {
+func:put_hole = NIL(Desk->:d, Buf->:o, int64:bits, string:what) never fails {
     if (bits <= 0i64) { pass NIL; }
     int64:odd = bits % 8i64;
     int64:bytes = bits / 8i64;
-    if (odd > 0i64) { drop put(o, "/* XXX "); drop put_wide_number(o, odd, 2i64, false); drop put(o, "-bit "); int64:from_ = o.len; drop put(o, what); drop pad(o, from_, 7i64); drop put(o, "    */\n"); }
-    if (bytes > 0i64) { drop put(o, "/* XXX "); drop put_wide_number(o, bytes, 2i64, false); drop put(o, "-byte "); int64:from_ = o.len; drop put(o, what); drop pad(o, from_, 7i64); drop put(o, "   */\n"); }
+    if (odd > 0i64) { drop begin_style(d, o, STYLE_HIGHLIGHT); drop put(o, "/* XXX "); drop put_wide_number(o, odd, 2i64, false); drop put(o, "-bit "); int64:from_ = o.len; drop put(o, what); drop pad(o, from_, 7i64); drop put(o, "    */"); drop end_style(d, o); drop put_byte(o, 10u8); }
+    if (bytes > 0i64) { drop begin_style(d, o, STYLE_HIGHLIGHT); drop put(o, "/* XXX "); drop put_wide_number(o, bytes, 2i64, false); drop put(o, "-byte "); int64:from_ = o.len; drop put(o, what); drop pad(o, from_, 7i64); drop put(o, "   */"); drop end_style(d, o); drop put_byte(o, 10u8); }
     pass NIL;
 };
 
 func:put_members = NIL(Desk->:d, Buf->:o, TypeId:b, int64:level, int64:base, bool:hex) never fails {
     int64:n = raw part_count(d, b);
     bool:union_ = d.s.types[b.i].kind == TypeKind.Union;
-    if (n == 0i64) { drop put_times(o, 32u8, COLUMN + level + 4i64); drop put(o, "<no data fields>\n"); }
+    if (n == 0i64) { drop put_times(o, 32u8, COLUMN + level + 4i64); drop put_styled(d, o, STYLE_METADATA, "<no data fields>"); drop put_byte(o, 10u8); }
     int64:ends = 0i64;                                         // in bits, from the beginning of this structure
     bool:scoped = !(raw names_need_words(d, b));
     int64:usual = raw usual_access(d.s.types[b.i].kind);
     int64:section = usual;
     for (int64:i in 0i64...n) {
         TypePart:p = raw type_part(d, b, i);
-        string:name = raw copy_of(raw name_text(@d.s, p.name));
+        string:name = raw styled(d, STYLE_VARIABLE, raw name_text(@d.s, p.name));
         if (scoped) {
             if (raw is_left_out(d, p)) { continue; }
             drop put_access(o, @section, p.access => int64, usual, COLUMN + level + 2i64);
@@ -56,7 +57,7 @@ func:put_members = NIL(Desk->:d, Buf->:o, TypeId:b, int64:level, int64:base, boo
         int64:size = raw type_size(d, p.type);
         if (union_) { drop put(o, "/*                "); drop put_wide_number(o, size, 6i64, hex); drop put(o, " */"); }
         else {
-            if (ends > 0i64 && ends < at) { drop put_hole(o, at - ends, "hole"); }
+            if (ends > 0i64 && ends < at) { drop put_hole(d, o, at - ends, "hole"); }
             drop put(o, "/* ");
             drop put_wide_number(o, (base + at) / 8i64, 6i64, hex);
             if (p.bit_len != 0i32) { drop put(o, ": "); if (hex) { drop put(o, "0x"); } int64:from_ = o.len; drop put_signed(o, at % 8i64); drop pad(o, from_, is (hex) : 2i64 : 4i64); drop put(o, "|  "); }
@@ -75,7 +76,7 @@ func:put_members = NIL(Desk->:d, Buf->:o, TypeId:b, int64:level, int64:base, boo
     }
     int64:whole = raw type_size(d, b);
     if (scoped) { bool:kept = d.types.no_methods; d.types.no_methods = true; drop put_nested(d, o, b, level, COLUMN); d.types.no_methods = kept; }
-    if (!union_ && ends > 0i64) { drop put_hole(o, (whole * 8i64) - ends, "padding"); }
+    if (!union_ && ends > 0i64) { drop put_hole(d, o, (whole * 8i64) - ends, "padding"); }
     drop put_byte(o, 10u8);
     drop put_times(o, 32u8, COLUMN + level + 4i64);
     drop put(o, "/* total size (bytes): ");
@@ -107,7 +108,7 @@ func:put_rust_layout = NIL(Desk->:d, Buf->:o, TypeId:b, bool:hex) never fails {
         int64:size = raw type_size(d, p.type);
         if (union_) { drop put(o, "/*                "); }
         else {
-            if (ends > 0i64 && p.at > ends) { drop put_hole(o, (p.at - ends) * 8i64, "hole"); }
+            if (ends > 0i64 && p.at > ends) { drop put_hole(d, o, (p.at - ends) * 8i64, "hole"); }
             drop put(o, "/* ");
             drop put_wide_number(o, p.at, 6i64, hex);
             drop put(o, "      |  ");
@@ -115,12 +116,12 @@ func:put_rust_layout = NIL(Desk->:d, Buf->:o, TypeId:b, bool:hex) never fails {
         }
         drop put_wide_number(o, size, 6i64, hex);
         drop put(o, " */    ");
-        if (!round) { drop put(o, raw name_text(@d.s, p.name)); drop put(o, ": "); }
+        if (!round) { drop put_styled(d, o, STYLE_VARIABLE, raw name_text(@d.s, p.name)); drop put(o, ": "); }
         drop put_rust_type(d, o, p.type, 0i64);
         drop put(o, ",\n");
     }
     int64:whole = raw type_size(d, b);
-    if (!union_ && ends > 0i64) { drop put_hole(o, (whole - ends) * 8i64, "padding"); }
+    if (!union_ && ends > 0i64) { drop put_hole(d, o, (whole - ends) * 8i64, "padding"); }
     drop put_byte(o, 10u8);
     drop put_times(o, 32u8, COLUMN + 4i64);
     drop put(o, "/* total size (bytes): ");
