@@ -43,7 +43,7 @@ pub func:goal_behind = Goal(uint64:address, uint64:sp) pure never fails { pass G
 
 // A function that we called and that hasn't returned: what the stack looks like there, and where its registers are kept.
 #[derive(Copy)]
-pub struct:OpenCall = { uint64:home; uint64:sp; ThreadId:by; TypeId:type; uint64:memory_at; int64:signal; };
+pub struct:OpenCall = { uint64:home; uint64:sp; ThreadId:by; TypeId:type; uint64:memory_at; uint64:told_at; int64:signal; };
 
 // An expression whose value is watched (watched.npk).
 pub struct:Watched = {
@@ -249,6 +249,13 @@ pub struct:RunStore = {
     int64:in_call;               // so many functions of the program are being called by us: what they do to watched values is no news
     int64:condition_of;          // the row of the breakpoint whose condition that is, or 0
     bool:in_condition;           // a condition is worked out, and may call functions of the program
+    bool:background;             // the command that lets the program go has a & behind it: others are done meanwhile
+    bool:meanwhile;              // and one of those is done now, so the program counts as running
+    bool:rests;                  // it needed the program at rest, and that's what it does
+    int64:picked_inferior;       // the program that the user has chosen meanwhile, or -1
+    ProcId:goes_on;              // the one that goes on in the background while a command is done
+    ThreadId:picked;             // the thread that was chosen meanwhile, or none
+    bool:given_up;               // such a command has ended the program, or begun it anew
     int64:reloaded;              // counts how often the program's files came anew, for places that have to be looked up again
 };
 pub func:run_store_new = RunStore() never fails {
@@ -257,5 +264,5 @@ pub func:run_store_new = RunStore() never fails {
                    regions: raw list_init::<Region_>(2i64), last_region: 0i64, own_regions: false, displays: raw list_init::<Display>(4i64), display_words: raw list_init::<string>(4i64), last_display: 0i64, ways: raw list_init::<SignalWay>(160i64), hits: raw list_init::<int64>(4i64), hit_places: raw list_init::<int64>(4i64), catch_places: raw list_init::<uint64>(1i64), catch_images: 0i64, caught: false, reserved: 0i64, goals: raw list_init::<Goal>(4i64), why: Why.Nothing, signal: 0i64,
                    most_threads: 0i64, condition_failed: false, inside: raw list_init::<DieRef>(4i64), went_in: false, hidden_folded: 0i64, calls: raw list_init::<OpenCall>(2i64), call_regs: raw list_init::<RegBytes>(4i64), skip_files: raw list_init::<string>(2i64), skip_functions: raw list_init::<string>(2i64), skip_glob: raw list_init::<bool>(2i64),
                    skip_pattern: raw list_init::<bool>(2i64), skip_state: raw list_init::<int64>(2i64), linker: NO_IMAGE, link_list: 0u64, has_probes: false, libraries: raw list_init::<SharedLibrary>(8i64), spaces: 0i64, lost: raw list_init::<int64>(2i64), in_print: false, library_event: false, event_words: "", hit_words: raw list_init::<string>(2i64), left_: raw list_init::<int64>(1i64), early: raw list_init::<int64>(4i64), bases: raw list_init::<uint64>(8i64), met: raw list_init::<int64>(2i64), told_already: false, too_late: false, no_reason: false, goal_too: false, goal_met: false, goal_thread: NO_THREAD, goal_function: NO_DIE, goal_was_return: false, fresh: false, entered: false, midway: false, beginning: false, lent: false, thread_names: raw list_init::<string>(2i64), resolvers: raw list_init::<uint64>(2i64), chosen: raw list_init::<uint64>(2i64), resolving: raw list_init::<uint64>(2i64), resolved_at: raw list_init::<uint64>(2i64), for_thread: 0i64, for_inferior: 0i64, first_of_batch: 0i64, in_batch: false,
-                   watches: raw list_init::<Watched>(2i64), watch_places: raw list_init::<WatchPlace>(4i64), slots: raw list_init::<DebugSlot>(4i64), sharing: 1i64, armed: raw list_init::<uint64>(8i64), armed_for: raw list_init::<int64>(8i64), in_call: 0i64, condition_of: 0i64, in_condition: false, reloaded: 0i64 };
+                   watches: raw list_init::<Watched>(2i64), watch_places: raw list_init::<WatchPlace>(4i64), slots: raw list_init::<DebugSlot>(4i64), sharing: 1i64, armed: raw list_init::<uint64>(8i64), armed_for: raw list_init::<int64>(8i64), in_call: 0i64, condition_of: 0i64, in_condition: false, background: false, meanwhile: false, rests: false, picked_inferior: 0i64 - 1i64, goes_on: NO_PROC, picked: NO_THREAD, given_up: false, reloaded: 0i64 };
 };

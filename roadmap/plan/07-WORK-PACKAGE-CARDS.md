@@ -373,7 +373,7 @@ Without the processor, each instruction is a step. That takes 5 µs, about half 
 
 **Done when** `threads.talk` passes 200 times in a row under load.
 
-**As built so far.** All threads are stopped before anybody looks at one of them. The first thread's end is told only when all others are gone, so it's waited for last. A thread that was asked to stop may have stopped for something else already; its stop then comes when it's stepping. `tests/commands.py threads` runs one program 80 times for that. `info threads`, `thread`, `thread apply`, `thread name` and `thread find` are there. `interrupt` and `non-stop` are still to come.
+**As built so far.** All threads are stopped before anybody looks at one of them. The first thread's end is told only when all others are gone, so it's waited for last. A thread that was asked to stop may have stopped for something else already; its stop then comes when it's stepping. `tests/commands.py threads` runs one program 80 times for that. `info threads`, `thread`, `thread apply`, `thread name` and `thread find` are there. What goes on in the background is heard in `hear()`: it asks the kernel without waiting, and `wait_meanwhile()` waits for a signal or a line. `do_meanwhile()` does one command, and `rest_meanwhile()` stops all threads for those that need it. `tests/commands.py background` asks 151 questions while a program runs. `non-stop` is still to come.
 
 ### WP-30 — Processes
 
@@ -539,9 +539,9 @@ Many settings were taken and shown, and nothing came of them. Each has been trie
 
 **Done when** an editor that speaks MI can debug `calls` without noticing.
 
-**As built, all but `mi-async`.** Nobody in the core knows of MI. `events.npk` compares threads, programs, libraries, breakpoints and settings with what was told last, whenever something is written, and tells what's different. Only going on, stopping and changed memory are told by those who do it. The commands use the functions that a person's commands use, or those commands themselves, and write their answers with `records.npk`. Variable objects keep their words and the frame that they belong to, and are worked out anew each time. After `-enable-pretty-printing` a container's parts come from its view, one by one (`parts_by_view` in `view/show.npk`).
+**As built.** Nobody in the core knows of MI. `events.npk` compares threads, programs, libraries, breakpoints and settings with what was told last, whenever something is written, and tells what's different. Only going on, stopping and changed memory are told by those who do it. The commands use the functions that a person's commands use, or those commands themselves, and write their answers with `records.npk`. Variable objects keep their words and the frame that they belong to, and are worked out anew each time. After `-enable-pretty-printing` a container's parts come from its view, one by one (`parts_by_view` in `view/show.npk`).
 
-`tests/mi.py` gives both debuggers the same 19 talks and compares 2,533 parts of their answers: what's said, what has happened, and the record itself. The talks also found that `next` in a program's first function ended too early, and that `tcatch load` was called temporary.
+`tests/mi.py` gives both debuggers the same 20 talks and compares 2,630 parts of their answers: what's said, what has happened, and the record itself. The talks also found that `next` in a program's first function ended too early, and that `tcatch load` was called temporary. With `mi-async`, and after `-exec-continue &`, commands are answered while the program goes on.
 
 ### WP-39 — DAP
 

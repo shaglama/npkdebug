@@ -59,6 +59,8 @@ use "./prompts.npk".*;
 use "../front/events.npk".*;
 use "../front/front_store.npk".*;
 use "../front/mi.npk".*;
+use "../live/wait.npk".*;
+use "../run/spaces.npk".*;
 
 // Commands that have parts, but mean something with other words behind them too.
 func:takes_words = bool(int64:id) pure never fails {
@@ -253,6 +255,18 @@ func:trace_line = NIL(Desk->:d, string:line) never fails {
     pass NIL;
 };
 
+// Commands that do nothing to the program but look at its memory, or nothing at all: it goes on while they're done. They may take long.
+func:can_look_on = bool(int64:id) never fails {
+    if (id < COMMAND_COUNT) { string:name = raw command_name(id); if (raw begins(name, "info ")) { pass true; } }
+    pass id == C_SHELL || id == C_PIPE || id == C_MAKE || id == C_ECHO || id == C_PRINT || id == C_OUTPUT || id == C_PRINTF || id == C_X || id == C_LIST || id == C_PTYPE || id == C_WHATIS || id == C_SHOW
+        || id == C_INTERRUPT || id == C_IF || id == C_WHILE || id == C_DEFINE || id == C_DOCUMENT || id == C_SOURCE || id == C_THREAD || id == C_COMPLETE || id == C_DISASSEMBLE || id == C_FORWARD_SEARCH || id == C_REVERSE_SEARCH
+        || (raw lets_go(id)) && id != C_RUN && id != C_START && id != C_STARTI && id != C_ATTACH;
+};
+// Commands that let the program go on. They may do that in the background.
+func:lets_go = bool(int64:id) pure never fails {
+    pass id == C_RUN || id == C_START || id == C_STARTI || id == C_CONTINUE || id == C_STEP || id == C_NEXT || id == C_STEPI || id == C_NEXTI || id == C_FINISH || id == C_UNTIL || id == C_ADVANCE
+        || id == C_JUMP || id == C_SIGNAL || id == C_ATTACH;
+};
 // Does one line. What it leads to is on the list of lines then.
 func:execute = NIL(Desk->:d, Line->:l) never fails {
     int64:first = 0i64;
@@ -303,6 +317,11 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
         while (ends > m.at) decreases ends { uint8:c = raw byte_at(line, ends - 1i64); if (c != 32u8 && c != 9u8) { break; } ends = ends - 1i64; }
         if (ends > m.at + words.len && (raw byte_at(line, ends - 1i64)) == 10u8) { words = raw copy_of(raw part(line, m.at, ends)); }
     }
+    // `continue &`: others are done while the program goes on
+    bool:behind_all = (raw ends_in(words, "&")) && (raw lets_go(m.id));
+    if (behind_all) { words = raw copy_of(raw trim(raw part(words, 0i64, words.len - 1i64))); d.run.background = true; }
+    defer { if (behind_all) { d.run.background = false; } }
+    if (d.run.meanwhile && !(raw can_look_on(m.id))) { drop rest_meanwhile(d); }
     // A prompt has a blank at its end, as a rule
     if (m.id == C_SET) { if ((raw begins(words, "prompt ")) || (raw begins(words, "extended-prompt "))) { words = raw copy_of(raw from(line, m.at)); } drop set(d, words); pass NIL; }
     if (m.id == C_INTERPRETER_EXEC) { drop interpreter_exec(d, words); pass NIL; }
@@ -414,6 +433,45 @@ func:leave_loops = NIL(Desk->:d, int64:base) never fails {
     }
     pass NIL;
 };
+// Takes the next line from the list and does it. After an error in one of them the others are only taken away.
+func:do_one_line = NIL(Desk->:d, int64:base, bool->:bad) never fails {
+    Mark:m = raw values_mark(d);
+    Line:l = raw list_pop(@d.lines);
+    if (l.kind == LineKind.Restore) { drop set_value(d, l.number, l.text); pass NIL; }
+    if (l.kind == LineKind.EndOfCall) { d.depth = d.depth - 1i64; pass NIL; }
+    if (l.kind == LineKind.HookDone) { d.own[l.number].busy = false; pass NIL; }
+    if (<-bad) {
+        if (l.kind == LineKind.AfterCommand) { drop in_file(d, l.file, l.number); }
+        pass NIL;
+    }
+    if (l.kind == LineKind.EndOfFile || l.kind == LineKind.EndOfIf) { pass NIL; }
+    if (l.kind == LineKind.AtStop && l.number != d.goings) { pass NIL; }
+    drop values_drop(d, m);
+    d.failed = false;
+    d.wrap_width = is (d.s.options.batch || d.front.kind != Front.Person) : 0i64 : raw number_of(d, S_WIDTH);
+    if (l.kind == LineKind.AfterCommand) {
+        // The commands of the breakpoints where it led to, and then those of where they lead to
+        if (d.after_stop.len > 0i64) {
+            string:all = raw copy_of(string_from_bytes(d.after_stop.ptr, d.after_stop.len));
+            d.after_stop = "";
+            drop list_push(@d.lines, move(l));
+            drop do_text(d, LineKind.AtStop, all, d.goings);
+        }
+        pass NIL;
+    }
+    if (l.kind == LineKind.Loop) { drop next_round(d, l.text); }
+    else if (l.kind == LineKind.AfterHook) { drop begin_hook(d, l.number); }
+    else {
+        if (l.kind == LineKind.Command && !l.hooked) { d.after_stop = ""; drop do_next(d, LineKind.AfterCommand, "", l.file, l.number); }
+        d.by_hand = l.typed;
+        drop execute(d, @l);
+        if (d.front.stopped || (d.front.running && !d.run.meanwhile)) { drop tell_stopped(d); }
+    }
+    discard(raw was_left(d));                              // Ctrl-C ends all that's left to do
+    if (d.ends_loops) { d.ends_loops = false; drop leave_loops(d, base); }
+    if (d.failed) { <-bad = true; }
+    pass NIL;
+};
 pub func:do_lines = NIL(Desk->:d, int64:base) never fails {
     d.failed = false;
     bool:bad = false;
@@ -421,40 +479,7 @@ pub func:do_lines = NIL(Desk->:d, int64:base) never fails {
     bool:by_hand = d.by_hand;
     // Each round takes a line away; how many come instead, the user decides
     while (d.lines.count > base && !d.quit) unbounded {
-        Line:l = raw list_pop(@d.lines);
-        if (l.kind == LineKind.Restore) { drop set_value(d, l.number, l.text); continue; }
-        if (l.kind == LineKind.EndOfCall) { d.depth = d.depth - 1i64; continue; }
-        if (l.kind == LineKind.HookDone) { d.own[l.number].busy = false; continue; }
-        if (bad) {
-            if (l.kind == LineKind.AfterCommand) { drop in_file(d, l.file, l.number); }
-            continue;
-        }
-        if (l.kind == LineKind.EndOfFile || l.kind == LineKind.EndOfIf) { continue; }
-        if (l.kind == LineKind.AtStop && l.number != d.goings) { continue; }
-        drop values_drop(d, m);
-        d.failed = false;
-        d.wrap_width = is (d.s.options.batch || d.front.kind != Front.Person) : 0i64 : raw number_of(d, S_WIDTH);
-        if (l.kind == LineKind.AfterCommand) {
-            // The commands of the breakpoints where it led to, and then those of where they lead to
-            if (d.after_stop.len > 0i64) {
-                string:all = raw copy_of(string_from_bytes(d.after_stop.ptr, d.after_stop.len));
-                d.after_stop = "";
-                drop list_push(@d.lines, move(l));
-                drop do_text(d, LineKind.AtStop, all, d.goings);
-            }
-            continue;
-        }
-        if (l.kind == LineKind.Loop) { drop next_round(d, l.text); }
-        else if (l.kind == LineKind.AfterHook) { drop begin_hook(d, l.number); }
-        else {
-            if (l.kind == LineKind.Command && !l.hooked) { d.after_stop = ""; drop do_next(d, LineKind.AfterCommand, "", l.file, l.number); }
-            d.by_hand = l.typed;
-            drop execute(d, @l);
-            if (d.front.stopped || d.front.running) { drop tell_stopped(d); }
-        }
-        discard(raw was_left(d));                              // Ctrl-C ends all that's left to do
-        if (d.ends_loops) { d.ends_loops = false; drop leave_loops(d, base); }
-        if (d.failed) { bad = true; }
+        drop do_one_line(d, base, @bad);
     }
     drop values_drop(d, m);
     d.by_hand = by_hand;
@@ -505,67 +530,176 @@ pub func:note_size = NIL(Desk->:d) never fails {
     pass NIL;
 };
 
-// Lines from standard input, until there are no more. An empty one at a terminal does the last command again.
+// What comes first while somebody is listened to. News: the program has something to say. Nothing: there's no line, and it has been said why.
+pub enum:Came = { Line; News; Nothing; };
+func:edits_now = bool(Desk->:d) never fails { pass d.can_edit && (raw is_on(d, S_EDITING)); };
+// The next line of whoever types or writes commands on standard input.
+pub func:next_line_typed = Came(Desk->:d, bool:meanwhile, string->:text) never fails {
+    if (raw edits_now(d)) {
+        drop write_out(d);
+        // What stands in front of the prompt, for the last output had no end of a line, belongs to what's drawn
+        string:prompt = raw prompt_now(d);
+        string:front = string_concat(d.unfinished, prompt);
+        Typed:t = raw edit_with_state(d, front, meanwhile);
+        d.unfinished = "";
+        if (t == Typed.News) { pass Came.News; }
+        if (t == Typed.Over) { if (raw was_left(d)) { d.failed = false; pass Came.Nothing; } drop ends_here(d); pass Came.Nothing; }
+        if (t == Typed.Left) { drop say(d, "Quit\n"); pass Came.Nothing; }
+        <-text = raw copy_of(string_from_bytes(d.editing.line.ptr, d.editing.line.len));
+    } else {
+        Buf:line = raw buf_new();
+        defer { drop buf_free(@line); }
+        if (!d.prompted) { drop say(d, raw prompt_now(d)); d.prompted = true; }
+        drop write_out(d);
+        while (meanwhile && !(raw has_line(@d.input))) unbounded {             // ends with a line, or with news
+            int64:n = raw wait_for_any(@d.g.live, 0i64, 0i64 - 1i64);
+            if (raw wants_out(d)) { if (raw was_left(d)) { d.failed = false; drop say(d, is (d.quit) : "" : "Quit\n"); } pass Came.Nothing; }
+            if (n == 1i64 || n == 3i64) { pass Came.News; }
+            if (n == 2i64) { drop read_more(@d.input); }
+        }
+        d.prompted = false;
+        if (!(raw read_line(@d.input, @line))) {
+            if (d.input.left_) { if (raw was_left(d)) { d.failed = false; drop say(d, is (d.quit) : "" : "Quit\n"); } pass Came.Nothing; }
+            drop ends_here(d);
+            pass Came.Nothing;
+        }
+        <-text = raw buf_copy(@line);
+    }
+    // With a backslash at its end, the line goes on in the next one
+    bool:left_ = false;
+    while (raw ends_in(<-text, "\\")) unbounded {                // each round takes a line
+        string:all = raw copy_of(raw part(<-text, 0i64, text.len - 1i64));
+        if (raw edits_now(d)) {
+            Typed:t = raw edit_with_state(d, "", false);
+            if (t != Typed.Whole) { left_ = t == Typed.Left; <-text = move(all); break; }
+            <-text = string_concat(all, string_from_bytes(d.editing.line.ptr, d.editing.line.len));
+        }
+        else {
+            Buf:line = raw buf_new();
+            bool:good = raw read_line(@d.input, @line);
+            <-text = string_concat(all, raw buf_view(@line));
+            drop buf_free(@line);
+            if (!good) { left_ = d.input.left_; break; }
+        }
+    }
+    if (left_) { discard(raw was_left(d)); d.failed = false; drop say(d, "Quit\n"); pass Came.Nothing; }
+    pass Came.Line;
+};
+// Does a line that was typed: an empty one at a terminal does the last command again.
+pub func:do_typed = NIL(Desk->:d, string:given, int64:base) never fails {
+    string:text = raw copy_of(given);
+    d.before = raw copy_of(string_from_bytes(d.again.ptr, d.again.len));
+    Expanded:x = raw expanded(d, text);
+    if (!x.good) { drop wrong(d, Code.CliWords, x.text); drop say_error(d); pass NIL; }
+    if (x.changed) { drop say_line(d, x.text); text = raw copy_of(x.text); }
+    if ((raw trim(text)).len == 0i64) { text = raw copy_of(string_from_bytes(d.again.ptr, d.again.len)); }
+    else { d.again = raw copy_of(text); if (d.input.terminal) { drop remember(d, text); } }
+    drop note_size(d);
+    drop begin_page(d);
+    d.column = 0i64;                                           // whoever typed it has ended the line
+    drop do_next(d, LineKind.Command, text, "", 0i64);
+    drop do_lines(d, base);
+    drop say_error(d);
+    pass NIL;
+};
 pub func:listen = NIL(Desk->:d) never fails {
-    Buf:line = raw buf_new();
-    Editor:e = raw editor_new();
-    e.vi = raw wants_vi(d);
-    bool:can_edit = d.input.terminal && !(raw same(raw from_environment(d, "TERM"), "dumb")) && (raw k_ioctl(1i64, 21505i64, d.b.at)) >= 0i64;
-    if (d.input.terminal) { drop set_value(d, S_EDITING, is (can_edit) : "on" : "off"); }
-    if (can_edit) { drop load_history(d); }
+    d.editing.vi = raw wants_vi(d);
+    d.can_edit = d.input.terminal && !(raw same(raw from_environment(d, "TERM"), "dumb")) && (raw k_ioctl(1i64, 21505i64, d.b.at)) >= 0i64;
+    if (d.input.terminal) { drop set_value(d, S_EDITING, is (d.can_edit) : "on" : "off"); }
+    if (d.can_edit) { drop load_history(d); }
     while (!d.quit) unbounded {                                 // ends with `quit`, or with the input
         string:text = "";
         drop settle_all(d);
         d.page = 0i64;
         d.page_left = false;
-        if (can_edit && (raw is_on(d, S_EDITING))) {
-            drop write_out(d);
-            // What stands in front of the prompt, for the last output had no end of a line, belongs to what's drawn
-            string:prompt = raw prompt_now(d);
-            string:front = string_concat(d.unfinished, prompt);
-            Typed:t = raw edit_line(d, @e, front);
-            d.unfinished = "";
-            if (t == Typed.Over) { if (raw was_left(d)) { d.failed = false; continue; } drop ends_here(d); continue; }
-            if (t == Typed.Left) { drop say(d, "Quit\n"); continue; }
-            text = raw copy_of(e.line);
-        } else {
-            drop say(d, raw prompt_now(d));
-            drop write_out(d);
-            if (!(raw read_line(@d.input, @line))) {
-                if (d.input.left_) { if (raw was_left(d)) { d.failed = false; drop say(d, is (d.quit) : "" : "Quit\n"); } continue; }
-                drop ends_here(d);
-                continue;
-            }
-            text = raw buf_copy(@line);
-        }
-        // With a backslash at its end, the line goes on in the next one
-        bool:left_ = false;
-        while (raw ends_in(text, "\\")) unbounded {            // each round takes a line
-            text = raw copy_of(raw part(text, 0i64, text.len - 1i64));
-            if (can_edit && (raw is_on(d, S_EDITING))) {
-                Typed:t = raw edit_line(d, @e, "");
-                if (t != Typed.Whole) { left_ = t == Typed.Left; break; }
-                text = string_concat(text, e.line);
-            }
-            else {
-                if (!(raw read_line(@d.input, @line))) { left_ = d.input.left_; break; }
-                text = string_concat(text, raw buf_view(@line));
-            }
-        }
-        if (left_) { discard(raw was_left(d)); d.failed = false; drop say(d, "Quit\n"); continue; }
-        d.before = raw copy_of(string_from_bytes(d.again.ptr, d.again.len));
-        Expanded:x = raw expanded(d, text);
-        if (!x.good) { drop wrong(d, Code.CliWords, x.text); drop say_error(d); continue; }
-        if (x.changed) { drop say_line(d, x.text); text = raw copy_of(x.text); }
-        if ((raw trim(text)).len == 0i64) { text = raw copy_of(string_from_bytes(d.again.ptr, d.again.len)); }
-        else { d.again = raw copy_of(text); if (d.input.terminal) { drop remember(d, text); } }
-        drop note_size(d);
-        drop begin_page(d);
-        drop do_line(d, text);
+        if ((raw next_line_typed(d, false, @text)) == Came.Line) { drop do_typed(d, text, 0i64); }
     }
-    if (can_edit) { drop save_history(d); }
-    drop editor_free(@e);
-    drop buf_free(@line);
+    if (d.can_edit) { drop save_history(d); }
+    pass NIL;
+};
+
+// --- meanwhile --------------------------------------------------------------------------------------------------------------------------------
+
+// The program goes on in the background. This waits until it has something to say, or until there's something to do for somebody else. The
+// answer is whether it's news of the program.
+pub func:wait_meanwhile = bool(Desk->:d) never fails {
+    if (d.quit) { pass false; }
+    // Lines of a script come first, and then what stands on the command line
+    if ((raw lines_wait(d)) || d.work_at < d.s.options.work.count) { pass (raw wait_for_any(@d.g.live, 0i64 - 1i64, 1i64)) == 1i64; }
+    if (d.s.options.batch) { d.quit = true; pass false; }
+    d.typed_text = "";
+    if (d.front.kind == Front.Machine) { pass raw machine_waits(d); }
+    string:text = "";
+    Came:c = raw next_line_typed(d, true, @text);
+    if (c == Came.News) { pass true; }
+    d.has_typed = c == Came.Line;
+    d.typed_text = move(text);
+    pass false;
+};
+// Whether a script or a hook has lines left, behind the command that lets the program go.
+func:lines_wait = bool(Desk->:d) never fails {
+    for (int64:i in 0i64...d.lines.count) { LineKind:k = d.lines[i].kind; if (k != LineKind.AfterCommand && k != LineKind.Restore && k != LineKind.EndOfFile && k != LineKind.EndOfCall && k != LineKind.HookDone && k != LineKind.EndOfIf) { pass true; } }
+    pass false;
+};
+// Does one thing that somebody wants while the program goes on. For as long it rests, and nobody is told.
+pub func:do_meanwhile = NIL(Desk->:d) never fails {
+    ThreadId:by = d.s.here_thread;
+    ProcId:process = d.s.here_process;
+    bool:by_hand = d.by_hand;
+    d.run.background = false;
+    d.run.meanwhile = true;
+    d.run.given_up = false;
+    d.run.goes_on = process;
+    int64:inferior = raw inferior_here(d);
+    int64:goings = d.goings;
+    if (d.run.picked_inferior >= 0i64 && d.run.picked_inferior < d.run.inferiors.count) { drop rest_meanwhile(d); drop enter_inferior(d, d.run.picked_inferior); }
+    if (d.run.picked.i != 0i64 && d.run.picked.i != by.i) { if (raw lives(d, d.run.picked.i)) { drop come_to(d, d.run.picked); } }
+    bool:answered = d.front.answered;
+    if (raw lines_wait(d)) {
+        // The line of the command that lets the program go stands in front of them
+        Line:last = raw list_pop(@d.lines);
+        bool:bad = false;
+        drop do_one_line(d, 0i64, @bad);
+        while (bad && d.lines.count > 0i64) unbounded { drop do_one_line(d, 0i64, @bad); }          // an error ends the script: each round takes a line away
+        if (bad) { d.failed = true; }
+        drop say_error(d);
+        drop list_push(@d.lines, move(last));
+    }
+    else if (d.work_at < d.s.options.work.count) { drop next_work(d, false); }
+    else if (d.front.kind == Front.Machine) { drop machine_does(d); }
+    else if (d.has_typed) { d.has_typed = false; string:text = raw copy_of(string_from_bytes(d.typed_text.ptr, d.typed_text.len)); drop do_typed(d, text, d.lines.count); }
+    d.run.meanwhile = false;
+    d.run.background = true;
+    d.by_hand = by_hand;
+    d.failed = false;
+    d.front.answered = answered;
+    d.run.goes_on = NO_PROC;
+    int64:now = raw inferior_here(d);
+    if (!d.quit && now != inferior && d.goings == goings && inferior < d.run.inferiors.count) {
+        // Another program is looked at, and this one goes on
+        d.run.picked_inferior = now;
+        d.run.picked = d.s.here_thread;
+        drop enter_inferior(d, inferior);
+        if (d.s.here_process.i == process.i) { if (raw lives(d, by.i)) { drop come_to(d, by); } drop forget_frames(d); pass NIL; }
+    }
+    d.run.picked_inferior = 0i64 - 1i64;
+    // Somebody may have ended it, or begun it anew
+    if (d.quit || d.s.here_process.i != process.i) { d.run.given_up = true; pass NIL; }
+    d.run.picked = d.s.here_thread;
+    if (d.s.here_thread.i != by.i) { if (raw lives(d, by.i)) { drop come_to(d, by); } }
+    drop forget_frames(d);
+    pass NIL;
+};
+// The next of the commands that stand behind npkdebug's own name.
+pub func:next_work = NIL(Desk->:d, bool:early) never fails {
+    int64:i = d.work_at;
+    d.work_at = i + 1i64;
+    if (d.s.options.work[i].early != early) { pass NIL; }
+    string:text = raw copy_of(string_from_bytes(d.s.options.work[i].text.ptr, d.s.options.work[i].text.len));
+    int64:base = d.lines.count;
+    if (d.s.options.work[i].kind == AtStart.Source) { drop source(d, text); drop do_lines(d, base); drop say_error(d); }
+    else { d.column = 0i64; drop do_next(d, LineKind.Command, text, "", 0i64); drop do_lines(d, base); drop say_error(d); }
+    d.s.last_result = is (d.quit) : d.s.last_result : is (d.failed) : EXIT_FAILED : EXIT_OK;
     pass NIL;
 };
 

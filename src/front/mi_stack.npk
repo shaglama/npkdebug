@@ -102,7 +102,7 @@ func:skip_options = bool(Desk->:d, Given->:g) never fails {
     }
     pass true;
 };
-func:needs_stack = bool(Desk->:d) never fails { if (raw runs(d)) { pass true; } drop wrong(d, Code.RunNoProgram, "No registers."); pass false; };
+func:needs_stack = bool(Desk->:d) never fails { if (raw runs(d)) { pass true; } drop no_look(d, Code.RunNoProgram, "No registers."); pass false; };
 // The frames from one number to another. -1 as the last one means all.
 struct:Levels = { bool:good; int64:low; int64:high; };
 func:levels_of = Levels(Desk->:d, Given->:g, string:usage) never fails {
@@ -139,12 +139,14 @@ func:put_thread_row = NIL(Desk->:d, Buf->:o, int64:row) never fails {
     drop field(o, "target-id", raw buf_take(@who));
     string:name = raw thread_name(d, ThreadId{ i: row });
     if (name.len > 0i64) { drop field(o, "name", name); }
-    if (row != was.i) { drop come_to(d, ThreadId{ i: row }); }
-    if (raw has_frame(d, 0i64)) { drop put_frame_row(d, o, FrameId{ i: 1i64 }, true, true); }
+    bool:goes = d.run.meanwhile;
+    if (row != was.i && !goes) { drop come_to(d, ThreadId{ i: row }); }
+    if (goes) { }
+    else if (raw has_frame(d, 0i64)) { drop put_frame_row(d, o, FrameId{ i: 1i64 }, true, true); }
     d.failed = false;
-    if (row != was.i) { drop come_to(d, was); discard(raw has_frame(d, is (frame.i > 0i64) : frame.i - 1i64 : 0i64)); }
+    if (row != was.i && !goes) { drop come_to(d, was); discard(raw has_frame(d, is (frame.i > 0i64) : frame.i - 1i64 : 0i64)); }
     d.s.here_frame = frame;
-    drop field(o, "state", "stopped");
+    drop field(o, "state", is (goes) : "running" : "stopped");
     drop put_core(d, o, row);
     drop close_tuple(o);
     pass NIL;
@@ -258,7 +260,7 @@ pub func:stack_rows_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
         if (g.words.count > 1i64) { drop wrong(d, Code.CliWords, "Invalid MI command"); pass true; }
         int64:only = is (g.words.count == 1i64) : raw number_or(raw word(g, 0i64)) : 0i64;
         drop put_threads(d, o, 0i64, is (g.words.count == 1i64 && only == 0i64) : 0i64 - 1i64 : only);
-        if (g.words.count == 0i64 && (raw runs(d))) { drop field_number(o, "current-thread-id", d.s.threads[d.s.here_thread.i].overall); }
+        if (g.words.count == 0i64 && (raw is_present(d))) { drop field_number(o, "current-thread-id", d.s.threads[d.s.here_thread.i].overall); }
         pass true;
     }
     if (raw same(name, "thread-list-ids")) {

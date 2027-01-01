@@ -27,6 +27,7 @@ use "../cmd/input.npk".*;
 use "../io/calls.npk".*;
 use "../run/run_store.npk".*;
 use "../cmd/gdb_names.npk".*;
+use "../live/wait.npk".*;
 
 // The words behind a command, and where the next one is that nobody has looked at.
 pub struct:Given = { string:name; string:rest; List<string>:words; int64:at; };
@@ -245,6 +246,8 @@ pub func:machine_command = NIL(Desk->:d, string:line) never fails {
     }
     else {
         d.front.quiet = raw is_quiet(string_from_bytes(g.name.ptr, g.name.len));
+        // Only what looks on can be done while the program goes on
+        if (d.run.meanwhile) { string:own = raw copy_of(string_from_bytes(g.name.ptr, g.name.len)); if ((raw begins(own, "break-")) || (raw begins(own, "catch-")) || (raw begins(own, "dprintf")) || (raw begins(own, "target-")) || (raw begins(own, "file-exec")) || (raw begins(own, "remove-")) || (raw begins(own, "gdb-exit"))) { drop rest_meanwhile(d); } }
         Chosen_:was = raw choose_first(d, @g);
         if (was.good) {
             // What the options have taken isn't the command's
@@ -287,8 +290,9 @@ func:person_command = NIL(Desk->:d, string:line) never fails {
     drop stream(d, 38u8, @o);
     ThreadId:before = d.s.here_thread;
     int64:level = raw level_now(d);
+    int64:base = d.lines.count;
     drop do_next(d, LineKind.Command, line, "", 0i64);
-    drop do_lines(d, 0i64);
+    drop do_lines(d, base);
     if (d.failed) {
         drop write_out(d);
         if (d.front.passing) { drop put_mark(d, @o, S_STYLE_ERROR_PREFIX); }
@@ -354,30 +358,57 @@ func:machine_line = NIL(Desk->:d, string:line) never fails {
     pass NIL;
 };
 // Lines from standard input, until there are no more.
-pub func:serve_machine = NIL(Desk->:d) never fails {
+// While the program goes on: whether it has news. Otherwise a line has come, or nobody listens any more.
+pub func:machine_waits = bool(Desk->:d) never fails {
+    while (!(raw has_line(@d.input))) unbounded {              // ends with a line, or with news
+        int64:n = raw wait_for_any(@d.g.live, 0i64, 0i64 - 1i64);
+        if (raw wants_out(d)) { discard(raw was_left(d)); d.failed = false; pass false; }
+        if (n == 1i64 || n == 3i64) { pass true; }
+        if (n == 2i64) { drop read_more(@d.input); }
+    }
+    pass false;
+};
+// Takes that line and does it.
+pub func:machine_does = NIL(Desk->:d) never fails {
+    if (d.quit) { pass NIL; }
+    string:text = "";
+    if (raw machine_reads(d, @text)) { drop machine_line_of(d, text); drop write_for_program(d); drop prompt(d); d.prompted = true; }
+    pass NIL;
+};
+func:machine_reads = bool(Desk->:d, string->:text) never fails {
     Buf:line = raw buf_new();
+    defer { drop buf_free(@line); }
+    d.prompted = false;
+    if (!(raw read_line(@d.input, @line))) { if (d.input.left_) { discard(raw was_left(d)); d.failed = false; } else { d.quit = true; } pass false; }
+    <-text = raw buf_copy(@line);
+    pass true;
+};
+pub func:serve_machine = NIL(Desk->:d) never fails {
     drop write_for_program(d);
     while (!d.quit) unbounded {                                 // ends with -gdb-exit, or with the input
         drop settle_all(d);
         drop write_for_program(d);
-        drop prompt(d);
-        if (!(raw read_line(@d.input, @line))) { if (d.input.left_) { discard(raw was_left(d)); d.failed = false; continue; } d.quit = true; break; }
-        string:text = raw buf_copy(@line);
-        int64:at = 0i64;
-        while (at < text.len) decreases text.len - at { uint8:c = raw byte_at(text, at); if (!(raw is_digit(c)) && !(at == 0i64 && (raw is_blank(c)))) { break; } at = at + 1i64; }
-        int64:first = 0i64;
-        while (first < at) decreases at - first { if (!(raw is_blank(raw byte_at(text, first)))) { break; } first = first + 1i64; }
-        d.front.token = raw copy_of(raw part(text, first, at));
-        d.front.answered = false;
-        d.front.goal = "";
-        d.column = 0i64;
-        string:what = raw copy_of(raw from(text, at));
-        int64:k = 0i64;
-        if (at == first) { while (k < what.len) decreases what.len - k { if (!(raw is_blank(raw byte_at(what, k)))) { break; } k = k + 1i64; } }
-        if ((raw byte_at(what, k)) == 45u8) { drop machine_command(d, raw copy_of(raw from(what, k + 1i64))); }
-        else { drop person_command(d, raw copy_of(raw trim(what))); }
-        d.failed = false;
+        if (!d.prompted) { drop prompt(d); }
+        string:text = "";
+        if (raw machine_reads(d, @text)) { drop machine_line_of(d, text); }
     }
-    drop buf_free(@line);
+    pass NIL;
+};
+// A line with the number in front of it that its answer will have too.
+func:machine_line_of = NIL(Desk->:d, string:text) never fails {
+    int64:at = 0i64;
+    while (at < text.len) decreases text.len - at { uint8:c = raw byte_at(text, at); if (!(raw is_digit(c)) && !(at == 0i64 && (raw is_blank(c)))) { break; } at = at + 1i64; }
+    int64:first = 0i64;
+    while (first < at) decreases at - first { if (!(raw is_blank(raw byte_at(text, first)))) { break; } first = first + 1i64; }
+    d.front.token = raw copy_of(raw part(text, first, at));
+    d.front.answered = false;
+    d.front.goal = "";
+    d.column = 0i64;
+    string:what = raw copy_of(raw from(text, at));
+    int64:k = 0i64;
+    if (at == first) { while (k < what.len) decreases what.len - k { if (!(raw is_blank(raw byte_at(what, k)))) { break; } k = k + 1i64; } }
+    if ((raw byte_at(what, k)) == 45u8) { drop machine_command(d, raw copy_of(raw from(what, k + 1i64))); }
+    else { drop person_command(d, raw copy_of(raw trim(what))); }
+    d.failed = false;
     pass NIL;
 };

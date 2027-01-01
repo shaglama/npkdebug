@@ -185,7 +185,7 @@ func:info_proc_of_core = NIL(Desk->:d, int64:parts) never fails {
 };
 func:info_proc = NIL(Desk->:d, string:words, int64:parts) never fails {
     if (words.len == 0i64 && (raw is_core(d))) { drop info_proc_of_core(d, parts); pass NIL; }
-    int64:id = is (raw runs(d)) : d.s.processes[d.s.here_process.i].id : 0i64;
+    int64:id = is (raw is_present(d)) : d.s.processes[d.s.here_process.i].id : 0i64;
     if (words.len > 0i64) {
         Number:n = raw digits(words, 0i64, 10u64);
         if (n.good && n.value < 4294967296u64) { id = n.value =>! int64; }
@@ -229,7 +229,7 @@ fixed string[30]:TOLD = [
     "32x|AT_SYSINFO|Special system info/entry points", "33x|AT_SYSINFO_EHDR|System-supplied DSO's ELF header", "51x|AT_MINSIGSTKSZ|Minimum stack size for signal delivery"];
 
 func:info_auxv = NIL(Desk->:d) never fails {
-    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "The program has no auxiliary information now."); pass NIL; }
+    if (!(raw is_present(d))) { drop wrong(d, Code.RunNoProgram, "The program has no auxiliary information now."); pass NIL; }
     Block:b = raw block_new(8192i64);
     defer { drop block_free(@b); }
     int64:n = 0i64;
@@ -785,7 +785,7 @@ func:time_said = string(int64:when_) never fails {
 // --- info terminal ---------------------------------------------------------------------------------------------------------------------------------
 
 func:info_terminal = NIL(Desk->:d) never fails {
-    if (!(raw runs(d))) { drop say_line(d, "No saved terminal information."); pass NIL; }
+    if (!(raw is_present(d))) { drop say_line(d, "No saved terminal information."); pass NIL; }
     Block:b = Block{ at: d.b.at + 64768i64, len: 64i64 };
     if (!d.input.terminal || (raw k_ioctl(0i64, 21505i64, b.at)) < 0i64) { drop say_line(d, "This debugger does not control a terminal."); pass NIL; }
     drop say(d, "Inferior's terminal status (currently saved by npkdebug):\nFile descriptor flags = O_RDWR\nProcess group = ");

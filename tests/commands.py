@@ -25,12 +25,14 @@ something else on purpose, it's named below with the reason.
 import argparse
 import concurrent.futures
 import contextlib
+import ctypes
 import itertools
 import os
 import pathlib
 import pty
 import random
 import re
+import signal
 import shlex
 import shutil
 import struct
@@ -38,6 +40,7 @@ import subprocess
 import sys
 import tempfile
 import threading as threading_
+import time
 import tty
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "cases"))
@@ -65,8 +68,11 @@ def ask(tool, commands, program=(), folder="/", size=250):
         words = [*tool, "-q", "-nx", "-batch"]
         for i, c in enumerate(part):
             words += ["-ex", f"echo @@{i}@@\\n", "-ex", c]
-        said = subprocess.run([*words, *program], input=typed, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-                              env=ENV, cwd=folder, timeout=400).stdout      # gdb alone takes 90 seconds for some
+        try:
+            said = subprocess.run([*words, *program], input=typed, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                                  env=ENV, cwd=folder, timeout=400).stdout      # gdb alone takes 90 seconds for some
+        except subprocess.TimeoutExpired as late:
+            said = (late.stdout or b"").decode(errors="replace") + f"(no end after 400 seconds: {' '.join(tool)})"
         parts = re.split(r"@@(\d+)@@\n", said)
         out = dict(zip(parts[1::2], parts[2::2]))
         return [out.get(str(i), "(nothing)") for i in range(len(part))]
@@ -617,6 +623,88 @@ def headers(ours):
     return asked, wrong
 
 
+PR_SET_PTRACER, PR_SET_PTRACER_ANY = 0x59616D61, -1
+
+
+class Talk:
+    """A debugger that gets one command after the other, while its program goes on."""
+
+    def __init__(self, tool, program):
+        self.process = subprocess.Popen([*tool, "-q", "-nx", "-iex", "set debug-file-directory /nonexistent", "-iex", "set width 0", "-iex", "set prompt (gdb) ", str(program)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, env=ENV, cwd=harness.SOURCES, start_new_session=True)
+        self.said, self.at = b"", 0
+        self.guest = None                           # a program that lets everybody attach to it
+        self.program = program
+        self.lock = threading_.Condition()
+        threading_.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        while part := os.read(self.process.stdout.fileno(), 1 << 16):
+            with self.lock:
+                self.said += part
+                self.lock.notify()
+        with self.lock:
+            self.said += b"@@@@over@@@@"
+            self.lock.notify()
+
+    def ask(self, command, stops):
+        """Its answer. With `stops` the one that it gives when the program has stopped belongs to it."""
+        done = f"@@{self.at}@@".encode()
+        if "{pid}" in command:
+            if not self.guest:
+                self.guest = subprocess.Popen([self.program], preexec_fn=lambda: ctypes.CDLL(None).prctl(PR_SET_PTRACER, ctypes.c_ulong(PR_SET_PTRACER_ANY), 0, 0, 0))
+                time.sleep(0.2)
+            command = command.replace("{pid}", str(self.guest.pid))
+        end = re.compile(rb"(?m:^)(\(gdb\) )*(0x\w+\t)?\d+\t.*\n|\n(\(gdb\) )*\[Inferior .*\]\n|@@@@over@@@@|no longer exists|from /\S+\n|\?\? \(\)\n" if stops else re.escape(done) + rb"|@@@@over@@@@")
+        self.process.stdin.write(command.encode() + b"\n" + (b"" if stops else b"echo " + done + b"\\n\n"))
+        self.process.stdin.flush()
+        with self.lock:
+            begin = self.at_end = getattr(self, "at_end", 0)
+            if not self.lock.wait_for(lambda: end.search(self.said, begin), 60):
+                return "(no answer in 60 seconds)"
+            self.at_end = end.search(self.said, begin).end()
+            said = self.said[begin:self.at_end]
+        self.at += 1
+        return re.sub(r"@@\d+@@\n?|\(gdb\) |\[Thread debugging.*\n|Using host libthread.*\n", "", said.decode(errors="replace")).strip("\n")
+
+    def end(self):
+        """Ends the debugger, and a program that it let go."""
+        for p in pathlib.Path("/proc").glob("[0-9]*/stat"):
+            try:
+                if int(p.read_text().rsplit(")", 1)[1].split()[3]) == self.process.pid:
+                    os.kill(int(p.parent.name), signal.SIGKILL)
+            except (OSError, IndexError):
+                pass                                # it has ended meanwhile
+        self.process.wait()
+        if self.guest:
+            self.guest.kill()
+            self.guest.wait()
+
+
+def background(ours):
+    """What's said and done while the program goes on. Behind ... a line says that the program stops then."""
+    questions = (harness.ROOT / "tests/questions/background.txt").read_text().splitlines()
+    talks_now = [Talk(t, harness.build("going")) for t in (["gdb"], ours)]
+    wrong, count = [], 0
+    try:
+        for q in questions:
+            command, _, stops = q.partition(" ...")
+            # Each has a guest of its own, and gdb says which libraries it reads
+            x, y = (re.sub(r"Thread 0x7\w+|Reading symbols from /\S*\.\.\.\n(\(No debugging symbols found in .*\)\n?)?", lambda m: "Thread" if m[0][0] == "T" else "", talks_.plain(t.ask(command, "stops" in stops))).rstrip("\n") for t in talks_now)
+            count += 1
+            if command.startswith("run"):
+                time.sleep(0.3)                     # what's said before the program has its libraries is chance
+            # gdb forgets what was there when somebody writes to it meanwhile
+            if x.replace("<unreadable>", "1") != y or "(no answer" in y:
+                wrong.append((f"background: {q}", x, y))
+            if "(no answer" in x + y:
+                break                               # whatever is asked now isn't what it says
+    finally:
+        for t in talks_now:
+            t.end()
+    return count, wrong
+
+
 # Each kind of terminal, and what COLORTERM says of it. The last two are made here
 TERMINALS = [("xterm", ""), ("xterm", "truecolor"), ("xterm", "yes"), ("xterm-256color", ""), ("xterm-256color", "24bit"), ("vt100", ""), ("vt100", "truecolor"), ("dumb", ""), ("nosuch", ""), ("", ""), (None, ""), ("sixteen", ""),
              ("many", "")]
@@ -898,7 +986,7 @@ def main():
     if a.only:
         talks_.TALKS = {k: v for k, v in talks_.TALKS.items() if any(w in k for w in a.only.split(","))}
         assert talks_.TALKS, f"no talk has {a.only} in its name"
-    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "typed": typed, "ways": ways, "narrow": narrow, "libraries": libraries, "beginnings": beginnings, "options": options, "refused": refused, "headers": headers, "own": own_colours, "terminals": terminals, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
+    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "typed": typed, "ways": ways, "narrow": narrow, "libraries": libraries, "beginnings": beginnings, "options": options, "refused": refused, "headers": headers, "own": own_colours, "terminals": terminals, "background": background, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
     bad = 0
     chosen = a.parts or list(parts)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:

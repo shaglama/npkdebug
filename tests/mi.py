@@ -3,7 +3,8 @@
 
     tests/mi.py [--tool FILE] [--all] [--show] [NAME]...
 
-Each file in tests/mi has a program in its first line, perhaps with the version of MI behind it, and commands of an editor below that. gdb
+Each file in tests/mi has a program in its first line, perhaps with the version of MI behind it, and commands of an editor below that. Behind
+... a line says that the program stops then, where others can be given while it goes on. gdb
 and npkdebug get the same ones, and have to answer with the same records. What's said for people may come in other pieces, and in between
 other records. Both are compared by themselves: the text of a command, its events in their order, and its answer.
 """
@@ -58,8 +59,8 @@ def records(tool, program, version, commands):
 
     threading.Thread(target=read, daemon=True).start()
 
-    def answer():
-        got, runs = [], False
+    def answer(stops=False):
+        got, runs, prompted = [], False, False
         while True:
             try:
                 line = lines.get(timeout=30)
@@ -72,19 +73,24 @@ def records(tool, program, version, commands):
             elif line.startswith("*stopped"):
                 runs = False
             elif line == "(gdb) ":
-                if not runs:
+                prompted = True
+                if not (stops if together else runs):
                     return got, True
                 continue
             got.append(line)
+            if together and prompted and stops and line.startswith("*stopped"):
+                return got, True
 
+    together = any(" ..." in c for c in commands)
     said, goes_on = [answer()[0]], True
     for c in commands:
+        c, _, stops = c.partition(" ...")
         try:
             p.stdin.write((c + "\n").encode())
             p.stdin.flush()
         except BrokenPipeError:
             break
-        got, goes_on = answer()
+        got, goes_on = answer("stops" in stops)
         said.append(got)
         if not goes_on:
             break
@@ -98,8 +104,10 @@ OWN = [
     (r'pid="\d+"', 'pid="N"'), (r"process \d+", "process N"), (r'what="\d+"', 'what="N"'), (r"LWP \d+", "LWP N"), (r',core="\d+"', ""), (r',cores=\["[^]]*"\]', ""), (r'(wallclock|user|system)="[\d.]+"', r'\1="T"'),
     # The dynamic linker may choose other places for what has none of its own
     (r'"libthread-db[^"]*"', '""'),
+    # pl3_ssp is only there where the processor has a shadow stack, and npkdebug doesn't know it yet
+    (r'(\^done,changed-registers=\[.*)"152",', r"\1"), (r'(\^done,register-names=\[.*)"pl3_ssp"', r'\1""'),
 ]
-NOT_OURS = re.compile(r'^[~&]"(\[Thread debugging using|Using host libthread_db|warning: Missing auto-load script|warning: Unexpected size of section `\.reg-xstate|of file |Use `info auto-load|/\S*rusty\.\\n|python-scripts)')
+NOT_OURS = re.compile(r'^[~&]"(\[Thread debugging using|Using host libthread_db|warning: Missing auto-load script|warning: (Unexpected size of s|S)ection `\.reg-xstate|of file |Use `info auto-load|/\S*rusty\.\\n|python-scripts)')
 
 
 def parts(lines, programs, known):

@@ -380,7 +380,7 @@ func:make_break_there = int64(Desk->:d, string:words, StopKind:kind, bool:tempor
         if (!good) { discard(raw condition_fits(d, o.condition, places[places.count - 1i64].address, places[places.count - 1i64].entry)); pass 0i64; }
     }
     // Only a program that runs has debug registers
-    if (kind == StopKind.HardBreak && !(raw can_go(d)) && places.count > 0i64) { drop wrong(d, Code.RunNoProgram, "No hardware breakpoint support in the target."); pass 0i64; }
+    if (kind == StopKind.HardBreak && !(raw is_alive(d)) && places.count > 0i64) { drop wrong(d, Code.RunNoProgram, "No hardware breakpoint support in the target."); pass 0i64; }
     if (o.condition.len > 0i64) {
         for (int64:i in 0i64...places.count) {
             if (raw condition_fits(d, o.condition, places[i].address, places[i].entry)) { continue; }
@@ -581,7 +581,7 @@ func:switch_one = NIL(Desk->:d, int64:row, How:how, int64:count) never fails {
     if (how == How.Counted) { t.enable_count = count; t.afterwards = Afterwards.Disable; }
     d.s.stops[row] = t;
     // What's compared from now on is the value that a watched expression has now
-    if (t.enabled && (raw is_watch(t.kind))) { int64:i = raw watched_by(d, row); if (i >= 0i64) { if (raw runs(d)) { drop learn_value(d, i); } } }
+    if (t.enabled && (raw is_watch(t.kind))) { int64:i = raw watched_by(d, row); if (i >= 0i64) { if (raw is_present(d)) { drop learn_value(d, i); } } }
     pass NIL;
 };
 func:switch = NIL(Desk->:d, string:words, How:how) never fails {
@@ -624,7 +624,7 @@ func:switch = NIL(Desk->:d, string:words, How:how) never fails {
 };
 // The processor's registers belong to a process, so without one nothing is switched on that needs them.
 func:lacks_process = bool(Desk->:d, int64:row, How:how) never fails {
-    if (how == How.Off || d.s.stops[row].kind != StopKind.HardBreak || (raw can_go(d))) { pass false; }
+    if (how == How.Off || d.s.stops[row].kind != StopKind.HardBreak || (raw is_alive(d))) { pass false; }
     drop wrong(d, Code.RunNoProgram, "No hardware breakpoint support in the target.");
     pass true;
 };
@@ -1139,7 +1139,7 @@ func:info_breakpoints = NIL(Desk->:d, string:words, bool:only_watches) never fai
         if (d.s.stops[rows[i]].location_count > 0i64 || (raw is_thrown_somewhere(d, d.s.stops[rows[i]].kind))) { wide = true; }
         // What's watched lies somewhere too, if it's memory
         int64:w = raw watched_by(d, rows[i]);
-        if (w >= 0i64 && (raw runs(d))) { if (d.run.watches[w].place_count > 0i64) { wide = true; } }
+        if (w >= 0i64 && (raw is_present(d))) { if (d.run.watches[w].place_count > 0i64) { wide = true; } }
         for (int64:k in 0i64...d.run.lost.count) { if (d.run.lost[k] == rows[i]) { wide = true; } }
     }
     int64:kinds = 15i64;

@@ -72,7 +72,7 @@ fixed int64[6]:WHOLE_REGS = [RDI, RSI, RDX, RCX, 8i64, 9i64];
 // Keeps all registers, and says where: the number of the call.
 func:keep_registers = int64(Desk->:d) never fails {
     for (int64:i in 0i64...REG_COUNT) { drop list_push(@d.run.call_regs, raw t_register(@d.s, @d.g, d.s.here_thread, i)); }
-    drop list_push(@d.run.calls, OpenCall{ home: 0u64, sp: 0u64, by: d.s.here_thread, type: NO_TYPE, memory_at: 0u64, signal: d.s.threads[d.s.here_thread.i].signal });
+    drop list_push(@d.run.calls, OpenCall{ home: 0u64, sp: 0u64, by: d.s.here_thread, type: NO_TYPE, memory_at: 0u64, told_at: d.s.threads[d.s.here_thread.i].told_at, signal: d.s.threads[d.s.here_thread.i].signal });
     pass d.run.calls.count - 1i64;
 };
 // Puts everything back to what it was in front of a call, and forgets it with those inside of it.
@@ -86,6 +86,8 @@ pub func:end_call = NIL(Desk->:d, int64:k) never fails {
         discard(raw t_set_register(@d.s, @d.g, d.s.here_thread, i, was));
     }
     d.s.threads[d.s.here_thread.i].signal = d.run.calls[k].signal;
+    // The breakpoint whose condition this was doesn't count once more
+    d.s.threads[d.s.here_thread.i].told_at = d.run.calls[k].told_at;
     drop list_truncate(@d.run.calls, k);
     drop list_truncate(@d.run.call_regs, k * REG_COUNT);
     drop forget_frames(d);
@@ -264,7 +266,7 @@ func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<
     pass is (d.failed) : NO_VALUE : v;
 };
 func:called_plainly = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<ValueId>->:given) never fails {
-    if (!(raw can_go(d))) { drop wrong(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass NO_VALUE; }
+    if (!(raw can_go(d))) { drop no_look(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass NO_VALUE; }
     if (!(raw is_on(d, S_MAY_CALL_FUNCTIONS))) { drop wrong(d, Code.RunCall, "Cannot call functions in the program: may-call-functions is off."); pass NO_VALUE; }
     TypeId:ft = raw plain_type(d, raw value_type(d, f));
     bool:unknown = (raw is_bare_code(d, ft)) || d.types.more[ft.i].no_words;
@@ -371,7 +373,7 @@ func:called_plainly = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, 
     drop set_pc(d, d.s.here_thread, target);
     drop forget_frames(d);
     ThreadId:who = d.s.here_thread;
-    d.run.calls[own] = OpenCall{ home: home, sp: sp, by: who, type: back_, memory_at: memory_at, signal: d.s.threads[who.i].signal };
+    d.run.calls[own] = OpenCall{ home: home, sp: sp, by: who, type: back_, memory_at: memory_at, told_at: d.run.calls[own].told_at, signal: d.s.threads[who.i].signal };
     d.s.threads[who.i].signal = 0i64;
     // A condition may call a function while the program runs for something else, and that goes on afterwards
     Going_:outer = raw keep_going(d);
