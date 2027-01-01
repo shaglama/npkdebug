@@ -195,6 +195,13 @@ pub func:thrown_place = string(StopKind:k) pure never fails {
     if (raw is_npk_catch(k)) { pass is (k == StopKind.CatchTrap) : "*npk_trap" : "*npk_failsafe"; }
     pass is (k == StopKind.CatchThrow) : "-probe-stap libstdcxx:throw" : is (k == StopKind.CatchCatch) : "-probe-stap libstdcxx:catch" : "-probe-stap libstdcxx:rethrow";
 };
+// Whether the program or a library of its has the function that does this. Before a program runs, that's what one knows of the place.
+pub func:is_thrown_somewhere = bool(Desk->:d, StopKind:k) never fails {
+    if (!(raw is_thrown(k))) { pass false; }
+    if (raw is_npk_catch(k)) { pass true; }
+    Named:n = raw symbol_known_as(@d.s, @d.f, is (k == StopKind.CatchThrow) : "__cxa_throw" : is (k == StopKind.CatchCatch) : "__cxa_begin_catch" : "__cxa_rethrow");
+    pass n.symbol.i != 0i64;
+};
 // The two that the library says at these places: where the exception is, and where its type is described.
 #[derive(Copy)]
 struct:Thrown = { bool:good; uint64:at; uint64:info; };

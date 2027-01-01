@@ -34,6 +34,7 @@ use "../expr/parser.npk".*;
 use "./floats.npk".*;
 use "../run/run_store.npk".*;
 use "../lang/cpp.npk".*;
+use "../front/events.npk".*;
 
 // --- rows ----------------------------------------------------------------------------------------------------------------------------------
 
@@ -711,6 +712,7 @@ pub func:cast_to = ValueId(Desk->:d, TypeId:to, ValueId:given) never fails {
 
 // --- values that stay ----------------------------------------------------------------------------------------------------------------------------------------------
 
+pub func:keep_value_of = KeptValue(Desk->:d, ValueId:v) never fails { pass raw keep(d, v); };
 func:keep = KeptValue(Desk->:d, ValueId:v) never fails {
     Value:x = d.s.values[v.i];
     ValueMore:m = d.vals.more[v.i];
@@ -725,6 +727,7 @@ func:keep = KeptValue(Desk->:d, ValueId:v) never fails {
     // Frames don't stay, so a register is only known by its number
     pass KeptValue{ row: x, more: m, bytes: b };
 };
+pub func:kept_again = ValueId(Desk->:d, KeptValue:k) never fails { pass raw again(d, k); };
 func:again = ValueId(Desk->:d, KeptValue:k) never fails {
     Value:x = k.row;
     if (x.whereabouts != Whereabouts.Gone) {
@@ -962,6 +965,7 @@ pub func:assigned = ValueId(Desk->:d, ValueId:to, ValueId:from_) never fails {
             bits = ((raw get_wide(d.vals.room, tmp, count)) & ~(mask << (low =>! uint128))) | (((given =>! uint128) & mask) << (low =>! uint128));
             drop put_wide(d.vals.room, tmp, bits, count);
             if (!(raw change_memory(d, from_at, d.vals.room, tmp, count))) { drop no_access(d, x.address); pass NO_VALUE; }
+            drop note_written(d, from_at, count);
         }
         else if (m.variable >= 0i64) {
             Block:own = d.vals.variables[m.variable].bytes;
@@ -976,7 +980,7 @@ pub func:assigned = ValueId(Desk->:d, ValueId:to, ValueId:from_) never fails {
     }
     if (m.variable >= 0i64) { drop block_copy(d.vals.variables[m.variable].bytes, m.inside, d.vals.room, y.bytes_at, x.len); }
     else if (m.signal) { if (!(raw change_signal(d, m.inside, d.vals.room, y.bytes_at, x.len))) { drop wrong(d, Code.RunRegister, "Unable to write siginfo"); pass NO_VALUE; } }
-    else if (x.whereabouts == Whereabouts.Memory) { if (!(raw change_memory(d, x.address, d.vals.room, y.bytes_at, x.len))) { pass NO_VALUE; } }
+    else if (x.whereabouts == Whereabouts.Memory) { if (!(raw change_memory(d, x.address, d.vals.room, y.bytes_at, x.len))) { pass NO_VALUE; } drop note_written(d, x.address, x.len); }
     else if (x.whereabouts == Whereabouts.Register) { if (!(raw write_register_of(d, x.frame, x.address =>! int64, m.inside, d.vals.room, y.bytes_at, x.len))) { pass NO_VALUE; } }
     else {
         int64:done = 0i64;
@@ -994,7 +998,7 @@ pub func:assigned = ValueId(Desk->:d, ValueId:to, ValueId:from_) never fails {
             int64:to_at = is (first + n > m.inside + x.len) : m.inside + x.len : first + n;
             int64:source = y.bytes_at + (from_at - m.inside);
             if ((p.bits % 8i64) != 0i64 || p.from_ != 0i64) { drop wrong(d, Code.ExprNoPlace, "Can't do read-modify-write to update bitfield; containing word has been optimized out"); pass NO_VALUE; }
-            if (p.site.site == Site.Memory) { if (!(raw change_memory(d, p.site.number +% ((from_at - first) =>! uint64), d.vals.room, source, to_at - from_at))) { pass NO_VALUE; } }
+            if (p.site.site == Site.Memory) { uint64:to_ = p.site.number +% ((from_at - first) =>! uint64); if (!(raw change_memory(d, to_, d.vals.room, source, to_at - from_at))) { pass NO_VALUE; } drop note_written(d, to_, to_at - from_at); }
             else if (p.site.site == Site.Register) { if (!(raw write_register_of(d, x.frame, p.site.number =>! int64, from_at - first, d.vals.room, source, to_at - from_at))) { pass NO_VALUE; } }
             else { p.site = NOT_KEPT; d.pieces[copies + i] = p; lost = true; }
         }

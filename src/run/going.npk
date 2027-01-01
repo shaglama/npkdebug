@@ -44,6 +44,7 @@ use "../target/core.npk".*;
 use "./steps.npk".*;
 use "../live/foreground.npk".*;
 use "../live/interrupts.npk".*;
+use "../front/events.npk".*;
 
 // Why the SIGTRAP came, if a step has led into the handler of a signal: the kernel puts the signal's own number there
 fixed int64:ENTERED = 5i64;
@@ -185,6 +186,7 @@ pub func:ended = NIL(Desk->:d, Status:how) never fails {
         else { drop put(@d.out, ") exited with code 0"); drop put_base(@d.out, how.code =>! uint64, 8u64, 1i64); drop put(@d.out, "]\n"); }
         drop set_variable_int(d, "_exitcode", how.code);
         d.child_code = how.code;
+        d.front.exit_code = how.code;
     } else {
         int64:row = raw signal_row(how.code);
         drop put(@d.out, "\nProgram terminated with signal ");
@@ -193,6 +195,7 @@ pub func:ended = NIL(Desk->:d, Status:how) never fails {
         drop put(@d.out, is (row < 0i64) : "unknown signal" : raw signal_words(row));
         drop put(@d.out, ".\nThe program no longer exists.\n");
         drop set_variable_int(d, "_exitsignal", how.code);
+        d.front.exit_signal = how.code;
     }
     drop process_ended(@d.s, @d.g, p, how);
     drop note_gone(d, p);
@@ -778,6 +781,7 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
     d.run.together = (raw is_on(d, S_SCHEDULE_MULTIPLE)) && d.run.inferiors.count > 1i64;
     // At the last stop a process had just been made, and nobody has decided about it yet
     if (d.run.made.id != 0i64) { if (!(raw follow_fork(d))) { drop list_clear(@d.run.goals); d.run.together = false; pass NIL; } }
+    drop tell_running(d);
     ThreadId:t = d.s.here_thread;
     d.run.goal_function = NO_DIE;
     d.run.goal_was_return = false;

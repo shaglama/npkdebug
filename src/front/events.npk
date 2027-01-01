@@ -1,0 +1,318 @@
+// News for a program that listens (plan doc 04 §8, WP-38). Nobody in the core has to think of it: threads, programs, libraries, breakpoints
+// and settings are compared with what was told last, whenever something is written. Only that the program goes on and has stopped, and
+// what memory was changed, is told by those who do it.
+
+mod:events;
+
+use "../io/text.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../run/run_store.npk".*;
+use "../run/spaces.npk".*;
+use "../run/going.npk".*;
+use "./front_store.npk".*;
+use "./records.npk".*;
+use "./mi_rows.npk".*;
+use "../io/names.npk".*;
+use "../run/stops.npk".*;
+
+// --- writing ----------------------------------------------------------------------------------------------------------------------------------
+
+// Whole lines for standard output, right now.
+pub func:write_record = NIL(Desk->:d, Buf->:o) never fails {
+    drop put_byte(o, 10u8);
+    if (d.log >= 0i64) { discard(raw k_write_text(d.log, raw buf_view(o))); }
+    if (!(raw flush_to(o, 1i64))) { d.quit = true; }
+    pass NIL;
+};
+// Text in one of MI's streams, a record for each line: ~ for what's said, & for what's wrong.
+pub func:stream = NIL(Desk->:d, uint8:sign, Buf->:w) never fails {
+    if (w.len == 0i64) { pass NIL; }
+    Buf:o = raw buf_new();
+    int64:at = 0i64;
+    while (at < w.len) decreases w.len - at {
+        int64:ends = raw find_byte(raw buf_view(w), 10u8, at);
+        ends = is (ends < 0i64) : w.len : ends + 1i64;
+        drop put_byte(@o, sign);
+        drop put_quoted_text(@o, raw part(raw buf_view(w), at, ends));
+        drop put_byte(@o, 10u8);
+        at = ends;
+    }
+    if (d.log >= 0i64) { discard(raw k_write_text(d.log, raw buf_view(w))); }
+    if (!(raw flush_to(@o, 1i64))) { d.quit = true; }
+    drop buf_free(@o);
+    drop buf_clear(w);
+    pass NIL;
+};
+// What was said, between what has begun and what's over.
+pub func:write_for_program = NIL(Desk->:d) never fails {
+    drop tell_begun(d);
+    drop stream(d, 126u8, @d.out);
+    drop tell_over(d);
+    pass NIL;
+};
+
+// --- comparing --------------------------------------------------------------------------------------------------------------------------------
+
+func:lives_on = bool(Desk->:d, int64:row) never fails { pass d.s.threads[row].state != RunState.Gone && d.s.processes[d.s.threads[row].process.i].id != 0i64 && !d.s.processes[d.s.threads[row].process.i].resting; };
+func:pid_of = int64(Desk->:d, int64:i) never fails { ProcId:p = d.run.inferiors[i].process; pass is (p.i == 0i64) : 0i64 : d.s.processes[p.i].id; };
+func:inferior_row = int64(Desk->:d, int64:number) never fails { for (int64:i in 0i64...d.run.inferiors.count) { if (d.run.inferiors[i].number == number) { pass i; } } pass 0i64 - 1i64; };
+
+func:told_thread = bool(Desk->:d, int64:row) never fails { for (int64:i in 0i64...d.front.threads.count) { if (d.front.threads[i].row == row) { pass true; } } pass false; };
+func:told_inferior = int64(Desk->:d, int64:number) never fails { for (int64:i in 0i64...d.front.inferiors.count) { if (d.front.inferiors[i].number == number) { pass i; } } pass 0i64 - 1i64; };
+func:put_group = NIL(Buf->:o, string:name, int64:number) never fails { drop put_comma(o); drop put(o, name); drop put(o, "=\"i"); drop put_signed(o, number); drop put_byte(o, 34u8); pass NIL; };
+
+pub func:put_library = NIL(Buf->:o, string:path, uint64:low, uint64:high, int64:inferior, bool:loaded) never fails {
+    drop field(o, "id", path);
+    drop field(o, "target-name", path);
+    drop field(o, "host-name", path);
+    if (loaded) { drop field(o, "symbols-loaded", "0"); }
+    drop put_group(o, "thread-group", inferior);
+    drop open_list(o, "ranges");
+    drop open_tuple(o, "");
+    drop field_address(o, "from", low);
+    drop field_address(o, "to", high);
+    drop close_tuple(o);
+    drop close_list(o);
+    pass NIL;
+};
+func:library_record = NIL(Desk->:d, ToldLibrary->:x, bool:came) never fails {
+    Buf:o = raw buf_new();
+    drop put(@o, is (came) : "=library-loaded" : "=library-unloaded");
+    drop put_library(@o, raw copy_of(string_from_bytes(x.path.ptr, x.path.len)), x.low, x.high, x.inferior, came);
+    if (!came) { drop field(@o, "still-in-use", "false"); }
+    drop write_record(d, @o);
+    drop buf_free(@o);
+    pass NIL;
+};
+func:is_library = bool(Desk->:d, int64:i, ToldLibrary->:x) never fails {
+    SharedLibrary:l = d.run.libraries[i];
+    int64:now = raw pid_of(d, raw inferior_here(d));
+    // What another run had is another library, even at the same place
+    pass l.low == x.low && x.inferior == (raw inferior_number(d)) && (now == 0i64 || now == x.process_id && x.age == d.front.age) && (raw same(raw name_text(@d.s, l.path), string_from_bytes(x.path.ptr, x.path.len)));
+};
+
+// Programs, threads, libraries and breakpoints that nobody has been told about yet, and breakpoints that aren't as they were.
+pub func:tell_begun = NIL(Desk->:d) never fails {
+    if (d.front.kind == Front.Person || d.front.passing) { pass NIL; }
+    Buf:o = raw buf_new();
+    for (int64:i in 0i64...d.run.inferiors.count) {
+        int64:number = d.run.inferiors[i].number;
+        int64:process_id = raw pid_of(d, i);
+        int64:k = raw told_inferior(d, number);
+        if (k < 0i64) {
+            if (!d.front.quiet) { drop put(@o, "=thread-group-added"); drop put_group(@o, "id", number); drop write_record(d, @o); }
+            k = d.front.inferiors.count;
+            if (d.run.inferiors[i].by_fork) {
+                // A child has what its parent has
+                int64:parent = raw inferior_number(d);
+                int64:had = d.front.libraries.count;
+                for (int64:m in 0i64...had) {
+                    if (d.front.libraries[m].inferior != parent || parent == number) { continue; }
+                    ToldLibrary:x = ToldLibrary{ path: raw copy_of(d.front.libraries[m].path), low: d.front.libraries[m].low, high: d.front.libraries[m].high, inferior: number, process_id: process_id, age: d.front.age };
+                    drop library_record(d, @x, true);
+                    drop list_push(@d.front.libraries, move(x));
+                }
+            }
+            drop list_push(@d.front.inferiors, ToldInferior{ number: number, process_id: 0i64, exit_code: 0i64 - 1i64 });
+        }
+        if (process_id == 0i64 || d.front.inferiors[k].process_id != 0i64) { continue; }
+        drop put(@o, "=thread-group-started");
+        drop put_group(@o, "id", number);
+        drop field_number(@o, "pid", process_id);
+        drop write_record(d, @o);
+        d.front.inferiors[k] = ToldInferior{ number: number, process_id: process_id, exit_code: 0i64 - 1i64 };
+    }
+    for (int64:i in 1i64...d.s.threads.count) {
+        if (!(raw lives_on(d, i)) || (raw told_thread(d, i))) { continue; }
+        int64:number = d.s.processes[d.s.threads[i].process.i].number;
+        drop list_push(@d.front.threads, ToldThread{ row: i, overall: d.s.threads[i].overall, inferior: number });
+        drop put(@o, "=thread-created");
+        drop field_number(@o, "id", d.s.threads[i].overall);
+        drop put_group(@o, "group-id", number);
+        drop write_record(d, @o);
+        if (d.front.running && d.s.threads[i].process.i == d.s.here_process.i) { drop put(@o, "*running"); drop field_number(@o, "thread-id", d.s.threads[i].overall); drop write_record(d, @o); }
+    }
+    if (d.front.let_go && (raw pid_of(d, raw inferior_here(d))) != 0i64) { d.front.let_go = false; }
+    for (int64:i in 0i64...d.run.libraries.count) {
+        if (d.front.let_go || d.front.quiet) { break; }
+        bool:known = false;
+        for (int64:k in 0i64...d.front.libraries.count) { if (raw is_library(d, i, @d.front.libraries[k])) { known = true; } }
+        if (known) { continue; }
+        SharedLibrary:l = d.run.libraries[i];
+        ToldLibrary:x = ToldLibrary{ path: raw copy_of(raw name_text(@d.s, l.path)), low: l.low, high: l.high, inferior: raw inferior_number(d), process_id: raw pid_of(d, raw inferior_here(d)), age: d.front.age };
+        drop library_record(d, @x, true);
+        drop list_push(@d.front.libraries, move(x));
+    }
+    for (int64:i in 0i64...d.front.written.count) {
+        Written:w = d.front.written[i];
+        drop put(@o, "=memory-changed");
+        drop put_group(@o, "thread-group", w.inferior);
+        drop field_address(@o, "addr", w.at);
+        drop field_hex(@o, "len", w.len =>! uint64);
+        // Somebody may have it for code
+        if (raw is_code_there(d, w.at)) { drop field(@o, "type", "code"); }
+        drop write_record(d, @o);
+    }
+    drop list_clear(@d.front.written);
+    for (int64:i in 1i64...d.s.stops.count) {
+        int64:number = d.s.stops[i].number;
+        if (number <= 0i64) { continue; }
+        int64:k = 0i64 - 1i64;
+        for (int64:n in 0i64...d.front.stops.count) { if (d.front.stops[n] == number) { k = n; } }
+        Buf:now = raw buf_new();
+        drop put_stop_row(d, @now, i);
+        if (k >= 0i64) { if (raw same(string_from_bytes(d.front.shown_stops[k].ptr, d.front.shown_stops[k].len), raw buf_view(@now))) { drop buf_free(@now); continue; } }
+        if (!d.front.quiet) {
+            drop put(@o, is (k < 0i64) : "=breakpoint-created," : "=breakpoint-modified,");
+            drop put(@o, raw buf_view(@now));
+            drop write_record(d, @o);
+        }
+        if (k < 0i64) { drop list_push(@d.front.stops, number); drop list_push(@d.front.shown_stops, raw buf_take(@now)); } else { d.front.shown_stops[k] = raw buf_take(@now); }
+    }
+    drop buf_free(@o);
+    pass NIL;
+};
+// And those that are gone.
+pub func:tell_over = NIL(Desk->:d) never fails {
+    if (d.front.kind == Front.Person || d.front.passing) { pass NIL; }
+    Buf:o = raw buf_new();
+    int64:i = 0i64;
+    while (i < d.front.threads.count) decreases d.front.threads.count - i {
+        ToldThread:t = d.front.threads[i];
+        if (raw lives_on(d, t.row)) { i = i + 1i64; continue; }
+        drop put(@o, "=thread-exited");
+        drop field_number(@o, "id", t.overall);
+        drop put_group(@o, "group-id", t.inferior);
+        drop write_record(d, @o);
+        discard(raw list_remove(@d.front.threads, i));
+    }
+    i = 0i64;
+    while (i < d.front.inferiors.count) decreases d.front.inferiors.count - i {
+        ToldInferior:x = d.front.inferiors[i];
+        int64:row = raw inferior_row(d, x.number);
+        if (x.process_id != 0i64 && (row < 0i64 || (raw pid_of(d, row)) != x.process_id)) {
+            drop put(@o, "=thread-group-exited");
+            drop put_group(@o, "id", x.number);
+            if (d.front.exit_code >= 0i64) { drop put(@o, ",exit-code=\""); drop put_exit_code(@o, d.front.exit_code); drop put_byte(@o, 34u8); }
+            drop write_record(d, @o);
+            x.process_id = 0i64;
+            x.exit_code = d.front.exit_code;
+            d.front.inferiors[i] = x;
+        }
+        if (row >= 0i64) { i = i + 1i64; continue; }
+        if (!d.front.quiet) { drop put(@o, "=thread-group-removed"); drop put_group(@o, "id", x.number); drop write_record(d, @o); }
+        discard(raw list_remove(@d.front.inferiors, i));
+    }
+    i = 0i64;
+    while (i < d.front.libraries.count) decreases d.front.libraries.count - i {
+        bool:there = false;
+        for (int64:k in 0i64...d.run.libraries.count) { if (!d.front.let_go && (raw is_library(d, k, @d.front.libraries[i]))) { there = true; } }
+        // What another program has isn't known while it isn't the chosen one
+        if (there || (d.front.libraries[i].inferior != (raw inferior_number(d)) && (raw inferior_row(d, d.front.libraries[i].inferior)) >= 0i64)) { i = i + 1i64; continue; }
+        drop library_record(d, @d.front.libraries[i], false);
+        discard(raw list_remove(@d.front.libraries, i));
+    }
+    i = 0i64;
+    while (i < d.front.stops.count) decreases d.front.stops.count - i {
+        if ((raw stop_with(d, d.front.stops[i])) != 0i64) { i = i + 1i64; continue; }
+        if (!d.front.quiet) { drop put(@o, "=breakpoint-deleted"); drop field_number(@o, "id", d.front.stops[i]); drop write_record(d, @o); }
+        discard(raw list_remove(@d.front.stops, i));
+        discard(raw list_remove(@d.front.shown_stops, i));
+    }
+    drop buf_free(@o);
+    pass NIL;
+};
+// `03`, but 0 has only one digit.
+pub func:put_exit_code = NIL(Buf->:o, int64:code) never fails { if (code != 0i64) { drop put_byte(o, 48u8); } drop put_base(o, code =>! uint64, 8u64, 1i64); pass NIL; };
+
+// Breakpoints count anew from here on, and that's no news.
+pub func:note_stops = NIL(Desk->:d) never fails {
+    if (d.front.kind == Front.Person) { pass NIL; }
+    bool:was = d.front.quiet;
+    d.front.quiet = true;
+    drop tell_begun(d);
+    d.front.quiet = was;
+    pass NIL;
+};
+pub func:note_written = NIL(Desk->:d, uint64:at, int64:n) never fails {
+    if (d.front.kind == Front.Person || d.front.quiet || d.run.in_call > 0i64) { pass NIL; }
+    drop list_push(@d.front.written, Written{ at: at, len: n, inferior: raw inferior_number(d) });
+    pass NIL;
+};
+
+// A setting gets another value. `value` is still the new one alone.
+pub func:note_setting = NIL(Desk->:d, int64:id, string:value) never fails {
+    if (!d.front.settled || d.front.quiet || d.held > 0i64) { pass NIL; }
+    if (raw same(string_from_bytes(d.values[id].ptr, d.values[id].len), value)) { pass NIL; }
+    Buf:o = raw buf_new();
+    drop put(@o, "=cmd-param-changed");
+    drop field(@o, "param", raw setting_name(id));
+    drop field(@o, "value", value);
+    drop write_for_program(d);
+    drop write_record(d, @o);
+    drop buf_free(@o);
+    pass NIL;
+};
+
+// --- going and stopping -----------------------------------------------------------------------------------------------------------------------
+
+// The program goes on now. For the command that did it this is the answer.
+pub func:tell_running = NIL(Desk->:d) never fails {
+    if (d.front.kind == Front.Person || d.run.in_call > 0i64) { pass NIL; }
+    drop write_for_program(d);
+    Buf:o = raw buf_new();
+    bool:first = !d.front.answered;
+    if (first) { drop put(@o, d.front.token); drop put(@o, "^running"); drop write_record(d, @o); }
+    if (!d.front.running) {
+        // All of them, unless threads of another program stay where they are
+        bool:all = true;
+        for (int64:i in 1i64...d.s.threads.count) { if ((raw lives_on(d, i)) && d.s.threads[i].process.i != d.s.here_process.i && !(raw is_on(d, S_SCHEDULE_MULTIPLE))) { all = false; } }
+        if (all) { drop put(@o, "*running,thread-id=\"all\""); drop write_record(d, @o); }
+        else { for (int64:i in 1i64...d.s.threads.count) { if ((raw lives_on(d, i)) && d.s.threads[i].process.i == d.s.here_process.i) { drop put(@o, "*running"); drop field_number(@o, "thread-id", d.s.threads[i].overall); drop write_record(d, @o); } } }
+    }
+    if (first) { drop put(@o, "(gdb) "); drop write_record(d, @o); }
+    d.front.answered = true;
+    d.front.running = true;
+    d.front.exit_code = 0i64 - 1i64;
+    d.front.exit_signal = 0i64;
+    drop buf_free(@o);
+    pass NIL;
+};
+// It has stopped. Why, is written down now, and told when the command is done.
+pub func:note_stopped = NIL(Desk->:d) never fails {
+    if (d.front.kind == Front.Person) { pass NIL; }
+    drop tell_begun(d);
+    Buf:o = raw buf_new();
+    if (!d.failed) { drop put_stop_reason(d, @o); }
+    d.front.reason = raw buf_take(@o);
+    d.front.stopped = true;
+    pass NIL;
+};
+// The desk knows why it has stopped.
+pub func:tell_stopped = NIL(Desk->:d) never fails {
+    if (d.front.kind == Front.Person) { pass NIL; }
+    if (d.front.brief && (d.run.why == Why.Trap || d.run.why == Why.Step || d.run.why == Why.Back)) { drop buf_clear(@d.out); }
+    drop tell_begun(d);
+    drop stream(d, 126u8, @d.out);
+    bool:over = d.run.why == Why.Ended;
+    if (over) { drop tell_over(d); }
+    Buf:o = raw buf_new();
+    drop put(@o, "*stopped");
+    drop put_stopped(d, @o);
+    drop write_record(d, @o);
+    drop buf_free(@o);
+    d.front.running = false;
+    d.front.stopped = false;
+    d.front.silent_stop = false;
+    d.front.reason = "";
+    d.front.result_name = "";
+    d.front.returned = "";
+    drop tell_over(d);
+    pass NIL;
+};

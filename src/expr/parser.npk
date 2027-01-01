@@ -326,6 +326,8 @@ func:text_constant = int64(Desk->:d, Reading->:r) never fails {
     int64:count = 0i64;
     while (r.token == Token.Text && !d.failed) unbounded {     // one text after the other, and each has an end
         if (r.to < 0i64) { drop wrong(d, Code.ExprSyntax, "Unterminated string in expression."); pass 0i64; }
+        // Only an editor can send one
+        for (int64:i in r.from_...r.to) { if ((raw letter(r, i)) == 10u8) { drop wrong(d, Code.ExprSyntax, "Newline characters may not appear in string constants."); pass 0i64; } }
         int64:own = raw quoted_type(raw letter(r, r.from_));
         if (own != T_CHAR) { if (known != T_CHAR && known != own) { drop wrong(d, Code.ExprSyntax, "Undefined string concatenation."); pass 0i64; } known = own; }
         int64:at = r.from_ + (is (own == T_CHAR) : 1i64 : 2i64);

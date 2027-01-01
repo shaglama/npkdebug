@@ -1,0 +1,762 @@
+// Variable objects: what an editor shows in its lists of variables, each of which can be opened (plan doc 04 §8, WP-38).
+//
+// An object keeps the words that it was made of and the frame where they mean something, or how its parent leads to it. Its value is worked
+// out again whenever somebody asks, and compared with the text that was told last.
+
+mod:mi_variables;
+
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+use "./records.npk".*;
+use "./mi.npk".*;
+use "./front_store.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../cmd/running.npk".*;
+use "../contracts/handles.npk".*;
+use "../stack/frames.npk".*;
+use "../value/value.npk".*;
+use "../contracts/rows.npk".*;
+use "../dwarf/types.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/eval.npk".*;
+use "../lang/cpp.npk".*;
+use "../value/print_value.npk".*;
+use "../io/names.npk".*;
+use "../run/forks.npk".*;
+use "../value/print_type.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/tree.npk".*;
+use "./events.npk".*;
+use "../lang/language.npk".*;
+use "./mi_stack.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../lang/cpp_casts.npk".*;
+use "../view/show.npk".*;
+use "../view/view_store.npk".*;
+use "../value/value_store.npk".*;
+
+// --- finding ----------------------------------------------------------------------------------------------------------------------------------
+
+func:object_named = int64(Desk->:d, string:name) never fails {
+    for (int64:i in 0i64...d.front.objects.count) { if (d.front.objects[i].alive) { if (raw same(string_from_bytes(d.front.objects[i].name.ptr, d.front.objects[i].name.len), name)) { pass i; } } }
+    drop wrong(d, Code.NameUnknown, "Variable object not found");
+    pass 0i64 - 1i64;
+};
+func:text_of = string(string->:t) never fails { pass raw copy_of(string_from_bytes(t.ptr, t.len)); };
+func:root_of = int64(Desk->:d, int64:i) never fails { int64:k = i; while (d.front.objects[k].parent >= 0i64) decreases k { k = d.front.objects[k].parent; } pass k; };
+// The nearest one around it that is something in the program, and no group such as `public`.
+func:owner_of = int64(Desk->:d, int64:i) never fails { int64:k = d.front.objects[i].parent; while (k >= 0i64) decreases k { if (d.front.objects[k].kind != ObjectKind.Group) { break; } k = d.front.objects[k].parent; } pass k; };
+func:says_cpp = bool(Desk->:d, int64:i) never fails { uint64:n = d.front.objects[raw root_of(d, i)].language; pass raw is_cpp_language(n); };
+pub func:is_cpp_language = bool(uint64:n) pure never fails { pass n == LANG_C_PLUS_PLUS || n == LANG_C_PLUS_PLUS_03 || n == LANG_C_PLUS_PLUS_11 || n == LANG_C_PLUS_PLUS_14 || n == LANG_C_PLUS_PLUS_17 || n == LANG_C_PLUS_PLUS_20; };
+
+// The frame that an object's words belong to, or none if it has gone.
+func:frame_of_object = FrameId(Desk->:d, int64:i) never fails {
+    uint64:own = d.front.objects[i].cfa;
+    uint64:function = d.front.objects[i].function;
+    DieRef:within = d.front.objects[i].within;
+    if (!(raw runs(d))) { pass NO_FRAME; }
+    int64:level = 0i64;
+    while (raw has_frame(d, level)) unbounded {                // the stack has an end, and frames further out lie higher
+        FrameId:f = FrameId{ i: level + 1i64 };
+        uint64:cfa = d.frames[d.frames[f.i].physical].cfa;
+        if (cfa == own && d.s.frames[f.i].function == function && d.s.frames[f.i].entry.at == within.at && d.s.frames[f.i].entry.of.i == within.of.i) { pass f; }
+        if (cfa > own) { break; }
+        level = level + 1i64;
+    }
+    pass NO_FRAME;
+};
+
+// --- values -----------------------------------------------------------------------------------------------------------------------------------
+
+// What a pointer to a class or a reference leads to.
+func:opened = ValueId(Desk->:d, ValueId:given) never fails {
+    ValueId:v = given;
+    if (raw is_reference_kind(raw value_kind(d, v))) { v = raw followed_reference(d, v); }
+    if (d.failed) { pass v; }
+    if ((raw value_kind(d, v)) == TypeKind.Pointer) {
+        TypeId:to = raw plain_type(d, d.s.types[(raw plain_type(d, raw value_type(d, v))).i].target);
+        if (raw is_struct_kind(d.s.types[to.i].kind)) { v = raw pointed_to(d, v); }
+    }
+    pass v;
+};
+// With `set print object on`, what it is and not only what the program calls it.
+func:as_it_is = ValueId(Desk->:d, ValueId:v) never fails {
+    if (!(raw is_on(d, S_PRINT_OBJECT))) { pass v; }
+    RealOne:own = raw real_one(d, v);
+    d.failed = false;
+    pass is (own.known) : own.value : v;
+};
+// The value of an object now. With d.failed it can't be read, or there's no such thing any more: `gone` says so.
+func:value_of_object = ValueId(Desk->:d, int64:i, bool->:gone) never fails {
+    int64:parent = d.front.objects[i].parent;
+    if (parent < 0i64) {
+        Scene:s = d.front.objects[i].scene;
+        if (d.front.objects[i].floating) { s = raw scene_here(d); }
+        else if (d.front.objects[i].local) {
+            s.frame = raw frame_of_object(d, i);
+            if (s.frame.i == 0i64) { <-gone = true; drop wrong(d, Code.ExprNoPlace, "its frame has gone"); pass NO_VALUE; }
+        }
+        else { s.frame = NO_FRAME; if (raw runs(d)) { if (raw has_frame(d, 0i64)) { s.frame = FrameId{ i: 1i64 }; } } }
+        ValueId:v = raw value_in_scene(d, raw text_of(@d.front.objects[i].words), s);
+        pass is (d.failed) : v : raw as_it_is(d, v);
+    }
+    ValueId:v = raw value_of_object(d, parent, gone);
+    if (d.failed) { pass v; }
+    ObjectKind:kind = d.front.objects[i].kind;
+    int64:n = d.front.objects[i].index;
+    if (kind == ObjectKind.Group) { pass v; }
+    if (kind == ObjectKind.Part) {
+        bool:known = false;
+        discard(raw parts_by_view(d, v, n, n + 1i64, @known));
+        if (d.views.parts.count == 0i64) { drop wrong(d, Code.NameUnknown, "there's no such part any more"); pass NO_VALUE; }
+        pass raw value_of_part(d, 0i64);
+    }
+    v = raw opened(d, v);
+    if (d.failed) { pass v; }
+    if (kind == ObjectKind.Target) { pass raw pointed_to(d, v); }
+    if (kind == ObjectKind.Element) { pass raw element_value(d, v, n => int128); }
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    TypePart:x = raw type_part(d, p, n);
+    if (x.shared) { pass raw shared_member(d, p, x); }
+    pass is (x.base) : raw base_value(d, v, p, x) : raw field_value(d, v, x);
+};
+// The value of a part that a view has just given.
+func:value_of_part = ValueId(Desk->:d, int64:n) never fails {
+    int64:row = d.views.parts[n].kept;
+    if (row < 0i64) { drop wrong(d, Code.RunMemory, raw text_of(@d.views.parts[n].fault)); pass NO_VALUE; }
+    KeptValue:k = d.vals.parts[row];
+    pass raw kept_again(d, k);
+};
+// Looks whether a view shows an object, and what it says of the whole. What's in it is asked for later.
+func:look_by_view = NIL(Desk->:d, int64:i, ValueId:v) never fails {
+    if (!d.front.views || d.failed || v.i == 0i64) { pass NIL; }
+    bool:known = false;
+    string:label = raw parts_by_view(d, v, 0i64, 0i64, @known);
+    d.failed = false;
+    d.front.objects[i].by_view = known;
+    if (!known) { pass NIL; }
+    ViewKind:sort = d.views.sort;
+    d.front.objects[i].more = d.views.more;
+    // Empty ones have nothing that says what would be in there
+    bool:list = sort == ViewKind.Array || sort == ViewKind.Listed || (sort == ViewKind.Let && label.len > 0i64);
+    d.front.objects[i].hint = is (sort == ViewKind.Text) : "string" : is (sort == ViewKind.Map || (sort == ViewKind.Let && (raw find(label, "map", 0i64)) >= 0i64)) : "map" : is (list) : "array" : "";
+    if (label.len == 0i64) {
+        // Without words of its own it's shown as `print` does
+        Look:l = raw look_now(d);
+        Buf:o = raw buf_new();
+        drop put_inner(d, @o, v, @l, 0i64);
+        d.failed = false;
+        label = raw buf_take(@o);
+    }
+    d.front.objects[i].shown = move(label);
+    pass NIL;
+};
+func:is_whole = bool(Desk->:d, TypeId:t) never fails {
+    TypeId:p = raw plain_type(d, t);
+    if (raw is_reference_kind(d.s.types[p.i].kind)) { p = raw plain_type(d, d.s.types[p.i].target); }
+    TypeKind:k = d.s.types[p.i].kind;
+    pass (raw is_struct_kind(k)) || k == TypeKind.Array;
+};
+// How a value is shown: `{...}` for a structure and `[3]` for an array.
+func:shown_now = string(Desk->:d, ValueId:v, uint8:format) never fails {
+    if (d.failed) { d.failed = false; pass ""; }
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    if (raw is_reference_kind(d.s.types[p.i].kind)) {
+        TypeId:to = raw plain_type(d, d.s.types[p.i].target);
+        if ((raw is_struct_kind(d.s.types[to.i].kind)) || d.s.types[to.i].kind == TypeKind.Array) { p = to; }
+    }
+    if (raw is_struct_kind(d.s.types[p.i].kind)) { pass "{...}"; }
+    if (d.s.types[p.i].kind == TypeKind.Array) { int64:n = raw array_len(d, p); Buf:b = raw buf_new(); drop put_byte(@b, 91u8); drop put_signed(@b, is (n < 0i64) : 0i64 : n); drop put_byte(@b, 93u8); pass raw buf_take(@b); }
+    Look:l = raw look_now(d);
+    l.format = format;
+    Buf:o = raw buf_new();
+    drop put_inner(d, @o, v, @l, 0i64);
+    if (d.failed) { d.failed = false; drop buf_free(@o); pass ""; }
+    pass raw buf_take(@o);
+};
+fixed uint8[6]:LETTERS = [0u8, 116u8, 100u8, 120u8, 111u8, 122u8];
+fixed string[6]:FORMATS = ["natural", "binary", "decimal", "hexadecimal", "octal", "zero-hexadecimal"];
+func:format_named = int64(Desk->:d, string:w) never fails {
+    for (int64:i in 0i64...6i64) { if (w.len > 0i64 && (raw begins(FORMATS[i], w))) { pass i; } }
+    drop wrong(d, Code.CliWords, "Must specify the format as: \"natural\", \"binary\", \"decimal\", \"hexadecimal\", \"octal\" or \"zero-hexadecimal\"");
+    pass 0i64 - 1i64;
+};
+
+// --- children ---------------------------------------------------------------------------------------------------------------------------------
+
+// What a type is divided into, behind a pointer to a class or a reference.
+func:divided = TypeId(Desk->:d, TypeId:t) never fails {
+    TypeId:p = raw plain_type(d, t);
+    if (raw is_reference_kind(d.s.types[p.i].kind)) { p = raw plain_type(d, d.s.types[p.i].target); }
+    if (d.s.types[p.i].kind == TypeKind.Pointer) { TypeId:to = raw plain_type(d, d.s.types[p.i].target); if (raw is_struct_kind(d.s.types[to.i].kind)) { p = to; } }
+    pass p;
+};
+func:is_hidden = bool(Desk->:d, TypePart:x) never fails { pass raw begins(raw name_text(@d.s, x.name), "_vptr"); };
+// The groups of C++: 1 public, 2 private, 3 protected, in this order.
+fixed string[4]:GROUPS = ["", "public", "private", "protected"];
+func:group_of = int64(Desk->:d, TypeId:p, TypePart:x) never fails {
+    if (x.access == 1u8) { pass 1i64; }
+    if (x.access == 2u8) { pass 3i64; }
+    if (x.access == 3u8) { pass 2i64; }
+    pass is (d.s.types[p.i].kind == TypeKind.Class) : 2i64 : 1i64;
+};
+func:members_in = int64(Desk->:d, TypeId:p, int64:group) never fails {
+    int64:n = 0i64;
+    int64:all = raw part_count(d, p);
+    for (int64:i in 0i64...all) { TypePart:x = raw type_part(d, p, i); if (!x.base && !(raw is_hidden(d, x)) && !(raw is_nameless_gap(d, x)) && (group == 0i64 || (raw group_of(d, p, x)) == group)) { n = n + 1i64; } }
+    pass n;
+};
+func:is_nameless_gap = bool(Desk->:d, TypePart:x) never fails { pass x.bit_len > 0i32 && (raw name_text(@d.s, x.name)).len == 0i64; };
+func:child_count = int64(Desk->:d, int64:i) never fails {
+    if (d.front.objects[i].by_view) { pass is (d.front.objects[i].told < 0i64) : 0i64 : d.front.objects[i].told; }
+    TypeId:p = raw divided(d, d.front.objects[i].type);
+    if (d.front.objects[i].kind == ObjectKind.Group) { pass raw members_in(d, p, d.front.objects[i].index); }
+    TypeKind:k = d.s.types[p.i].kind;
+    if (raw is_struct_kind(k)) {
+        if (!(raw says_cpp(d, i))) { pass raw members_in(d, p, 0i64); }
+        int64:n = 0i64;
+        int64:all = raw part_count(d, p);
+        for (int64:m in 0i64...all) { if ((raw type_part(d, p, m)).base) { n = n + 1i64; } }
+        for (int64:g in 1i64...4i64) { if ((raw members_in(d, p, g)) > 0i64) { n = n + 1i64; } }
+        pass n;
+    }
+    if (k == TypeKind.Array) { int64:n = raw array_len(d, p); pass is (n < 0i64) : 0i64 : n; }
+    if (k == TypeKind.Pointer) {
+        TypeKind:to = d.s.types[(raw plain_type(d, d.s.types[p.i].target)).i].kind;
+        pass is (to == TypeKind.Function || to == TypeKind.Void) : 0i64 : 1i64;
+    }
+    pass 0i64;
+};
+func:new_object = int64(Desk->:d, string:name, int64:parent, ObjectKind:kind, int64:index, string:words) never fails {
+    drop list_push(@d.front.objects, VarObject{ alive: true, name: raw copy_of(name), parent: parent, kind: kind, index: index, words: raw copy_of(words), type: NO_TYPE, shown: "", format: 0i64, frozen: false, updated: false, over: false,
+                   scene: Scene{ frame: NO_FRAME, in_unit: NO_UNIT, debug: 0i64, function: NO_DIE, address: 0u64 }, local: false, uses_frame: false, floating: false, by: NO_THREAD, cfa: 0u64, function: 0u64, within: NO_DIE, language: 0u64, by_view: false, hint: "", more: false, told: 0i64 - 1i64, from_: 0i64 - 1i64, to: 0i64 - 1i64 });
+    pass d.front.objects.count - 1i64;
+};
+// Child number `n` of an object, which is made if nobody has asked for it yet.
+func:child_of = int64(Desk->:d, int64:i, int64:n) never fails {
+    TypeId:p = raw divided(d, d.front.objects[i].type);
+    bool:group = d.front.objects[i].kind == ObjectKind.Group;
+    TypeKind:k = d.s.types[p.i].kind;
+    ObjectKind:kind = ObjectKind.Field;
+    int64:index = n;
+    string:words = "";
+    if (group || (raw is_struct_kind(k))) {
+        int64:all = raw part_count(d, p);
+        int64:left = n;
+        int64:found = 0i64 - 1i64;
+        bool:cpp = raw says_cpp(d, i);
+        int64:only = is (group) : d.front.objects[i].index : 0i64;
+        if (cpp && !group) {
+            for (int64:m in 0i64...all) { if (found < 0i64 && (raw type_part(d, p, m)).base) { if (left == 0i64) { found = m; } left = left - 1i64; } }
+            if (found < 0i64) {
+                kind = ObjectKind.Group;
+                for (int64:g in 1i64...4i64) { if (found < 0i64 && (raw members_in(d, p, g)) > 0i64) { if (left == 0i64) { found = g; } left = left - 1i64; } }
+                words = is (found > 0i64) : raw copy_of(GROUPS[found]) : "";
+            }
+            else { words = raw type_name(d, raw plain_type(d, (raw type_part(d, p, found)).type)); }
+        }
+        else {
+            for (int64:m in 0i64...all) {
+                TypePart:x = raw type_part(d, p, m);
+                if (found >= 0i64 || x.base || (raw is_hidden(d, x)) || (raw is_nameless_gap(d, x)) || (only != 0i64 && (raw group_of(d, p, x)) != only)) { continue; }
+                if (left == 0i64) { found = m; }
+                left = left - 1i64;
+            }
+            if (found >= 0i64) { words = raw copy_of(raw name_text(@d.s, (raw type_part(d, p, found)).name)); }
+        }
+        index = found;
+    }
+    else if (k == TypeKind.Array) { kind = ObjectKind.Element; words = raw numbered("", n + (raw type_part(d, p, 0i64)).at); }
+    else { kind = ObjectKind.Target; words = string_concat("*", raw text_of(@d.front.objects[i].words)); }
+    for (int64:c in 0i64...d.front.objects.count) { VarObject->:x = @d.front.objects[c]; if (x.alive && x.parent == i && x.index == index && x.kind == kind) { pass c; } }
+    string:last = raw copy_of(words);
+    if (words.len == 0i64) {
+        // A union or a structure without a name
+        TypeKind:what = d.s.types[(raw plain_type(d, (raw type_part(d, p, index)).type)).i].kind;
+        words = is (what == TypeKind.Union) : "<anonymous union>" : is (what == TypeKind.Class) : "<anonymous class>" : "<anonymous struct>";
+        last = string_concat(raw numbered("", n), "_anonymous");
+    }
+    int64:c = raw new_object(d, string_concat(string_concat(raw text_of(@d.front.objects[i].name), "."), last), i, kind, index, words);
+    // Its type is known without its value
+    TypeId:t = d.front.objects[i].type;
+    if (kind == ObjectKind.Field) { t = (raw type_part(d, p, index)).type; }
+    else if (kind != ObjectKind.Group) { t = d.s.types[p.i].target; }
+    d.front.objects[c].type = t;
+    drop learn(d, c);
+    pass c;
+};
+// Notes how an object is shown now.
+func:learn = NIL(Desk->:d, int64:i) never fails {
+    Mark:m = raw values_mark(d);
+    bool:gone = false;
+    if (d.front.objects[i].kind != ObjectKind.Group) {
+        ValueId:v = raw value_of_object(d, i, @gone);
+        uint8:letter = LETTERS[d.front.objects[i].format];
+        string:text = raw shown_now(d, v, letter);
+        d.front.objects[i].shown = move(text);
+        drop look_by_view(d, i, v);
+    }
+    drop values_drop(d, m);
+    pass NIL;
+};
+
+// --- saying -----------------------------------------------------------------------------------------------------------------------------------
+
+func:type_told = string(Desk->:d, int64:i) never fails {
+    if (d.front.objects[i].kind == ObjectKind.Group) { pass ""; }
+    d.types.words_of = is (d.front.objects[i].scene.in_unit.i != 0i64) : d.front.objects[i].scene.in_unit : d.front.objects[raw root_of(d, i)].scene.in_unit;
+    string:t = raw shown_type(d, d.front.objects[i].type);
+    d.types.words_of = UnitId{ i: 0i64 };
+    pass t;
+};
+func:put_view_marks = NIL(Desk->:d, Buf->:o, int64:i) never fails {
+    if (!d.front.objects[i].by_view) { pass NIL; }
+    string:hint = raw text_of(@d.front.objects[i].hint);
+    if (hint.len > 0i64) { drop field(o, "displayhint", hint); }
+    drop field(o, "dynamic", "1");
+    pass NIL;
+};
+// `name="v",numchild="0",value="1",type="int",thread-id="1"`. Without `exp` if it's a new one.
+func:put_object = NIL(Desk->:d, Buf->:o, int64:i, bool:with_words, int64:values) never fails {
+    drop field(o, "name", raw text_of(@d.front.objects[i].name));
+    if (with_words) { drop field(o, "exp", raw text_of(@d.front.objects[i].words)); }
+    drop field_number(o, "numchild", raw child_count(d, i));
+    bool:group = d.front.objects[i].kind == ObjectKind.Group;
+    if (values == 1i64 || (values == 2i64 && (group || d.front.objects[i].by_view || !(raw is_whole(d, d.front.objects[i].type))))) { drop field(o, "value", raw text_of(@d.front.objects[i].shown)); }
+    if (!group) { drop field(o, "type", raw type_told(d, i)); }
+    int64:root = raw root_of(d, i);
+    if (d.front.objects[root].by.i != 0i64 && d.front.objects[root].uses_frame) { drop field_number(o, "thread-id", d.s.threads[d.front.objects[root].by.i].overall); }
+    drop put_view_marks(d, o, i);
+    pass NIL;
+};
+
+// --- commands ---------------------------------------------------------------------------------------------------------------------------------
+
+func:create = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
+    if (g.words.count != 3i64) { drop misused(d, g, "Usage: NAME FRAME EXPRESSION."); pass NIL; }
+    string:name = raw word(g, 0i64);
+    string:frame = raw word(g, 1i64);
+    string:words = raw word(g, 2i64);
+    if (raw same(name, "-")) { d.front.made = d.front.made + 1i64; name = raw numbered("var", d.front.made); }
+    else if (!(raw is_letter(raw byte_at(name, 0i64)))) { drop misused(d, g, "name of object must begin with a letter"); pass NIL; }
+    bool:floating = raw same(frame, "@");
+    Scene:s = raw scene_here(d);
+    if (!floating && !(raw same(frame, "*"))) {
+        // The address that a frame has
+        Number:n = raw digits(frame, is (raw begins(frame, "0x")) : 2i64 : 0i64, is (raw begins(frame, "0x")) : 16u64 : 10u64);
+        FrameId:f = NO_FRAME;
+        int64:level = 0i64;
+        while (n.good && f.i == 0i64 && (raw has_frame(d, level))) unbounded { if (d.frames[d.frames[level + 1i64].physical].cfa -% 16u64 == n.value) { f = FrameId{ i: level + 1i64 }; } level = level + 1i64; }        // the stack has an end
+        if (f.i == 0i64) { drop misused(d, g, "invalid frame specification"); d.failed = true; drop wrong(d, Code.CliWords, "Failed to find the specified frame"); pass NIL; }
+        s = raw scene_of(d, f);
+    }
+    for (int64:i in 0i64...d.front.objects.count) { if (d.front.objects[i].alive) { if (raw same(string_from_bytes(d.front.objects[i].name.ptr, d.front.objects[i].name.len), name)) { drop wrong(d, Code.CliWords, "Duplicate variable object name"); pass NIL; } } }
+    Tree:t = raw read_expression(d, words, 0i64, s, false);
+    bool:good = !d.failed;
+    bool:is_type = false;
+    if (good) { NodeKind:k = t.nodes[t.root].kind; is_type = k == NodeKind.TypeName || (k == NodeKind.Name && t.nodes[t.root].meaning.kind == MeaningKind.TypeName); }
+    if (!good || is_type) {
+        if (is_type) { drop write_for_program(d); Buf:e = raw buf_new(); drop put(@e, "Attempt to use a type name as an expression.\n"); drop stream(d, 38u8, @e); drop buf_free(@e); }
+        drop misused(d, g, "unable to create variable object");
+        pass NIL;
+    }
+    int64:i = raw new_object(d, name, 0i64 - 1i64, ObjectKind.Root, 0i64, words);
+    bool:uses = floating;
+    bool:local = false;
+    for (int64:k in 1i64...t.nodes.count) {
+        NodeKind:what = t.nodes[k].kind;
+        if (what == NodeKind.Register) { uses = true; }
+        if (what == NodeKind.Name && t.nodes[k].meaning.local) { local = true; uses = true; }
+    }
+    d.front.objects[i].floating = floating;
+    d.front.objects[i].scene = s;
+    d.front.objects[i].uses_frame = uses && !floating;
+    uint64:language = raw language_without_unit(d);
+    if (s.in_unit.i != 0i64) { language = d.s.units[s.in_unit.i].language; }
+    d.front.objects[i].language = language;
+    if (s.frame.i != 0i64 && uses) {
+        d.front.objects[i].local = true;
+        d.front.objects[i].by = d.s.here_thread;
+        d.front.objects[i].cfa = d.frames[d.frames[s.frame.i].physical].cfa;
+        d.front.objects[i].function = d.s.frames[s.frame.i].function;
+        d.front.objects[i].within = d.s.frames[s.frame.i].entry;
+    }
+    Mark:m = raw values_mark(d);
+    ValueId:v = raw worked(d, @t, t.root, false);
+    if (d.failed) {
+        // Its type may be known all the same
+        d.failed = false;
+        TypeId:type = raw type_of_node(d, @t, t.root);
+        d.failed = false;
+        if (type.i == 0i64) { d.front.objects[i].alive = false; drop misused(d, g, "unable to create variable object"); pass NIL; }
+        d.front.objects[i].type = type;
+    }
+    else { v = raw as_it_is(d, v); TypeId:type = raw value_type(d, v); string:text = raw shown_now(d, v, 0u8); d.front.objects[i].type = type; d.front.objects[i].shown = move(text); drop look_by_view(d, i, v); }
+    drop values_drop(d, m);
+    drop put_object(d, o, i, false, 1i64);
+    drop field(o, "has_more", is (d.front.objects[i].by_view && d.front.objects[i].more) : "1" : "0");
+    pass NIL;
+};
+func:language_without_unit = uint64(Desk->:d) never fails { UnitId:u = raw main_unit(d); pass is (u.i == 0i64) : LANG_C : d.s.units[u.i].language; };
+
+// Takes an object and all below it away. How many that were.
+func:forget_object = int64(Desk->:d, int64:i, bool:itself) never fails {
+    int64:n = 0i64;
+    for (int64:k in 0i64...d.front.objects.count) { if (d.front.objects[k].alive && d.front.objects[k].parent == i) { n = n + (raw forget_object(d, k, true)); } }
+    if (itself) { d.front.objects[i].alive = false; d.front.objects[i].shown = ""; d.front.objects[i].words = ""; d.front.objects[i].name = ""; n = n + 1i64; }
+    pass n;
+};
+func:list_children = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:usage = "Usage: [PRINT_VALUES] NAME [FROM TO]";
+    int64:count = g.words.count;
+    if (count < 1i64 || count > 4i64) { drop misused(d, g, usage); pass NIL; }
+    bool:ranged = count > 2i64;
+    bool:chooses = count == 2i64 || count == 4i64;
+    int64:values = 0i64;
+    if (chooses) { values = raw values_wanted(d, raw next_of(g)); if (d.failed) { pass NIL; } }
+    int64:i = raw object_named(d, raw next_of(g));
+    if (i < 0i64) { pass NIL; }
+    int64:from_ = 0i64 - 1i64;
+    int64:to = 0i64 - 1i64;
+    if (ranged) { from_ = raw number_or(raw next_of(g)); to = raw number_or(raw next_of(g)); d.front.objects[i].from_ = from_; d.front.objects[i].to = to; }
+    if (d.front.objects[i].by_view) { drop list_parts(d, o, i, from_, to, values); pass NIL; }
+    int64:all = raw child_count(d, i);
+    bool:whole = from_ < 0i64 || to < 0i64;
+    int64:first = is (whole) : 0i64 : is (from_ > all) : all : from_;
+    int64:last = is (whole) : all : is (to > all) : all : to;
+    if (last < first) { last = first; }
+    drop field_number(o, "numchild", last - first);
+    if (last > first) {
+        drop open_list(o, "children");
+        for (int64:n in first...last) {
+            int64:c = raw child_of(d, i, n);
+            drop open_tuple(o, "child");
+            drop put_object(d, o, c, true, values);
+            drop close_tuple(o);
+        }
+        drop close_list(o);
+    }
+    drop field(o, "has_more", is (!whole && to < all) : "1" : "0");
+    pass NIL;
+};
+
+// The object for part number `n` of another one, whose value has just come from the view.
+func:part_object = int64(Desk->:d, int64:i, int64:n, int64:row) never fails {
+    int64:c = 0i64 - 1i64;
+    for (int64:k in 0i64...d.front.objects.count) { if (d.front.objects[k].alive && d.front.objects[k].parent == i && d.front.objects[k].kind == ObjectKind.Part && d.front.objects[k].index == n) { c = k; break; } }
+    string:name = raw text_of(@d.views.parts[row].name);
+    if (c < 0i64) { c = raw new_object(d, string_concat(string_concat(raw text_of(@d.front.objects[i].name), "."), name), i, ObjectKind.Part, n, name); }
+    pass c;
+};
+func:learn_part = NIL(Desk->:d, int64:c, ValueId:v) never fails {
+    if (!d.failed) { TypeId:t = raw value_type(d, v); d.front.objects[c].type = t; }
+    uint8:letter = LETTERS[d.front.objects[c].format];
+    string:text = raw shown_now(d, v, letter);
+    d.front.objects[c].shown = move(text);
+    pass NIL;
+};
+func:list_parts = NIL(Desk->:d, Buf->:o, int64:i, int64:from_, int64:to, int64:values) never fails {
+    Mark:m = raw values_mark(d);
+    bool:gone = false;
+    ValueId:v = raw value_of_object(d, i, @gone);
+    if (d.failed) { drop values_drop(d, m); pass NIL; }
+    bool:known = false;
+    bool:whole = from_ < 0i64 || to < 0i64;
+    discard(raw parts_by_view(d, v, is (whole) : 0i64 : from_, is (whole) : 0i64 - 1i64 : to, @known));
+    bool:more = d.views.more;
+    d.front.objects[i].more = more;
+    int64:n = d.views.parts.count;
+    List<ValueId>:each = raw list_init::<ValueId>(8i64);
+    List<int64>:rows = raw list_init::<int64>(8i64);
+    for (int64:k in 0i64...n) {
+        int64:c = raw part_object(d, i, (is (whole) : 0i64 : from_) + k, k);
+        ValueId:x = raw value_of_part(d, k);
+        drop learn_part(d, c, x);
+        drop list_push(@each, x);
+        drop list_push(@rows, c);
+    }
+    int64:told = (is (whole) : 0i64 : from_) + n;
+    if (told > d.front.objects[i].told) { d.front.objects[i].told = told; }
+    drop field_number(o, "numchild", n);
+    string:hint = raw text_of(@d.front.objects[i].hint);
+    if (hint.len > 0i64) { drop field(o, "displayhint", hint); }
+    if (n > 0i64) {
+        drop open_list(o, "children");
+        for (int64:k in 0i64...n) {
+            // Views that are in there come now, for they use the same room
+            if (each[k].i != 0i64) { drop look_by_view(d, rows[k], each[k]); }
+            drop open_tuple(o, "child");
+            drop put_object(d, o, rows[k], true, values);
+            drop close_tuple(o);
+        }
+        drop close_list(o);
+    }
+    drop field(o, "has_more", is (more) : "1" : "0");
+    drop values_drop(d, m);
+    pass NIL;
+};
+
+// How one would write an object down as an expression.
+func:path_of = string(Desk->:d, int64:i) never fails {
+    ObjectKind:kind = d.front.objects[i].kind;
+    string:words = raw text_of(@d.front.objects[i].words);
+    if (kind == ObjectKind.Root) { pass words; }
+    if (kind == ObjectKind.Group || (raw begins(words, "<anonymous"))) { pass ""; }
+    int64:owner = raw owner_of(d, i);
+    // What stands in something without a name belongs to what's around that
+    while (owner >= 0i64) decreases owner { if (!(raw begins(string_from_bytes(d.front.objects[owner].words.ptr, d.front.objects[owner].words.len), "<anonymous"))) { break; } owner = raw owner_of(d, owner); }
+    string:around = raw path_of(d, owner);
+    bool:cpp = raw says_cpp(d, i);
+    if (kind == ObjectKind.Target) { pass string_concat(string_concat("*(", around), ")"); }
+    string:front = string_concat(string_concat("(", around), ")");
+    if (kind == ObjectKind.Element) { pass string_concat(string_concat(string_concat(front, "["), words), "]"); }
+    TypeId:t = raw plain_type(d, d.front.objects[owner].type);
+    bool:arrow = d.s.types[t.i].kind == TypeKind.Pointer;
+    TypeId:p = raw divided(d, d.front.objects[raw owner_of(d, i)].type);
+    TypePart:x = raw type_part(d, p, d.front.objects[i].index);
+    if (x.base) {
+        pass string_concat(string_concat(string_concat(is (arrow) : "(*(class " : "((class ", words), is (arrow) : "*) " : ") "), string_concat(around, ")"));
+    }
+    string:all = string_concat(string_concat(front, is (arrow) : "->" : "."), words);
+    pass is (cpp) : string_concat(string_concat("(", all), ")") : string_concat(all, "");
+};
+
+func:changes_told = NIL(Desk->:d, Buf->:o, int64:i, int64:values, string:in_scope, bool:type_changed) never fails {
+    drop open_tuple(o, "");
+    drop field(o, "name", raw text_of(@d.front.objects[i].name));
+    if (raw same(in_scope, "true")) { if (values == 1i64 || (values == 2i64 && !(raw is_whole(d, d.front.objects[i].type)))) { drop field(o, "value", raw text_of(@d.front.objects[i].shown)); } }
+    drop field(o, "in_scope", in_scope);
+    drop field_yes(o, "type_changed", type_changed);
+    if (type_changed) { drop field(o, "new_type", raw type_told(d, i)); drop field_number(o, "new_num_children", raw child_count(d, i)); }
+    drop field(o, "has_more", "0");
+    drop close_tuple(o);
+    pass NIL;
+};
+// Compares an object and those below it with what was told last. `v` is its value, if it can be read.
+func:update_one = NIL(Desk->:d, Buf->:o, int64:i, int64:values, bool:asked, ValueId:given) never fails {
+    if (d.front.objects[i].frozen && !asked) { pass NIL; }
+    if (d.front.objects[i].kind != ObjectKind.Group) {
+        Mark:m = raw values_mark(d);
+        bool:gone = false;
+        ValueId:v = given;
+        if (given.i == 0i64) { v = raw value_of_object(d, i, @gone); }
+        if (gone) {
+            d.failed = false;
+            drop values_drop(d, m);
+            if (!d.front.objects[i].over) { drop changes_told(d, o, i, values, "false", false); d.front.objects[i].over = true; }
+            pass NIL;
+        }
+        d.front.objects[i].over = false;
+        bool:type_changed = false;
+        if (!d.failed && d.front.objects[i].kind == ObjectKind.Root && d.front.objects[i].floating) {
+            TypeId:now = raw value_type(d, v);
+            type_changed = now.i != d.front.objects[i].type.i && !(raw same(raw type_told(d, i), raw shown_type(d, now)));
+            if (type_changed) { discard(raw forget_object(d, i, false)); }
+            d.front.objects[i].type = now;
+        }
+        if (d.front.objects[i].by_view && !d.failed) { drop update_by_view(d, o, i, v, values); drop values_drop(d, m); pass NIL; }
+        string:text = raw shown_now(d, v, LETTERS[d.front.objects[i].format]);
+        drop values_drop(d, m);
+        bool:other = d.front.objects[i].updated || type_changed || (!(raw is_whole(d, d.front.objects[i].type)) && !(raw same(text, string_from_bytes(d.front.objects[i].shown.ptr, d.front.objects[i].shown.len))));
+        d.front.objects[i].updated = false;
+        d.front.objects[i].shown = move(text);
+        if (other) { drop changes_told(d, o, i, values, "true", type_changed); }
+    }
+    // Those below it in their order
+    int64:count = raw child_count(d, i);
+    int64:seen = 0i64;
+    for (int64:c in 0i64...d.front.objects.count) { if (d.front.objects[c].alive && d.front.objects[c].parent == i) { seen = seen + 1i64; } }
+    int64:low = 0i64 - 1i64;
+    while (seen > 0i64) decreases seen {
+        int64:next = 0i64 - 1i64;
+        int64:best = 9223372036854775807i64;
+        for (int64:c in 0i64...d.front.objects.count) {
+            if (!d.front.objects[c].alive || d.front.objects[c].parent != i) { continue; }
+            int64:at = raw order_of(d, c);
+            if (at > low && at < best) { best = at; next = c; }
+        }
+        if (next < 0i64) { break; }
+        low = best;
+        drop update_one(d, o, next, values, false, NO_VALUE);
+        seen = seen - 1i64;
+    }
+    pass NIL;
+};
+// What a view shows: the words for the whole, and each of the parts that were told. New ones are told too, and those that are gone go.
+func:update_by_view = NIL(Desk->:d, Buf->:o, int64:i, ValueId:v, int64:values) never fails {
+    string:before = raw text_of(@d.front.objects[i].shown);
+    int64:told = d.front.objects[i].told;
+    int64:to = d.front.objects[i].to;
+    drop look_by_view(d, i, v);
+    bool:changed = d.front.objects[i].updated || !(raw same(before, string_from_bytes(d.front.objects[i].shown.ptr, d.front.objects[i].shown.len)));
+    d.front.objects[i].updated = false;
+    int64:n = 0i64;
+    List<ValueId>:each = raw list_init::<ValueId>(8i64);
+    List<int64>:rows = raw list_init::<int64>(8i64);
+    if (told >= 0i64) {
+        bool:known = false;
+        discard(raw parts_by_view(d, v, 0i64, is (to < 0i64) : 0i64 - 1i64 : to, @known));
+        d.front.objects[i].more = d.views.more;
+        n = d.views.parts.count;
+        for (int64:k in 0i64...n) {
+            int64:c = raw part_object(d, i, k, k);
+            ValueId:x = raw value_of_part(d, k);
+            if (k >= told) { drop learn_part(d, c, x); }
+            d.failed = false;
+            drop list_push(@each, x);
+            drop list_push(@rows, c);
+        }
+        d.front.objects[i].told = n;
+        for (int64:c in 0i64...d.front.objects.count) { if (d.front.objects[c].alive && d.front.objects[c].parent == i && d.front.objects[c].kind == ObjectKind.Part && d.front.objects[c].index >= n) { discard(raw forget_object(d, c, true)); } }
+    }
+    if (changed || n != told && told >= 0i64) {
+        drop open_tuple(o, "");
+        drop field(o, "name", raw text_of(@d.front.objects[i].name));
+        if (values != 0i64) { drop field(o, "value", raw text_of(@d.front.objects[i].shown)); }
+        drop field(o, "in_scope", "true");
+        drop field(o, "type_changed", "false");
+        if (n != told && told >= 0i64) { drop field_number(o, "new_num_children", n); }
+        drop put_view_marks(d, o, i);
+        drop field(o, "has_more", is (d.front.objects[i].more) : "1" : "0");
+        if (told >= 0i64 && n > told) {
+            drop open_list(o, "new_children");
+            for (int64:k in told...n) {
+                if (each[k].i != 0i64) { drop look_by_view(d, rows[k], each[k]); }
+                drop open_tuple(o, "");
+                drop put_object(d, o, rows[k], true, values);
+                drop close_tuple(o);
+            }
+            drop close_list(o);
+        }
+        drop close_tuple(o);
+    }
+    for (int64:k in 0i64...(is (n < told) : n : told)) { if (each[k].i != 0i64) { drop update_one(d, o, rows[k], values, false, each[k]); } }
+    pass NIL;
+};
+// Base classes stand in front of the groups.
+func:order_of = int64(Desk->:d, int64:c) never fails { pass is (d.front.objects[c].kind == ObjectKind.Group) : 1000000000000i64 + d.front.objects[c].index : d.front.objects[c].index; };
+func:update = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
+    if (g.words.count != 1i64 && g.words.count != 2i64) { drop misused(d, g, "Usage: [PRINT_VALUES] NAME."); pass NIL; }
+    int64:values = 0i64;
+    if (g.words.count == 2i64) { values = raw values_wanted(d, raw next_of(g)); if (d.failed) { pass NIL; } }
+    string:name = raw next_of(g);
+    bool:all = (raw same(name, "*")) || (raw same(name, "@"));
+    int64:one = 0i64 - 1i64;
+    if (!all) { one = raw object_named(d, name); if (one < 0i64) { pass NIL; } }
+    drop open_list(o, "changelist");
+    if (!all) { drop update_one(d, o, one, values, true, NO_VALUE); drop close_list(o); pass NIL; }
+    int64:i = d.front.objects.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        if (!d.front.objects[i].alive || d.front.objects[i].parent >= 0i64) { continue; }
+        // With @ only those that go with the chosen frame
+        if ((raw same(name, "@")) && !d.front.objects[i].floating) { continue; }
+        drop update_one(d, o, i, values, false, NO_VALUE);
+    }
+    drop close_list(o);
+    pass NIL;
+};
+func:is_editable = bool(Desk->:d, int64:i) never fails {
+    if (d.front.objects[i].kind == ObjectKind.Group) { pass false; }
+    TypeId:p = raw plain_type(d, d.front.objects[i].type);
+    TypeKind:k = d.s.types[p.i].kind;
+    pass !(raw is_whole(d, p)) && k != TypeKind.Function && k != TypeKind.Void;
+};
+func:assign = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
+    if (g.words.count != 2i64) { drop misused(d, g, "Usage: NAME EXPRESSION."); pass NIL; }
+    int64:i = raw object_named(d, raw word(g, 0i64));
+    if (i < 0i64) { pass NIL; }
+    if (!(raw is_editable(d, i))) { drop misused(d, g, "Variable object is not editable"); pass NIL; }
+    Mark:m = raw values_mark(d);
+    ValueId:new = raw value_of_words(d, raw word(g, 1i64));
+    if (d.failed) { pass NIL; }
+    bool:gone = false;
+    ValueId:to = raw value_of_object(d, i, @gone);
+    if (!d.failed) { to = raw assigned(d, to, new); }
+    if (d.failed) { drop misused(d, g, "Could not assign expression to variable object"); pass NIL; }
+    string:text = raw shown_now(d, to, LETTERS[d.front.objects[i].format]);
+    drop values_drop(d, m);
+    if (!(raw same(text, string_from_bytes(d.front.objects[i].shown.ptr, d.front.objects[i].shown.len)))) { d.front.objects[i].updated = true; }
+    d.front.objects[i].shown = raw copy_of(text);
+    drop field(o, "value", text);
+    pass NIL;
+};
+
+pub func:object_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:name = raw copy_of(raw from(string_from_bytes(g.name.ptr, g.name.len), 4i64));
+    if (raw same(name, "create")) { drop create(d, g, o); pass true; }
+    if (raw same(name, "list-children")) { drop list_children(d, g, o); pass true; }
+    if (raw same(name, "update")) { drop update(d, g, o); pass true; }
+    if (raw same(name, "assign")) { drop assign(d, g, o); pass true; }
+    if (raw same(name, "delete")) {
+        bool:below = raw same(raw word(g, 0i64), "-c");
+        if (g.words.count != (is (below) : 2i64 : 1i64)) { drop misused(d, g, "Usage: [-c] EXPRESSION."); pass true; }
+        int64:i = raw object_named(d, raw word(g, is (below) : 1i64 : 0i64));
+        if (i >= 0i64) { drop field_number(o, "ndeleted", raw forget_object(d, i, !below)); }
+        pass true;
+    }
+    if (raw same(name, "evaluate-expression")) {
+        string:value = "";
+        int64:format = 0i64 - 1i64;
+        while (true) unbounded {                               // each round takes an option
+            int64:n = raw option_of(d, g, "-f=", @value);
+            if (n == NOT_THERE) { break; }
+            if (n == NOT_CLEAR) { pass true; }
+            format = raw format_named(d, value);
+            if (d.failed) { pass true; }
+        }
+        if ((raw left_of(g)) != 1i64) { drop wrong(d, Code.CliWords, "Usage: [-f FORMAT] NAME"); pass true; }
+        int64:i = raw object_named(d, raw next_of(g));
+        if (i < 0i64) { pass true; }
+        string:text = raw text_of(@d.front.objects[i].shown);
+        if (format >= 0i64 && format != d.front.objects[i].format) { bool:gone = false; ValueId:v = raw value_of_object(d, i, @gone); text = raw shown_now(d, v, LETTERS[format]); }
+        drop field(o, "value", text);
+        pass true;
+    }
+    if (raw same(name, "set-format")) {
+        if (g.words.count != 2i64) { drop misused(d, g, "Usage: NAME FORMAT."); pass true; }
+        int64:i = raw object_named(d, raw word(g, 0i64));
+        if (i < 0i64) { pass true; }
+        int64:format = raw format_named(d, raw word(g, 1i64));
+        if (d.failed) { pass true; }
+        d.front.objects[i].format = format;
+        drop learn(d, i);
+        drop field(o, "format", FORMATS[format]);
+        drop field(o, "value", raw text_of(@d.front.objects[i].shown));
+        pass true;
+    }
+    if (raw same(name, "set-frozen")) {
+        if (g.words.count != 2i64) { drop misused(d, g, "Usage: NAME FROZEN_FLAG."); pass true; }
+        int64:i = raw object_named(d, raw word(g, 0i64));
+        if (i < 0i64) { pass true; }
+        string:w = raw word(g, 1i64);
+        if (!(raw same(w, "0")) && !(raw same(w, "1"))) { drop wrong(d, Code.CliWords, "Invalid flag value"); pass true; }
+        d.front.objects[i].frozen = raw same(w, "1");
+        pass true;
+    }
+    if (raw same(name, "set-update-range")) {
+        if (g.words.count != 3i64) { drop misused(d, g, "Usage: VAROBJ FROM TO"); pass true; }
+        int64:i = raw object_named(d, raw word(g, 0i64));
+        if (i >= 0i64) { d.front.objects[i].from_ = raw number_or(raw word(g, 1i64)); d.front.objects[i].to = raw number_or(raw word(g, 2i64)); }
+        pass true;
+    }
+    if (raw same(name, "set-visualizer")) { drop wrong(d, Code.CliLeftOut, "npkdebug has no Python. Views show the types of libraries, and `help view` tells how to make one"); pass true; }
+    // The others ask for one thing each
+    if (g.words.count != 1i64) { drop misused(d, g, "Usage: NAME."); pass true; }
+    int64:i = raw object_named(d, raw word(g, 0i64));
+    if (i < 0i64) { pass true; }
+    if (raw same(name, "info-type")) { drop field(o, "type", raw type_told(d, i)); pass true; }
+    if (raw same(name, "info-num-children")) { drop field_number(o, "numchild", raw child_count(d, i)); pass true; }
+    if (raw same(name, "info-expression")) { drop field(o, "lang", is (raw says_cpp(d, i)) : "C++" : is (d.front.objects[raw root_of(d, i)].language == LANG_RUST) : "Rust" : "C"); drop field(o, "exp", raw text_of(@d.front.objects[i].words)); pass true; }
+    if (raw same(name, "info-path-expression")) {
+        int64:k = i;
+        while (k >= 0i64) decreases k + 1i64 { if (d.front.objects[k].kind == ObjectKind.Part) { drop wrong(d, Code.ExprNoPlace, "Invalid variable object (child of a dynamic varobj)"); pass true; } k = d.front.objects[k].parent; }
+        drop field(o, "path_expr", raw path_of(d, i));
+        pass true;
+    }
+    if (raw same(name, "show-attributes")) { drop field(o, "attr", is (raw is_editable(d, i)) : "editable" : "noneditable"); pass true; }
+    if (raw same(name, "show-format")) { drop field(o, "format", FORMATS[d.front.objects[i].format]); pass true; }
+    pass false;
+};

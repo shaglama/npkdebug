@@ -58,6 +58,7 @@ GATES = {
     "ways": OURS + "tests/commands.py ways",
     "narrow": OURS + "tests/commands.py narrow",
     "options": OURS + "tests/commands.py options",
+    "mi": OURS + "tests/mi.py",
     "headers": OURS + "tests/commands.py headers",
     "own": OURS + "tests/commands.py own",
     "terminals": OURS + "tests/commands.py terminals",
@@ -468,6 +469,16 @@ PLANTED = [
     ("src/cmd/line_editor.npk", "        last_line = i + 1i64;\n", "", "terminal prompt"),
     # WP-29, threads that stand right in front of a breakpoint
     ("src/run/going.npk", "d.s.threads[i].told_at == at && ", "", "stress threads", FEW),
+    # WP-38, MI
+    ("src/front/records.npk", "if (last != 123i8 && last != 91i8) {", "if (last != 123i8) {", "mi", FEW),
+    ("src/front/events.npk", "if (d.front.let_go || d.front.quiet) { break; }", "if (d.front.let_go) { break; }", "mi"),
+    ("src/front/mi_variables.npk", "        if (cfa > own) { break; }\n", "        if (cfa > own) { pass f; }\n", "mi"),
+    ("src/front/mi_variables.npk", "pass is (to == TypeKind.Function || to == TypeKind.Void)", "pass is (to == TypeKind.Function)", "mi"),
+    ("src/front/mi_rows.npk", "if (d.front.version > 2i64) { drop open_list(o, \"locations\"); }", "if (d.front.version > 3i64) { drop open_list(o, \"locations\"); }", "mi"),
+    ("src/front/mi_data.npk", "d.front.registers[i] = raw copy_of(now);", "", "mi"),
+    ("src/view/show.npk", "if (d.views.to >= 0i64 && d.views.seen >= d.views.to) { d.views.more = true; s.full = true; pass false; }", "if (d.views.to >= 0i64 && d.views.seen > d.views.to) { d.views.more = true; s.full = true; pass false; }", "mi"),
+    # WP-25, a step in the first function of a program
+    ("src/run/steps.npk", "if (!back && b.outermost && kind == StepKind.Over && (raw has_called(d, pc, sp))) { d.run.why = Why.Step; pass true; }", "", "talks interpreter"),
     # WP-40, colours
     ("src/front/highlight.npk", "is (raw begins(rest, \"L\")) : 1i64 : ", "", "headers", FEW),
     ("src/front/highlight.npk", "|| !(raw is_alpha(raw byte_at(t, three)))) { pass e; }", "|| !(raw starts_word(raw byte_at(t, three)))) { pass e; }", "headers"),

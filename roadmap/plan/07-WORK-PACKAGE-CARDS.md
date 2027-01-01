@@ -539,6 +539,10 @@ Many settings were taken and shown, and nothing came of them. Each has been trie
 
 **Done when** an editor that speaks MI can debug `calls` without noticing.
 
+**As built, all but `mi-async`.** Nobody in the core knows of MI. `events.npk` compares threads, programs, libraries, breakpoints and settings with what was told last, whenever something is written, and tells what's different. Only going on, stopping and changed memory are told by those who do it. The commands use the functions that a person's commands use, or those commands themselves, and write their answers with `records.npk`. Variable objects keep their words and the frame that they belong to, and are worked out anew each time. After `-enable-pretty-printing` a container's parts come from its view, one by one (`parts_by_view` in `view/show.npk`).
+
+`tests/mi.py` gives both debuggers the same 19 talks and compares 2,533 parts of their answers: what's said, what has happened, and the record itself. The talks also found that `next` in a program's first function ended too early, and that `tcatch load` was called temporary.
+
 ### WP-39 — DAP
 
 **Read.** Doc 04 §8. The protocol's specification and its schema.

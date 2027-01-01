@@ -1,0 +1,98 @@
+// What a program that listens has been told so far: an editor that speaks MI or DAP (plan doc 04 §8, WP-38).
+
+mod:front_store;
+
+use "../io/text.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../expr/scene.npk".*;
+
+#[derive(Copy)]
+pub enum:Front = { Person; Machine; };           // Machine: MI
+
+#[derive(Copy)]
+pub struct:ToldThread = { int64:row; int64:overall; int64:inferior; };
+#[derive(Copy)]
+pub struct:ToldInferior = { int64:number; int64:process_id; int64:exit_code; };      // what its last run ended with, or -1
+#[derive(Copy)]
+pub struct:Written = { uint64:at; int64:len; int64:inferior; };
+pub struct:ToldLibrary = { string:path; uint64:low; uint64:high; int64:inferior; int64:process_id; int64:age; };
+
+// What a variable object is to the one that it stands in. Root: made of words. Target: what a pointer leads to. Group: `public` and the like.
+// Part: what a view shows of it.
+#[derive(Copy)]
+pub enum:ObjectKind = { Root; Field; Element; Target; Group; Part; };
+// A row of an editor's list of variables (mi_variables.npk).
+pub struct:VarObject = {
+    bool:alive;
+    string:name;
+    int64:parent;                // a row, or -1
+    ObjectKind:kind;
+    int64:index;                 // of a member, an element or a group
+    string:words;                // an expression, or its name in the one around it
+    TypeId:type;
+    string:shown;                // its value, as it was told last
+    int64:format;                // a row of FORMATS
+    bool:frozen;
+    bool:updated;                // it was changed by the editor itself, and that's still to be told
+    bool:over;                   // its frame has gone, and that was told
+    Scene:scene;                 // where the words mean something
+    bool:local;                  // they only do in one frame, which these tell from others
+    bool:uses_frame;
+    bool:floating;               // they mean something else in each frame
+    ThreadId:by;
+    uint64:cfa;
+    uint64:function;
+    DieRef:within;
+    uint64:language;
+    bool:by_view;                // a view says what's in it
+    string:hint;                 // and what that's like: array, map or string
+    bool:more;                   // there are parts that nobody has asked for
+    int64:told;                  // so many parts were told, or -1 if nobody has asked
+    int64:from_;                 // the children that somebody looks at, or -1
+    int64:to;
+};
+
+pub struct:FrontStore = {
+    List<VarObject>:objects;
+    List<int64>:placed;          // breakpoints that were made with words such as `-line 9`, and these
+    List<string>:places;
+    int64:made;                  // so many were made without a name of their own
+    List<string>:registers;      // their bytes when somebody asked last which ones have changed
+    string:first_path;           // PATH before anybody changed it
+    bool:views;                  // objects show what containers hold
+    Front:kind;
+    int64:version;               // of MI
+    string:token;                // the number that the command had in front, and its answer too
+    bool:running;                // the program goes on now, and everybody knows
+    bool:connected;              // the answer is that, and no mere `done`
+    bool:answered;               // the command has had its answer already: the program went on
+    bool:quiet;                  // what this command changes is no news
+    bool:passing;                // only one command is MI's, in the talk with somebody at a terminal: there are no news
+    bool:settled;                // the beginning is over, and settings that change now are news
+    bool:silent_stop;            // nobody is told where the program has stopped
+    bool:stopped;                // it has, and that's still to be told
+    bool:brief;                  // where a step has led to is told by the record alone
+    string:reason;               // why, as it was before breakpoints went with it
+    string:goal;                 // what the command calls it when it has come where it wanted
+    string:result_name;          // what `finish` has brought: `$2`, and the value
+    string:returned;
+    List<ToldThread>:threads;
+    List<ToldInferior>:inferiors;
+    List<ToldLibrary>:libraries;
+    List<int64>:stops;           // numbers of breakpoints, and how each was shown last
+    List<string>:shown_stops;
+    List<string>:settings;
+    List<Written>:written;       // memory that was changed since
+    int64:age;                   // counts how often a program became another one, with other libraries at the same places
+    bool:let_go;                 // the program was let go: its libraries aren't ours any more
+    int64:exit_code;             // of the last program that has ended by itself, or -1
+    int64:exit_signal;
+    int64:wants_time;            // `-enable-timings`
+    int64:began_at;
+};
+pub func:front_store_new = FrontStore() never fails {
+    pass FrontStore{ objects: raw list_init::<VarObject>(4i64), placed: raw list_init::<int64>(2i64), places: raw list_init::<string>(2i64), made: 0i64, registers: raw list_init::<string>(4i64), first_path: "", views: false, kind: Front.Person, version: 4i64, token: "", running: false, connected: false, answered: false, quiet: false, passing: false, settled: false, silent_stop: false, stopped: false, brief: false, reason: "", goal: "", result_name: "", returned: "", threads: raw list_init::<ToldThread>(4i64), inferiors: raw list_init::<ToldInferior>(2i64),
+                     libraries: raw list_init::<ToldLibrary>(4i64), stops: raw list_init::<int64>(4i64), shown_stops: raw list_init::<string>(4i64), settings: raw list_init::<string>(4i64), written: raw list_init::<Written>(2i64),
+                     age: 0i64, let_go: false, exit_code: 0i64 - 1i64, exit_signal: 0i64, wants_time: 0i64, began_at: 0i64 };
+};

@@ -34,6 +34,7 @@ gates=(
     "terminal|tests/terminal.py|AT-08: the same keys leave the same screen as in gdb"
     "insns|tests/insns.py|AT-13: instructions have gdb's text and length, and llvm-objdump finds the same"
     "commands|tests/commands.py|AT-08: commands, settings and errors have gdb's words"
+    "mi|tests/mi.py|AT-17: an editor gets the same records as from gdb"
     "talks|tests/diff_gdb.py|AT-15: random commands to random programs have gdb's answers"
     "suite|tests/suite.py|AT-15: programs of npkcee, npkasm and npkld can be debugged as well as GCC's"
     "stress|tests/stress.py|AT-16: threads, signals, processes, coming and going, all at once"

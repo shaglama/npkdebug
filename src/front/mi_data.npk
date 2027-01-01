@@ -1,0 +1,421 @@
+// MI's commands for values, registers, memory and instructions (plan doc 04 §8, WP-38).
+
+mod:mi_data;
+
+use "../contracts/handles.npk".*;
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+use "./records.npk".*;
+use "./mi.npk".*;
+use "../run/forks.npk".*;
+use "../cmd/running.npk".*;
+use "../value/register_value.npk".*;
+use "./mi_stack.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../value/value.npk".*;
+use "../value/print_value.npk".*;
+use "../stack/frames.npk".*;
+use "../cmd/framing.npk".*;
+use "../io/block.npk".*;
+use "../expr/eval.npk".*;
+use "../dwarf/types.npk".*;
+use "../cmd/disassemble.npk".*;
+use "../source/spots.npk".*;
+use "../image/symbols.npk".*;
+use "../run/stops.npk".*;
+use "./mi_rows.npk".*;
+use "../insn/decode.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../cmd/values.npk".*;
+
+// --- registers --------------------------------------------------------------------------------------------------------------------------------
+
+// gdb has a number for each register, also for those that this processor lacks: they have no name.
+fixed string:FIRST_ONES = "rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 rip eflags cs ss ds es fs gs st0 st1 st2 st3 st4 st5 st6 st7 fctrl fstat ftag fiseg fioff foseg fooff fop ";
+fixed string:PARTS_OF_THEM = "al bl cl dl sil dil bpl spl r8l r9l r10l r11l r12l r13l r14l r15l ah bh ch dh ax bx cx dx si di bp - r8w r9w r10w r11w r12w r13w r14w r15w eax ebx ecx edx esi edi ebp esp r8d r9d r10d r11d r12d r13d r14d r15d ";
+func:nth = string(string:words, int64:n) never fails { int64:at = 0i64; string:w = ""; for (int64:i in 0i64...(n + 1i64)) { w = raw copy_of(raw next_word(words, @at)); } pass w; };
+func:numbered_name = string(string:front, int64:n, string:behind) never fails { pass string_concat(raw numbered(front, n), behind); };
+
+// How many there are, and the name of each. Without a program nothing is known of wide ones.
+func:register_count = int64(Desk->:d) never fails { pass is (!(raw runs(d)) || !(raw has_wide(d, 256i64))) : 208i64 : is (raw has_wide(d, 512i64)) : 272i64 : 224i64; };
+// Whether this processor has a register.
+func:register_is_there = bool(Desk->:d, Face:f) never fails {
+    if (!f.good) { pass false; }
+    Mark:m = raw values_mark(d);
+    ValueId:v = raw register_value(d, f, raw chosen_frame(d), false);
+    d.failed = false;
+    drop values_drop(d, m);
+    pass v.i != 0i64;
+};
+func:has_wide = bool(Desk->:d, int64:bits) never fails { Face:f = raw face_of(is (bits == 512i64) : "zmm0" : "ymm0"); pass (raw runs(d)) && (raw register_is_there(d, f)); };
+func:register_named = string(Desk->:d, int64:n) never fails {
+    bool:wide = raw has_wide(d, 256i64);
+    bool:widest = raw has_wide(d, 512i64);
+    if (n < 40i64) { pass raw nth(FIRST_ONES, n); }
+    if (n < 56i64) { pass raw numbered_name("xmm", n - 40i64, ""); }
+    if (n == 56i64) { pass "mxcsr"; }
+    if (n < 73i64) { pass is (wide) : raw numbered_name("ymm", n - 57i64, "h") : ""; }
+    if (n >= 79i64 && n < 95i64) { pass is (widest) : raw numbered_name("xmm", n - 63i64, "") : ""; }
+    if (n >= 95i64 && n < 111i64) { pass is (widest) : raw numbered_name("ymm", n - 79i64, "h") : ""; }
+    if (n >= 111i64 && n < 119i64) { pass is (widest) : raw numbered_name("k", n - 111i64, "") : ""; }
+    if (n >= 119i64 && n < 151i64) { pass is (widest) : raw numbered_name("zmm", n - 119i64, "h") : ""; }
+    if (n == 151i64) { pass is ((raw runs(d)) && (raw register_is_there(d, raw face_of("pkru")))) : "pkru" : ""; }
+    if (n == 153i64) { pass "fs_base"; }
+    if (n == 154i64) { pass "gs_base"; }
+    if (n == 155i64) { pass "orig_rax"; }
+    if (n >= 156i64 && n < 208i64) { string:w = raw nth(PARTS_OF_THEM, n - 156i64); pass is (raw same(w, "-")) : "" : string_concat(w, ""); }
+    if (n >= 208i64 && n < 240i64) { pass raw numbered_name("ymm", n - 208i64, ""); }
+    if (n >= 240i64 && n < 272i64) { pass raw numbered_name("zmm", n - 240i64, ""); }
+    pass "";
+};
+
+// All numbers that were asked for, or all that there are. False if one is no register.
+func:registers_asked = bool(Desk->:d, Given->:g, List<int64>->:out) never fails {
+    int64:count = raw register_count(d);
+    if ((raw left_of(g)) == 0i64) { for (int64:i in 0i64...count) { drop list_push(out, i); } pass true; }
+    while ((raw left_of(g)) > 0i64) decreases g.words.count - g.at {
+        int64:n = raw number_or(raw next_of(g));
+        if (n < 0i64 || n >= count) { drop wrong(d, Code.CliWords, "bad register number"); pass false; }
+        drop list_push(out, n);
+    }
+    pass true;
+};
+func:put_register_row = NIL(Desk->:d, Buf->:o, int64:n, string:name, uint8:format) never fails {
+    Mark:m = raw values_mark(d);
+    Look:l = raw look_now(d);
+    l.format = is (format == 78u8) : 0u8 : is (format == 114u8) : 122u8 : format;
+    Buf:v = raw buf_new();
+    ValueId:x = raw register_value(d, raw face_of(name), raw chosen_frame(d), false);
+    // Only these letters mean something here
+    if (!d.failed && (raw find_byte("xotdrNuafcsz", format, 0i64)) < 0i64) { drop undefined_format(d, format); }
+    drop put_shown(d, @v, x, @l, "");
+    d.failed = false;
+    drop open_tuple(o, "");
+    drop field_number(o, "number", n);
+    drop field(o, "value", raw buf_view(@v));
+    drop close_tuple(o);
+    drop buf_free(@v);
+    drop values_drop(d, m);
+    pass NIL;
+};
+// The bytes of a register, as a text to compare.
+func:register_bytes = string(Desk->:d, string:name) never fails {
+    Mark:m = raw values_mark(d);
+    ValueId:x = raw register_value(d, raw face_of(name), raw chosen_frame(d), false);
+    string:out = "";
+    if (!d.failed) { if (raw fetched(d, x)) { Block:b = raw value_block(d, x); out = raw copy_of(raw text_at(b, 0i64, d.s.values[x.i].len)); } }
+    d.failed = false;
+    drop values_drop(d, m);
+    pass out;
+};
+
+// --- memory -----------------------------------------------------------------------------------------------------------------------------------
+
+func:address_of_words = uint64(Desk->:d, string:words) never fails {
+    ValueId:v = raw value_of_words(d, words);
+    if (d.failed) { pass 0u64; }
+    v = raw decayed(d, v);
+    pass is (d.failed) : 0u64 : raw address_in(d, v);
+};
+func:read_bytes = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:value = "";
+    int64:offset = 0i64;
+    while (true) unbounded {                                   // each round takes an option
+        int64:n = raw option_of(d, g, "-o=", @value);
+        if (n == NOT_THERE) { break; }
+        if (n == NOT_CLEAR) { pass NIL; }
+        offset = raw number_or(value);
+    }
+    if ((raw left_of(g)) != 2i64) { drop wrong(d, Code.CliWords, "Usage: [ -o OFFSET ] ADDR LENGTH."); pass NIL; }
+    uint64:at = raw address_of_words(d, raw next_of(g));
+    if (d.failed) { pass NIL; }
+    at = at +% (offset =>! uint64);
+    Number:n = raw digits(raw word(g, g.at), 0i64, 10u64);
+    if (raw begins(raw word(g, g.at), "0x")) { n = raw digits(raw word(g, g.at), 2i64, 16u64); }
+    int64:length = is (n.good && n.value <= 1073741824u64) : n.value =>! int64 : 0i64;
+    Block:b = raw block_new(length + 8i64);
+    defer { drop block_free(@b); }
+    int64:got = is (length > 0i64) : raw memory(d, at, b, 0i64, length) : 0i64;
+    if (got <= 0i64) { drop wrong(d, Code.RunMemory, "Unable to read memory."); pass NIL; }
+    drop open_list(o, "memory");
+    drop open_tuple(o, "");
+    drop field_address(o, "begin", at);
+    drop field_address(o, "offset", 0u64);
+    drop field_address(o, "end", at +% (got =>! uint64));
+    Buf:t = raw buf_new();
+    for (int64:i in 0i64...got) { drop put_base(@t, (raw get8(b, i)) => uint64, 16u64, 2i64); }
+    drop field(o, "contents", raw buf_take(@t));
+    drop close_tuple(o);
+    drop close_list(o);
+    pass NIL;
+};
+func:write_bytes = NIL(Desk->:d, Given->:g) never fails {
+    if (g.words.count != 2i64 && g.words.count != 3i64) { drop wrong(d, Code.CliWords, "Usage: ADDR DATA [COUNT]."); pass NIL; }
+    string:data = raw word(g, 1i64);
+    if ((data.len % 2i64) != 0i64) { drop wrong_name(d, Code.CliWords, "Hex-encoded '", data, "' must represent an integral number of addressable memory units."); pass NIL; }
+    uint64:at = raw address_of_words(d, raw word(g, 0i64));
+    if (d.failed) { pass NIL; }
+    int64:given = data.len / 2i64;
+    int64:count = is (g.words.count == 3i64) : raw number_or(raw word(g, 2i64)) : given;
+    if (count < 0i64 || count > 268435456i64) { count = 0i64; }
+    Block:b = raw block_new(count + 8i64);
+    defer { drop block_free(@b); }
+    for (int64:i in 0i64...given) {
+        Number:n = raw digits(raw part(data, i * 2i64, (i * 2i64) + 2i64), 0i64, 16u64);
+        if (!n.good || n.len != 2i64) { drop wrong(d, Code.CliWords, "Invalid argument"); pass NIL; }
+        if (i < count) { drop put8(b, i, n.value =>! uint8); }
+    }
+    // What's too short is written again and again
+    if (given > 0i64) { for (int64:i in given...count) { drop put8(b, i, raw get8(b, i - given)); } }
+    discard(raw change_memory(d, at, b, 0i64, count));
+    if (!d.failed) { drop changed_program(d); }
+    pass NIL;
+};
+// The old way to look at memory: rows and columns of words.
+func:read_words = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:value = "";
+    int64:offset = 0i64;
+    while (true) unbounded {                                   // each round takes an option
+        int64:n = raw option_of(d, g, "-o=", @value);
+        if (n == NOT_THERE) { break; }
+        if (n == NOT_CLEAR) { pass NIL; }
+        offset = raw number_or(value);
+    }
+    if ((raw left_of(g)) != 5i64 && (raw left_of(g)) != 6i64) { drop misused(d, g, "Usage: ADDR WORD-FORMAT WORD-SIZE NR-ROWS NR-COLS [ASCHAR]."); pass NIL; }
+    uint64:at = raw address_of_words(d, raw next_of(g));
+    if (d.failed) { pass NIL; }
+    uint8:format = raw byte_at(raw next_of(g), 0i64);
+    int64:size = raw number_or(raw next_of(g));
+    int64:rows = raw number_or(raw next_of(g));
+    int64:columns = raw number_or(raw next_of(g));
+    string:sign = raw next_of(g);
+    if (rows <= 0i64 || rows > 65536i64) { drop misused(d, g, "invalid number of rows."); pass NIL; }
+    if (columns <= 0i64 || columns > 65536i64) { drop misused(d, g, "invalid number of columns."); pass NIL; }
+    if (size != 1i64 && size != 2i64 && size != 4i64 && size != 8i64) { size = is (size == 16i64) : 8i64 : 1i64; }
+    at = at +% (offset =>! uint64);
+    int64:width = size * columns;
+    int64:total = width * rows;
+    Block:b = raw block_new(total + 16i64);
+    defer { drop block_free(@b); }
+    int64:got = raw memory(d, at, b, 0i64, total);
+    if (got <= 0i64) { drop wrong(d, Code.RunMemory, "Unable to read memory."); pass NIL; }
+    drop field_address(o, "addr", at);
+    drop field_number(o, "nr-bytes", got);
+    drop field_number(o, "total-bytes", total);
+    drop field_address(o, "next-row", at +% (width =>! uint64));
+    drop field_address(o, "prev-row", at -% (width =>! uint64));
+    drop field_address(o, "next-page", at +% (total =>! uint64));
+    drop field_address(o, "prev-page", at -% (total =>! uint64));
+    drop open_list(o, "memory");
+    for (int64:r in 0i64...rows) {
+        uint64:row = at +% ((r * width) =>! uint64);
+        drop open_tuple(o, "");
+        drop field_address(o, "addr", row);
+        drop open_list(o, "data");
+        for (int64:c in 0i64...columns) {
+            int64:from_ = (r * width) + (c * size);
+            if (from_ + size > got) { drop field(o, "", "N/A"); continue; }
+            Mark:m = raw values_mark(d);
+            ValueId:v = raw value_of_bytes(d, raw known_type(d, is (size == 1i64) : T_CHAR : is (size == 2i64) : T_SHORT : is (size == 4i64) : T_INT : T_LONG), b, from_, size);
+            Look:l = raw look_now(d);
+            l.format = is (format == 120u8) : 122u8 : format;
+            Buf:t = raw buf_new();
+            drop put_formatted(d, @t, v, @l);
+            d.failed = false;
+            drop field(o, "", raw buf_take(@t));
+            drop values_drop(d, m);
+        }
+        drop close_list(o);
+        if (sign.len > 0i64) {
+            Buf:t = raw buf_new();
+            for (int64:k in 0i64...width) { uint8:c = is ((r * width) + k < got) : raw get8(b, (r * width) + k) : 88u8; drop put_byte(@t, is (c < 32u8 || c > 126u8) : raw byte_at(sign, 0i64) : c); }
+            drop field(o, "ascii", raw buf_take(@t));
+        }
+        drop close_tuple(o);
+    }
+    drop close_list(o);
+    pass NIL;
+};
+
+// --- instructions -----------------------------------------------------------------------------------------------------------------------------
+
+// The instructions from `low` to in front of `high`, or at most so many. What function they're in is asked of each.
+func:put_insns = uint64(Desk->:d, Buf->:o, uint64:low, uint64:high, int64->:left, bool:bytes) never fails {
+    uint64:at = low;
+    while (at < high && <-left != 0i64) unbounded {            // each round takes an instruction
+        Insn:x = raw insn_at(d, at);
+        if (d.failed) { pass at; }
+        drop open_tuple(o, "");
+        drop field_address(o, "address", at);
+        Here:h = raw here_at(d, at);
+        FunctionRow:f = raw function_here(d, h);
+        Named:n = raw symbol_at(@d.s, @d.f, at, true);
+        if (n.symbol.i != 0i64) {
+            drop field(o, "func-name", raw symbol_name(@d.s, @d.f, n.image, n.symbol));
+            drop put_comma(o);
+            drop put(o, "offset=\"");
+            drop put_unsigned(o, n.offset);
+            drop put_byte(o, 34u8);
+        }
+        if (bytes) {
+            Buf:t = raw buf_new();
+            drop put_bytes(d, @t, at, x.len);
+            drop field(o, "opcodes", raw trim(raw buf_view(@t)));
+            drop buf_free(@t);
+        }
+        Buf:t = raw buf_new();
+        drop put_insn(d, @t, @x, at);
+        drop field(o, "inst", raw buf_take(@t));
+        drop close_tuple(o);
+        at = at +% (x.len =>! uint64);
+        if (<-left > 0i64) { <-left = <-left - 1i64; }
+    }
+    pass at;
+};
+func:disassemble_rows = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:usage = "Usage: ( -f filename -l linenum [-n howmany] | -s startaddr -e endaddr | -a addr ) [ --opcodes mode ] [ --source ] [ [--] mode ].";
+    string:value = "";
+    string:file = "";
+    string:line = "";
+    string:low_words = "";
+    string:high_words = "";
+    string:inside = "";
+    int64:most = 0i64 - 1i64;
+    bool:source = false;
+    bool:bytes = false;
+    bool:chosen = false;
+    while (true) unbounded {                                   // each round takes an option
+        int64:n = raw option_of(d, g, "-f= -l= -n= -s= -e= -a= --opcodes= --source", @value);
+        if (n == NOT_THERE) { break; }
+        if (n == NOT_CLEAR) { pass NIL; }
+        pick (n) {
+            (0i64) { file = raw copy_of(value); },
+            (1i64) { line = raw copy_of(value); },
+            (2i64) { most = raw number_or(value); },
+            (3i64) { low_words = raw copy_of(value); },
+            (4i64) { high_words = raw copy_of(value); },
+            (5i64) { inside = raw copy_of(value); },
+            (6i64) {
+                chosen = true;
+                if (raw same(value, "none")) { bytes = false; } else if ((raw same(value, "bytes")) || (raw same(value, "display"))) { bytes = true; }
+                else { drop misused(d, g, "Invalid value for --opcodes: must be one of: none, display, bytes."); pass NIL; }
+            },
+            (*) { chosen = true; source = true; }
+        }
+    }
+    if ((raw left_of(g)) > 1i64 || !((file.len > 0i64 && line.len > 0i64) || (low_words.len > 0i64 && high_words.len > 0i64) || inside.len > 0i64)) { drop misused(d, g, usage); pass NIL; }
+    if ((raw left_of(g)) == 1i64) {
+        int64:mode = raw number_or(raw next_of(g));
+        if (mode < 0i64 || mode > 5i64) { drop misused(d, g, "Mode argument must be in the range 0-5."); pass NIL; }
+        if (mode != 0i64 && chosen) { drop misused(d, g, "A mode argument and --opcodes or --source don't go together."); pass NIL; }
+        if (!chosen) { bytes = mode == 2i64 || mode == 3i64 || mode == 5i64; source = mode == 1i64 || mode > 2i64; }
+    }
+    uint64:low = 0u64;
+    uint64:high = 0u64;
+    if (file.len > 0i64) {
+        Where:w = raw read_where(d, string_concat(string_concat(file, ":"), line), 0i64, false);
+        if (!w.good || d.failed) { bool:no_file = raw begins(raw buf_view(@d.said), "No source file"); drop misused(d, g, is (no_file) : "Invalid filename." : "Invalid line number"); pass NIL; }
+        List<Spot>:places = raw stop_places(d, @w.spots, w.line);
+        if (places.count == 0i64) { drop misused(d, g, "Invalid line number"); pass NIL; }
+        low = places[0i64].address;
+        inside = "-";
+    }
+    else if (inside.len > 0i64) { low = raw address_of_words(d, inside); if (d.failed) { pass NIL; } }
+    else {
+        low = raw address_of_words(d, low_words);
+        if (d.failed) { pass NIL; }
+        high = raw address_of_words(d, high_words);
+        if (d.failed) { pass NIL; }
+    }
+    if (inside.len > 0i64) {
+        // All of the function that's there
+        Here:h = raw here_at(d, low);
+        FunctionRow:f = raw function_here(d, h);
+        // The difference between an address in memory and the one in the file
+        uint64:shift = low -% h.address;
+        if (f.entry.of.i != 0i64) { low = f.low +% shift; high = f.high +% shift; }
+        else {
+            Named:n = raw symbol_at(@d.s, @d.f, low, true);
+            if (n.symbol.i == 0i64) { drop misused(d, g, "No function contains specified address"); pass NIL; }
+            low = low -% n.offset;
+            high = raw next_symbol(d, low);
+        }
+    }
+    int64:left = is (most < 0i64) : 0i64 - 1i64 : most;
+    drop open_list(o, "asm_insns");
+    if (!source) { discard(raw put_insns(d, o, low, high, @left, bytes)); drop close_list(o); pass NIL; }
+    List<Stretch>:all = raw stretches_of(d, low, high);
+    if (d.failed) { pass NIL; }
+    for (int64:i in 0i64...all.count) {
+        if (left == 0i64) { break; }
+        Stretch:s = all[i];
+        if (s.file == 0i64 || s.line == 0i64) { discard(raw put_insns(d, o, s.low, s.high, @left, bytes)); if (d.failed) { pass NIL; } continue; }
+        drop open_tuple(o, "src_and_asm_line");
+        drop field_number(o, "line", s.line);
+        drop put_file(d, o, s.file);
+        drop open_list(o, "line_asm_insn");
+        discard(raw put_insns(d, o, s.low, s.high, @left, bytes));
+        if (d.failed) { pass NIL; }
+        drop close_list(o);
+        drop close_tuple(o);
+    }
+    drop close_list(o);
+    pass NIL;
+};
+pub func:data_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:name = raw copy_of(raw from(string_from_bytes(g.name.ptr, g.name.len), 5i64));
+    if (raw same(name, "evaluate-expression")) {
+        if (g.words.count != 1i64) { drop misused(d, g, "Usage: -data-evaluate-expression expression"); pass true; }
+        ValueId:v = raw value_of_words(d, raw word(g, 0i64));
+        if (d.failed) { pass true; }
+        Look:l = raw look_now(d);
+        Buf:t = raw buf_new();
+        drop put_inner(d, @t, v, @l, 0i64);
+        if (!d.failed) { drop field(o, "value", raw buf_view(@t)); }
+        drop buf_free(@t);
+        pass true;
+    }
+    if (raw same(name, "list-register-names")) {
+        List<int64>:all = raw list_init::<int64>(64i64);
+        if (!(raw registers_asked(d, g, @all))) { pass true; }
+        drop open_list(o, "register-names");
+        for (int64:i in 0i64...all.count) { drop field(o, "", raw register_named(d, all[i])); }
+        drop close_list(o);
+        pass true;
+    }
+    if (raw same(name, "list-changed-registers")) {
+        if (g.words.count > 0i64) { drop misused(d, g, "Usage: -data-list-changed-registers"); pass true; }
+        if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "No registers."); pass true; }
+        int64:count = raw register_count(d);
+        drop open_list(o, "changed-registers");
+        for (int64:i in 0i64...count) {
+            string:w = raw register_named(d, i);
+            string:now = is (w.len == 0i64) : "" : raw register_bytes(d, w);
+            bool:same_ = i < d.front.registers.count;
+            if (same_) { same_ = raw same(string_from_bytes(d.front.registers[i].ptr, d.front.registers[i].len), now); }
+            if (w.len > 0i64 && !same_) { drop field_number(o, "", i); }
+            if (i < d.front.registers.count) { d.front.registers[i] = raw copy_of(now); } else { drop list_push(@d.front.registers, raw copy_of(now)); }
+        }
+        drop close_list(o);
+        pass true;
+    }
+    if (raw same(name, "list-register-values")) {
+        string:value = "";
+        int64:n = raw option_of(d, g, "--skip-unavailable", @value);
+        if (n == NOT_CLEAR) { pass true; }
+        if ((raw left_of(g)) < 1i64) { drop misused(d, g, "Usage: -data-list-register-values [--skip-unavailable] <format> [<regnum1>...<regnumN>]"); pass true; }
+        uint8:format = raw byte_at(raw next_of(g), 0i64);
+        if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "No registers."); pass true; }
+        List<int64>:all = raw list_init::<int64>(64i64);
+        if (!(raw registers_asked(d, g, @all))) { pass true; }
+        drop open_list(o, "register-values");
+        for (int64:i in 0i64...all.count) { string:w = raw register_named(d, all[i]); if (w.len > 0i64) { drop put_register_row(d, o, all[i], w, format); } }
+        drop close_list(o);
+        pass true;
+    }
+    if (raw same(name, "read-memory-bytes")) { drop read_bytes(d, g, o); pass true; }
+    if (raw same(name, "read-memory")) { drop read_words(d, g, o); pass true; }
+    if (raw same(name, "write-memory-bytes")) { drop write_bytes(d, g); pass true; }
+    if (raw same(name, "disassemble")) { drop disassemble_rows(d, g, o); pass true; }
+    pass false;
+};

@@ -1,0 +1,396 @@
+// MI's commands for names, files and folders, and all that fit nowhere else (plan doc 04 §8, WP-38).
+
+mod:mi_files;
+
+use "../contracts/handles.npk".*;
+use "../io/text.npk".*;
+use "../cmd/table.npk".*;
+use "./records.npk".*;
+use "./mi.npk".*;
+use "../dwarf/index.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../base/pattern.npk".*;
+use "../expr/scene.npk".*;
+use "../cmd/names.npk".*;
+use "../source/files.npk".*;
+use "./mi_rows.npk".*;
+use "../cmd/proc.npk".*;
+use "../dwarf/lines.npk".*;
+use "../io/names.npk".*;
+use "../io/paths.npk".*;
+use "../run/spaces.npk".*;
+use "../source/spots.npk".*;
+use "../source/list.npk".*;
+use "../cmd/plain.npk".*;
+use "../cmd/settings.npk".*;
+use "./events.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/complete.npk".*;
+use "../run/forks.npk".*;
+use "../dwarf/forms.npk".*;
+use "../run/run_store.npk".*;
+
+// --- names ------------------------------------------------------------------------------------------------------------------------------------
+
+func:info_symbols = NIL(Desk->:d, Given->:g, Buf->:o, NameKind:kind) never fails {
+    string:words = "";
+    string:type = "";
+    bool:others = false;
+    int64:most = 0i64 - 1i64;
+    string:value = "";
+    bool:types = kind == NameKind.Type;
+    while (true) unbounded {                                   // each round takes an option
+        int64:n = raw option_of(d, g, is (types) : "--name= --max-results=" : "--name= --max-results= --type= --include-nondebug", @value);
+        if (n == NOT_THERE) { break; }
+        if (n == NOT_CLEAR) { pass NIL; }
+        if (n == 0i64) { words = raw copy_of(value); }
+        else if (n == 2i64) { type = raw copy_of(value); }
+        else if (n == 3i64) { others = true; }
+        else {
+            Number:x = raw digits(value, 0i64, 10u64);
+            if (!x.good || x.len != value.len) { drop wrong(d, Code.CliWords, "invalid value for --max-results argument"); pass NIL; }
+            most = is (x.value > 1000000000u64) : 1000000000i64 : x.value =>! int64;
+        }
+    }
+    Wanted:w = Wanted{ kind: kind, quiet: true, only_debug: !others, has_type: type.len > 0i64, type: move(type), words: move(words) };
+    Pattern:p = raw pattern_of(string_from_bytes(w.words.ptr, w.words.len), raw any_case(d));
+    Pattern:q = raw pattern_of(string_from_bytes(w.type.ptr, w.type.len), false);
+    if (p.fault.len > 0i64 || q.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", raw either(p.fault.len > 0i64, p.fault, q.fault), ""); pass NIL; }
+    Listing:l = raw listing_new();
+    drop gather_names(d, @w, @p, @q, @l);
+    List<int64>:order = raw in_order(d, @l);
+    drop open_tuple(o, "symbols");
+    int64:count = 0i64;
+    string:file = "";
+    for (int64:i in 0i64...order.count) {
+        if (most >= 0i64 && count >= most) { break; }
+        int64:row = order[i];
+        if (i > 0i64) { if ((raw compared(d, @l, order[i - 1i64], row)) == 0i64) { continue; } }
+        string:own = raw shown_name(d, l.files[row]);
+        if (count == 0i64 || !(raw same(own, file))) {
+            if (count == 0i64) { drop open_list(o, "debug"); } else { drop close_list(o); drop close_tuple(o); }
+            drop open_tuple(o, "");
+            drop field(o, "filename", own);
+            drop field(o, "fullname", raw whole_name(d, l.files[row]));
+            drop open_list(o, "symbols");
+            file = raw copy_of(own);
+        }
+        count = count + 1i64;
+        drop open_tuple(o, "");
+        if (l.lines[row] > 0i64) { drop field_number(o, "line", l.lines[row]); }
+        drop field(o, "name", string_from_bytes(l.names[row].ptr, l.names[row].len));
+        if (!types) { drop field(o, "type", string_from_bytes(l.types[row].ptr, l.types[row].len)); drop field(o, "description", string_from_bytes(l.texts[row].ptr, l.texts[row].len)); }
+        drop close_tuple(o);
+    }
+    if (count > 0i64) { drop close_list(o); drop close_tuple(o); drop close_list(o); }
+    if (others && (most < 0i64 || count < most)) { drop put_other_symbols(d, o, @w, @p, is (most < 0i64) : 0i64 - 1i64 : most - count); }
+    drop close_tuple(o);
+    pass NIL;
+};
+// What only the table of symbols knows: `0x0000000000401000  _init` in each line.
+func:put_other_symbols = NIL(Desk->:d, Buf->:o, Wanted->:w, Pattern->:p, int64:most) never fails {
+    int64:from_ = d.out.len;
+    List<string>:none = raw list_init::<string>(1i64);
+    drop other_symbols(d, w, p, false, @none);
+    string:all = raw copy_of(raw from(raw buf_view(@d.out), from_));
+    drop buf_truncate(@d.out, from_);
+    int64:at = 0i64;
+    int64:count = 0i64;
+    while (at < all.len && (most < 0i64 || count < most)) decreases all.len - at {
+        string:line = raw copy_of(raw next_line(all, @at));
+        if (!(raw begins(line, "0x"))) { continue; }
+        int64:k = 0i64;
+        string:address = raw copy_of(raw next_word(line, @k));
+        if (count == 0i64) { drop open_list(o, "nondebug"); }
+        count = count + 1i64;
+        drop open_tuple(o, "");
+        drop field(o, "address", address);
+        drop field(o, "name", raw trim(raw from(line, k)));
+        drop close_tuple(o);
+    }
+    if (count > 0i64) { drop close_list(o); }
+    pass NIL;
+};
+func:list_lines = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
+    if (g.words.count != 1i64) { drop misused(d, g, "Usage: SOURCE_FILENAME"); pass NIL; }
+    List<int64>:files = raw files_named(d, raw word(g, 0i64));
+    if (files.count == 0i64) { drop misused(d, g, "Unknown source file name."); pass NIL; }
+    drop open_list(o, "lines");
+    for (int64:u in 1i64...d.s.units.count) {
+        if (d.s.units[u].lines_at < 0i64) { continue; }
+        UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, UnitId{ i: u });
+        uint64:bias = d.s.images[d.s.units[u].image.i].bias;
+        for (int64:k in l.first...(l.first + l.count)) {
+            LineRow:x = d.src.rows[k];
+            bool:ours = false;
+            for (int64:i in 0i64...files.count) { if (raw same_file(d, x.file => int64, files[i])) { ours = true; } }
+            if (!ours || x.joined) { continue; }
+            drop open_tuple(o, "");
+            drop field_address(o, "pc", x.address +% bias);
+            drop field_number(o, "line", is (x.ends) : 0i64 : x.line => int64);
+            drop close_tuple(o);
+        }
+    }
+    drop close_list(o);
+    pass NIL;
+};
+
+// --- files ------------------------------------------------------------------------------------------------------------------------------------
+
+func:has_macros = bool(Desk->:d, int64:file) never fails {
+    UnitId:u = d.src.files[file].unit_;
+    if (u.i == 0i64) { pass false; }
+    for (int64:k in 1i64...d.dw.files.count) { Dwarf:x = d.dw.files[k]; if (u.i >= x.first_unit && u.i < x.first_unit + x.unit_count) { pass x.macros.len > 0i64 || x.old_macros.len > 0i64; } }
+    pass false;
+};
+func:list_sources = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
+    bool:grouped = false;
+    int64:which = 0i64;
+    string:value = "";
+    while (true) unbounded {                                   // each round takes an option
+        int64:n = raw option_of(d, g, "--group-by-objfile --basename --dirname", @value);
+        if (n == NOT_THERE) { break; }
+        if (n == NOT_CLEAR) { pass NIL; }
+        if (n == 0i64) { grouped = true; continue; }
+        if (which != 0i64) { which = 9i64; } else { which = n; }
+    }
+    if (which == 9i64 || (raw left_of(g)) > 1i64) { drop misused(d, g, "Usage: [--group-by-objfile] [--basename | --dirname] [--] REGEXP"); pass NIL; }
+    string:wanted = raw next_of(g);
+    Pattern:p = raw pattern_of(wanted, false);
+    if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; }
+    drop open_list(o, "files");
+    for (int64:k in 1i64...d.dw.files.count) {
+        Dwarf:x = d.dw.files[k];
+        if (x.unit_count == 0i64) { continue; }
+        if (grouped) {
+            drop open_tuple(o, "");
+            drop field(o, "filename", raw copy_of(raw name_text(@d.s, d.s.images[x.about.i].path)));
+            drop field(o, "debug-info", "fully-read");
+            drop open_list(o, "sources");
+        }
+        List<bool>:told = raw list_init::<bool>(d.src.files.count + 1i64);
+        for (int64:u in x.first_unit...(x.first_unit + x.unit_count)) {
+            UnitLines:l = raw files_of(@d.s, @d.names, @d.dw, @d.src, UnitId{ i: u });
+            while (told.count < d.src.files.count) decreases d.src.files.count - told.count { drop list_push(@told, false); }
+            for (int64:i in 0i64...l.file_count) {
+                int64:f = raw file_number(@d.src, l, i);
+                if (f == 0i64) { continue; }
+                if (told[d.src.files[f].first]) { continue; }
+                told[d.src.files[f].first] = true;
+                string:full = raw full_name(d, f);
+                string:part_ = is (which == 1i64) : raw copy_of(raw last_part(full)) : is (which == 2i64) : raw copy_of(raw folder_of(full)) : string_concat(full, "");
+                if (wanted.len > 0i64 && !(raw fits(@p, part_))) { continue; }
+                drop open_tuple(o, "");
+                drop put_file(d, o, f);
+                drop field(o, "debug-fully-read", "true");
+                drop close_tuple(o);
+            }
+        }
+        if (grouped) { drop close_list(o); drop close_tuple(o); }
+    }
+    drop close_list(o);
+    pass NIL;
+};
+func:list_shared = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
+    if (g.words.count > 1i64) { drop wrong(d, Code.CliWords, "Usage: -file-list-shared-libraries [REGEXP]"); pass NIL; }
+    Pattern:p = raw pattern_of(raw word(g, 0i64), false);
+    if (p.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", p.fault, ""); pass NIL; }
+    drop open_list(o, "shared-libraries");
+    for (int64:i in 0i64...d.run.libraries.count) {
+        SharedLibrary:l = d.run.libraries[i];
+        string:path = raw copy_of(raw name_text(@d.s, l.path));
+        if (g.words.count > 0i64) { if (!(raw fits(@p, path))) { continue; } }
+        drop open_tuple(o, "");
+        drop put_library(o, path, l.low, l.high, raw inferior_number(d), true);
+        drop close_tuple(o);
+    }
+    drop close_list(o);
+    pass NIL;
+};
+
+pub func:file_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:name = raw copy_of(string_from_bytes(g.name.ptr, g.name.len));
+    string:rest = raw copy_of(raw trim(string_from_bytes(g.rest.ptr, g.rest.len)));
+    if (raw same(name, "symbol-info-functions")) { drop info_symbols(d, g, o, NameKind.Function); pass true; }
+    if (raw same(name, "symbol-info-variables")) { drop info_symbols(d, g, o, NameKind.Variable); pass true; }
+    if (raw same(name, "symbol-info-types")) { drop info_symbols(d, g, o, NameKind.Type); pass true; }
+    // Modules are Fortran's
+    if (raw begins(name, "symbol-info-module")) { drop open_tuple(o, "symbols"); drop close_tuple(o); pass true; }
+    if (raw same(name, "symbol-list-lines")) { drop list_lines(d, g, o); pass true; }
+    if (raw same(name, "file-list-exec-source-files")) { drop list_sources(d, g, o); pass true; }
+    if (raw same(name, "file-list-shared-libraries")) { drop list_shared(d, g, o); pass true; }
+    if (raw same(name, "file-list-exec-source-file")) {
+        if (g.words.count > 0i64) { drop misused(d, g, "Usage: No args"); pass true; }
+        if (d.shown.file == 0i64) { drop begin_shown(d); }
+        if (d.shown.file == 0i64) { drop misused(d, g, "No symbol table is loaded.  Use the \"file\" command."); pass true; }
+        drop field_number(o, "line", is (d.shown.line > 0i64) : d.shown.line : d.shown.first);
+        drop put_file(d, o, d.shown.file);
+        drop field(o, "macro-info", is (raw has_macros(d, d.shown.file)) : "1" : "0");
+        pass true;
+    }
+    if (raw same(name, "environment-pwd")) {
+        if (g.words.count > 0i64) { drop misused(d, g, "No arguments allowed"); pass true; }
+        drop field(o, "cwd", raw here());
+        pass true;
+    }
+    if ((raw same(name, "environment-directory")) || (raw same(name, "environment-path"))) {
+        bool:sources = raw same(name, "environment-directory");
+        string:value = "";
+        bool:anew = false;
+        while (true) unbounded {                               // each round takes an option
+            int64:n = raw option_of(d, g, "-r", @value);
+            if (n == NOT_THERE) { break; }
+            if (n == NOT_CLEAR) { pass true; }
+            anew = true;
+        }
+        Buf:all = raw buf_new();
+        while ((raw left_of(g)) > 0i64) decreases g.words.count - g.at { if (all.len > 0i64) { drop put_byte(@all, is (sources) : 32u8 : 58u8); } drop put(@all, raw next_of(g)); }
+        string:words = raw buf_take(@all);
+        if (sources) {
+            if (anew) { drop add_folders(d, "", true); }
+            if (words.len > 0i64) { drop add_folders(d, words, false); }
+            drop field(o, "source-path", raw source_path(d));
+            pass true;
+        }
+        if (anew) { drop set_environment(d, string_concat("PATH ", raw copy_of(string_from_bytes(d.front.first_path.ptr, d.front.first_path.len)))); }
+        else if (d.front.first_path.len == 0i64) { d.front.first_path = raw environment_of(d, "PATH"); }
+        if (words.len > 0i64) { drop have_done(d, string_concat("path ", words), false); }
+        if (!d.failed) { drop field(o, "path", raw environment_of(d, "PATH")); }
+        pass true;
+    }
+    pass false;
+};
+
+// What all completions begin with.
+func:shared_beginning = string(Fits->:f) never fails {
+    string:first = raw copy_of(string_from_bytes(f.lines[0i64].ptr, f.lines[0i64].len));
+    int64:n = first.len;
+    for (int64:i in 1i64...f.lines.count) {
+        string:x = string_from_bytes(f.lines[i].ptr, f.lines[i].len);
+        int64:k = 0i64;
+        while (k < n && k < x.len) decreases n - k { if ((raw byte_at(x, k)) != (raw byte_at(first, k))) { break; } k = k + 1i64; }
+        n = k;
+    }
+    pass raw copy_of(raw part(first, 0i64, n));
+};
+// --- the rest ---------------------------------------------------------------------------------------------------------------------------------
+
+func:put_words = NIL(Buf->:o, string:words) never fails {
+    int64:at = 0i64;
+    while (at < words.len) decreases words.len - at { drop field(o, "", raw copy_of(raw next_word(words, @at))); }
+    pass NIL;
+};
+func:show_value = NIL(Desk->:d, string:words, Buf->:o) never fails {
+    Buf:so_far = raw buf_new();
+    SettingAt:s = raw find_setting(words, @so_far);
+    drop buf_free(@so_far);
+    if (s.id < 0i64) { drop have_done(d, string_concat("show ", words), true); pass NIL; }
+    drop field(o, "value", raw shown_value(d, s.id));
+    pass NIL;
+};
+// A setting's value without a sentence around it.
+func:shown_value = string(Desk->:d, int64:id) never fails {
+    string:v = raw copy_of(string_from_bytes(d.values[id].ptr, d.values[id].len));
+    pass v;
+};
+
+pub func:other_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
+    string:name = raw copy_of(string_from_bytes(g.name.ptr, g.name.len));
+    string:rest = raw copy_of(raw trim(string_from_bytes(g.rest.ptr, g.rest.len)));
+    if (raw same(name, "gdb-exit")) {
+        Buf:r = raw buf_new();
+        drop put(@r, d.front.token);
+        drop put(@r, "^exit");
+        drop write_record(d, @r);
+        drop buf_free(@r);
+        d.front.answered = true;
+        d.quit = true;
+        pass true;
+    }
+    if (raw same(name, "gdb-set")) { drop have_done(d, string_concat("set ", rest), true); pass true; }
+    if (raw same(name, "gdb-show")) { if (rest.len == 0i64) { drop have_done(d, "show", true); } else { drop show_value(d, rest, o); } pass true; }
+    if (raw same(name, "gdb-version")) { drop have_done(d, "show version", true); pass true; }
+    if (raw same(name, "list-features")) {
+        if (g.words.count > 0i64) { drop wrong(d, Code.CliWords, "-list-features should be passed no arguments"); pass true; }
+        drop open_list(o, "features");
+        drop put_words(o, "frozen-varobjs pending-breakpoints thread-info data-read-memory-bytes breakpoint-notifications language-option info-gdb-mi-command undefined-command-error-code exec-run-start-option data-disassemble-a-option simple-values-ref-types");
+        drop close_list(o);
+        pass true;
+    }
+    if (raw same(name, "list-target-features")) {
+        if (g.words.count > 0i64) { drop wrong(d, Code.CliWords, "-list-target-features should be passed no arguments"); pass true; }
+        drop open_list(o, "features");
+        drop close_list(o);
+        pass true;
+    }
+    if (raw same(name, "info-gdb-mi-command")) {
+        if (g.words.count != 1i64) { drop wrong(d, Code.CliWords, "Usage: -info-gdb-mi-command MI_COMMAND_NAME"); pass true; }
+        string:w = raw word(g, 0i64);
+        drop open_tuple(o, "command");
+        drop field_yes(o, "exists", raw is_known(raw from(w, is (raw begins(w, "-")) : 1i64 : 0i64)));
+        drop close_tuple(o);
+        pass true;
+    }
+    if (raw same(name, "inferior-tty-set")) { drop set_value(d, S_INFERIOR_TTY, raw word(g, 0i64)); pass true; }
+    if (raw same(name, "inferior-tty-show")) { string:t = raw copy_of(raw text_value(d, S_INFERIOR_TTY)); if (t.len > 0i64) { drop field(o, "inferior_tty_terminal", t); } pass true; }
+    if (raw same(name, "enable-pretty-printing")) { d.front.views = true; pass true; }
+    if (raw same(name, "enable-frame-filters")) { if (g.words.count > 0i64) { drop misused(d, g, "no arguments allowed"); } pass true; }
+    if (raw same(name, "enable-timings")) {
+        string:w = raw word(g, 0i64);
+        if (g.words.count > 1i64 || (g.words.count == 1i64 && !(raw same(w, "yes")) && !(raw same(w, "no")))) { drop misused(d, g, "Usage: enable-timings {yes|no}"); pass true; }
+        d.front.wants_time = is (raw same(w, "no")) : 0i64 : 1i64;
+        pass true;
+    }
+    if (raw same(name, "complete")) {
+        if (g.words.count != 1i64) { drop wrong(d, Code.CliWords, "Usage: -complete COMMAND"); pass true; }
+        string:line = raw word(g, 0i64);
+        Fits:f = raw complete_line(d, line);
+        string:front = raw copy_of(string_from_bytes(f.before.ptr, f.before.len));
+        if (f.lines.count > 0i64) { drop field(o, "completion", string_concat(front, raw shared_beginning(@f))); }
+        drop open_list(o, "matches");
+        for (int64:i in 0i64...f.lines.count) { drop field(o, "", string_concat(front, string_from_bytes(f.lines[i].ptr, f.lines[i].len))); }
+        drop close_list(o);
+        drop field(o, "max_completions_reached", is (f.cut) : "1" : "0");
+        pass true;
+    }
+    if (raw same(name, "interpreter-exec")) {
+        if (g.words.count < 2i64) { drop misused(d, g, "Usage: -interpreter-exec interp command"); pass true; }
+        string:who = raw word(g, 0i64);
+        bool:person = raw same(who, "console");
+        if (!person && !(raw begins(who, "mi"))) { drop misused(d, g, string_concat(string_concat("could not find interpreter \"", who), "\"")); pass true; }
+        for (int64:i in 1i64...g.words.count) {
+            if (d.failed) { break; }
+            string:line = raw word(g, i);
+            if (person) { d.front.quiet = false; drop have_done(d, line, true); if (d.failed) { Buf:e = raw buf_new(); drop put(@e, raw buf_view(@d.said)); drop put_byte(@e, 10u8); drop write_for_program(d); drop stream(d, 38u8, @e); drop buf_free(@e); } }
+            else { string:token = raw copy_of(string_from_bytes(d.front.token.ptr, d.front.token.len)); d.front.token = ""; drop machine_command(d, is (raw begins(line, "-")) : raw copy_of(raw from(line, 1i64)) : string_concat(line, "")); d.front.token = move(token); }
+        }
+        pass true;
+    }
+    if (raw same(name, "add-inferior")) {
+        int64:from_ = d.out.len;
+        drop have_done(d, string_concat("add-inferior ", is (raw same(raw word(g, 0i64), "--no-connection")) : "-no-connection" : ""), true);
+        if (d.failed) { pass true; }
+        drop put_comma(o);
+        drop put(o, "inferior=\"i");
+        drop put_signed(o, d.run.last_inferior);
+        drop put_byte(o, 34u8);
+        pass true;
+    }
+    if (raw same(name, "remove-inferior")) {
+        if (g.words.count != 1i64) { drop wrong(d, Code.CliWords, "-remove-inferior should be passed a single argument"); pass true; }
+        string:w = raw word(g, 0i64);
+        Number:n = raw digits(w, 1i64, 10u64);
+        if ((raw byte_at(w, 0i64)) != 105u8 || !n.good || n.value > 1000000000u64) { drop wrong(d, Code.CliWords, "thread group id should start with an 'i'"); pass true; }
+        discard(raw inferior_here(d));
+        int64:i = raw inferior_numbered(d, n.value =>! int64);
+        if (i < 0i64) { drop wrong(d, Code.CliWords, "the specified thread group does not exist"); pass true; }
+        if (raw is_live(d, i)) { drop wrong(d, Code.CliWords, "cannot remove an active inferior"); pass true; }
+        if (d.run.inferiors.count < 2i64) { drop wrong(d, Code.CliWords, "Cannot remove last inferior"); pass true; }
+        // The chosen one may go too. Then it's the first of the others
+        if (i == d.run.here_inferior) { for (int64:k in 0i64...d.run.inferiors.count) { if (k != i) { drop have_done(d, raw numbered("inferior ", d.run.inferiors[k].number), false); break; } } }
+        drop have_done(d, raw numbered("remove-inferiors ", n.value =>! int64), false);
+        pass true;
+    }
+    if (raw same(name, "info-os")) { drop have_done(d, string_concat("info os ", rest), true); pass true; }
+    pass false;
+};
