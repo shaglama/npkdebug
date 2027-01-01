@@ -45,6 +45,7 @@ use "./steps.npk".*;
 use "../live/foreground.npk".*;
 use "../live/interrupts.npk".*;
 use "../front/events.npk".*;
+use "../cmd/interp.npk".*;
 
 // Why the SIGTRAP came, if a step has led into the handler of a signal: the kernel puts the signal's own number there
 fixed int64:ENTERED = 5i64;
@@ -89,8 +90,9 @@ func:has_others = bool(Desk->:d, ThreadId:t) never fails { for (int64:i in 1i64.
 
 func:set_state = NIL(Desk->:d, ThreadId:t, RunState:to) never fails { Thread:x = d.s.threads[t.i]; x.state = to; d.s.threads[t.i] = x; pass NIL; };
 
-// The address by which a thread's library knows it. It's needed when its registers are gone.
+// The address by which a thread's library knows it. It's needed when its registers are gone, or while it runs.
 func:note_base = uint64(Desk->:d, ThreadId:t) never fails {
+    if (d.s.threads[t.i].state == RunState.Running && t.i < d.run.bases.count) { pass d.run.bases[t.i]; }
     uint64:base = (raw t_register(@d.s, @d.g, t, FS_BASE)).first;
     while (d.run.bases.count <= t.i) decreases (t.i - d.run.bases.count) + 1i64 { drop list_push(@d.run.bases, 0u64); }
     d.run.bases[t.i] = base;
@@ -252,6 +254,7 @@ func:let_go = NIL(Desk->:d, ThreadId:t, Going:how) never fails {
     // Over an instruction where it stands because of a debug register, it goes without that
     if (d.run.slots.count > 0i64 || d.run.armed.count > 0i64) { drop arm_thread(d, t, how == Going.Step && (raw wants_trap(d, t, raw register_of(d, t, RIP)))); }
     d.s.threads[t.i].told_at = 0u64;
+    if (d.run.background) { if (t.i >= d.run.bases.count || d.run.bases[t.i] == 0u64) { discard(raw note_base(d, t)); } }
     discard(raw t_go(@d.s, @d.g, t, how, raw signal_for(d, t)));
     pass NIL;
 };
@@ -362,8 +365,8 @@ pub func:stop_others = NIL(Desk->:d) never fails {
 
 // --- news --------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-struct:Heard = { ThreadId:from_; Status:status; int64:message; };
-func:nobody = Heard() pure never fails { pass Heard{ from_: NO_THREAD, status: Status{ told: Told.Continued, code: 0i64, event: 0i64 }, message: 0i64 }; };
+struct:Heard = { ThreadId:from_; Status:status; int64:message; bool:other; };        // `other`: no news, but somebody wants something else done
+func:nobody = Heard() pure never fails { pass Heard{ from_: NO_THREAD, status: Status{ told: Told.Continued, code: 0i64, event: 0i64 }, message: 0i64, other: false }; };
 
 // News that were kept, those of the chosen thread first.
 func:kept_news = Heard(Desk->:d) never fails {
@@ -375,7 +378,7 @@ func:kept_news = Heard(Desk->:d) never fails {
             Status:s = raw status_of(t.status);
             t.status = 0i64 - 1i64;
             d.s.threads[i] = t;
-            pass Heard{ from_: ThreadId{ i: i }, status: s, message: is (s.told == Told.Event) : raw event_message(@d.g.live, t.task) : 0i64 };
+            pass Heard{ from_: ThreadId{ i: i }, status: s, message: is (s.told == Told.Event) : raw event_message(@d.g.live, t.task) : 0i64, other: false };
         }
     }
     pass raw nobody();
@@ -386,7 +389,14 @@ func:has_kept_news = bool(Desk->:d) never fails { for (int64:i in 1i64...d.s.thr
 func:hear = Heard(Desk->:d, int64:only, Going:how) never fails {
     // Each round takes the news of somebody
     while (true) unbounded {
-        News:n = raw t_news(@d.g, only);
+        bool:listens = d.run.background && d.run.in_call == 0i64 && only < 0i64;
+        News:n = is (listens) : raw t_news_now(@d.g, only) : raw t_news(@d.g, only);
+        if (listens && n.task == 0i64) {
+            if (raw wait_meanwhile(d)) { continue; }
+            Heard:h = raw nobody();
+            h.other = true;
+            pass h;
+        }
         if (n.task <= 0i64) { pass raw nobody(); }
         ThreadId:t = raw thread_of(d, n.task);
         if (t.i == 0i64) {
@@ -414,7 +424,7 @@ func:hear = Heard(Desk->:d, int64:only, Going:how) never fails {
         // Somebody else's end, for example. It's told when that program is let go on
         if (!(raw is_ours(d, t.i))) { x.status = raw word_of(n.status); d.s.threads[t.i] = x; continue; }
         d.s.threads[t.i] = x;
-        pass Heard{ from_: t, status: n.status, message: n.message };
+        pass Heard{ from_: t, status: n.status, message: n.message, other: false };
     }
     pass raw nobody();
 };
@@ -731,6 +741,24 @@ func:written_by_kernel = bool(Desk->:d) never fails {
     }
     pass false;
 };
+// A command that's done while the program goes on needs it at rest. Nobody is told, and it goes on right behind the command.
+pub func:rest_meanwhile = NIL(Desk->:d) never fails {
+    if (d.run.meanwhile) { drop rest(d); }
+    pass NIL;
+};
+func:rest = NIL(Desk->:d) never fails {
+    if (d.run.rests || !(raw is_alive(d))) { pass NIL; }
+    d.run.rests = true;
+    drop stop_others(d);
+    drop put_traps(d, false, 0u64);
+    pass NIL;
+};
+// Something that's different after a breakpoint was made, switched or deleted.
+func:stops_mark = uint64(Desk->:d) never fails {
+    uint64:m = 0u64;
+    for (int64:i in 1i64...d.s.stops.count) { Stop:t = d.s.stops[i]; if (t.number > 0i64) { m = (m *% 31u64) +% ((t.number * 2i64) =>! uint64) +% (is (t.enabled) : 1u64 : 0u64); } }
+    pass m;
+};
 func:release_others = NIL(Desk->:d, ThreadId:but, Going:how) never fails {
     for (int64:i in 1i64...d.s.threads.count) { if (i != but.i && (raw is_ours(d, i)) && d.s.threads[i].status < 0i64) { drop let_go(d, ThreadId{ i: i }, how); } }
     pass NIL;
@@ -800,11 +828,17 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
         if (raw wants_trap(d, t, pc)) { if (raw hit_at(d, pc)) { d.run.why = Why.Place; drop list_clear(@d.run.goals); drop hide_folded(d); pass NIL; } }
     }
     bool:meanwhile = false;
+    d.run.given_up = false;
+    d.run.picked = NO_THREAD;
+    d.run.picked_inferior = 0i64 - 1i64;
+    // The chosen one has told that it stands here
+    uint64:stands = raw register_of(d, t, RIP);
+    d.s.threads[t.i].told_at = stands;
     // One instruction needs no terminal, unless it's a system call
     int64:process = raw process_id_of(d, t.i);
-    if (d.s.processes[d.s.here_process.i].ours && (!one || (raw is_system_call(d, raw register_of(d, t, RIP))))) { drop give_terminal(@d.g.live.front, process); }
+    if (!d.run.background && d.s.processes[d.s.here_process.i].ours && (!one || (raw is_system_call(d, raw register_of(d, t, RIP))))) { drop give_terminal(@d.g.live.front, process); }
     // Who presses Ctrl-C where npkdebug is means the program
-    drop pass_on_to(d.asked, process);
+    drop pass_on_to(d.asked, is (d.run.background) : 0i64 : process);
     // Each round lets the program run once
     while (d.run.why == Why.Nothing) unbounded {
         if (raw has_kept_news(d)) {
@@ -819,7 +853,7 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
         uint64:pc = raw register_of(d, t, RIP);
         // With a signal to give it doesn't: the program's own handler comes first, and then the trap once more. One that came just now,
         // in front of that instruction, makes no difference
-        if (one || ((raw wants_trap(d, t, pc)) && (d.s.threads[t.i].signal == 0i64 || meanwhile))) {
+        if (one || (d.s.threads[t.i].told_at == pc && (raw wants_trap(d, t, pc)) && (d.s.threads[t.i].signal == 0i64 || meanwhile))) {
             drop forget_frames(d);
             // Who goes by steps only has to look at each place that they lead to
             Verdict:v = raw one_step(d, t, one || (raw needs_steps(d)), meanwhile);
@@ -864,11 +898,34 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
         if (!d.run.lent) { drop put_traps(d, true, 0u64); }
         drop let_go(d, t, way);
         if (!locked) { drop release_others(d, t, way); }
+        uint64:before = raw stops_mark(d);
+        d.run.rests = false;
         Heard:h = raw hear(d, 0i64 - 1i64, way);
-        while (h.from_.i != 0i64 && h.status.told == Told.SystemCall) unbounded {          // the program goes on up to other news
-            if ((raw written_by_kernel(d)) || (raw catches_call(d, raw call_of(d, h.from_)))) { break; }
-            drop let_go(d, h.from_, way);
+        while (h.other || (h.from_.i != 0i64 && h.status.told == Told.SystemCall)) unbounded {          // the program goes on up to other news
+            if (h.other) {
+                // Something is done for somebody meanwhile. If that needs a program that rests, all begins anew
+                drop do_meanwhile(d);
+                for (int64:i in 0i64...d.run.watches.count) { if (d.run.watches[i].is_old && !d.run.given_up) { drop rest(d); } }      // the debugger has changed what's watched
+                if (d.run.given_up || d.run.rests) { break; }
+            }
+            else {
+                if ((raw written_by_kernel(d)) || (raw catches_call(d, raw call_of(d, h.from_)))) { break; }
+                drop let_go(d, h.from_, way);
+            }
             h = raw hear(d, 0i64 - 1i64, way);
+        }
+        if (h.other) {
+            if (d.run.given_up) { break; }
+            // There may be more to watch now, or less
+            if (d.run.watches.count > 0i64) { drop renew_places(d); }
+            if (!(raw traps_fit(d))) {
+                // Only a new one is worth saying that it has no place
+                string:said = raw buf_copy(@d.said);
+                int64:cut = raw find(said, "Command aborted.", 0i64);
+                if (before != raw stops_mark(d)) { drop wrong(d, d.code, raw part(said, 0i64, is (cut > 0i64) : cut - 1i64 : said.len)); drop say_error(d); }
+                d.failed = false;
+            }
+            continue;
         }
         if (h.from_.i == 0i64) { drop ended(d, Status{ told: Told.Killed, code: SIGKILL, event: 0i64 }); break; }
         // The end of a thread is nobody else's affair, and so is a new one
@@ -877,6 +934,8 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
         Verdict:v = raw judged(d, h, false);
         if (v == Verdict.Done) { d.run.why = Why.Nothing; }
     }
+    // Somebody has ended it meanwhile, or wants to leave: there's nothing to tell
+    if (d.run.given_up) { d.run.why = Why.Nothing; drop list_clear(@d.run.goals); d.run.together = false; pass NIL; }
     drop stop_others(d);
     drop take_terminal(@d.g.live.front, d.run.why != Why.Ended);
     drop pass_on_to(d.asked, 0i64);

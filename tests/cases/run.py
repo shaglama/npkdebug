@@ -112,12 +112,14 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", 0)) or len(os.sched_getaffinity(0))) as pool:
         for (name, case), wrong in zip(cases.items(), pool.map(one, cases.values())):
             should_fail = name in pending and not want.dirty if want.tool != "gdb" else bool(case.differs) and not want.dirty
+            if want.tool == "gdb" and case.differs and " at times: " in case.differs:
+                continue
             if wrong and not should_fail:
                 bad.append(f"{case.file}:{case.line}: {name}: {wrong}")
             elif not wrong and should_fail:
                 bad.append(f"{case.file}:{case.line}: {name} passes, and it's said to fail" + (f" ({case.differs})" if want.tool == "gdb" else f": take it off {want.pending}"))
     print("\n".join(bad + [f"{name} takes {t:.1f} seconds" for t, name in sorted(slow, reverse=True)[:3] if t > 10]))
-    differ = sum(bool(case.differs) for case in cases.values())
+    differ = sum(bool(case.differs) and " at times: " not in case.differs for case in cases.values())
     note = f", {differ} of them by failing as they say" if want.tool == "gdb" and differ and not want.dirty else f", {len(pending)} of them pending" if want.pending else ""
     print(f"{len(cases) - len(bad)} of {len(cases)} cases hold{note}")
     return 1 if bad else 0

@@ -47,6 +47,7 @@ use "../front/colours.npk".*;
 use "../front/events.npk".*;
 use "../run/forks.npk".*;
 use "../front/front_store.npk".*;
+use "../io/calls.npk".*;
 
 // --- what's said at a stop ---------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -78,6 +79,7 @@ func:say_switch = NIL(Desk->:d) never fails {
     pass NIL;
 };
 pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
+    if (d.run.given_up) { d.run.given_up = false; d.after_stop = ""; pass NIL; }
     drop note_stopped(d);
     int64:from_ = raw quiet_from(d);
     ThreadId:was = before;
@@ -248,7 +250,7 @@ func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
         pass NIL;
     }
     if (words.len > 0i64) { drop set_value(d, S_ARGS, words); }
-    if (raw can_go(d)) {
+    if (raw is_alive(d)) {
         if (!(raw typed_or_else(d, "The program being debugged has been started already.\nStart it from the beginning? ", "Program not restarted."))) { pass NIL; }
         drop kill_it(d);
         drop drop_stops_of_threads(d);
@@ -483,13 +485,14 @@ func:say_our_reasons = NIL(Desk->:d, bool:told) never fails {
 };
 
 func:info_program = NIL(Desk->:d) never fails {
-    if (!(raw can_go(d))) { drop say_line(d, "The program being debugged is not being run."); pass NIL; }
+    if (!(raw is_alive(d))) { drop say_line(d, "The program being debugged is not being run."); pass NIL; }
     drop say(d, "Last stopped for ");
     drop say(d, "thread ");
     drop put_thread_number(d, @d.out, d.s.here_thread);
     drop say(d, " (");
     drop put_thread(d, @d.out, d.s.here_thread);
     drop say_line(d, ").");
+    if (d.run.meanwhile) { drop say_line(d, "Thread is now running."); pass NIL; }
     drop say(d, is (d.s.processes[d.s.here_process.i].ours) : "\tUsing the running image of child process " : "\tUsing the running image of attached process ");
     drop say_number(d, d.s.processes[d.s.here_process.i].id);
     drop say(d, ".\nProgram stopped at ");
@@ -517,12 +520,22 @@ func:info_program = NIL(Desk->:d) never fails {
     pass NIL;
 };
 
+// `interrupt`: a program that goes on in the background gets a SIGINT, as if somebody had pressed Ctrl-C. Otherwise there's nothing to do.
+func:interrupt_it = NIL(Desk->:d, string:words) never fails {
+    if (words.len > 0i64 && !(raw same(words, "-a"))) { drop wrong(d, Code.CliWords, "Invalid argument."); pass NIL; }
+    if (!d.run.meanwhile || d.run.goes_on.i == 0i64) { pass NIL; }
+    if (!(raw is_on(d, S_MAY_INTERRUPT))) { drop wrong(d, Code.CliWords, "May not interrupt or stop the target."); pass NIL; }
+    discard(raw k_kill(d.s.processes[d.run.goes_on.i].id, SIGINT));
+    pass NIL;
+};
+
 pub func:going_command = bool(Desk->:d, int64:id, string:words) never fails {
     pick (id) {
         (C_RUN) { drop run(d, words, StartHow.Freely); },
         (C_START) { drop run(d, words, StartHow.ToMain); },
         (C_STARTI) { drop run(d, words, StartHow.NotAtAll); },
         (C_CONTINUE) { drop continue_(d, words); },
+        (C_INTERRUPT) { drop interrupt_it(d, words); },
         (C_SIGNAL) { drop signal(d, words); },
         (C_QUEUE_SIGNAL) { drop queue_signal(d, words); },
         (C_HANDLE) { drop handle(d, words); },

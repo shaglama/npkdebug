@@ -15,6 +15,7 @@ use "./input.npk".*;
 use "./settings.npk".*;
 use "./complete.npk".*;
 use "./terminal.npk".*;
+use "../live/wait.npk".*;
 
 struct:Was = { string:text; int64:at; };                       // the line as it was, for undo
 
@@ -35,11 +36,35 @@ pub struct:Editor = {
     bool:commands;               // of vi, not text
     int64:next_place;            // Ctrl-O: the old line to begin with the next time, or -1
     string:last_find;
+    bool:goes_on;                // news of the program came in between, and the line is as it was
 };
 
 pub func:editor_new = Editor() never fails {
     pass Editor{ t: raw terminal_new(), out: raw buf_new(), line: "", at: 0i64, prompt: "", row: 0i64, columns: 80i64, place: 0i64, waiting: "", killed: "",
-                 kill_goes_on: false, undo: raw list_init::<Was>(32i64), vi: false, commands: false, next_place: 0i64 - 1i64, last_find: "" };
+                 kill_goes_on: false, undo: raw list_init::<Was>(32i64), vi: false, commands: false, next_place: 0i64 - 1i64, last_find: "", goes_on: false };
+};
+// What stays of an editor when a line is done, or when news of the program come in between: then the line is a part of it.
+pub struct:EditState = { string:line; int64:at; int64:place; string:waiting; string:killed; bool:vi; bool:commands; int64:next_place; string:last_find; bool:goes_on; };
+pub func:edit_state_new = EditState() never fails { pass EditState{ line: "", at: 0i64, place: 0i64, waiting: "", killed: "", vi: false, commands: false, next_place: 0i64 - 1i64, last_find: "", goes_on: false }; };
+// Edits a line with what's remembered of the ones before. It's in `d.editing.line` then.
+pub func:edit_with_state = Typed(Desk->:d, string:prompt, bool:meanwhile) never fails {
+    Editor:e = raw editor_new();
+    e.line = raw copy_of(string_from_bytes(d.editing.line.ptr, d.editing.line.len));
+    e.at = d.editing.at;
+    e.place = d.editing.place;
+    e.waiting = raw copy_of(string_from_bytes(d.editing.waiting.ptr, d.editing.waiting.len));
+    e.killed = raw copy_of(string_from_bytes(d.editing.killed.ptr, d.editing.killed.len));
+    e.vi = d.editing.vi;
+    e.commands = d.editing.commands;
+    e.next_place = d.editing.next_place;
+    e.last_find = raw copy_of(string_from_bytes(d.editing.last_find.ptr, d.editing.last_find.len));
+    e.goes_on = d.editing.goes_on;
+    Typed:t = raw edit_line(d, @e, prompt, meanwhile);
+    EditState:s = EditState{ line: raw copy_of(e.line), at: e.at, place: e.place, waiting: raw copy_of(e.waiting), killed: raw copy_of(e.killed), vi: e.vi, commands: e.commands, next_place: e.next_place,
+                             last_find: raw copy_of(e.last_find), goes_on: e.goes_on };
+    d.editing = move(s);
+    drop editor_free(@e);
+    pass t;
 };
 pub func:editor_free = NIL(Editor->:e) never fails { drop terminal_free(@e.t); drop buf_free(@e.out); pass NIL; };
 
@@ -520,7 +545,7 @@ func:vi_command = bool(Desk->:d, Editor->:e, int64:key) never fails {
 // --- a line ------------------------------------------------------------------------------------------------------------------------------------
 
 #[derive(Copy)]
-pub enum:Typed = { Whole; Left; Over; };          // a line; Ctrl-C, so that there's none; the end of the input
+pub enum:Typed = { Whole; Left; Over; News; };    // a line; Ctrl-C, so that there's none; the end of the input; the program has something to say
 
 func:begin_line = NIL(Desk->:d, Editor->:e) never fails {
     e.columns = (raw terminal_size(@e.t)).columns;
@@ -552,7 +577,26 @@ func:stop_ourselves = NIL(Editor->:e) never fails {
     pass NIL;
 };
 
-pub func:edit_line = Typed(Desk->:d, Editor->:e, string:prompt) never fails {
+// Waits for a key, or with `meanwhile` for news of the program. False if those came first.
+func:key_comes = bool(Desk->:d, Editor->:e, bool:meanwhile) never fails {
+    if (!meanwhile || d.input.at < d.input.ends || d.input.over) { pass true; }
+    while (true) unbounded {                                   // ends with one of the two
+        int64:n = raw wait_for_any(@d.g.live, 0i64, 0i64 - 1i64);
+        if (n == 2i64) { pass true; }
+        if (n != 0i64) { pass false; }
+        if (raw wants_out(d)) { pass true; }
+    }
+    pass true;
+};
+// The line goes, and comes again below what's said now.
+func:leave_for_now = Typed(Editor->:e) never fails {
+    drop move_by(@e.out, e.row, 65u8);
+    drop put(@e.out, "\r\x1b[J");
+    drop show(e);
+    e.goes_on = true;
+    pass Typed.News;
+};
+pub func:edit_line = Typed(Desk->:d, Editor->:e, string:prompt, bool:meanwhile) never fails {
     drop hold_terminal(@e.t);
     defer { drop let_terminal(@e.t); }
     // Only its last line is drawn again and again
@@ -564,8 +608,9 @@ pub func:edit_line = Typed(Desk->:d, Editor->:e, string:prompt) never fails {
         last_line = i + 1i64;
     }
     e.prompt = raw copy_of(raw from(prompt, last_line));
-    drop begin_line(d, e);
+    if (e.goes_on) { e.goes_on = false; e.row = 0i64; e.columns = (raw terminal_size(@e.t)).columns; drop draw(e); } else { drop begin_line(d, e); }
     int64:last = KEY_NONE;
+    if (!(raw key_comes(d, e, meanwhile))) { pass raw leave_for_now(e); }
     int64:k = raw next_key(@e.t, @d.input);
     // ends with Return, Ctrl-C, or the end of the input
     while (true) unbounded {
@@ -620,6 +665,7 @@ pub func:edit_line = Typed(Desk->:d, Editor->:e, string:prompt) never fails {
         else if (k != KEY_OTHER) { drop ring(e); }
         e.kill_goes_on = killing;
         last = k;
+        if (next == KEY_NONE && !(raw key_comes(d, e, meanwhile))) { pass raw leave_for_now(e); }
         k = is (next == KEY_NONE) : raw next_key(@e.t, @d.input) : next;
     }
     pass Typed.Over;

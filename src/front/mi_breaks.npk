@@ -155,7 +155,7 @@ func:list_stops = NIL(Desk->:d, Given->:g, Buf->:o, bool:some) never fails {
         if (t.kind == StopKind.WatchRead) { kinds = 15i64; }
         if (t.location_count > 0i64 || (raw is_thrown_somewhere(d, t.kind))) { wide = true; }
         int64:w = raw watched_by(d, i);
-        if (w >= 0i64 && (raw runs(d))) { if (d.run.watches[w].place_count > 0i64) { wide = true; } }
+        if (w >= 0i64 && (raw is_present(d))) { if (d.run.watches[w].place_count > 0i64) { wide = true; } }
     }
     int64[6]:widths = [7i64, kinds, 4i64, 3i64, is (wide) : 18i64 : 10i64, 40i64];
     drop open_tuple(o, "BreakpointTable");
@@ -247,7 +247,9 @@ pub func:stop_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
 // Where a step or the end of a function leads to is told by the record alone. What else may stop the program is said in words too.
 func:go = NIL(Desk->:d, string:command, Given->:g) never fails {
     d.front.brief = true;
+    d.run.background = raw is_on(d, S_MI_ASYNC);
     drop have_done(d, string_concat(command, string_from_bytes(g.rest.ptr, g.rest.len)), true);
+    d.run.background = false;
     pass NIL;
 };
 pub func:go_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
@@ -259,12 +261,14 @@ pub func:go_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
     if (raw same(name, "finish")) { drop go(d, "finish ", g); pass true; }
     if (raw same(name, "until")) { drop go(d, "until ", g); pass true; }
     if (raw same(name, "continue")) { drop go(d, "continue ", g); pass true; }
-    if (raw same(name, "interrupt")) { pass true; }
+    if (raw same(name, "interrupt")) { drop have_done(d, "interrupt", false); pass true; }
     if (raw same(name, "arguments")) { drop set_value(d, S_ARGS, raw copy_of(raw trim(string_from_bytes(g.rest.ptr, g.rest.len)))); pass true; }
     if (raw same(name, "run")) {
         bool:starts = raw same(raw word(g, 0i64), "--start");
         if (g.words.count > (is (starts) : 1i64 : 0i64)) { drop wrong_name(d, Code.CliWords, "Invalid argument: ", raw word(g, is (starts) : 1i64 : 0i64), ""); pass true; }
+        d.run.background = raw is_on(d, S_MI_ASYNC);
         drop have_done(d, is (starts) : "start" : "run", true);
+        d.run.background = false;
         pass true;
     }
     if (raw same(name, "return")) {

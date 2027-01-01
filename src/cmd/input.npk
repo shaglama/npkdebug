@@ -26,6 +26,24 @@ pub func:input_new = Input() never fails {
 };
 pub func:input_free = NIL(Input->:i) never fails { Block:b = i.room; drop block_free(@b); i.room = NO_BLOCK; pass NIL; };
 
+// Whether a whole line is there already, or nothing more will come.
+pub func:has_line = bool(Input->:i) never fails {
+    for (int64:k in i.at...i.ends) { if ((raw get8(i.room, k)) == 10u8) { pass true; } }
+    pass i.over || i.ends - i.at >= INPUT_ROOM;
+};
+// Takes what's there to read, behind what nobody has taken yet. Only for who knows that there's something: it would wait.
+pub func:read_more = NIL(Input->:i) never fails {
+    int64:left = i.ends - i.at;
+    for (int64:k in 0i64...left) { drop put8(i.room, k, raw get8(i.room, i.at + k)); }
+    i.at = 0i64;
+    i.ends = left;
+    if (left >= INPUT_ROOM) { pass NIL; }
+    int64:n = raw k_read_typed(i.room.at + left, INPUT_ROOM - left);
+    if (n == -4i64) { pass NIL; }
+    if (n <= 0i64) { i.over = true; } else { i.ends = left + n; }
+    pass NIL;
+};
+
 // The next line without its end. False if there's none, for the input is over, or somebody has pressed Ctrl-C.
 pub func:read_line = bool(Input->:i, Buf->:line) never fails {
     drop buf_clear(line);

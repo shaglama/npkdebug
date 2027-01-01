@@ -60,14 +60,8 @@ func:take_options = NIL(Desk->:d) never fails {
 };
 
 func:do_work = NIL(Desk->:d, bool:early) never fails {
-    for (int64:i in 0i64...d.s.options.work.count) {
-        if (d.quit) { break; }
-        if (d.s.options.work[i].early != early) { continue; }
-        string:text = raw copy_of(string_from_bytes(d.s.options.work[i].text.ptr, d.s.options.work[i].text.len));
-        if (d.s.options.work[i].kind == AtStart.Source) { drop source(d, text); drop do_lines(d, 0i64); drop say_error(d); }
-        else { drop do_line(d, text); }
-        d.s.last_result = is (d.quit) : d.s.last_result : is (d.failed) : EXIT_FAILED : EXIT_OK;
-    }
+    d.work_at = 0i64;
+    while (d.work_at < d.s.options.work.count && !d.quit) unbounded { drop next_work(d, early); }          // each one is done once
     pass NIL;
 };
 

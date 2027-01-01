@@ -99,6 +99,11 @@ WITH_A_PROGRAM = [
     # gdb lets the program go on at once, and there's no way out
     ("ctrl_c_ends_a_loop_that_goes_on", ["tbreak wait_for\r", "run w\r", "while 1\r", "continue\r", "end\r", ctrl("c"), WAIT, "print signals\r", "echo x\\n\r"],
      ["waiting?^C\nProgram received signal SIGINT, Interrupt.", "\n(gdb) print signals\n$1 = 0\n(gdb) echo x\\n\nx\n"]),
+    # gdb writes into the line, and shows no prompt below
+    ("a_half_typed_line_comes_again_below_a_stop", ["file {built}/going\r", "y\r", "run &\r", "shell (sleep 0.5; kill -USR1 $(pgrep -P $PPID -x going)) &\r", "echo half", WAIT, WAIT, WAIT, WAIT, " and half\\n\r", "bt -1\r"],
+     ["\nProgram received signal SIGUSR1, User defined signal 1.\n", "\n(gdb) echo half and half\\n\nhalf and half\n", "in main () at going.c:"]),
+    ("ctrl_c_at_the_prompt_leaves_a_program_alone", ["file {built}/going\r", "y\r", "run &\r", "echo half", ctrl("c"), WAIT, "info program\r", "interrupt\r", WAIT, "print count > 0\r"],
+     ["(gdb) echo half", "Thread is now running.", "Program received signal SIGINT, Interrupt.", "$1 = 1"]),
     ("the_program_is_still_there_at_the_end", ["start\r", ctrl("d"), WAIT, "n\r", "echo x\\n\r"]),
 ]
 # What gdb says of itself, and numbers of processes. Both screens are as wide, so a number has to stay as long as it is
@@ -290,10 +295,12 @@ def main():
         parser.error(f"there's no {a.tool}")
     cases = [c for c in [*CASES, *WITH_A_PROGRAM] if not a.words or any(w in c[0] for w in a.words)]
     program = str(harness.build("typed"))
+    harness.build("going")
     bad = 0
 
     def one(case, patience=1):
         name, keys, *more = case
+        keys = [k.replace("{built}", str(harness.BUILT)) for k in keys]
         want = more[-1] if more else None
         given = [program] if case in WITH_A_PROGRAM else []
         with tempfile.TemporaryDirectory() as folder:

@@ -42,6 +42,7 @@ With `-batch`, the exit code is 1 if the last command failed, or the start if no
 - **The prompt** can have the frame, the thread, a setting, the folder and colours in it: `set extended-prompt \f:\f{level} \w> ` (`help set extended-prompt`).
 - **Scripts**: `define` with `$arg0` and `$argc`, `document`, hooks, `if`, `while`, `loop_break`, `loop_continue`, `source`, `printf`, `echo`, `eval`, `output`, `alias`, `pipe`, `shell`, `set logging` (`case:functions_loops_and_decisions`, `case:words_are_put_together`). An error ends the script (`case:an_error_ends_a_script`).
 - **Commands of a breakpoint** run when it stops the program, and `silent` keeps the stop quiet (`case:commands_run_at_a_breakpoint`).
+- **Going on in the background**: `&` behind `run`, `continue`, `attach`, a step or another command that lets the program go, and the next command can be given at once. Meanwhile memory, variables, types, source, breakpoints, `info`, `detach` and `kill` work as ever. What needs a stack or registers says that the thread is running. `interrupt` stops the program, and Ctrl-C at the prompt leaves it alone. The commands behind `-ex` and those of a script don't wait for it either.
 - **The line editor** has Emacs' keys and vi's, history in a file, search with Ctrl-R, and completion of commands, settings, names, files and members (`case:completion_lists_what_fits`).
 - **Pages**: long output stops at each screenful at a terminal only.
 - **Typed or not.** Whoever types a command, or gives it with `-ex`, is told what it did (`Continuing.`, `Note: breakpoint 1 also set at pc …`), and asked before something is lost. In a script, in a command of the user's own and in a batch, it's just done. `with`, `eval`, `pipe`, `thread apply` and the like hand on which of the two it is.
@@ -154,7 +155,7 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:copies_can_be_left_and_made_again` | B | `detach` with checkpoints, and then the program ends: gdb stops with an internal error. |
 | `case:numbers_of_a_process_by_their_names` | A | `info proc stat` calls the priority "jiffies remaining in current time slice" and the number of threads "jiffies until next timeout", as Linux did long ago. Without a terminal, its group is shown as 18446744073709551615 instead of -1. |
 | `case:a_place_that_was_switched_off_stays_off` | A | Of a breakpoint in two programs, one place is switched off. When the second program starts, gdb has it on again. |
-| `case:all_programs_at_once` | A | With `schedule-multiple`, one program ends while another stops: gdb says that it can't take its breakpoints out any more, and that nothing can go on. |
+| `case:all_programs_at_once` | A | With `schedule-multiple`, one program ends while another stops: about once in twelve times gdb says that it can't take its breakpoints out any more, and that nothing can go on. |
 | `case:info_program_has_the_whole_address` | A | `info program` leaves out the upper half of the address when gdb was attached to the process. |
 | `case:attach_says_why_it_was_refused` | A | gdb says "Inappropriate ioctl for device" instead of "Operation not permitted". |
 | `case:a_function_that_jumped_on_still_goes_back` | A | `finish` in a function that was reached by a jump out of another one: gdb says that it goes back to where that other function's caller goes back to, and leaves out what it returned. `npkdebug` stops at the caller and shows the value. |
@@ -206,7 +207,9 @@ The number, the address unless the frame is at the start of a line, the function
 
 **Over MI** (`DIFFERS` in `tests/mi.py`): `-interpreter-exec mi2` ends gdb itself, if it was begun with `-i=mi` (B). `-stack-select-frame 9` makes up a frame at address 9, and `-list-thread-groups i1 i2` finds neither (A). A structure in a container has no value, where npkdebug says `{...}` as anywhere else (A). Python's part of MI isn't there (`-var-set-visualizer`, `-enable-frame-filters` does nothing).
 
-**At a terminal**, where a case can't go: gdb takes a comment behind `#` in assembly for instructions, and finds no numbers with their type in Rust, no comments inside of others, and hardly anything in Nitpick. There, source text has colours of its own (`tests/questions/own-colours.txt`, C and D). In `tests/terminal.py`: Ctrl-C that stops the program also ends a loop that would let it go on at once (D). gdb goes on in the loop, and there's no way out of it.
+**At a terminal**, where a case can't go: gdb takes a comment behind `#` in assembly for instructions, and finds no numbers with their type in Rust, no comments inside of others, and hardly anything in Nitpick. There, source text has colours of its own (`tests/questions/own-colours.txt`, C and D). In `tests/terminal.py`: Ctrl-C that stops the program also ends a loop that would let it go on at once (D). gdb goes on in the loop, and there's no way out of it. When a program in the background stops while somebody types, the half typed line comes again below what's said, and gdb leaves the prompt empty until the next key (C).
+
+**While a program goes on** (`tests/commands.py background`): if the debugger writes into a variable that it watches, gdb forgets what was there, and says `Old value = <unreadable>` at the next change (A).
 
 **Letter E, without a case**, for the harness leaves these lines out or no case asks:
 

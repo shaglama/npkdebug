@@ -36,6 +36,7 @@ use "./settings.npk".*;
 use "../front/colours.npk".*;
 use "../front/front_store.npk".*;
 use "../front/events.npk".*;
+use "./line_editor.npk".*;
 
 #[derive(Copy)]
 pub enum:LineKind = {
@@ -135,6 +136,12 @@ pub struct:Desk = {
     string:program_path;         // where it is, or empty
     List<string>:environment;    // NAME=value, for programs that are started
     Input:input;
+    EditState:editing;           // what the line editor remembers from one line to the next
+    bool:can_edit;
+    int64:work_at;               // of the commands on the command line, the one that comes next
+    string:typed_text;           // a line that came while the program went on
+    bool:has_typed;
+    bool:prompted;               // the prompt is there, and nobody has answered it yet
     List<Own>:own;               // the user's commands. Number i there is command COMMAND_COUNT + i
     string:before;               // the command in front of the one that's done now
     string:again;                // the command that an empty line repeats
@@ -590,7 +597,7 @@ pub func:desk_new = Desk() never fails {
                searched: "", shown: NOTHING_SHOWN, g: raw target_new(), names: raw name_table(), b: raw block_new(65536i64), out: raw buf_new(),
                said: raw buf_new(), failed: false, code: Code.CliCommand, values: raw list_init::<string>(SETTING_COUNT),
                numbers: raw list_init::<int64>(SETTING_COUNT), lines: raw list_init::<Line>(16i64), quit: false, program: NO_IMAGE, program_path: "",
-               environment: raw list_init::<string>(64i64), input: raw input_new(), own: raw list_init::<Own>(8i64), before: "", again: "", history: raw list_init::<string>(64i64), shown_history: 0i64, page: 0i64,
+               environment: raw list_init::<string>(64i64), input: raw input_new(), editing: raw edit_state_new(), can_edit: false, prompted: false, work_at: 0i64, typed_text: "", has_typed: false, own: raw list_init::<Own>(8i64), before: "", again: "", history: raw list_init::<string>(64i64), shown_history: 0i64, page: 0i64,
                page_width: 80i64, screen_columns: 0i64, screen_lines: 0i64, letters: raw list_init::<uint32>(1i64), text_utf8: false, locale_utf8: false, by_hand: false, wrap_width: 0i64, colours: false, uncoloured: false, errors_shown: false, wrap_indent: 0i64, column: 0i64, reads_never: false, child_code: 0i64 - 1i64, front: raw front_store_new(), page_used: 0i64, unfinished: "", page_left: false,
                goings: 0i64, after_stop: "", depth: 0i64, hooks: 0i64, held: 0i64, log: 0i64 - 1i64, log_name: "", log_only: false };
 };

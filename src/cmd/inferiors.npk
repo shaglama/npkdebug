@@ -75,11 +75,12 @@ func:inferior = NIL(Desk->:d, string:words) never fails {
     drop say_number(d, n);
     drop say(d, " ");
     drop put_process(d, i);
-    if (!(raw runs(d))) { drop drop_ended(d); pass NIL; }
+    if (!(raw is_present(d))) { drop drop_ended(d); pass NIL; }
     drop say(d, "[Switching to thread ");
     drop put_thread_number(d, @d.out, d.s.here_thread);
     drop say(d, " (");
     drop put_thread(d, @d.out, d.s.here_thread);
+    if (!(raw runs(d))) { drop say_line(d, ")](running)"); pass NIL; }
     drop say(d, ")]\n");
     drop show_frame(d, raw chosen_frame(d), SAY_LINE | SAY_PLACE);
     drop drop_ended(d);
@@ -214,7 +215,7 @@ func:remove_inferiors = NIL(Desk->:d, string:words) never fails {
 
 func:detach = NIL(Desk->:d, string:words) never fails {
     if (raw is_core(d)) { drop leave_core(d); pass NIL; }
-    if (!(raw needs_process(d))) { pass NIL; }
+    if (!(raw needs_living(d))) { pass NIL; }
     if (words.len > 0i64) { drop wrong_name(d, Code.CliWords, "Undefined detach command: \"", words, "\".  Try \"help detach\"."); pass NIL; }
     // As long as there's a copy, the program itself hasn't been let go
     if ((raw copies_of(d, raw inferior_number(d))) > 0i64) { drop let_process_go(d, d.s.here_process); } else { drop detach_from(d, d.s.here_process); }
@@ -248,7 +249,7 @@ func:each_inferior = NIL(Desk->:d, string:words, bool:kills) never fails {
 };
 
 pub func:attach = NIL(Desk->:d, string:words) never fails {
-    if (raw can_go(d)) {
+    if (raw is_alive(d)) {
         if (!(raw yes_to(d, "A program is being debugged already.  Kill it? "))) { drop wrong(d, Code.CliWords, "Not killed."); pass NIL; }
         drop kill_it(d);
     }
@@ -303,6 +304,7 @@ pub func:attach = NIL(Desk->:d, string:words) never fails {
     drop sort_libraries(d);
     drop renew_stops(d);
     d.goings = (d.goings + 1i64) & 1152921504606846975i64;
+    if (d.run.background) { drop go_on(d); pass NIL; }                  // `attach 1234 &`
     drop show_stop(d);
     drop show_displays(d);
     pass NIL;

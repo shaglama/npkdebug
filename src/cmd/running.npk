@@ -35,7 +35,13 @@ use "../run/watched.npk".*;
 use "../run/checkpoints.npk".*;
 use "../front/colours.npk".*;
 
-pub func:runs = bool(Desk->:d) never fails { pass d.s.here_process.i != 0i64; };
+// Whether somebody can look at its registers and its stack: not while it goes on in the background.
+pub func:runs = bool(Desk->:d) never fails { pass d.s.here_process.i != 0i64 && !(d.run.meanwhile && d.s.here_process.i == d.run.goes_on.i); };
+// Whether there's a process or a core file, also one that goes on. Its memory can be read all the same.
+pub func:is_present = bool(Desk->:d) never fails { pass d.s.here_process.i != 0i64; };
+pub func:is_alive = bool(Desk->:d) never fails { pass (raw is_present(d)) && !(raw is_core(d)); };
+// There are no registers now: because it goes on, or for another reason.
+pub func:no_look = NIL(Desk->:d, Code:code, string:other) never fails { drop wrong(d, code, is (d.run.meanwhile && (raw is_present(d))) : "Selected thread is running." : string_concat(other, "")); pass NIL; };
 // Whether it's a core file that stands for the program, and whether the program can go on.
 pub func:is_core = bool(Desk->:d) never fails { pass d.s.processes[d.s.here_process.i].core != 0i64; };
 pub func:can_go = bool(Desk->:d) never fails { pass (raw runs(d)) && !(raw is_core(d)); };
@@ -116,7 +122,7 @@ pub func:memory = int64(Desk->:d, uint64:from_, Block:to, int64:at, int64:given)
         if (c != 0i64) { if ((d.f.sections[c].flags & SHF_WRITE) == 0u64 && c == raw section_at(@d.s, @d.f, from_ +% ((n - 1i64) =>! uint64))) { pass raw read_still(@d.s, @d.f, from_, to, at, n); } }
     }
     // The files of another program are looked at for a moment: then they're all that's there
-    if ((raw runs(d)) && d.run.here_space == d.run.inferiors[raw inferior_here(d)].space) {
+    if ((raw is_present(d)) && d.run.here_space == d.run.inferiors[raw inferior_here(d)].space) {
         int64:got = raw t_read(@d.s, @d.g, d.s.here_process, from_, to, at, n);
         // Nobody sees a trap of ours, also while the program runs
         for (int64:i in 1i64...d.s.locations.count) {
@@ -138,7 +144,7 @@ pub func:nobody_here = NIL(Desk->:d) never fails { drop forget_frames(d); d.s.he
 
 // Ends the chosen process, and with it one that it has just made.
 pub func:kill_it = NIL(Desk->:d) never fails {
-    if (!(raw can_go(d))) { pass NIL; }
+    if (!(raw is_alive(d))) { pass NIL; }
     ProcId:p = d.s.here_process;
     if (d.run.made.id != 0i64 && d.s.threads[d.run.made.by.i].process.i == p.i) {
         discard(raw k_kill(d.run.made.id, SIGKILL));
@@ -183,6 +189,13 @@ func:kill = NIL(Desk->:d) never fails {
 
 pub func:needs_process = bool(Desk->:d) never fails {
     if (raw can_go(d)) { pass true; }
+    drop wrong(d, Code.RunNoProgram, is (d.run.meanwhile && (raw is_alive(d))) : "Cannot execute this command while the selected thread is running." : "The program is not being run.");
+    pass false;
+};
+
+// What ends or leaves a process is done also while it goes on.
+pub func:needs_living = bool(Desk->:d) never fails {
+    if (raw is_alive(d)) { pass true; }
     drop wrong(d, Code.RunNoProgram, "The program is not being run.");
     pass false;
 };
@@ -192,7 +205,7 @@ pub func:running_command = bool(Desk->:d, int64:id, string:words) never fails {
         (C_KILL) {
             if (words.len > 0i64) { drop wrong_name(d, Code.CliWords, "Undefined kill command: \"", words, "\".  Try \"help kill\"."); pass true; }
             if (raw is_core(d)) { if (raw yes_to(d, "Kill the program being debugged? ")) { drop wrong(d, Code.RunNoProgram, "You can't do that without a process to debug."); } }
-            else if (raw needs_process(d)) { drop kill(d); }
+            else if (raw needs_living(d)) { drop kill(d); }
         },
         (*) { pass false; }
     }

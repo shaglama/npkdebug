@@ -77,6 +77,7 @@ A watched expression is taken apart into the places that its value depends on. A
 ## 8. Threads and processes
 
 - **Threads** come through `TRACECLONE`. Their numbers count from 1 and aren't used again. `info threads`, `thread`, `thread apply`, `thread name`, `thread find`, breakpoints for one thread, `scheduler-locking` (`case:threads_are_listed_and_chosen`, `case:one_thread_goes_and_the_others_stay`). The number that `Thread 0x7f…` shows is `fs_base`.
+- **In the background** (`continue &`): the loop that waits for the program waits for the user too. A command that only looks is done while the program goes on: memory is read from `/proc/PID/mem`, and traps are covered by what was there. For any other, all threads are stopped and the traps taken out, and right behind it everything goes on, with places looked up anew and debug registers shared anew. Nobody is told of that. If another program is chosen meanwhile, this one goes on.
 - **`non-stop`**: only the thread that has reason to stops, and the others go on.
 - **Thread-local variables**: `fs_base` leads to the `dtv`, and the module's number is in the linker's list (`case:every_thread_has_its_own_variables`).
 - **Fork**: one side is followed and the other let go, without traps in it, or both are kept (`case:the_child_goes_its_own_way`, `case:follow_the_child`, `case:keep_both`). With `vfork` the memory is shared until the child ends or becomes a program, so traps stay out as long.
