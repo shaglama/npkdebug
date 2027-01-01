@@ -456,6 +456,7 @@ def tried(tool, number, sorts, folder):
 
 
 LATE = 30
+SHARE = 500
 HERE = {}
 
 
@@ -500,9 +501,14 @@ def main():
             print(" ".join("'" + w.replace("'", "'\\''") + "'" if set(w) - set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_=./") else w for w in [tool, "-q", "-nx", *([] if x.typed else ["-batch"]), *asked(SETTINGS), *x.words]) + f" < {folder}/stdin")
             return 0
 
-        # What a process takes at most counts from before it became another program, so none of those that start it may be large
-        with concurrent.futures.ProcessPoolExecutor(max(2, len(os.sched_getaffinity(0)) - 2), mp_context=multiprocessing.get_context("spawn"), initializer=begun, initargs=(tool, sorts, top, CORES), max_tasks_per_child=100) as pool:
-            bad = [wrong for wrong in pool.map(one, range(a.first, a.first + a.count), chunksize=10) if wrong]
+        # What a process takes at most counts from before it became another program, so none of those that start it may be large. They get
+        # a limited share each: with `max_tasks_per_child` a pool of few workers never ends (Python's issue 115634)
+        workers = int(os.environ.get("JOBS", 0)) or max(2, len(os.sched_getaffinity(0)) - 2)
+        bad = []
+        for first in range(a.first, a.first + a.count, SHARE * workers):
+            some = range(first, min(first + SHARE * workers, a.first + a.count))
+            with concurrent.futures.ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"), initializer=begun, initargs=(tool, sorts, top, CORES)) as pool:
+                bad += [wrong for wrong in pool.map(one, some, chunksize=10) if wrong]
     print("\n".join(bad[:40]))
     print(f"{a.count - len(bad)} of {a.count} damaged inputs end with an answer or an error")
     return 1 if bad else 0
