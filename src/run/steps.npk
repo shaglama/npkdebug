@@ -241,6 +241,7 @@ func:leave_handler = bool(Desk->:d) never fails {
 };
 // Whether one of the stops that were hit is a breakpoint. For who goes by instructions, what's watched shows where its own has led to.
 func:is_break_hit = bool(Desk->:d) never fails { for (int64:i in 0i64...d.run.hits.count) { if (raw is_break(d.s.stops[d.run.hits[i]].kind)) { pass true; } } pass false; };
+func:only_breaks_hit = bool(Desk->:d) never fails { for (int64:i in 0i64...d.run.hits.count) { if (!(raw is_break(d.s.stops[d.run.hits[i]].kind))) { pass false; } } pass true; };
 // One instruction. A signal that isn't worth a stop has all of its handler done in between; one that was there when the command
 // began, `goes_in`, leads into it.
 func:one_insn = bool(Desk->:d, bool:goes_in, bool:by_line) never fails {
@@ -257,7 +258,12 @@ func:one_insn = bool(Desk->:d, bool:goes_in, bool:by_line) never fails {
         drop list_push(@d.run.goals, raw goal_behind(home, sp +% 8u64));
         drop let_run(d, false, false);
         if (d.run.why != Why.Trap || (raw rip(d)) != home) { pass false; }
-        if (!(raw leave_handler(d))) { pass false; }
+        if (!(raw leave_handler(d))) {
+            // Back where the step began, its breakpoint counts once more and is no news
+            if (d.run.why != Why.Place || (raw rip(d)) != pc || !(raw only_breaks_hit(d))) { pass false; }
+            drop forget_hits(d);
+            d.run.why = Why.Step;
+        }
         // It came behind the instruction, or the handler says where to go on
         if ((raw rip(d)) != pc) { pass true; }
     }

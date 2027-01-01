@@ -693,7 +693,7 @@ TALKS = {
     **{name: row for p in ("family", "forks", "lends", "calls", "watched", "reads") for name, row in alone(f"programs {p}", p, f"programs-{p}").items()},
     **{f"casts {part}": ("casts", questions(f"casts-{part}")) for part in ("table", "arrays", "lists", "operators")}, "placeless": ("placeless", questions("placeless-values")),
     **alone("numbers", "scopes", "numbers"), "displays scopes": ("scopes", questions("displays")), **alone("stopped", "scopes", "stopped"),
-    "signals": ("signals", questions("signals")), "system calls": ("watched", questions("system-calls")),
+    "signals": ("signals", questions("signals")), **alone("arriving", "rounds", "arriving"), "system calls": ("watched", questions("system-calls")),
     **alone("tape", "calls", "tape", AT_ONCE), **alone("tape asked", "calls", "tape-asked", AT_ONCE), **alone("tape back", "backs", "back", AT_ONCE), **alone("tape signals", "signals", "back-signals", AT_ONCE), **alone("tape library", "twins", "back-library"), **alone("tape sudden", "sudden", "back-sudden", AT_ONCE), **alone("tape stops", "calls", "back-stops", AT_ONCE),
     # C++
     **{f"objects {w}": ("objects", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names", "demangled", "completion")}, "completion": ("values", questions("completion")), "languages": ("objects", questions("languages")),

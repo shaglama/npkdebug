@@ -644,9 +644,16 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
             uint64:at = pc -% 1u64;
             drop set_pc(d, t, at);
             d.s.threads[t.i].told_at = at;
-            if (raw has_come_again(d, t, at)) { pass Verdict.GoOn; }
+            bool:no_news = raw has_come_again(d, t, at);
             ThreadId:was = d.s.here_thread;
             drop come_to(d, t);
+            if (no_news) {
+                // It only counts
+                discard(raw hit_at(d, at));
+                drop forget_hits(d);
+                drop come_to(d, was);
+                pass Verdict.GoOn;
+            }
             if (raw hit_at(d, at)) { d.run.goal_met = raw is_goal(d, at); d.run.goal_too = raw goal_reached(d, at); d.run.why = Why.Place; pass Verdict.Stay; }
             if (raw goal_reached(d, at)) { d.run.why = Why.Trap; pass Verdict.Stay; }
             drop come_to(d, was);
