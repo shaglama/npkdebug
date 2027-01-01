@@ -65,6 +65,12 @@ end
 define look
   printf "\\n@ %d %lx %lx %lx %lx %lx %lx %lx\\n", places, known, $pc, $sp, $rbp, $rdi, $rbx, $r12
 end
+define made
+  eval "set $made_%d = 1", places
+end
+define is_made
+  eval "set $is_made = !$_isvoid($made_%d)", places
+end
 set $at = 0
 define begins
   continue
@@ -81,6 +87,11 @@ end
 define look
   printf "\\n@ %ld %lx %lx %lx %lx %lx %lx %lx\\n", $orig_rax, $rax, $pc, $sp, $rbp, $rdi, $rsi, $rdx
 end
+define made
+end
+define is_made
+  set $is_made = 1
+end
 define begins
   continue
   here
@@ -92,6 +103,11 @@ WALKS = """define forwards
   begins
   while $here
     look
+    if $argc
+      if $arg0 == 0
+        made
+      end
+    end
     if $n % EVERY == 0 && $argc
       eval "gcore CORES/%d-%d", $arg0, $n
     end
@@ -105,10 +121,13 @@ define backwards
   here
   while $here
     look
-    if $n % EVERY == 1 || EVERY == 1
-      eval "gcore CORES/2-%d", $n - 1
+    is_made
+    if $is_made
+      if $n % EVERY == 1 || EVERY == 1
+        eval "gcore CORES/2-%d", $n - 1
+      end
+      set $n = $n - 1
     end
-    set $n = $n - 1
     reverse-continue
     here
   end
@@ -241,6 +260,21 @@ def apart(states):
     return [s for i, s in enumerate(states) if i == 0 or s != states[i - 1]]
 
 
+def told_again(made, back):
+    """The way back without the stops that the way forward hasn't, and what's wrong with those. A signal may come at a breakpoint that was
+    told a moment ago. Then the program comes by it once more behind the handler, and nobody hears of it. On the way back that's a stop
+    like any other, as in gdb. So each place whose number is missing has to be there once, with the registers of the time before."""
+    numbers = [int(s.split()[0]) for s in made]
+    missing = set(range(numbers[0], numbers[-1] + 1)) - set(numbers)
+    before = {s.split(" ", 2)[2] for s in made}
+    others = [s for s in back if int(s.split()[0]) in missing]
+    wrong = []
+    if sorted(int(s.split()[0]) for s in others) != sorted(missing):
+        wrong.append(f"the places {sorted(missing)} were passed without a word, and on the way back there are {others}")
+    wrong += [f"nobody has told of {s!r} before" for s in others if s.split(" ", 2)[2] not in before]
+    return [s for s in back if s not in others], wrong
+
+
 def first_difference(a, b):
     for i, (x, y) in enumerate(zip(a, b)):
         if x != y:
@@ -283,8 +317,10 @@ def tried(tool, name, command, kind, seed, show):
         for k, v in stops.items():
             if k.startswith("played") and v[0] != made:
                 wrong.append(f"{name}, {k}: {first_difference(made, v[0])}")
-        if stops["back"][0] != made[::-1]:
-            wrong.append(f"{name}, back: {first_difference(made[::-1], stops['back'][0])}")
+        back, more = told_again(made, stops["back"][0]) if kind == "places" else (stops["back"][0], [])
+        wrong += [f"{name}, back: {w}" for w in more]
+        if back != made[::-1]:
+            wrong.append(f"{name}, back: {first_difference(made[::-1], back)}")
         cores = 0
         for n in sorted(int(name[2:]) for name in memories if name[0] == "0"):
             good = memories[f"0-{n}"]

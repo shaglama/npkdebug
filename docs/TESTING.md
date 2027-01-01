@@ -84,7 +84,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 
 ## The cases
 
-A case is a small talk with a debugger, with every answer known: 347 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
+A case is a small talk with a debugger, with every answer known: 350 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
 
 Where gdb does something else than the case says, the case has a line `differs`, with a letter and a reason. It then **has to** fail with gdb, unless the reason begins with `at times:`, for what gdb gets wrong by chance only. So a reason can't stay when it no longer holds, and npkdebug can't be given an expectation that nobody else shares without a word about it.
 
@@ -118,7 +118,7 @@ A case asks one question; its name says what's right.
 | `differs: C why` | gdb does otherwise, for one of the reasons in [doc 00 §2](../roadmap/plan/00-ARCHITECTURE-AND-NITPICK-STRESS-MATRIX.md#2-the-rule-for-differences) |
 | `>> command` | a command whose answer doesn't matter |
 | `> command` | a command, and below it all that it has to say on standard output |
-| `! words` | it has to report an error here. The words are gdb's, and only explain |
+| `! words` | it has to report an error here. The words are gdb's, and only explain. In a case with `differs` they're npkdebug's own, and have to be right |
 | `> source {script}`, then lines with <code>&#124;</code> in front | a file with these commands |
 
 In an answer, `{addr}` is an address, `{far}` a whole one in a library or on the stack, `{n}` a number, `{*}` anything up to the next word or the end of the line, `{dir}` the folder of the sources, `{built}` the folder of the programs, and a line `{...}` any number of lines. Empty lines around an answer don't count. In a line with a process's number several blanks are as good as any other number of them, for the number decides how wide a column is.

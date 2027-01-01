@@ -20,6 +20,7 @@ use "./tape_store.npk".*;
 pub fixed int64:REGS_LEN = 216i64;
 // Where each register stands among them
 pub fixed int64:U_RBX = 40i64;
+pub fixed int64:U_R11 = 48i64;
 pub fixed int64:U_R10 = 56i64;
 pub fixed int64:U_R9 = 64i64;
 pub fixed int64:U_R8 = 72i64;
@@ -70,16 +71,19 @@ pub func:keep_wide = int64(Live->:l, Tape->:x, int64:task, int64->:len) never fa
     (<-len) = n;
     pass b.at;
 };
-pub func:same_regs = bool(Block:a, Block:b) never fails {
+pub func:same_regs = bool(Block:a, Block:b) never fails { pass (raw other_register(a, b, false)) < 0i64; };
+// The place of the first register that's another one, or -1. At a system call, `calls`, RCX and R11 are lost to whoever has begun it.
+func:other_register = int64(Block:a, Block:b, bool:calls) never fails {
     // All but the number of the last call, and the flags that only stepping sets
     for (int64:i in 0i64...23i64) {
-        uint64:u = raw get64(a, i * 8i64);
-        uint64:v = raw get64(b, i * 8i64);
-        if (i * 8i64 == U_ORIG) { continue; }
-        if (i * 8i64 == U_FLAGS) { u = u & ~65792u64; v = v & ~65792u64; }
-        if (u != v) { pass false; }
+        int64:k = i * 8i64;
+        uint64:u = raw get64(a, k);
+        uint64:v = raw get64(b, k);
+        if (k == U_ORIG || (calls && (k == U_RCX || k == U_R11))) { continue; }
+        if (k == U_FLAGS) { u = u & ~65792u64; v = v & ~65792u64; }
+        if (u != v) { pass k; }
     }
-    pass true;
+    pass 0i64 - 1i64;
 };
 
 // What a system call gives that a signal has ended: then it begins anew, unless a handler comes first. The program never sees it.
@@ -231,18 +235,37 @@ pub func:pieces_of = List<Piece>(int64:process) never fails {
     pass move(r);
 };
 fixed int64:COMPARE_AT = 65536i64;       // bytes at once
-// Whether two processes have the same registers and the same memory.
-pub func:same_state = bool(Live->:l, Tape->:x, int64:a, int64:b) never fails {
+fixed uint64:RED_ZONE = 128u64;          // so much below the stack pointer is still in use
+fixed uint64:MOST_DEAD = 67108864u64;
+func:has_call_at = bool(int64:process, uint64:pc, Block:small, Block:pair) never fails {
+    drop put64(small, 0i64, 0u64);
+    pass (raw k_peek(process, pc, small.at, 2i64, pair)) == 2i64 && (raw get64(small, 0i64)) == 1295u64;            // 0f 05
+};
+pub fixed int64:SAME = 0i64 - 1i64;
+pub fixed int64:MISSED_MEMORY = 1000i64;
+// Whether two processes that have the same event before them stand at the same place.
+pub func:same_state = bool(Live->:l, Tape->:x, int64:a, int64:b) never fails { pass (raw difference(l, x, a, b, false)) == SAME; };
+// The first thing that's different: a register, MISSED_MEMORY with the address in `differs_at`, or SAME. `in_call`: both have begun a system
+// call.
+pub func:difference = int64(Live->:l, Tape->:x, int64:a, int64:b, bool:in_call) never fails {
     Block:u = Block{ at: x.work.at + 41728i64, len: REGS_LEN };
     Block:v = Block{ at: x.work.at + 41984i64, len: REGS_LEN };
-    if (!(raw get_regs(a, u)) || !(raw get_regs(b, v))) { pass false; }
-    if (x.blurred && b == x.task) { drop put64(v, U_RCX, raw get64(u, U_RCX)); drop put64(v, 48i64, raw get64(u, 48i64)); }          // R11
-    if (!(raw same_regs(u, v))) { pass false; }
+    if (!(raw get_regs(a, u)) || !(raw get_regs(b, v))) { pass U_RIP; }
+    uint64:pc = raw get64(u, U_RIP);
+    if (pc != (raw get64(v, U_RIP))) { pass U_RIP; }
     Block:pair = Block{ at: x.work.at + 42240i64, len: 64i64 };
     Block:small = Block{ at: x.work.at + 42304i64, len: 16i64 };
+    // Nobody comes by a system call twice without an event in between. So that's the place, and memory says nothing more
+    bool:calls = in_call || (raw has_call_at(a, pc, small, pair)) || (raw has_call_at(b, pc, small, pair));
+    int64:other = raw other_register(u, v, calls);
+    if (other >= 0i64 || calls) { pass other; }
+    // What was on the stack once and is no more says nothing. The processor itself may leave other bits there, of wide registers that nobody
+    // has used
+    uint64:sp = raw get64(u, U_RSP);
+    uint64:live_from = is (sp > RED_ZONE) : (sp -% RED_ZONE) & ~7u64 : 0u64;
     // What made the difference the last time does so again, more often than not
-    if (x.differs_at != 0u64) {
-        if ((raw k_peek(a, x.differs_at, small.at, 8i64, pair)) == 8i64 && (raw k_peek(b, x.differs_at, small.at + 8i64, 8i64, pair)) == 8i64) { if ((raw get64(small, 0i64)) != (raw get64(small, 8i64))) { pass false; } }
+    if (x.differs_at != 0u64 && (x.differs_at >= live_from || live_from -% x.differs_at > MOST_DEAD)) {
+        if ((raw k_peek(a, x.differs_at, small.at, 8i64, pair)) == 8i64 && (raw k_peek(b, x.differs_at, small.at + 8i64, 8i64, pair)) == 8i64) { if ((raw get64(small, 0i64)) != (raw get64(small, 8i64))) { pass MISSED_MEMORY; } }
     }
     List<Piece>:all = raw pieces_of(b);
     Block:one = raw block_new(COMPARE_AT);
@@ -251,11 +274,11 @@ pub func:same_state = bool(Live->:l, Tape->:x, int64:a, int64:b) never fails {
     for (int64:i in 0i64...all.count) {
         Piece:p = all[i];
         if (!same_ || !p.writes_ || p.runs_ || p.shared_) { continue; }
-        uint64:at = p.from_;
+        uint64:at = is (live_from > p.from_ && live_from < p.to) : live_from : p.from_;
         while (at < p.to && same_) decreases p.to -% at {
             int64:n = is (p.to -% at < 65536u64) : (p.to -% at) =>! int64 : COMPARE_AT;
             int64:got = raw k_peek(a, at, one.at, n, pair);
-            if (got != (raw k_peek(b, at, two.at, n, pair))) { same_ = false; break; }
+            if (got != (raw k_peek(b, at, two.at, n, pair))) { x.differs_at = at; same_ = false; break; }
             int64:words = is (got > 0i64) : got / 8i64 : 0i64;
             for (int64:k in 0i64...words) { if ((<-(#wild_ptr<uint64>(one.at + (k * 8i64)))) != (<-(#wild_ptr<uint64>(two.at + (k * 8i64))))) { x.differs_at = at +% ((k * 8i64) =>! uint64); same_ = false; break; } }
             at = at +% (n =>! uint64);
@@ -263,5 +286,14 @@ pub func:same_state = bool(Live->:l, Tape->:x, int64:a, int64:b) never fails {
     }
     drop block_free(@one);
     drop block_free(@two);
-    pass same_;
+    pass is (same_) : SAME : MISSED_MEMORY;
+};
+// In words.
+pub func:difference_said = string(Tape->:x, int64:what) never fails {
+    Buf:b = raw buf_new();
+    if (what == MISSED_MEMORY) { drop put(@b, "other memory at "); drop put_hex(@b, x.differs_at); pass raw buf_take(@b); }
+    drop put(@b, "another ");
+    string[27]:names = ["r15", "r14", "r13", "r12", "rbp", "rbx", "r11", "r10", "r9", "r8", "rax", "rcx", "rdx", "rsi", "rdi", "orig_rax", "rip", "cs", "eflags", "rsp", "ss", "fs_base", "gs_base", "ds", "es", "fs", "gs"];
+    drop put(@b, names[what / 8i64]);
+    pass raw buf_take(@b);
 };

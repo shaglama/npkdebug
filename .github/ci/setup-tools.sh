@@ -61,6 +61,8 @@ is_version gcc gcc --version
 is_version gcc g++ --version
 [ "$(sha256_of "$(command -v gdb)")" = "$(pin gdb gdb_sha256)" ] ||
     echo "gdb is of the pinned version, but another build than the one in tests/tools.toml"
+# What a program leaves in memory and how it's traced depends on both
+echo "the processor is $(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | sed -n 1p), the kernel $(uname -r)"
 echo "a process may trace its children: ptrace_scope is $(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 0)"
 
 # 3. The Nitpick compiler

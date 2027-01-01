@@ -34,7 +34,12 @@ func:goal_process = int64(Tape->:x) never fails {
 };
 func:goal_event = int64(Tape->:x) never fails { pass is (x.goal != 0i64 && x.goal_section == x.section) : x.goal_next : raw section_end(x, x.section); };
 // Whether the player stands where it is to stop.
-pub func:is_there = bool(Live->:l, Tape->:x) never fails { pass x.next == (raw goal_event(x)) && (raw same_state(l, x, x.player, raw goal_process(x))); };
+pub func:is_there = bool(Live->:l, Tape->:x) never fails {
+    if (x.next != (raw goal_event(x))) { x.missed = SAME; pass false; }
+    int64:what = raw difference(l, x, x.player, raw goal_process(x), x.in_call);
+    if (what != U_RIP) { x.missed = what; }
+    pass what == SAME;
+};
 
 // Where the player has to be stopped for the tape's sake, or 0: at the end, and where a signal comes that nothing else tells of.
 pub func:awaited = uint64(Tape->:x) never fails {
@@ -202,7 +207,11 @@ func:goes_wrong = bool(Tape->:x, News->:n, int64:number) never fails {
     drop put(@b, "system call ");
     drop put_signed(@b, number);
     drop put(@b, " where the tape has ");
-    if (x.next < (raw section_end(x, x.section))) { TapeEvent:e = x.events[x.next]; drop put(@b, is (e.kind == EventKind.Call) : "system call " : "signal "); drop put_signed(@b, e.number); } else { drop put(@b, "its end"); }
+    if (x.next < (raw section_end(x, x.section))) { TapeEvent:e = x.events[x.next]; drop put(@b, is (e.kind == EventKind.Call) : "system call " : "signal "); drop put_signed(@b, e.number); }
+    else {
+        drop put(@b, "its end");
+        if (x.missed != SAME) { drop put(@b, ", with "); drop put(@b, raw difference_said(x, x.missed)); }
+    }
     x.stopped_for = raw buf_take(@b);
     n.status = raw event_status(TAPE_WRONG);
     pass false;

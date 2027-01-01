@@ -49,7 +49,7 @@ LIMIT = 40          # seconds for one talk. None needs more than two, but the ma
 CC, CXX = "gcc -march=x86-64", "g++ -march=x86-64"
 C = CC + " -g -O0 -Wall -no-pie {src} -o {out}"
 PROGRAMS = {
-    "values": ("values.c", C), "calls": ("calls.c", C), "backs": ("backs.c", C), "rounds": ("rounds.c", C + " -Wl,-z,now"), "sudden": ("sudden.c", C), "watched": ("watched.c", C), "signals": ("signals.c", C),
+    "values": ("values.c", C), "calls": ("calls.c", C), "backs": ("backs.c", C), "rounds": ("rounds.c", C + " -Wl,-z,now"), "leftovers": ("leftovers.c", C), "sudden": ("sudden.c", C), "watched": ("watched.c", C), "signals": ("signals.c", C),
     "threads": ("threads.c", C), "leaving": ("leaving.c", C), "forks": ("forks.c", C), "loads": ("loads.c", C),
     "calls-pie": ("calls.c", CC + " -g -O0 -pie -fPIE {src} -o {out}"),
     "calls-static": ("calls.c", CC + " -g -O0 -static {src} -o {out}"),
@@ -400,6 +400,9 @@ def judge(case, said, ended):
                 return f"\"{step.command}\"\n" + "\n".join(show)
             if step.error is not None and not err:
                 return f"\"{step.command}\" has to be an error, and none is reported"
+            # Where gdb does otherwise, the words are our own
+            if case.differs and step.error and not fits([step.error, "{...}"], err):
+                return f"\"{step.command}\" reports another error: {err[0]}"
             if step.error is None and err and not any("warning" in e for e in err[:1]):
                 return f"\"{step.command}\" reports an error: {err[0]}"
     return "" if ended == "exit code 0" or case.steps[-1].error is not None else ended

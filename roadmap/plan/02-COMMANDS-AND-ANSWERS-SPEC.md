@@ -130,6 +130,7 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:an_answer_is_whole_or_an_error` | C | gdb writes `$1 = ` and then finds that it can't go on, and the number is used up. `npkdebug` shows `print/a main` as an address, and refuses an unknown format before it answers. |
 | `case:the_kernel_writes_into_watched_memory` | C | gdb doesn't notice that `read` changed a watched buffer. `npkdebug` compares at the end of the system call. |
 | `case:recording_knows_every_instruction` | D | gdb's recorder stops at AES, SHA and many vector instructions. `npkdebug` lets the processor run them. |
+| `case:what_was_never_recorded_is_named` | D | `rdrand` gives another number whenever it runs. gdb keeps what each instruction wrote, this one's too. `npkdebug` lets the instruction run again, and says at the end what came out otherwise. |
 | `case:chance_is_the_same_again` | D | Whether gdb can record a program that uses the C library depends on the processor, because the library takes the newest instructions that there are. |
 | `case:back_through_a_signal` | D | The same. |
 | `case:back_from_a_crash` | D | The same. |
