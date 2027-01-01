@@ -21,6 +21,10 @@ use "../live/traps.npk".*;
 use "../live/processor.npk".*;
 use "./core.npk".*;
 use "../live/foreground.npk".*;
+use "../tape/tape_store.npk".*;
+use "../tape/recorder.npk".*;
+use "../tape/player.npk".*;
+use "../tape/handling.npk".*;
 
 #[derive(Copy)]
 pub enum:TargetKind = { Still; Living; Core; Tape; Remote; };
@@ -29,10 +33,11 @@ pub struct:Target = {
     TargetKind:kind;             // of the processes that live
     Live:live;
     List<CoreFile>:cores;        // row 0 is nobody's. Which one a process is, its own row says
+    Tape:tape;                   // of one process at most
 };
 
 pub func:target_new = Target() never fails { 
-    Target:g = Target{ kind: TargetKind.Still, live: raw live_new(), cores: raw list_init::<CoreFile>(1i64) };
+    Target:g = Target{ kind: TargetKind.Still, live: raw live_new(), cores: raw list_init::<CoreFile>(1i64), tape: raw tape_new() };
     drop list_push(@g.cores, raw no_core("", ""));
     pass g;
 };
@@ -115,20 +120,67 @@ pub func:t_go = int64(Session->:s, Target->:g, ThreadId:t, Going:how, int64:sign
     if (how == Going.ToCall) { request = PTRACE_SYSCALL; }
     Thread:row = s.threads[t.i];
     int64:given = signal;
-    // Only a thread that a signal has stopped takes another one instead. All others have to be sent it
-    if (signal != 0i64 && !(raw stands_at_signal(@g.live, task))) {
+    bool:taped = raw is_taped(g, task);
+    // A tape has its signals itself. Only a thread that a signal has stopped takes another one instead, and all others have to be sent it
+    if (taped && g.tape.mode == TapeMode.Plays) { given = 0i64; }
+    else if (signal != 0i64 && !(raw stands_at_signal(@g.live, task))) {
         discard(raw k_tgkill(raw process_of(s, t), task, signal));
         row.sent = signal;
         given = 0i64;
     }
-    r = raw k_ptrace(request, task, 0i64, given);
+    if (taped) { r = raw tape_go(g, how, given); } else { r = raw k_ptrace(request, raw actor_of(@g.live, task), 0i64, given); }
     if (r >= 0i64) { row.state = RunState.Running; row.status = 0i64 - 1i64; row.signal = 0i64; } else { row.state = RunState.Leaving; }
     s.threads[t.i] = row;
     pass r;
 };
 
-pub func:t_news = News(Target->:g, int64:task) never fails { pass raw news_from(@g.live, task); };
-pub func:t_news_now = News(Target->:g, int64:task) never fails { pass raw news_now(@g.live, task); };          // without waiting
+pub func:t_news = News(Target->:g, int64:task) never fails { pass raw heard_from(g, task, true); };
+pub func:t_news_now = News(Target->:g, int64:task) never fails { pass raw heard_from(g, task, false); };          // without waiting
+
+// --- with a tape -----------------------------------------------------------------------------------------------------------------
+
+// Whether what a thread does goes onto a tape, or comes from one.
+pub func:is_taped = bool(Target->:g, int64:task) never fails { pass g.tape.mode != TapeMode.Off && !g.tape.paused && g.tape.task == task; };
+func:tape_go = int64(Target->:g, Going:how, int64:signal) never fails {
+    if (g.tape.mode == TapeMode.Records) { pass raw record_go(@g.live, @g.tape, how == Going.Step, how == Going.ToCall, signal); }
+    pass raw play_go(@g.live, @g.tape, how == Going.Step, how == Going.ToCall);
+};
+// News of `task`, or of anybody for -1. What only the tape has to know isn't said.
+func:heard_from = News(Target->:g, int64:task, bool:waits) never fails {
+    if (g.tape.mode == TapeMode.Off) { pass is (waits) : raw news_from(@g.live, task) : raw news_now(@g.live, task); }
+    if (g.tape.paused) {
+        // A function that the debugger calls isn't recorded
+        while (true) unbounded {                                 // ends with news that are somebody's
+            int64:who = raw actor_of(@g.live, task);
+            News:n = is (waits) : raw news_from(@g.live, who) : raw news_now(@g.live, who);
+            if (g.live.actor != 0i64 && n.task == g.live.actor) { n.task = g.live.real; }
+            if (n.task == g.tape.task && (raw answers_meanwhile(@g.live, @g.tape, n.status))) { continue; }
+            pass n;
+        }
+    }
+    bool:meant = task == g.tape.task || task < 0i64;
+    bool:plays = g.tape.mode == TapeMode.Plays;
+    // ends with something that's for others
+    while (true) unbounded {
+        News:n = News{ task: g.tape.task, status: Status{ told: Told.Continued, code: 0i64, event: 0i64 }, message: 0i64 };
+        if (meant && g.tape.kept_news >= 0i64) {
+            n.status = raw status_of(g.tape.kept_news);
+            g.tape.kept_news = 0i64 - 1i64;
+            // What was kept while it was recorded is still to be looked at
+            if (plays || n.status.told != Told.SystemCall) { pass n; }
+        }
+        else {
+            int64:who = is (plays && task == g.tape.task) : g.tape.player : task;
+            n = is (waits) : raw news_from(@g.live, who) : raw news_now(@g.live, who);
+            if (n.task <= 0i64) { pass n; }
+            if (plays && n.task == g.tape.player) { n.task = g.tape.task; } else if (n.task != g.tape.task) { pass n; }
+        }
+        bool:goes_on = is (plays) : raw play_hears(@g.live, @g.tape, @n) : raw record_hears(@g.live, @g.tape, @n);
+        if (!goes_on) { pass n; }
+        if (!waits && g.tape.kept_news < 0i64) { n.task = 0i64; pass n; }
+    }
+    pass News{ task: 0i64 - ECHILD, status: Status{ told: Told.Continued, code: 0i64, event: 0i64 }, message: 0i64 };
+};
 
 // --- the program's life ------------------------------------------------------------------------------------------------------------
 
@@ -165,6 +217,7 @@ pub func:t_start = Begun(Session->:s, Target->:g, StartOrder->:o, ImageId:progra
 // The process ended by itself or was killed: `status` says how.
 pub func:process_ended = NIL(Session->:s, Target->:g, ProcId:p, Status:status) never fails {
     Process:row = s.processes[p.i];
+    if (g.tape.mode != TapeMode.Off && g.tape.task == row.id) { drop tape_end(@g.live, @g.tape); drop tape_clear(@g.tape); }
     drop child_gone(@g.live, row.id);
     if (status.told == Told.Exited) { row.exit_code = status.code; } else { row.exit_signal = status.code; }
     row.id = 0i64;
@@ -191,6 +244,7 @@ func:keep_news = NIL(Session->:s, Target->:g, ProcId:but_not, int64:task) never 
 pub func:t_kill = NIL(Session->:s, Target->:g, ProcId:p) never fails {
     int64:id = s.processes[p.i].id;
     if (g.kind != TargetKind.Living || id == 0i64) { pass NIL; }
+    if (g.tape.mode != TapeMode.Off && g.tape.task == id) { drop tape_end(@g.live, @g.tape); drop tape_clear(@g.tape); }
     int64:r = raw k_kill(id, SIGKILL);
     // ends when the kernel has said that it's gone, or knows nothing of it
     while (r >= 0i64) unbounded {
@@ -210,8 +264,10 @@ pub func:t_kill = NIL(Session->:s, Target->:g, ProcId:p) never fails {
 pub func:t_let_go = int64(Session->:s, Target->:g, ThreadId:t, int64:signal) never fails {
     if (g.kind != TargetKind.Living) { pass 0i64 - ENOSYS; }
     int64:task = s.threads[t.i].task;
+    int64:given = signal;
+    if (g.tape.mode != TapeMode.Off && g.tape.task == task) { if (g.tape.mode == TapeMode.Plays) { given = g.tape.live_signal; } drop tape_leaves(@g.live, @g.tape); }
     int64:r = raw settle_registers(@g.live, t, task);
-    if (r >= 0i64) { r = raw k_ptrace(PTRACE_DETACH, task, 0i64, signal); }
+    if (r >= 0i64) { r = raw k_ptrace(PTRACE_DETACH, task, 0i64, given); }
     Thread:row = s.threads[t.i];
     row.state = RunState.Gone;
     s.threads[t.i] = row;
@@ -236,7 +292,7 @@ pub func:t_trap = int64(Session->:s, Target->:g, ProcId:p, uint64:at) never fail
 pub func:t_debug = uint64(Session->:s, Target->:g, ThreadId:t, int64:n) never fails { pass is (g.kind == TargetKind.Living) : raw debug_register(@g.live, s.threads[t.i].task, n) : 0u64; };
 pub func:t_set_debug = bool(Session->:s, Target->:g, ThreadId:t, int64:n, uint64:v) never fails {
     if (g.kind != TargetKind.Living) { pass false; }
-    pass (raw set_debug_register(s.threads[t.i].task, n, v)) >= 0i64;
+    pass (raw set_debug_register(@g.live, s.threads[t.i].task, n, v)) >= 0i64;
 };
 
 pub func:t_untrap = bool(Session->:s, Target->:g, ProcId:p, uint64:at, uint8:covered) never fails {

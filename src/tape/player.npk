@@ -1,0 +1,293 @@
+// Plays a tape (plan doc 04 §3, WP-47).
+//
+// A copy of the program runs, and each system call of its stops it before the kernel does anything. Then the next event of the tape gives
+// it the registers and the memory that the program had behind that call. What the program computes by itself it computes again.
+
+mod:player;
+
+use "../contracts/linux_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../live/memory.npk".*;
+use "../live/interrupts.npk".*;
+use "./tape_store.npk".*;
+use "./task.npk".*;
+use "./recorder.npk".*;
+
+func:player_regs = Block(Tape->:x) never fails { pass Block{ at: x.work.at + 45056i64, len: REGS_LEN }; };
+func:word_for = int64(Status:s) pure never fails {
+    if (s.told == Told.SystemCall) { pass ((SIGTRAP | 128i64) << 8i64) | 127i64; }
+    pass (s.event << 16i64) | (s.code << 8i64) | 127i64;
+};
+func:event_status = Status(int64:event) pure never fails { pass Status{ told: Told.Event, code: SIGTRAP, event: event }; };
+
+// How many events there are up to the end of the part that's played.
+pub func:section_end = int64(Tape->:x, int64:section) never fails { TapeSection:c = x.sections[section]; pass is (c.last < 0i64) : x.events.count : c.last; };
+// The process that stands where the player is to stop, and with which event next.
+func:goal_process = int64(Tape->:x) never fails {
+    if (x.goal != 0i64 && x.goal_section == x.section) { pass x.goal; }
+    int64:p = x.sections[x.section].end_process;
+    pass is (p != 0i64) : p : x.task;
+};
+func:goal_event = int64(Tape->:x) never fails { pass is (x.goal != 0i64 && x.goal_section == x.section) : x.goal_next : raw section_end(x, x.section); };
+// Whether the player stands where it is to stop.
+pub func:is_there = bool(Live->:l, Tape->:x) never fails { pass x.next == (raw goal_event(x)) && (raw same_state(l, x, x.player, raw goal_process(x))); };
+
+// Where the player has to be stopped for the tape's sake, or 0: at the end, and where a signal comes that nothing else tells of.
+pub func:awaited = uint64(Tape->:x) never fails {
+    if (x.next >= (raw goal_event(x))) {
+        Block:b = Block{ at: x.work.at + 45312i64, len: REGS_LEN };
+        pass is (raw get_regs(raw goal_process(x), b)) : raw get64(b, U_RIP) : 0u64;
+    }
+    TapeEvent:e = x.events[x.next];
+    if (e.kind == EventKind.Signal && !e.in_call) { pass raw get64(raw regs_in(e.before), U_RIP); }
+    pass 0u64;
+};
+// Whether a signal comes right here.
+func:signal_due = bool(Live->:l, Tape->:x) never fails {
+    if (x.next >= (raw goal_event(x))) { pass false; }
+    TapeEvent:e = x.events[x.next];
+    if (e.kind != EventKind.Signal || e.in_call) { pass false; }
+    Block:b = raw player_regs(x);
+    if (!(raw get_regs(x.player, b))) { pass false; }
+    if (!(raw same_regs(b, raw regs_in(e.before)))) { pass false; }
+    Block:pair = Block{ at: x.work.at + 42240i64, len: 64i64 };
+    Block:small = Block{ at: x.work.at + 42304i64, len: 16i64 };
+    for (int64:i in e.first_place...(e.first_place + e.place_count)) {
+        TapeWrite:w = x.writes[i];
+        // What made the difference the last time does so again, more often than not
+        if (x.differs_at >= w.to && x.differs_at -% w.to < (w.len =>! uint64) -% 7u64) {
+            if ((raw k_peek(x.player, x.differs_at, small.at, 8i64, pair)) == 8i64) { if ((raw get64(small, 0i64)) != (raw get64(Block{ at: w.at, len: w.len }, (x.differs_at -% w.to) =>! int64))) { pass false; } }
+        }
+    }
+    Block:there = raw block_new(65536i64);
+    bool:same_ = true;
+    for (int64:i in e.first_place...(e.first_place + e.place_count)) {
+        TapeWrite:w = x.writes[i];
+        int64:n = is (w.len < 65536i64) : w.len : 65536i64;
+        if (!same_ || (raw k_peek(x.player, w.to, there.at, n, pair)) != n) { continue; }
+        for (int64:k in 0i64...(n / 8i64)) { if ((raw get64(there, k * 8i64)) != (raw get64(Block{ at: w.at, len: w.len }, k * 8i64))) { x.differs_at = w.to +% ((k * 8i64) =>! uint64); same_ = false; break; } }
+    }
+    drop block_free(@there);
+    pass same_;
+};
+
+// --- events ---------------------------------------------------------------------------------------------------------------------------------------
+
+// What a call changes of the memory itself is done once more, at the place that the tape knows.
+func:really = NIL(Live->:l, Tape->:x, TapeEvent:e) never fails {
+    int64:n = e.number;
+    if (n != 9i64 && n != 10i64 && n != 11i64 && n != 12i64 && n != 25i64 && n != 28i64 && n != 329i64) { pass NIL; }
+    Block:after = raw regs_in(e.after);
+    int64:gave = raw int64_at(after, U_RAX);
+    if (gave < 0i64 && gave > 0i64 - 4096i64) { pass NIL; }
+    Block:b = raw player_regs(x);
+    drop block_copy(b, 0i64, after, 0i64, REGS_LEN);
+    drop put64(b, U_RIP, (raw get64(after, U_RIP)) -% 2u64);           // that's where the `syscall` is
+    uint64[6]:args = [e.a, e.b, e.c, e.e, 0u64, 0u64];
+    if (n == 9i64) { args[0i64] = gave =>! uint64; args[3i64] = (e.e & 16896u64) | 50u64; args[4i64] = ~0u64; }          // MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, and what else it asked for of the stack
+    if (n == 25i64 && (gave =>! uint64) != e.a) { args[3i64] = 3u64; args[4i64] = gave =>! uint64; }              // MREMAP_MAYMOVE | MREMAP_FIXED
+    int64:made = 0i64;
+    discard(raw call_in(l, x, x.player, b, n, args, @made));
+    pass NIL;
+};
+// The next event has its effect on the player.
+func:comes_about = NIL(Live->:l, Tape->:x) never fails {
+    TapeEvent:e = x.events[x.next];
+    if (e.kind == EventKind.Call) { drop really(l, x, e); }
+    for (int64:i in e.first_write...(e.first_write + e.write_count)) {
+        TapeWrite:w = x.writes[i];
+        discard(raw write_memory(l, x.player, w.to, Block{ at: w.at, len: w.len }, 0i64, w.len));
+    }
+    if (e.wide != 0i64) { discard(raw set_wide(l, x.player, e.wide, e.wide_len)); }
+    Block:b = raw player_regs(x);
+    drop block_copy(b, 0i64, raw regs_in(e.after), 0i64, REGS_LEN);
+    discard(raw set_regs(x.player, b));
+    x.next = x.next + 1i64;
+    drop forget_memory(l);
+    pass NIL;
+};
+
+// --- going on ---------------------------------------------------------------------------------------------------------------------------------------
+
+func:tell = int64(Tape->:x, Status:s) never fails { x.kept_news = raw word_for(s); pass 0i64; };
+// The signal that comes here is told before it has any effect.
+func:signal_comes = Status(Live->:l, Tape->:x) never fails {
+    TapeEvent:e = x.events[x.next];
+    x.at_signal = true;
+    l.said_signal = e.info;
+    l.said_for = x.task;
+    pass Status{ told: Told.Stopped, code: e.number, event: 0i64 };
+};
+func:play_on = int64(Live->:l, Tape->:x) never fails {
+    if (x.asked.len > 0i64) { if ((raw asked_for(x.asked)) != 0i64) { pass raw tell(x, raw event_status(TAPE_QUIT)); } }
+    drop forget_memory(l);
+    l.said_signal = 0i64;
+    uint64:at = raw awaited(x);
+    Block:b = raw player_regs(x);
+    if (!(raw get_regs(x.player, b))) { pass 0i64 - ESRCH; }
+    bool:stands = at != 0u64 && (raw get64(b, U_RIP)) == at;
+    if (stands) {
+        if (raw is_there(l, x)) { x.stood = true; pass raw tell(x, raw event_status(TAPE_END)); }
+        if (raw signal_due(l, x)) { pass raw tell(x, raw signal_comes(l, x)); }
+    }
+    if (x.steps) { pass raw k_ptrace(PTRACE_SYSEMU_SINGLESTEP, x.player, 0i64, 0i64); }
+    if (stands) { x.over = true; pass raw k_ptrace(PTRACE_SYSEMU_SINGLESTEP, x.player, 0i64, 0i64); }
+    if (at != 0u64) {
+        Block:c = Block{ at: x.work.at + 45568i64, len: 16i64 };
+        if ((raw read_memory(l, x.player, at, c, 0i64, 1i64)) == 1i64) {
+            x.arrival = at;
+            x.arrival_byte = raw get8(c, 0i64);
+            x.arrival_shared = x.arrival_byte == 204u8;
+            if (!x.arrival_shared) { drop put8(c, 8i64, 204u8); discard(raw write_memory(l, x.player, at, c, 8i64, 1i64)); }
+        }
+    }
+    pass raw k_ptrace(PTRACE_SYSEMU, x.player, 0i64, 0i64);
+};
+pub func:take_arrival = NIL(Live->:l, Tape->:x) never fails {
+    if (x.arrival == 0u64) { pass NIL; }
+    if (!x.arrival_shared) {
+        Block:c = Block{ at: x.work.at + 45568i64, len: 16i64 };
+        drop put8(c, 0i64, x.arrival_byte);
+        discard(raw write_memory(l, x.player, x.arrival, c, 0i64, 1i64));
+    }
+    x.arrival = 0u64;
+    pass NIL;
+};
+pub func:play_go = int64(Live->:l, Tape->:x, bool:steps, bool:wants_calls) never fails {
+    x.steps = steps;
+    x.goes = x.goes + 1i64;
+    x.wants_calls = wants_calls;
+    x.stood = false;
+    if (x.at_signal) {
+        x.at_signal = false;
+        x.in_call = false;
+        bool:enters = x.events[x.next].handled;
+        drop comes_about(l, x);
+        if (raw is_there(l, x)) { pass raw tell(x, raw event_status(TAPE_END)); }
+        if (x.next == x.stop_at) { pass raw tell(x, raw event_status(TAPE_EVENT)); }
+        if (x.steps && enters) { pass raw tell(x, raw tell_step(l, x, true)); }
+    }
+    else if (x.in_call) {
+        x.in_call = false;
+        drop comes_about(l, x);
+        if (raw is_there(l, x)) { pass raw tell(x, raw event_status(TAPE_END)); }
+        if (x.next == x.stop_at) { pass raw tell(x, raw event_status(TAPE_EVENT)); }
+        if (x.steps) { pass raw tell(x, raw tell_step(l, x, false)); }
+        if (x.wants_calls) { l.said_call = 2i64; pass raw tell(x, Status{ told: Told.SystemCall, code: SIGTRAP, event: 0i64 }); }
+    }
+    pass raw play_on(l, x);
+};
+pub fixed int64:COPY_EVERY = 300000000i64;       // nanoseconds of playing
+
+// Behind an event: whoever waits for this place, for a step or for another copy is told. True if it goes on.
+func:is_done = bool(Live->:l, Tape->:x, News->:n) never fails {
+    if (raw is_there(l, x)) { n.status = raw event_status(TAPE_END); pass false; }
+    if (x.next == x.stop_at) { n.status = raw event_status(TAPE_EVENT); pass false; }
+    if (x.steps) { n.status = raw tell_step(l, x, false); pass false; }
+    int64:now = raw k_nanoseconds(Block{ at: x.work.at + 32784i64, len: 16i64 });
+    if (now - x.copied_at > COPY_EVERY) { n.status = raw event_status(TAPE_COPY); pass false; }
+    pass (raw play_on(l, x)) >= 0i64;
+};
+func:goes_wrong = bool(Tape->:x, News->:n, int64:number) never fails {
+    Buf:b = raw buf_new();
+    drop put(@b, "system call ");
+    drop put_signed(@b, number);
+    drop put(@b, " where the tape has ");
+    if (x.next < (raw section_end(x, x.section))) { TapeEvent:e = x.events[x.next]; drop put(@b, is (e.kind == EventKind.Call) : "system call " : "signal "); drop put_signed(@b, e.number); } else { drop put(@b, "its end"); }
+    x.stopped_for = raw buf_take(@b);
+    n.status = raw event_status(TAPE_WRONG);
+    pass false;
+};
+// Hears what the player has to say. True if that was only for the tape, and it goes on. Else `n` is for others.
+pub func:play_hears = bool(Live->:l, Tape->:x, News->:n) never fails {
+    drop take_arrival(l, x);
+    bool:was_over = x.over;
+    bool:over = x.over;
+    x.over = false;
+    Status:s = n.status;
+    Block:b = raw player_regs(x);
+    if (s.told == Told.SystemCall) {
+        if (!(raw get_regs(x.player, b))) { pass false; }
+        int64:number = raw int64_at(b, U_ORIG);
+        x.in_call = true;
+        if (raw is_there(l, x)) { n.status = raw event_status(TAPE_END); pass false; }
+        if (x.next >= (raw goal_event(x))) {
+            // Whoever stands there may have been told of a signal that has ended this call. A copy has no number of a call, lest it begins anew
+            Block:there = Block{ at: x.work.at + 45312i64, len: REGS_LEN };
+            if (raw get_regs(raw goal_process(x), there)) {
+                int64:call = raw int64_at(there, U_ORIG);
+                if ((call == number || call < 0i64) && (raw is_restarted(raw int64_at(there, U_RAX))) && (raw get64(there, U_RIP)) == (raw get64(b, U_RIP))) {
+                    drop block_copy(b, 0i64, there, 0i64, REGS_LEN);
+                    discard(raw set_regs(x.player, b));
+                    if (raw is_there(l, x)) { n.status = raw event_status(TAPE_END); pass false; }
+                }
+            }
+            pass raw goes_wrong(x, n, number);
+        }
+        TapeEvent:e = x.events[x.next];
+        if (e.kind == EventKind.Signal && e.in_call) {
+            drop block_copy(b, 0i64, raw regs_in(e.before), 0i64, REGS_LEN);
+            discard(raw set_regs(x.player, b));
+            if (raw is_there(l, x)) { n.status = raw event_status(TAPE_END); pass false; }
+            n.status = raw signal_comes(l, x);
+            pass false;
+        }
+        if (e.kind != EventKind.Call || e.number != number) { pass raw goes_wrong(x, n, number); }
+        if (x.wants_calls) { l.said_call = 1i64; pass false; }
+        x.in_call = false;
+        drop comes_about(l, x);
+        pass raw is_done(l, x, n);
+    }
+    if (s.told == Told.Exited || s.told == Told.Killed) { x.stopped_for = raw copy_of("the copy is gone"); n.status = raw event_status(TAPE_WRONG); pass false; }
+    if (s.told != Told.Stopped) { pass false; }
+    if (!(raw get_regs(x.player, b))) { pass false; }
+    uint64:pc = raw get64(b, U_RIP);
+    if (s.code == SIGTRAP) {
+        uint64:at = raw awaited(x);
+        // The one that the tape wanted to get over may have been what somebody watches for
+        if (was_over) { was_over = ((raw debug_register(l, x.task, 6i64)) & 15u64) == 0u64; }
+        if (at == 0u64) { if (was_over && !x.steps) { pass (raw play_on(l, x)) >= 0i64; } pass false; }
+        bool:by_trap = false;
+        if (pc -% 1u64 == at && !over) { if (raw read_signal(l, x.task)) { by_trap = (raw signal_code(l)) == SI_KERNEL; } }
+        if (by_trap) { drop put64(b, U_RIP, at); discard(raw set_regs(x.player, b)); }
+        if (by_trap || pc == at) {
+            if (raw is_there(l, x)) { n.status = raw event_status(TAPE_END); pass false; }
+            if (raw signal_due(l, x)) { n.status = raw signal_comes(l, x); pass false; }
+        }
+        if (by_trap) {
+            if (!(raw is_shared_trap(x))) { pass (raw play_on(l, x)) >= 0i64; }
+            drop put64(b, U_RIP, pc);
+            discard(raw set_regs(x.player, b));
+            pass false;
+        }
+        if (was_over) { pass (raw play_on(l, x)) >= 0i64; }
+        pass false;
+    }
+    if (x.next < (raw goal_event(x))) {
+        TapeEvent:e = x.events[x.next];
+        if (e.kind == EventKind.Asked && s.code == 11i64) { drop comes_about(l, x); pass raw is_done(l, x, n); }
+        if (e.kind == EventKind.Fault && s.code == e.number) { x.at_signal = true; pass false; }
+    }
+    // Ctrl-C that was passed on to it, and was told by other means
+    if (s.code == SIGINT && x.asked.len > 0i64) { if ((raw asked_for(x.asked)) == 0i64) { pass (raw play_on(l, x)) >= 0i64; } n.status = raw event_status(TAPE_QUIT); pass false; }
+    // The program had no such fault here
+    if ((raw may_be_a_fault(s.code)) && (raw read_signal(l, x.task))) {
+        int64:code = raw signal_code(l);
+        if (code > 0i64 && code <= 128i64) {
+            Buf:o = raw buf_new();
+            drop put(@o, "signal ");
+            drop put_signed(@o, s.code);
+            drop put(@o, " at ");
+            drop put_hex(@o, pc);
+            drop put(@o, ", where the tape has none");
+            x.stopped_for = raw buf_take(@o);
+            n.status = raw event_status(TAPE_WRONG);
+        }
+    }
+    pass false;
+};
+func:is_shared_trap = bool(Tape->:x) never fails { pass x.arrival_shared; };

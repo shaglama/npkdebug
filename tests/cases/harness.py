@@ -49,7 +49,7 @@ LIMIT = 40          # seconds for one talk. None needs more than two, but the ma
 CC, CXX = "gcc -march=x86-64", "g++ -march=x86-64"
 C = CC + " -g -O0 -Wall -no-pie {src} -o {out}"
 PROGRAMS = {
-    "values": ("values.c", C), "calls": ("calls.c", C), "watched": ("watched.c", C), "signals": ("signals.c", C),
+    "values": ("values.c", C), "calls": ("calls.c", C), "backs": ("backs.c", C), "rounds": ("rounds.c", C + " -Wl,-z,now"), "sudden": ("sudden.c", C), "watched": ("watched.c", C), "signals": ("signals.c", C),
     "threads": ("threads.c", C), "leaving": ("leaving.c", C), "forks": ("forks.c", C), "loads": ("loads.c", C),
     "calls-pie": ("calls.c", CC + " -g -O0 -pie -fPIE {src} -o {out}"),
     "calls-static": ("calls.c", CC + " -g -O0 -static {src} -o {out}"),
@@ -63,6 +63,9 @@ PROGRAMS = {
     "values-types": ("values.c", CC + " -g -fdebug-types-section -O0 -no-pie {src} -o {out}"),
     "values-clang": ("values.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O0 -no-pie -w {src} -o {out}"),
     "fast": ("fast.c", CC + " -g -O2 -no-pie {src} -o {out}"),
+    "outside": ("outside.c", CC + " -g -O0 -Wall -Wno-unused-result -no-pie {src} -o {out}"),
+    "outside-clang": ("outside.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O2 -no-pie -w {src} -o {out}"),
+    "refused": ("refused.c", C),
     "aligned": ("aligned.c", CC + " -g -O2 -fno-stack-protector -no-pie {src} -o {out}"),
     "parts": ("parts.c", CC + " -g -O0 -no-pie {src} parts_one.c parts_two.c -o {out}"),
     "pieces": ("pieces.c", CC + " -g -O2 -no-pie {src} -o {out}"),
@@ -109,6 +112,7 @@ PROGRAMS = {
     "rusty-v0": ("rusty.rs", "../../scripts/rustc.sh --edition 2021 -g -C symbol-mangling-version=v0 -o {out} {src}"),
     "bare": ("bare.S", CC + " -g -nostdlib -static {src} -o {out}"),
     "kinds": ("kinds.c", CC + " -std=gnu23 -g -O0 -no-pie {src} -o {out}"),
+    "twins": ("twins.c", "sh -c '" + CC + " -g -O2 -shared -fPIC twins_library.c twins_own.c -o {out}.so && " + CC + " -g -O2 -no-pie {src} twins_own.c {out}.so -o {out}'"),
     "parts-again": ("parts.c", CC + " -g -O0 -no-pie {src} parts_one.c parts_two.c -o {out}"),
     "folded": ("folded.c", CC + " -g -O0 -no-pie {src} -o {out}"),
     "folded-1": ("folded.c", CC + " -g -O1 -no-pie {src} -o {out}"),

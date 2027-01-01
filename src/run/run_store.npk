@@ -22,6 +22,7 @@ pub enum:Why = {
     Step;                        // one instruction is done
     Back;                        // a function that we called has come back, and a command waited for that
     Ended;                       // the program is gone
+    Tape;                        // the tape has something to say: `tape_news`
 };
 
 // A place where the program has to stop for a command of ours, such as the end of a function.
@@ -87,6 +88,9 @@ pub struct:FileAt = { ProcId:process; int64:file; int64:place; };
 // A thread that will come back to a trap that it was about to get over.
 #[derive(Copy)]
 pub struct:ComesAgain = { ThreadId:by; uint64:pc; uint64:sp; };
+// A place on the tape to come back to: a copy of the program that stands there, and its event.
+#[derive(Copy)]
+pub struct:Bookmark = { int64:number; int64:process; int64:section; int64:next; int64:state; uint64:pc; };
 // What one debug register looks after.
 #[derive(Copy)]
 pub struct:DebugSlot = { int64:inferior; uint64:at; int64:len; uint64:bits; };
@@ -258,6 +262,20 @@ pub struct:RunStore = {
     ProcId:goes_on;              // the one that goes on in the background while a command is done
     ThreadId:picked;             // the thread that was chosen meanwhile, or none
     bool:given_up;               // such a command has ended the program, or begun it anew
+    int64:tape_news;             // TAPE_END and the like, for Why.Tape
+    bool:crossed;                // what's watched has changed with the very instruction that led to where the tape was played up to
+    bool:backwards;              // `set exec-direction reverse`, or a command that goes back
+    uint64:began_at;             // where the program stood when it was let go the last time, and its stack pointer
+    uint64:began_with;
+    bool:moved_on;               // the program has done something since it was let go
+    bool:in_line;                // a step back has ended in the function where it began
+    int64:from_file;             // the last step back began in a line of this file, or 0 if that's all the same,
+    DieRef:from_within;          // and in this folded function
+    bool:looks_back;             // a recording is played only to find the place where it's to stop
+    bool:goes_back;              // that's what's told about it now
+    bool:history_ends;           // it stands at one of the ends of the tape, and that's news
+    List<Bookmark>:bookmarks;
+    int64:last_bookmark;
     int64:reloaded;              // counts how often the program's files came anew, for places that have to be looked up again
 };
 pub func:run_store_new = RunStore() never fails {
@@ -266,5 +284,5 @@ pub func:run_store_new = RunStore() never fails {
                    regions: raw list_init::<Region_>(2i64), last_region: 0i64, own_regions: false, displays: raw list_init::<Display>(4i64), display_words: raw list_init::<string>(4i64), last_display: 0i64, ways: raw list_init::<SignalWay>(160i64), hits: raw list_init::<int64>(4i64), hit_places: raw list_init::<int64>(4i64), catch_places: raw list_init::<uint64>(1i64), catch_images: 0i64, caught: false, reserved: 0i64, goals: raw list_init::<Goal>(4i64), why: Why.Nothing, signal: 0i64,
                    most_threads: 0i64, condition_failed: false, inside: raw list_init::<DieRef>(4i64), went_in: false, hidden_folded: 0i64, calls: raw list_init::<OpenCall>(2i64), call_regs: raw list_init::<RegBytes>(4i64), skip_files: raw list_init::<string>(2i64), skip_functions: raw list_init::<string>(2i64), skip_glob: raw list_init::<bool>(2i64),
                    skip_pattern: raw list_init::<bool>(2i64), skip_state: raw list_init::<int64>(2i64), linker: NO_IMAGE, link_list: 0u64, has_probes: false, libraries: raw list_init::<SharedLibrary>(8i64), spaces: 0i64, lost: raw list_init::<int64>(2i64), in_print: false, library_event: false, event_words: "", hit_words: raw list_init::<string>(2i64), left_: raw list_init::<int64>(1i64), early: raw list_init::<int64>(4i64), bases: raw list_init::<uint64>(8i64), met: raw list_init::<int64>(2i64), told_already: false, too_late: false, no_reason: false, goal_too: false, goal_met: false, goal_thread: NO_THREAD, goal_function: NO_DIE, goal_was_return: false, fresh: false, entered: false, midway: false, beginning: false, lent: false, thread_names: raw list_init::<string>(2i64), resolvers: raw list_init::<uint64>(2i64), chosen: raw list_init::<uint64>(2i64), resolving: raw list_init::<uint64>(2i64), resolved_at: raw list_init::<uint64>(2i64), for_thread: 0i64, for_inferior: 0i64, first_of_batch: 0i64, in_batch: false,
-                   watches: raw list_init::<Watched>(2i64), watch_places: raw list_init::<WatchPlace>(4i64), slots: raw list_init::<DebugSlot>(4i64), sharing: 1i64, armed: raw list_init::<uint64>(8i64), armed_for: raw list_init::<int64>(8i64), in_call: 0i64, condition_of: 0i64, in_condition: false, background: false, meanwhile: false, rests: false, pauses: false, no_input: false, picked_inferior: 0i64 - 1i64, goes_on: NO_PROC, picked: NO_THREAD, given_up: false, reloaded: 0i64 };
+                   watches: raw list_init::<Watched>(2i64), watch_places: raw list_init::<WatchPlace>(4i64), slots: raw list_init::<DebugSlot>(4i64), sharing: 1i64, armed: raw list_init::<uint64>(8i64), armed_for: raw list_init::<int64>(8i64), in_call: 0i64, condition_of: 0i64, in_condition: false, background: false, meanwhile: false, rests: false, pauses: false, no_input: false, picked_inferior: 0i64 - 1i64, goes_on: NO_PROC, picked: NO_THREAD, given_up: false, tape_news: 0i64, crossed: false, backwards: false, began_at: 0u64, began_with: 0u64, moved_on: false, in_line: false, from_file: 0i64, from_within: NO_DIE, looks_back: false, goes_back: false, history_ends: false, bookmarks: raw list_init::<Bookmark>(2i64), last_bookmark: 0i64, reloaded: 0i64 };
 };

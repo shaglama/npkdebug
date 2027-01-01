@@ -29,6 +29,9 @@ use "./watched.npk".*;
 use "./going.npk".*;
 use "../io/region.npk".*;
 use "../live/interrupts.npk".*;
+use "../tape/tape_store.npk".*;
+use "../tape/handling.npk".*;
+use "../tape/inputs.npk".*;
 
 pub func:numbered = string(string:words, int64:n) never fails { Buf:b = raw buf_new(); drop put(@b, words); drop put_signed(@b, n); pass raw buf_take(@b); };
 pub func:tells_of_inferiors = bool(Desk->:d) never fails { pass raw is_on(d, S_PRINT_INFERIOR_EVENTS); };
@@ -57,6 +60,7 @@ pub func:process_made = NIL(Desk->:d, ThreadId:by, int64:id, bool:shares) never 
         for (int64:i in 0i64...d.run.goals.count) { Goal:g = d.run.goals[i]; if (g.inserted) { drop clean_child(d, id, g.address, g.covered); } }
     }
     drop put_traps(d, false, 0u64);
+    if (d.g.tape.mode == TapeMode.Records && d.g.tape.task == d.s.threads[by.i].task) { drop child_leaves(@d.g.live, @d.g.tape, id, shares); }
     d.run.made = Made{ id: id, by: by, shares: shares };
     pass NIL;
 };

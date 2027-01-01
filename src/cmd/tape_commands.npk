@@ -1,0 +1,431 @@
+// The commands for recordings: record, what's known of one, and going back in it (plan doc 04 §3, WP-46 to WP-48).
+
+mod:tape_commands;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../source/spots.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../target/target.npk".*;
+use "../tape/tape_store.npk".*;
+use "../tape/task.npk".*;
+use "../tape/handling.npk".*;
+use "../tape/trail.npk".*;
+use "../run/run_store.npk".*;
+use "../run/stops.npk".*;
+use "../run/going.npk".*;
+use "../run/steps.npk".*;
+use "../run/back.npk".*;
+use "../value/value.npk".*;
+use "../expr/eval.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "./typed.npk".*;
+use "./framing.npk".*;
+use "./running.npk".*;
+use "./going_commands.npk".*;
+use "./stepping.npk".*;
+use "../live/interrupts.npk".*;
+use "../front/events.npk".*;
+use "../image/symbols.npk".*;
+
+fixed int64:AUX_KERNEL = 33i64;          // where the kernel's own library is
+
+func:record = NIL(Desk->:d) never fails {
+    if (raw is_recording(d)) { drop wrong(d, Code.TapeRefused, "The process is already being recorded.  Use \"record stop\" to stop recording first."); pass NIL; }
+    if (!(raw runs(d)) || (raw is_core(d))) { drop wrong(d, Code.TapeRefused, "Process record: the program is not being run."); pass NIL; }
+    if (d.g.tape.mode != TapeMode.Off) { drop wrong(d, Code.TapeRefused, "Another program is being recorded, and that can only be one at a time."); pass NIL; }
+    int64:n = 0i64;
+    for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].process.i == d.s.here_process.i && d.s.threads[i].state != RunState.Gone) { n = n + 1i64; } }
+    int64:id = d.s.processes[d.s.here_process.i].id;
+    if (n > 1i64) { drop wrong(d, Code.TapeRefused, "A program with several threads can't be recorded yet."); pass NIL; }
+    if (raw shares_memory(id)) { drop wrong(d, Code.TapeRefused, "The program shares memory with others, and what they write there can't be recorded."); pass NIL; }
+    ThreadId:t = d.s.here_thread;
+    discard(raw settle_registers_of(d, t));
+    if (!(raw tape_begin(@d.g.live, @d.g.tape, id, raw auxiliary(d, AUX_KERNEL =>! uint64)))) { drop wrong(d, Code.TapeRefused, "No copy of the program can be made here, so it can't be recorded."); pass NIL; }
+    d.g.tape.asked = d.asked;
+    drop another_plays(d);
+    drop note_record(d, true);
+    pass NIL;
+};
+// The tape is about the program as the kernel knows it. So what we've changed of its registers has to be there.
+func:settle_registers_of = int64(Desk->:d, ThreadId:t) never fails { drop settle_all(d); pass t.i; };
+
+func:needs_tape = bool(Desk->:d) never fails {
+    if (raw is_recording(d)) { pass true; }
+    drop wrong(d, Code.TapeNone, "No recording is currently active.\nUse the \"record full\" or \"record btrace\" command first.");
+    pass false;
+};
+func:forget_bookmarks = NIL(Desk->:d) never fails {
+    for (int64:i in 0i64...d.run.bookmarks.count) { drop end_copy(@d.g.live, d.run.bookmarks[i].process); }
+    drop list_clear(@d.run.bookmarks);
+    pass NIL;
+};
+func:record_stop = NIL(Desk->:d) never fails {
+    if (!(raw needs_tape(d))) { pass NIL; }
+    // Who stops in the past goes on from there
+    if (raw is_playing(d)) { discard(raw become_the_copy(@d.g.live, @d.g.tape, false, 0i64)); }
+    drop forget_bookmarks(d);
+    drop tape_leaves(@d.g.live, @d.g.tape);
+    drop set_value(d, S_EXEC_DIRECTION, "forward");
+    drop another_plays(d);
+    drop say_line(d, "Process record is stopped and all execution logs are deleted.");
+    drop note_record(d, false);
+    pass NIL;
+};
+func:record_delete = NIL(Desk->:d) never fails {
+    if (!(raw needs_tape(d))) { pass NIL; }
+    if (!(raw is_playing(d))) { drop say_line(d, "Already at end of record list."); pass NIL; }
+    if (d.by_hand) { if (!(raw typed_or_else(d, "Delete the log from this point forward and begin to record the running message at current PC?", ""))) { pass NIL; } }
+    discard(raw become_the_copy(@d.g.live, @d.g.tape, false, 0i64));
+    drop another_plays(d);
+    pass NIL;
+};
+
+// --- where on the tape it stands -------------------------------------------------------------------------------------------------------------------------
+
+struct:Counted = { int64:here; int64:all; bool:good; };
+// Counts the instructions up to here and up to the end. Nobody has done that while they ran.
+func:counted = Counted(Desk->:d) never fails {
+    Counted:c = Counted{ here: 0i64, all: 0i64, good: true };
+    Stand:here = raw stand_here(d);
+    int64:most = raw most_counted(d);
+    bool:plays = raw is_playing(d);
+    d.g.tape.keeps = here.process;
+    Stand:end_ = raw end_of_part(@d.g.tape, d.g.tape.sections.count - 1i64);
+    c.all = raw count_to(@d.g.live, @d.g.tape, here, end_, 0i64 - 1i64, most);
+    c.here = c.all;
+    if (plays) { c.here = raw count_to(@d.g.live, @d.g.tape, here, here, 0i64 - 1i64, most); }
+    drop stand_again(d, here, plays);
+    c.good = c.all >= 0i64 && c.here >= 0i64;
+    pass c;
+};
+// Whoever stood somewhere before the tape was looked through stands there again.
+func:stand_again = NIL(Desk->:d, Stand:here, bool:plays) never fails {
+    d.g.tape.keeps = 0i64;
+    if (!plays) { drop back_to_the_program(@d.g.live, @d.g.tape); drop another_plays(d); pass NIL; }
+    discard(raw play_from(@d.g.live, @d.g.tape, here, NOWHERE));
+    drop end_copy(@d.g.live, here.process);
+    drop another_plays(d);
+    pass NIL;
+};
+func:info_record = NIL(Desk->:d) never fails {
+    if (!(raw is_recording(d))) { drop say_line(d, "No recording is currently active."); pass NIL; }
+    bool:plays = raw is_playing(d);
+    drop say_line(d, "Active record target: record-full");
+    drop say_line(d, is (plays) : "Replay mode:" : "Record mode:");
+    Counted:c = raw counted(d);
+    int64:most = raw number_of(d, S_RECORD_FULL_INSN_NUMBER_MAX);
+    if (most <= 0i64) { most = 4294967295i64; }
+    if (c.all == 0i64) { drop say_line(d, "No instructions have been logged."); }
+    else if (!c.good) { drop say(d, "More than "); drop say_number(d, raw most_counted(d)); drop say_line(d, " instructions have been logged, and nobody has counted them."); }
+    else {
+        drop say_line(d, "Lowest recorded instruction number is 1.");
+        if (plays) { drop say(d, "Current instruction number is "); drop say_number(d, c.here); drop say_line(d, "."); }
+        drop say(d, "Highest recorded instruction number is ");
+        drop say_number(d, c.all);
+        drop say(d, ".\nLog contains ");
+        drop say_number(d, c.all);
+        drop say_line(d, " instructions.");
+    }
+    drop say(d, "Max logged instructions is ");
+    drop say_number(d, most);
+    drop say_line(d, ".");
+    pass NIL;
+};
+func:show_place = NIL(Desk->:d) never fails {
+    d.run.why = Why.Step;
+    d.run.hidden_folded = 0i64;
+    drop forget_frames(d);
+    d.s.here_frame = NO_FRAME;
+    drop show_frame(d, raw chosen_frame(d), SAY_PLACE | SAY_LINE);
+    pass NIL;
+};
+// The beginning is instruction 0, however many there are.
+func:record_goto_begin = NIL(Desk->:d) never fails {
+    Stand:here = raw stand_here(d);
+    bool:plays = raw is_playing(d);
+    d.g.tape.keeps = here.process;
+    int64:n = raw count_to(@d.g.live, @d.g.tape, here, here, 0i64 - 1i64, 0i64);
+    drop stand_again(d, here, plays);
+    if (n == 0i64) { drop wrong(d, Code.TapeNone, "Already at target insn."); pass NIL; }
+    if (!(raw to_the_beginning(d))) { drop wrong(d, Code.TapeAstray, "The recording can't be played up to there."); pass NIL; }
+    drop say_line(d, "Go backward to insn number 0");
+    drop show_place(d);
+    pass NIL;
+};
+func:record_goto = NIL(Desk->:d, string:words, int64:end_) never fails {
+    if (!(raw needs_tape(d))) { pass NIL; }
+    if (end_ < 0i64) { drop record_goto_begin(d); pass NIL; }
+    int64:want = 0i64;
+    if (end_ == 0i64) {
+        if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Command requires an argument (insn number to go to)."); pass NIL; }
+        ValueId:v = raw value_of_words(d, words);
+        if (d.failed) { pass NIL; }
+        want = (raw number_in(d, v)) =>! int64;
+        if (d.failed) { pass NIL; }
+    }
+    bool:plays = raw is_playing(d);
+    Counted:c = raw counted(d);
+    if (!c.good && end_ > 0i64 && plays) {
+        drop say_line(d, "Go forward to the end of the recording");
+        drop back_to_the_program(@d.g.live, @d.g.tape);
+        drop another_plays(d);
+        drop show_place(d);
+        pass NIL;
+    }
+    if (!c.good && (end_ == 0i64 || plays)) { drop wrong(d, Code.TapeNone, "Too many instructions have been recorded to count them."); pass NIL; }
+    if (end_ > 0i64) { want = c.all; if (!plays) { c.here = want; } }
+    if (want < 0i64 || want > c.all) { drop wrong(d, Code.TapeNone, "Target insn not found."); pass NIL; }
+    if (want == c.here) { drop wrong(d, Code.TapeNone, "Already at target insn."); pass NIL; }
+    drop say(d, is (want > c.here) : "Go forward to insn number " : "Go backward to insn number ");
+    drop say_number(d, want);
+    drop say_line(d, "");
+    Stand:here = raw stand_here(d);
+    if (want == c.all) { drop back_to_the_program(@d.g.live, @d.g.tape); drop another_plays(d); drop show_place(d); pass NIL; }
+    d.g.tape.keeps = here.process;
+    Stand:last = raw end_of_part(@d.g.tape, d.g.tape.sections.count - 1i64);
+    int64:n = raw count_to(@d.g.live, @d.g.tape, here, last, want, 1i64 << 40i64);
+    d.g.tape.goal = 0i64;
+    d.g.tape.keeps = 0i64;
+    if (plays) { drop end_copy(@d.g.live, here.process); }
+    if (n != want) { drop back_to_the_program(@d.g.live, @d.g.tape); drop wrong(d, Code.TapeAstray, "The recording can't be played up to there."); }
+    drop another_plays(d);
+    if (!d.failed) { drop show_place(d); }
+    pass NIL;
+};
+
+// --- bookmarks ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:bookmark = NIL(Desk->:d) never fails {
+    if (!(raw is_recording(d))) { drop wrong(d, Code.TapeNone, "You can't do that when your target is `multi-thread'"); pass NIL; }
+    Stand:here = raw stand_here(d);
+    int64:made = is (here.process == d.g.tape.task) : raw copy_of_program(@d.g.live, @d.g.tape) : raw copy_of_task(@d.g.live, @d.g.tape, here.process);
+    if (made == 0i64) { drop wrong(d, Code.TapeRefused, "No copy of the program can be made here."); pass NIL; }
+    d.run.last_bookmark = d.run.last_bookmark + 1i64;
+    uint64:pc = raw register_of(d, d.s.here_thread, RIP);
+    drop list_push(@d.run.bookmarks, Bookmark{ number: d.run.last_bookmark, process: made, section: here.section, next: here.next, state: here.state, pc: pc });
+    drop say(d, "Saved bookmark ");
+    drop say_number(d, d.run.last_bookmark);
+    drop say(d, " at ");
+    drop say_hex(d, pc);
+    drop say_line(d, "");
+    pass NIL;
+};
+func:bookmark_row = int64(Desk->:d, int64:number) never fails { for (int64:i in 0i64...d.run.bookmarks.count) { if (d.run.bookmarks[i].number == number) { pass i; } } pass 0i64 - 1i64; };
+func:stand_of_bookmark = Stand(Bookmark:b) pure never fails { pass Stand{ process: b.process, section: b.section, next: b.next, exact: false, state: b.state }; };
+// How many instructions there are in front of it, or -1.
+func:number_of_bookmark = int64(Desk->:d, Bookmark:b) never fails {
+    Stand:here = raw stand_here(d);
+    bool:plays = raw is_playing(d);
+    d.g.tape.keeps = here.process;
+    int64:n = raw count_to(@d.g.live, @d.g.tape, here, raw stand_of_bookmark(b), 0i64 - 1i64, raw most_counted(d));
+    drop stand_again(d, here, plays);
+    pass n;
+};
+// gdb keeps each instruction, and only so many of them. Here it only takes time to count them, as much as somebody wants to spend.
+fixed int64:QUICKLY_COUNTED = 200000i64;
+func:most_counted = int64(Desk->:d) never fails { int64:n = raw number_of(d, S_RECORD_FULL_INSN_NUMBER_MAX); pass is (n <= 0i64) : 1i64 << 40i64 : is (n < QUICKLY_COUNTED) : QUICKLY_COUNTED : n; };
+func:info_bookmarks = NIL(Desk->:d, string:words) never fails {
+    if (d.run.bookmarks.count == 0i64) { drop say_line(d, "No bookmarks."); pass NIL; }
+    Number:only = raw digits(words, 0i64, 10u64);
+    for (int64:i in 0i64...d.run.bookmarks.count) {
+        Bookmark:b = d.run.bookmarks[i];
+        if (words.len > 0i64 && (!only.good || (only.value =>! int64) != b.number)) { continue; }
+        int64:n = raw number_of_bookmark(d, b);
+        drop say(d, "   ");
+        drop say_number(d, b.number);
+        drop say(d, "       ");
+        drop say_hex(d, b.pc);
+        drop say(d, "    '");
+        if (n >= 0i64) { drop say_number(d, n); } else { drop say(d, "?"); }
+        drop say_line(d, "'");
+    }
+    pass NIL;
+};
+func:goto_bookmark = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Command requires an argument."); pass NIL; }
+    if (!(raw is_recording(d))) { drop wrong(d, Code.TapeNone, "You can't do that when your target is `multi-thread'"); pass NIL; }
+    if ((raw same(words, "start")) || (raw same(words, "begin"))) { drop record_goto(d, "", 0i64 - 1i64); pass NIL; }
+    if (raw same(words, "end")) { drop record_goto(d, "", 1i64); pass NIL; }
+    Number:n = raw digits(words, 0i64, 10u64);
+    if (!n.good || n.len != words.len) { drop wrong_name(d, Code.CliWords, "goto-bookmark: invalid bookmark number '", words, "'."); pass NIL; }
+    int64:i = raw bookmark_row(d, n.value =>! int64);
+    if (i < 0i64) { drop wrong_name(d, Code.CliWords, "goto-bookmark: no bookmark found for '", words, "'."); pass NIL; }
+    Bookmark:b = d.run.bookmarks[i];
+    int64:to = raw number_of_bookmark(d, b);
+    Counted:c = raw counted(d);
+    if (c.good && to >= 0i64) {
+        if (to == c.here) { drop wrong(d, Code.TapeNone, "Already at target insn."); pass NIL; }
+        drop say(d, is (to > c.here) : "Go forward to insn number " : "Go backward to insn number ");
+        drop say_number(d, to);
+        drop say_line(d, "");
+    }
+    drop stand_at(d, raw stand_of_bookmark(b));
+    if (!d.failed) { drop show_place(d); }
+    pass NIL;
+};
+// The program goes to a place for good.
+func:stand_at = NIL(Desk->:d, Stand:to) never fails {
+    Stand:here = raw stand_here(d);
+    bool:plays = raw is_playing(d);
+    if (!(raw play_from(@d.g.live, @d.g.tape, to, NOWHERE))) { drop back_to_the_program(@d.g.live, @d.g.tape); drop wrong(d, Code.TapeAstray, "No copy of the program can be made there."); }
+    if (plays && d.failed) { drop end_copy(@d.g.live, here.process); }
+    drop another_plays(d);
+    pass NIL;
+};
+func:delete_bookmarks = NIL(Desk->:d, string:words) never fails {
+    if (d.run.bookmarks.count == 0i64) { drop warn(d, "No bookmarks."); pass NIL; }
+    if (words.len == 0i64) {
+        if (d.by_hand) { if (!(raw yes_or_else(d, "Delete all bookmarks? ", ""))) { pass NIL; } }
+        drop forget_bookmarks(d);
+        pass NIL;
+    }
+    Number:n = raw digits(words, 0i64, 10u64);
+    int64:i = is (n.good) : raw bookmark_row(d, n.value =>! int64) : 0i64 - 1i64;
+    if (i < 0i64) { drop warn(d, string_concat(string_concat("No bookmark #", words), ".")); pass NIL; }
+    drop end_copy(@d.g.live, d.run.bookmarks[i].process);
+    for (int64:k in i...(d.run.bookmarks.count - 1i64)) { Bookmark:x = d.run.bookmarks[k + 1i64]; d.run.bookmarks[k] = x; }
+    drop list_truncate(@d.run.bookmarks, d.run.bookmarks.count - 1i64);
+    pass NIL;
+};
+
+// --- going back -------------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:can_go_back = bool(Desk->:d) never fails {
+    if (!(raw runs(d))) { drop wrong(d, Code.TapeNone, "Target exec does not support this command."); pass false; }
+    if (raw is_recording(d)) { pass true; }
+    drop wrong(d, Code.TapeNone, is (raw is_core(d)) : "Target core does not support this command." : "Target multi-thread does not support this command.");
+    pass false;
+};
+// Out of a folded function into another, or from one file to another, the line alone doesn't say enough.
+func:is_in_same_file = bool(Desk->:d) never fails {
+    if (!(raw has_frame(d, 0i64))) { pass false; }
+    DieRef:within = is (d.frames[1i64].physical > 1i64) : d.frames[1i64].folded_at : NO_DIE;
+    pass (raw same_entry(within, d.run.from_within)) && (d.run.from_file == 0i64 || (raw frame_line(d, FrameId{ i: 1i64 })).file == d.run.from_file);
+};
+pub func:back_done = NIL(Desk->:d, ThreadId:before, bool:good, bool:in_line) never fails {
+    if (!good) {
+        // It stands where it stood before
+        if (d.run.tape_news == TAPE_QUIT || (raw asked_for(d.asked)) != 0i64) { drop nothing_asked(d.asked); drop wrong(d, Code.CliWords, "Quit"); pass NIL; }
+        drop wrong(d, Code.TapeAstray, string_concat(is (d.g.tape.stopped_for.len > 0i64) : "The recording doesn't play as it was made: " : "The recording can't be played", raw copy_of(string_from_bytes(d.g.tape.stopped_for.ptr, d.g.tape.stopped_for.len))));
+        pass NIL;
+    }
+    d.run.hidden_folded = 0i64;
+    drop forget_frames(d);
+    d.s.here_frame = NO_FRAME;
+    if (d.run.why != Why.Place) { drop hide_folded(d); }
+    drop report_stop(d, before, in_line && (raw is_in_same_file(d)));
+    d.run.history_ends = false;
+    pass NIL;
+};
+// Editors are told at once that the program goes on. What's played on the way is nothing for them.
+func:goes_back = NIL(Desk->:d) never fails {
+    d.run.goes_back = true;
+    drop tell_running(d);
+    d.run.goes_back = false;
+    pass NIL;
+};
+func:continue_backwards = NIL(Desk->:d, string:words) never fails { if (raw says_continuing(d, words)) { drop goes_on_backwards(d); } pass NIL; };
+pub func:goes_on_backwards = NIL(Desk->:d) never fails {
+    ThreadId:before = d.s.here_thread;
+    drop goes_back(d);
+    drop back_done(d, before, raw continue_back(d), false);
+    pass NIL;
+};
+func:steps_back = NIL(Desk->:d, string:words, BackBy:how) never fails {
+    int64:count = raw how_often(d, words);
+    if (d.failed) { pass NIL; }
+    ThreadId:before = d.s.here_thread;
+    drop choose_innermost(d);
+    if (count < 1i64) { d.run.why = Why.Step; drop report_stop(d, before, false); pass NIL; }
+    Begun_:b = raw begin_step(d);
+    if ((raw is_by_lines(how)) && b.line == 0i64 && !(raw is_on(d, S_STEP_MODE)) && (raw symbol_at(@d.s, @d.f, raw register_of(d, before, RIP), true)).symbol.i == 0i64) {
+        drop wrong(d, Code.NamePlace, "Cannot find bounds of current function");
+        pass NIL;
+    }
+    d.run.from_file = is (raw is_by_lines(how)) : b.file : 0i64;
+    d.run.from_within = b.within;
+    drop goes_back(d);
+    bool:good = raw go_back_by(d, how, count, 0u64, 0u64);
+    drop back_done(d, before, good, (d.run.why == Why.Step || d.run.why == Why.Tape) && d.run.in_line);
+    pass NIL;
+};
+// `until PLACE` and `advance PLACE`, while it goes back.
+func:back_to_place = NIL(Desk->:d, string:words) never fails {
+    Where:w = raw read_where(d, words, 0i64, false);
+    if (!w.good) { pass NIL; }
+    List<Spot>:places = raw stop_places(d, @w.spots, w.line);
+    if (places.count == 0i64) { pass NIL; }
+    ThreadId:before = d.s.here_thread;
+    drop goes_back(d);
+    drop back_done(d, before, raw go_back_by(d, BackBy.Place, 1i64, places[0i64].address, 0u64), false);
+    pass NIL;
+};
+// `set exec-direction reverse`: these go the other way then.
+pub func:backwards_command = bool(Desk->:d, int64:id, string:words) never fails {
+    string:word = is (id == C_REVERSE_STEP) : "step" : is (id == C_REVERSE_NEXT) : "next" : is (id == C_REVERSE_STEPI) : "stepi" : is (id == C_REVERSE_NEXTI) : "nexti"
+        : is (id == C_REVERSE_FINISH) : "finish" : is (id == C_REVERSE_CONTINUE) : "continue" : "";
+    if (word.len > 0i64) { drop wrong_name(d, Code.CliWords, "Already in reverse mode.  Use '", word, "' or 'set exec-dir forward'."); pass true; }
+    pick (id) {
+        (C_STEP) { drop steps_back(d, words, BackBy.Line); },
+        (C_NEXT) { drop steps_back(d, words, BackBy.LineOver); },
+        (C_STEPI) { drop steps_back(d, words, BackBy.Insn); },
+        (C_NEXTI) { drop steps_back(d, words, BackBy.InsnOver); },
+        (C_FINISH) { drop finish_back(d); },
+        (C_CONTINUE) { drop continue_backwards(d, words); },
+        (C_UNTIL) { if (words.len == 0i64) { drop steps_back(d, "", BackBy.LineUntil); } else { drop back_to_place(d, words); } },
+        (C_ADVANCE) { if (words.len == 0i64) { pass false; } drop back_to_place(d, words); },
+        (*) { pass false; }
+    }
+    pass true;
+};
+func:finish_back = NIL(Desk->:d) never fails {
+    FrameId:f = raw chosen_frame(d);
+    int64:level = d.s.frames[f.i].level;
+    if (!(raw has_frame(d, level + 1i64))) { drop wrong(d, Code.RunNoProgram, "\"finish\" not meaningful in the outermost frame."); pass NIL; }
+    if (d.by_hand) { drop say(d, "Run back to call of "); drop show_frame(d, f, SAY_PLACE); }
+    ThreadId:before = d.s.here_thread;
+    int64:own = d.frames[f.i].physical;
+    drop goes_back(d);
+    bool:good = raw go_back_by(d, BackBy.Function, 1i64, d.s.frames[own].function, d.frames[own].cfa);
+    drop back_done(d, before, good, false);
+    pass NIL;
+};
+
+pub func:tape_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_RECORD) { drop record(d); },
+        (C_RECORD_FULL) { drop record(d); },
+        (C_TARGET_RECORD_FULL) { drop record(d); },
+        (C_RECORD_BTRACE) { if (raw is_recording(d)) { drop record(d); } else { drop wrong(d, Code.TapeNone, "Target does not support branch tracing."); } },
+        (C_RECORD_BTRACE_BTS) { if (raw is_recording(d)) { drop record(d); } else { drop wrong(d, Code.TapeNone, "Target does not support branch tracing."); } },
+        (C_RECORD_BTRACE_PT) { if (raw is_recording(d)) { drop record(d); } else { drop wrong(d, Code.TapeNone, "Target does not support branch tracing."); } },
+        (C_RECORD_STOP) { drop record_stop(d); },
+        (C_RECORD_DELETE) { drop record_delete(d); },
+        (C_RECORD_GOTO) { drop record_goto(d, words, 0i64); },
+        (C_RECORD_GOTO_BEGIN) { drop record_goto(d, "", 0i64 - 1i64); },
+        (C_RECORD_GOTO_END) { drop record_goto(d, "", 1i64); },
+        (C_INFO_RECORD) { drop info_record(d); },
+        (C_BOOKMARK) { drop bookmark(d); },
+        (C_GOTO_BOOKMARK) { drop goto_bookmark(d, words); },
+        (C_DELETE_BOOKMARK) { drop delete_bookmarks(d, words); },
+        (C_INFO_BOOKMARKS) { drop info_bookmarks(d, words); },
+        (C_REVERSE_CONTINUE) { if (raw can_go_back(d)) { drop continue_backwards(d, words); } },
+        (C_REVERSE_STEP) { if (raw can_go_back(d)) { drop steps_back(d, words, BackBy.Line); } },
+        (C_REVERSE_NEXT) { if (raw can_go_back(d)) { drop steps_back(d, words, BackBy.LineOver); } },
+        (C_REVERSE_STEPI) { if (raw can_go_back(d)) { drop steps_back(d, words, BackBy.Insn); } },
+        (C_REVERSE_NEXTI) { if (raw can_go_back(d)) { drop steps_back(d, words, BackBy.InsnOver); } },
+        (C_REVERSE_FINISH) { if (raw can_go_back(d)) { drop finish_back(d); } },
+        (*) { pass false; }
+    }
+    pass true;
+};

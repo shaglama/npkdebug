@@ -45,7 +45,7 @@ use "../lang/npk.npk".*;
 use "../front/colours.npk".*;
 use "../run/forks.npk".*;
 
-func:how_often = int64(Desk->:d, string:words) never fails {
+pub func:how_often = int64(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { pass 1i64; }
     ValueId:v = raw value_of_words(d, words);
     if (d.failed) { pass 0i64; }
@@ -53,12 +53,13 @@ func:how_often = int64(Desk->:d, string:words) never fails {
 };
 
 // The function whose code runs, whatever was folded into it.
-func:function_of = DieRef(Desk->:d) never fails { discard(raw has_frame(d, 0i64)); pass d.s.frames[d.frames[1i64].physical].entry; };
-func:same_entry = bool(DieRef:a, DieRef:b) pure never fails { pass a.of.i == b.of.i && a.at == b.at; };
+pub func:function_of = DieRef(Desk->:d) never fails { discard(raw has_frame(d, 0i64)); pass d.s.frames[d.frames[1i64].physical].entry; };
+pub func:same_entry = bool(DieRef:a, DieRef:b) pure never fails { pass a.of.i == b.of.i && a.at == b.at; };
 
 // Whether a step is still in the function where it began, so that the line says enough. On the way it may have come through a line of
 // another file.
 func:ended_in_line = bool(Desk->:d, Begun_->:b, DieRef:from_) never fails {
+    if (!(raw has_frame(d, 0i64))) { pass false; }
     int64:row = d.frames[1i64].physical;
     FrameLine:l = raw frame_line(d, FrameId{ i: 1i64 });
     pass d.frames[row].cfa == b.cfa && row - 1i64 == b.folded && (raw same_entry(from_, raw function_of(d))) && (raw same_entry(b.within, is (row > 1i64) : d.frames[1i64].folded_at : NO_DIE)) && (l.file == b.file || b.file == 0i64);
@@ -99,7 +100,9 @@ func:step_lines = NIL(Desk->:d, string:words, StepKind:kind) never fails {
         int64:row = d.frames[1i64].physical;
         in_line = raw ended_in_line(d, @b, from_);
     }
-    if (count > 0i64) { drop report_stop(d, before, in_line); }
+    // No step at all shows where it stands
+    if (count < 1i64) { d.run.why = Why.Step; }
+    drop report_stop(d, before, in_line);
     pass NIL;
 };
 func:note_inside = NIL(Desk->:d) never fails {
@@ -107,8 +110,13 @@ func:note_inside = NIL(Desk->:d) never fails {
     for (int64:i in 1i64...d.frames[1i64].physical) { drop list_push(@d.run.inside, d.frames[i].folded_at); }
     pass NIL;
 };
-func:choose_innermost = NIL(Desk->:d) never fails { d.s.here_frame = NO_FRAME; pass NIL; };
+pub func:choose_innermost = NIL(Desk->:d) never fails { d.s.here_frame = NO_FRAME; pass NIL; };
 
+func:insn_in_line = bool(Desk->:d, Begun_->:b, DieRef:from_, DieRef:shown) never fails {
+    discard(raw has_frame(d, 0i64));
+    int64:row = d.frames[1i64].physical;
+    pass (raw same_entry(from_, raw function_of(d))) && (raw same_entry(shown, d.s.frames[1i64].entry)) && d.s.frames[1i64].function == b.function && (d.frames[row].cfa == b.cfa || !d.frames[row].has_cfa);
+};
 func:step_insns = NIL(Desk->:d, string:words, bool:over) never fails {
     if (!(raw needs_process(d))) { pass NIL; }
     int64:count = raw how_often(d, words);
@@ -122,14 +130,19 @@ func:step_insns = NIL(Desk->:d, string:words, bool:over) never fails {
         DieRef:from_ = raw function_of(d);
         DieRef:shown = d.s.frames[1i64].entry;
         Begun_:b = raw begin_step(d);
-        if (!(raw step_insn(d, over))) { if (d.failed && i == 0i64) { d.s.here_frame = chosen; } drop report_stop(d, before, false); pass NIL; }
+        if (!(raw step_insn(d, over))) {
+            if (d.failed && i == 0i64) { d.s.here_frame = chosen; }
+            // Where the recording ends under a later one of several steps, the line says enough
+            drop report_stop(d, before, i > 0i64 && !over && d.run.why == Why.Tape && (raw insn_in_line(d, @b, from_, shown)));
+            pass NIL;
+        }
         d.run.midway = true;
         d.run.why = Why.Step;
-        discard(raw has_frame(d, 0i64));
-        int64:row = d.frames[1i64].physical;
-        in_line = (raw same_entry(from_, raw function_of(d))) && (raw same_entry(shown, d.s.frames[1i64].entry)) && d.s.frames[1i64].function == b.function && (d.frames[row].cfa == b.cfa || !d.frames[row].has_cfa);
+        in_line = raw insn_in_line(d, @b, from_, shown);
     }
-    if (count > 0i64) { drop report_stop(d, before, in_line); }
+    // No step at all shows where it stands
+    if (count < 1i64) { d.run.why = Why.Step; }
+    drop report_stop(d, before, in_line);
     pass NIL;
 };
 
@@ -356,6 +369,7 @@ func:jump = NIL(Desk->:d, string:words) never fails {
     }
     if (d.by_hand) { drop say(d, "Continuing at "); drop say_hex(d, places[0i64].address); drop say_line(d, "."); }
     if (raw register_is_shut(d, RIP)) { pass NIL; }
+    if (!(raw register_may_change(d, RIP))) { pass NIL; }
     drop set_pc(d, d.s.here_thread, places[0i64].address);
     drop forget_frames(d);
     d.run.fresh = true;
@@ -398,6 +412,7 @@ func:return_from = NIL(Desk->:d, string:words) never fails {
     if (!(raw typed_or_else(d, raw buf_take(@q), "Not confirmed"))) { pass NIL; }
     if (v.i != 0i64 && (raw is_rust_entry(d, function))) { v = raw as_brought(d, v); t = raw value_type(d, v); }
     if (raw register_is_shut(d, RBP)) { pass NIL; }
+    if (!(raw register_may_change(d, RBP))) { pass NIL; }
     // The registers that the caller had
     int64:row = f.i + 1i64;
     while (row < d.frames.count) decreases d.frames.count - row { if (d.frames[row].physical == row) { break; } row = row + 1i64; }

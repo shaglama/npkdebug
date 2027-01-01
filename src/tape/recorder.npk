@@ -1,0 +1,566 @@
+// Makes the tape while the program runs (plan doc 04 §3, WP-46).
+//
+// The program runs as always, but each system call stops it at its beginning and at its end. What the call gave back and what it wrote
+// goes onto the tape, and the program goes on; whoever waits for news of it hears nothing of that.
+
+mod:recorder;
+
+use "../contracts/linux_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../live/memory.npk".*;
+use "./tape_store.npk".*;
+use "./task.npk".*;
+use "./inputs.npk".*;
+use "./call_table.npk".*;
+
+// --- what's written -----------------------------------------------------------------------------------------------------------------------------
+
+pub fixed int64:MOST_AT_ONCE = 268435456i64;
+// Puts a piece of the program's memory onto the tape.
+pub func:note_memory = NIL(Live->:l, Tape->:x, uint64:at, int64:n) never fails {
+    if (n <= 0i64 || at == 0u64 || n > MOST_AT_ONCE) { pass NIL; }
+    Block:b = raw tape_room(x, n);
+    int64:got = raw read_memory(l, x.task, at, b, 0i64, n);
+    if (got > 0i64) { drop list_push(@x.writes, TapeWrite{ to: at, len: got, at: b.at }); }
+    pass NIL;
+};
+func:word_there = uint64(Live->:l, Tape->:x, uint64:at, int64:n) never fails {
+    Block:b = Block{ at: x.work.at + 32768i64, len: 16i64 };
+    drop put64(b, 0i64, 0u64);
+    if ((raw read_memory(l, x.task, at, b, 0i64, n)) != n) { pass 0u64; }
+    pass raw get64(b, 0i64);
+};
+func:argument = uint64(Block:regs, int64:i) never fails {
+    pass is (i == 0i64) : raw get64(regs, U_RDI) : is (i == 1i64) : raw get64(regs, U_RSI) : is (i == 2i64) : raw get64(regs, U_RDX) : is (i == 3i64) : raw get64(regs, U_R10) : is (i == 4i64) : raw get64(regs, U_R8) : raw get64(regs, U_R9);
+};
+// The pieces of an array of `struct iovec`, as far as `n` bytes go.
+func:note_pieces = NIL(Live->:l, Tape->:x, uint64:at, int64:count, int64:n) never fails {
+    int64:left_ = n;
+    for (int64:i in 0i64...(is (count > 1024i64) : 1024i64 : count)) {
+        if (left_ <= 0i64) { continue; }
+        uint64:to = raw word_there(l, x, at +% ((i * 16i64) =>! uint64), 8i64);
+        int64:len = ((raw word_there(l, x, at +% (((i * 16i64) + 8i64) =>! uint64), 8i64)) & 4611686018427387903u64) =>! int64;
+        int64:own = is (len < left_) : len : left_;
+        drop note_memory(l, x, to, own);
+        left_ = left_ - own;
+    }
+    pass NIL;
+};
+// `struct msghdr` and what it points to.
+func:note_message = NIL(Live->:l, Tape->:x, uint64:at, int64:n) never fails {
+    drop note_memory(l, x, at, 56i64);
+    drop note_memory(l, x, raw word_there(l, x, at, 8i64), ((raw word_there(l, x, at +% 8u64, 4i64)) & 65535u64) =>! int64);
+    drop note_pieces(l, x, raw word_there(l, x, at +% 16u64, 8i64), ((raw word_there(l, x, at +% 24u64, 8i64)) & 65535u64) =>! int64, n);
+    drop note_memory(l, x, raw word_there(l, x, at +% 32u64, 8i64), ((raw word_there(l, x, at +% 40u64, 8i64)) & 1048575u64) =>! int64);
+    pass NIL;
+};
+// All that a call wrote, by its row of the table.
+func:note_writes = NIL(Live->:l, Tape->:x, string:row, int64:number, Block:regs, int64:gave) never fails {
+    int64:i = 0i64;
+    while (i < row.len) decreases row.len - i {
+        int64:ends = raw find_byte(row, 32u8, i);
+        if (ends < 0i64) { ends = row.len; }
+        string:w = raw copy_of(raw part(row, i, ends));
+        i = ends + 1i64;
+        uint8:c = raw byte_at(w, 0i64);
+        if (raw is_digit(c)) {
+            if (gave < 0i64) { continue; }
+            uint64:to = raw argument(regs, (c - 48u8) => int64);
+            uint8:how = raw byte_at(w, 1i64);
+            Number:n = raw digits(w, 2i64, 10u64);
+            int64:len = n.value =>! int64;
+            int64:times = raw find_byte(w, 42u8, 2i64);        // `r*12`
+            int64:by = raw find_byte(w, 64u8, 2i64);           // `*8@1`
+            if (how == 114u8) { len = gave * (is (times > 0i64) : (raw digits(w, times + 1i64, 10u64)).value =>! int64 : 1i64); }
+            else if (by > 0i64) { len = len * (((raw argument(regs, (raw digits(w, by + 1i64, 10u64)).value =>! int64)) & 16777215u64) =>! int64); }
+            drop note_memory(l, x, to, len);
+            continue;
+        }
+        if (gave < 0i64 && c != 70u8) { continue; }
+        if (c == 65u8) {                                       // A: an address, and where its length stands
+            int64:k = ((raw byte_at(w, 1i64)) - 48u8) => int64;
+            uint64:len_at = raw argument(regs, k + 1i64);
+            if (len_at == 0u64) { continue; }
+            drop note_memory(l, x, len_at, 4i64);
+            drop note_memory(l, x, raw argument(regs, k), ((raw word_there(l, x, len_at, 4i64)) & 65535u64) =>! int64);
+        }
+        else if (c == 86u8) { drop note_pieces(l, x, raw argument(regs, 1i64), ((raw argument(regs, 2i64)) & 65535u64) =>! int64, gave); }      // V
+        else if (c == 77u8) { drop note_message(l, x, raw argument(regs, 1i64), gave); }                                                       // M
+        else if (c == 82u8) {                                  // R: several messages, 64 bytes each
+            for (int64:k in 0i64...(is (gave > 1024i64) : 1024i64 : gave)) {
+                uint64:at = (raw argument(regs, 1i64)) +% ((k * 64i64) =>! uint64);
+                drop note_memory(l, x, at +% 56u64, 4i64);
+                if (number == 299i64) { drop note_message(l, x, at, (raw word_there(l, x, at +% 56u64, 4i64)) =>! int64); }
+            }
+        }
+        else if (c == 70u8) {                                  // F: sets of files
+            int64:bytes = ((((raw argument(regs, 0i64)) & 1048575u64) =>! int64) + 63i64) / 64i64 * 8i64;
+            for (int64:k in 1i64...4i64) { drop note_memory(l, x, raw argument(regs, k), bytes); }
+            drop note_memory(l, x, raw argument(regs, 4i64), 16i64);
+        }
+        else if (c == 78u8) { drop note_memory(l, x, raw argument(regs, 2i64), ((((raw argument(regs, 1i64)) +% 4095u64) >> 12u64) & 16777215u64) =>! int64); }      // N
+        else if (c == 73u8) {                                  // I: the number of an ioctl says how much it writes, but for the old ones
+            uint64:what = (raw argument(regs, 1i64)) & 4294967295u64;
+            int64:len = ((what >> 16u64) & 16383u64) =>! int64;
+            bool:writes_ = (what >> 30u64) >= 2u64;
+            if (what >= 21505u64 && what <= 21600u64) { writes_ = true; len = is (what == 21505u64) : 36i64 : is (what == 21519u64 || what == 21531u64) : 4i64 : 8i64; }
+            if (writes_) { drop note_memory(l, x, raw argument(regs, 2i64), len); }
+        }
+        else if (c == 67u8) {                                  // C: fcntl
+            uint64:what = raw argument(regs, 1i64);
+            if (what == 5u64 || what == 36u64) { drop note_memory(l, x, raw argument(regs, 2i64), 32i64); }
+            if (what == 16u64 || what == 1036u64) { drop note_memory(l, x, raw argument(regs, 2i64), 8i64); }
+        }
+        else if (c == 80u8) {                                  // P: prctl
+            uint64:what = raw argument(regs, 0i64);
+            if (what == 16u64) { drop note_memory(l, x, raw argument(regs, 1i64), 16i64); }
+            else if (what == 2u64 || what == 5u64 || what == 9u64 || what == 11u64 || what == 19u64 || what == 25u64 || what == 37u64 || what == 40u64) { drop note_memory(l, x, raw argument(regs, 1i64), is (what == 40u64) : 8i64 : 4i64); }
+        }
+        else if (c == 71u8) { uint64:what = raw argument(regs, 0i64); if (what == 4099u64 || what == 4100u64) { drop note_memory(l, x, raw argument(regs, 1i64), 8i64); } }      // G
+        else if (c == 33u8 && number == 9i64) {                // what a file put there
+            bool:of_file = ((raw argument(regs, 3i64)) & 32u64) == 0u64;
+            if (of_file) { drop note_memory(l, x, gave =>! uint64, ((raw argument(regs, 1i64)) & 1099511627775u64) =>! int64); }
+        }
+    }
+    pass NIL;
+};
+
+// Before a call that lends the program's memory to a child, the kernel is told to note which pages are written from now on.
+func:lends = bool(Live->:l, Tape->:x, int64:number, Block:regs) never fails {
+    if (number == 58i64) { pass true; }
+    if (number == 56i64) { pass ((raw argument(regs, 0i64)) & 256u64) != 0u64; }
+    pass number == 435i64 && ((raw word_there(l, x, raw argument(regs, 0i64), 8i64)) & 256u64) != 0u64;
+};
+func:file_of = int64(Tape->:x, string:name, int64:how) never fails {
+    Buf:p = raw buf_new();
+    drop put(@p, "/proc/");
+    drop put_signed(@p, x.task);
+    drop put(@p, name);
+    pass raw k_open(raw buf_take(@p), how);
+};
+func:pages_are_clean = NIL(Tape->:x) never fails {
+    int64:f = raw file_of(x, "/clear_refs", 1i64);
+    if (f < 0i64) { pass NIL; }
+    Block:b = Block{ at: x.work.at + 46720i64, len: 16i64 };
+    drop put8(b, 0i64, 52u8);                                    // "4"
+    discard(raw k_write(f, b.at, 1i64));
+    drop k_close(f);
+    pass NIL;
+};
+// What the child has written into it, page by page. `/proc/PID/pagemap` has eight bytes for each.
+func:note_lent_pages = NIL(Live->:l, Tape->:x) never fails {
+    int64:f = raw file_of(x, "/pagemap", 0i64);
+    if (f < 0i64) { pass NIL; }
+    Block:b = raw block_new(65536i64);
+    List<Piece>:all = raw pieces_of(x.task);
+    for (int64:i in 0i64...all.count) {
+        Piece:p = all[i];
+        if (!p.writes_ || p.shared_) { continue; }
+        uint64:at = p.from_;
+        while (at < p.to) unbounded {                            // each round takes 8192 pages
+            int64:got = raw k_pread(f, b.at, 65536i64, ((at >> 12u64) *% 8u64) =>! int64);
+            if (got < 8i64) { break; }
+            for (int64:k in 0i64...(got / 8i64)) {
+                uint64:page = at +% ((k * 4096i64) =>! uint64);
+                if (page < p.to && (((raw get64(b, k * 8i64)) >> 55u64) & 1u64) == 1u64) { drop note_memory(l, x, page, 4096i64); }
+            }
+            at = at +% (((got / 8i64) * 4096i64) =>! uint64);
+        }
+    }
+    drop block_free(@b);
+    drop k_close(f);
+    pass NIL;
+};
+
+// --- events --------------------------------------------------------------------------------------------------------------------------------------
+
+func:event_of = TapeEvent(EventKind:kind, int64:number) pure never fails {
+    pass TapeEvent{ kind: kind, number: number, in_call: false, handled: false, before: 0i64, first_place: 0i64, place_count: 0i64, after: 0i64, wide: 0i64, wide_len: 0i64, first_write: 0i64, write_count: 0i64, info: 0i64, a: 0u64, b: 0u64, c: 0u64, e: 0u64 };
+};
+pub func:kept_regs = int64(Tape->:x) never fails { Block:b = raw tape_room(x, REGS_LEN); pass is (raw get_regs(x.task, b)) : b.at : 0i64; };
+func:push_event = NIL(Tape->:x, TapeEvent:given, int64:first) never fails {
+    TapeEvent:e = given;
+    e.first_write = first;
+    e.write_count = x.writes.count - first;
+    drop list_push(@x.events, e);
+    pass NIL;
+};
+// Some of the memory where a signal comes at a place that nobody can foresee. Together with the registers it says which of many passes of
+// a loop that is: what's around the stack pointer, and the program's own variables.
+pub fixed int64:NEAR = 1024i64;
+fixed uint64:MOST_OF_A_PIECE = 65536u64;
+func:note_place = NIL(Live->:l, Tape->:x, TapeEvent->:e) never fails {
+    e.first_place = x.writes.count;
+    drop note_memory(l, x, (raw get64(raw regs_in(e.before), U_RSP)) -% 128u64, NEAR);
+    List<Piece>:all = raw pieces_of(x.task);
+    int64:n = 0i64;
+    for (int64:i in 0i64...all.count) {
+        Piece:p = all[i];
+        if (!p.writes_ || p.runs_ || p.shared_ || n >= 3i64) { continue; }
+        n = n + 1i64;
+        uint64:len = p.to -% p.from_;
+        drop note_memory(l, x, p.from_, (is (len < MOST_OF_A_PIECE) : len : MOST_OF_A_PIECE) =>! int64);
+    }
+    e.place_count = x.writes.count - e.first_place;
+    pass NIL;
+};
+// Whether the program has a handler for a signal: a set, as /proc has it.
+func:is_caught = bool(Live->:l, Tape->:x, int64:signal) never fails {
+    Buf:p = raw buf_new();
+    drop put(@p, "/proc/");
+    drop put_signed(@p, x.task);
+    drop put(@p, "/status");
+    int64:f = raw k_open(raw buf_take(@p), 0i64);
+    if (f < 0i64) { pass false; }
+    Block:b = raw block_new(8192i64);
+    int64:n = raw k_read(f, b.at, 8192i64);
+    drop k_close(f);
+    bool:yes = false;
+    if (n > 0i64) {
+        string:t = raw text_at(b, 0i64, n);
+        int64:at = raw find(t, "SigCgt:\t", 0i64);
+        if (at > 0i64) { Number:set = raw digits(t, at + 8i64, 16u64); yes = ((set.value >> ((signal - 1i64) =>! uint64)) & 1u64) == 1u64; }
+    }
+    drop block_free(@b);
+    pass yes;
+};
+
+func:is_refused = bool(int64:number) pure never fails { pass number == 425i64 || number == 334i64; };      // io_uring_setup, rseq: programs do without
+func:without_a_call = NIL(Tape->:x, Block:regs) never fails {
+    Block:b = Block{ at: x.work.at + 36864i64, len: REGS_LEN };
+    drop block_copy(b, 0i64, regs, 0i64, REGS_LEN);
+    drop put_int(b, U_ORIG, 0i64 - 1i64);
+    discard(raw set_regs(x.task, b));
+    pass NIL;
+};
+// Some calls are done in another way than the program asked for, and it's not to know: memory that copies wouldn't have, and processors.
+func:is_another = bool(Tape->:x, int64:number, Block:regs) never fails {
+    if (number == 9i64) { pass ((raw argument(regs, 3i64)) & 15u64) == 8u64; }                                       // MAP_DROPPABLE
+    if (number == 28i64) { uint64:how = raw argument(regs, 2i64); pass how == 10u64 || how == 18u64; }                  // MADV_DONTFORK, MADV_WIPEONFORK
+    if (number == 203i64 || number == 204i64) { uint64:who = (raw argument(regs, 0i64)) & 4294967295u64; pass who == 0u64 || who == (x.task =>! uint64); }
+    pass false;
+};
+func:does_another = NIL(Live->:l, Tape->:x, int64:number, Block:regs) never fails {
+    Block:b = Block{ at: x.work.at + 36864i64, len: REGS_LEN };
+    drop block_copy(b, 0i64, regs, 0i64, REGS_LEN);
+    if (number == 9i64) { drop put64(b, U_R10, ((raw argument(regs, 3i64)) & ~15u64) | 2u64); }
+    if (number == 28i64) { drop put64(b, U_RDX, (raw argument(regs, 2i64)) +% 1u64); }
+    if (number == 203i64) {
+        // It stays where it is, and that's what it may have from now on
+        uint64:len = raw argument(regs, 1i64);
+        int64:n = is (len < 1024u64) : len =>! int64 : 1024i64;
+        if (x.processors_len > 0i64 && n > 0i64) { drop block_clear(x.processors, 0i64, 1024i64); discard(raw read_memory(l, x.task, raw argument(regs, 2i64), x.processors, 0i64, n)); }
+        drop put_int(b, U_ORIG, 0i64 - 1i64);
+    }
+    discard(raw set_regs(x.task, b));
+    pass NIL;
+};
+// The program stands at the beginning of a call, and is let go: some are done in another way.
+func:call_goes_on = NIL(Live->:l, Tape->:x) never fails {
+    x.call_waits = false;
+    if (!x.in_call || x.call_regs == 0i64) { pass NIL; }
+    Block:regs = raw regs_in(x.call_regs);
+    int64:number = raw int64_at(regs, U_ORIG);
+    if (raw is_refused(number)) { drop without_a_call(x, regs); }
+    else if (raw is_another(x, number, regs)) { drop does_another(l, x, number, regs); }
+    pass NIL;
+};
+
+// Lets the thread go to its next system call, or do one instruction.
+func:goes_on = int64(Live->:l, Tape->:x, int64:signal) never fails {
+    drop forget_memory(l);
+    l.said_signal = 0i64;
+    if (x.call_waits) { drop call_goes_on(l, x); }
+    int64:request = PTRACE_SYSCALL;
+    if (x.steps && !x.in_call) {
+        Block:b = Block{ at: x.work.at + 36864i64, len: REGS_LEN };
+        request = PTRACE_SINGLESTEP;
+        // A system call isn't passed over in one step, or nobody would see what it does
+        if (x.interrupted) { request = PTRACE_SYSCALL; }
+        else if (raw get_regs(x.task, b)) { if (((raw word_there(l, x, raw get64(b, U_RIP), 2i64)) & 65535u64) == 1295u64) { request = PTRACE_SYSCALL; } }
+    }
+    pass raw k_ptrace(request, x.task, 0i64, signal);
+};
+
+// A signal reaches the program now. One that has a handler is taken with one step, which ends in front of the handler's first instruction.
+// One without leaves no trace in the program, or is its end. But if somebody was told of it, `told`, the tape knows where that was.
+func:takes_signal = int64(Live->:l, Tape->:x, int64:signal, bool:told) never fails {
+    bool:was_call = x.interrupted;
+    x.in_call = false;
+    bool:handled = raw is_caught(l, x, signal);
+    if (!handled && !told) { pass raw goes_on(l, x, signal); }
+    int64:first = x.writes.count;
+    TapeEvent:e = raw event_of(EventKind.Signal, signal);
+    e.in_call = was_call;
+    e.handled = handled;
+    e.before = raw kept_regs(x);
+    if (e.before == 0i64) { pass 0i64 - ESRCH; }
+    Block:info = raw tape_room(x, 128i64);
+    if (raw read_signal(l, x.task)) { drop block_copy(info, 0i64, Block{ at: l.words.at + W_SIGNAL, len: 128i64 }, 0i64, 128i64); e.info = info.at; }
+    int64:code = raw int32_at(info, 8i64);
+    bool:is_fault = code > 0i64 && code <= 128i64 && (raw may_be_a_fault(signal)) && !was_call;
+    if (is_fault) { if (!handled) { pass raw goes_on(l, x, signal); } e.kind = EventKind.Fault; }
+    else if (!was_call) { drop note_place(l, x, @e); first = x.writes.count; }
+    if (!handled) {
+        e.after = e.before;
+        if (was_call) {
+            // The call begins anew
+            e.after = raw kept_regs(x);
+            if (e.after == 0i64) { pass 0i64 - ESRCH; }
+            Block:anew = raw regs_in(e.after);
+            drop put64(anew, U_RAX, raw get64(anew, U_ORIG));
+            drop put64(anew, U_RIP, (raw get64(anew, U_RIP)) -% 2u64);
+            drop put_int(anew, U_ORIG, 0i64 - 1i64);
+        }
+        drop push_event(x, e, first);
+        pass raw goes_on(l, x, signal);
+    }
+    x.interrupted = false;
+    int64:word = raw one_instruction(l, x.task, signal);
+    if (word < 0i64) { pass 0i64 - ESRCH; }
+    if ((raw status_of(word)).told != Told.Stopped) { x.kept_news = word; pass 0i64; }
+    e.after = raw kept_regs(x);
+    Block:now = raw regs_in(e.after);
+    uint64:sp = raw get64(now, U_RSP);
+    // What the kernel has put there: the registers, and behind them those for floating point
+    uint64:floats = raw word_there(l, x, sp +% 232u64, 8i64);
+    int64:n = 1024i64;
+    if (floats > sp && floats -% sp < 65536u64) { n = ((floats -% sp) +% ((raw word_there(l, x, floats +% 468u64, 4i64)) & 65535u64)) =>! int64; }
+    drop note_memory(l, x, sp, is (n < 1024i64) : 1024i64 : n);
+    int64:len = 0i64;
+    e.wide = raw keep_wide(l, x, x.task, @len);
+    e.wide_len = len;
+    drop push_event(x, e, first);
+    if (x.steps || (raw status_of(word)).code != SIGTRAP) { x.kept_news = word; pass 0i64; }
+    pass raw goes_on(l, x, 0i64);
+};
+pub func:may_be_a_fault = bool(int64:signal) pure never fails { pass signal == 4i64 || signal == 5i64 || signal == 7i64 || signal == 8i64 || signal == 11i64; };
+
+pub func:record_go = int64(Live->:l, Tape->:x, bool:steps, bool:wants_calls, int64:signal) never fails {
+    x.steps = steps;
+    x.wants_calls = wants_calls;
+    x.blurred = false;
+    if (x.interrupted) { x.in_call = false; }                    // the call begins anew, or a handler comes first
+    bool:told = x.told;
+    x.told = false;
+    if (signal != 0i64) { pass raw takes_signal(l, x, signal, told); }
+    pass raw goes_on(l, x, 0i64);
+};
+// A signal from outside finds the program at some place that's hard to find again. So it waits a moment for the next system call, and
+// comes during that. False if that one is news for others.
+fixed int64:PATIENCE = 10i64;            // milliseconds
+func:holds_back = bool(Live->:l, Tape->:x, int64:signal) never fails {
+    Block:info = raw tape_room(x, 128i64);
+    drop block_copy(info, 0i64, Block{ at: l.words.at + W_SIGNAL, len: 128i64 }, 0i64, 128i64);
+    x.held_info = info.at;
+    x.held_signal = signal;
+    if ((raw k_ptrace(PTRACE_SYSCALL, x.task, 0i64, 0i64)) < 0i64) { pass false; }
+    int64:word = 0i64 - 1i64;
+    for (int64:round in 0i64...PATIENCE) {
+        int64:who = raw k_wait(x.task, l.words, WALL | WNOHANG);
+        if (who == x.task) { word = raw wait_word(l.words); break; }
+        discard(raw wait_for_any(l, 0i64 - 1i64, 1i64));
+    }
+    if (word < 0i64) {
+        // It computes for long. Then it's here
+        discard(raw interrupt(l, x.task));
+        int64:who = raw k_wait(x.task, l.words, WALL);
+        while (who == 0i64 - EINTR) unbounded { who = raw k_wait(x.task, l.words, WALL); }          // signals to us don't end it
+        if (who <= 0i64) { pass true; }
+        word = raw wait_word(l.words);
+    }
+    discard(raw k_tgkill(x.task, x.task, signal));
+    Status:s = raw status_of(word);
+    if (s.told == Told.Event && s.event == PTRACE_EVENT_STOP) { pass (raw k_ptrace(PTRACE_SYSCALL, x.task, 0i64, 0i64)) >= 0i64; }
+    // Whatever else it is comes first
+    x.kept_news = word;
+    pass true;
+};
+
+fixed int64:CPUID = 4i64;
+// `rdtsc` and `cpuid` bring a SIGSEGV about while there's a tape. They get an answer from us.
+func:is_asked = int64(Live->:l, Tape->:x, Block:regs) never fails {
+    uint64:code = raw word_there(l, x, raw get64(regs, U_RIP), 3i64);
+    if ((code & 65535u64) == 12559u64) { pass 2i64; }            // 0f 31
+    if ((code & 16777215u64) == 16318735u64) { pass 3i64; }      // 0f 01 f9
+    if ((code & 65535u64) == 41487u64) { pass CPUID; }           // 0f a2
+    pass 0i64;
+};
+pub func:ticks_now = uint64(Tape->:x) never fails {
+    int64:ns = (raw k_nanoseconds(Block{ at: x.work.at + 32784i64, len: 16i64 })) - x.nanoseconds;
+    pass x.ticks +% (((ns / 1000i64) * x.ticks_per_ms) / 1000i64) =>! uint64;
+};
+func:ticks_into = NIL(Live->:l, Tape->:x, int64:task, Block:regs, int64:len) never fails {
+    if (len == CPUID) { drop cpuid_into(l, x, task, regs); pass NIL; }
+    uint64:t = raw ticks_now(x);
+    drop put64(regs, U_RAX, t & 4294967295u64);
+    drop put64(regs, U_RDX, t >> 32u64);
+    if (len == 3i64) { drop put64(regs, U_RCX, 0u64); }
+    drop put64(regs, U_RIP, (raw get64(regs, U_RIP)) +% (len =>! uint64));
+    drop put_int(regs, U_ORIG, 0i64 - 1i64);
+    discard(raw set_regs(task, regs));
+    pass NIL;
+};
+func:answer = NIL(Live->:l, Tape->:x, Block:regs, int64:len) never fails {
+    int64:first = x.writes.count;
+    drop ticks_into(l, x, x.task, regs, len);
+    TapeEvent:e = raw event_of(EventKind.Asked, len);
+    Block:b = raw tape_room(x, REGS_LEN);
+    drop block_copy(b, 0i64, regs, 0i64, REGS_LEN);
+    e.after = b.at;
+    drop push_event(x, e, first);
+    pass NIL;
+};
+
+// `rdtsc` in a function that isn't recorded, as the debugger has called it. True if it goes on.
+pub func:answers_meanwhile = bool(Live->:l, Tape->:x, Status:s) never fails {
+    if (s.told != Told.Stopped || s.code != 11i64) { pass false; }
+    int64:task = raw actor_of(l, x.task);
+    Block:regs = Block{ at: x.work.at + 36864i64, len: REGS_LEN };
+    if (!(raw get_regs(task, regs))) { pass false; }
+    int64:len = raw is_asked(l, x, regs);
+    if (len == 0i64) { pass false; }
+    drop ticks_into(l, x, task, regs, len);
+    pass (raw k_ptrace(PTRACE_CONT, task, 0i64, 0i64)) >= 0i64;
+};
+
+// It stands at the beginning of a system call, and goes back to the instruction in front of that.
+pub func:before_the_call = NIL(Live->:l, Tape->:x) never fails {
+    Block:was = raw regs_in(x.call_regs);
+    Block:b = Block{ at: x.work.at + 36864i64, len: REGS_LEN };
+    drop block_copy(b, 0i64, was, 0i64, REGS_LEN);
+    drop put_int(b, U_ORIG, 0i64 - 1i64);
+    discard(raw set_regs(x.task, b));
+    if ((raw k_ptrace(PTRACE_SYSCALL, x.task, 0i64, 0i64)) >= 0i64) {
+        int64:who = raw k_wait(x.task, l.words, WALL);
+        while (who == 0i64 - EINTR) unbounded { who = raw k_wait(x.task, l.words, WALL); }          // signals to us don't end it
+    }
+    drop put64(b, U_RAX, raw get64(was, U_ORIG));
+    drop put64(b, U_RIP, (raw get64(was, U_RIP)) -% 2u64);
+    discard(raw set_regs(x.task, b));
+    x.in_call = false;
+    x.blurred = true;
+    drop forget_memory(l);
+    pass NIL;
+};
+// What can't be recorded, or nothing: then it can.
+pub func:hindrance = string(Live->:l, Tape->:x, int64:number, Block:regs) never fails {
+    if (number == 56i64 || number == 435i64) {
+        uint64:flags = is (number == 56i64) : raw argument(regs, 0i64) : raw word_there(l, x, raw argument(regs, 0i64), 8i64);
+        if ((flags & 65536u64) != 0u64) { pass raw copy_of("a second thread"); }
+        if ((flags & 256u64) != 0u64 && (flags & 16384u64) == 0u64) { pass raw copy_of("another process with the same memory"); }
+        pass "";
+    }
+    if (number == 9i64) {
+        uint64:flags = raw argument(regs, 3i64);
+        if ((flags & 15u64) != 2u64 && (flags & 15u64) != 8u64 && ((raw argument(regs, 2i64)) & 2u64) != 0u64) { pass raw copy_of("memory that it shares with others"); }
+        pass "";
+    }
+    if (number == 59i64 || number == 322i64) { pass raw copy_of("another program in its place"); }
+    if ((raw call_row(number)).len > 0i64) { pass ""; }
+    Buf:b = raw buf_new();
+    drop put(@b, "system call ");
+    drop put_signed(@b, number);
+    pass raw buf_take(@b);
+};
+// And what it's told. `now` is what it has in its registers behind the call.
+func:did_another = int64(Live->:l, Tape->:x, int64:number, Block:was, Block:now) never fails {
+    drop put64(now, U_R10, raw get64(was, U_R10));
+    drop put64(now, U_RDX, raw get64(was, U_RDX));
+    if (number == 203i64) { drop put64(now, U_RAX, 0u64); drop put64(now, U_ORIG, 203u64); }
+    int64:gave = raw int64_at(now, U_RAX);
+    if (number == 204i64 && gave > 0i64 && gave <= x.processors_len) { discard(raw write_memory(l, x.task, raw argument(was, 2i64), x.processors, 0i64, gave)); }
+    discard(raw set_regs(x.task, now));
+    pass gave;
+};
+
+// Hears what the recorded thread has to say. True if that was only for the tape, and the thread goes on. Else `n` is for others.
+pub func:record_hears = bool(Live->:l, Tape->:x, News->:n) never fails {
+    Status:s = n.status;
+    if (s.told == Told.SystemCall) {
+        if (!x.in_call) {
+            int64:first_regs = x.call_regs;
+            x.call_regs = raw kept_regs(x);
+            if (x.call_regs == 0i64) { pass false; }
+            x.in_call = true;
+            Block:regs = raw regs_in(x.call_regs);
+            int64:number = raw int64_at(regs, U_ORIG);
+            // The rest of one that a signal has ended has a number of its own, and is still the same one
+            if (number == 219i64 && x.interrupted && first_regs != 0i64) { x.call_regs = first_regs; x.interrupted = false; pass (raw goes_on(l, x, 0i64)) >= 0i64; }
+            x.interrupted = false;
+            if (number == 60i64 || number == 231i64) { drop before_the_call(l, x); n.status = Status{ told: Told.Event, code: SIGTRAP, event: TAPE_EXIT }; pass false; }
+            string:why = raw hindrance(l, x, number, regs);
+            if (why.len > 0i64 && !(raw is_refused(number))) { x.stopped_for = move(why); drop before_the_call(l, x); n.status = Status{ told: Told.Event, code: SIGTRAP, event: TAPE_STOPS }; pass false; }
+            if (raw lends(l, x, number, regs)) { drop pages_are_clean(x); }
+            x.call_waits = true;
+            if (x.wants_calls) { pass false; }
+            pass (raw goes_on(l, x, 0i64)) >= 0i64;
+        }
+        x.in_call = false;
+        int64:first = x.writes.count;
+        Block:was = raw regs_in(x.call_regs);
+        int64:number = raw int64_at(was, U_ORIG);
+        TapeEvent:e = raw event_of(EventKind.Call, number);
+        e.after = raw kept_regs(x);
+        if (e.after == 0i64) { pass false; }
+        Block:now = raw regs_in(e.after);
+        int64:gave = raw int64_at(now, U_RAX);
+        if (raw is_refused(number)) { gave = 0i64 - ENOSYS; drop put_int(now, U_RAX, gave); drop put_int(now, U_ORIG, number); discard(raw set_regs(x.task, now)); }
+        else if (raw is_another(x, number, was)) { gave = raw did_another(l, x, number, was, now); }
+        // A signal has come meanwhile: the program sees nothing of this end, for the call begins anew or the handler comes first
+        if (raw is_restarted(gave)) { x.in_call = true; x.interrupted = true; pass (raw goes_on(l, x, 0i64)) >= 0i64; }
+        string:row = raw call_row(number);
+        e.a = raw argument(was, 0i64);
+        e.b = raw argument(was, 1i64);
+        e.c = raw argument(was, 2i64);
+        e.e = raw argument(was, 3i64);
+        if (raw same(row, "S")) { int64:len = 0i64; e.wide = raw keep_wide(l, x, x.task, @len); e.wide_len = len; }
+        drop forget_memory(l);
+        drop note_writes(l, x, row, number, was, gave);
+        if (gave > 0i64 && (raw lends(l, x, number, was))) { drop note_lent_pages(l, x); }
+        // Where the new process's number goes, and the file that stands for it
+        if (gave > 0i64 && number == 56i64 && (e.a & 1052672u64) != 0u64) { drop note_memory(l, x, e.c, 4i64); }
+        if (gave > 0i64 && number == 435i64) {
+            uint64:flags = raw word_there(l, x, e.a, 8i64);
+            if ((flags & 4096u64) != 0u64) { drop note_memory(l, x, raw word_there(l, x, e.a +% 8u64, 8i64), 4i64); }
+            if ((flags & 1048576u64) != 0u64) { drop note_memory(l, x, raw word_there(l, x, e.a +% 24u64, 8i64), 4i64); }
+        }
+        drop push_event(x, e, first);
+        if (x.steps) { n.status = raw tell_step(l, x, false); pass false; }
+        if (x.wants_calls) { pass false; }
+        pass (raw goes_on(l, x, 0i64)) >= 0i64;
+    }
+    if (s.told != Told.Stopped || s.code == SIGTRAP) { pass false; }
+    if (s.code == 11i64) {
+        Block:regs = Block{ at: x.work.at + 36864i64, len: REGS_LEN };
+        if (raw get_regs(x.task, regs)) {
+            int64:len = raw is_asked(l, x, regs);
+            if (len > 0i64) {
+                drop answer(l, x, regs, len);
+                if (x.steps) { n.status = raw tell_step(l, x, false); pass false; }
+                pass (raw goes_on(l, x, 0i64)) >= 0i64;
+            }
+        }
+    }
+    if (x.held_signal == s.code) {
+        // It has waited, and comes now with what it came with
+        x.held_signal = 0i64;
+        drop block_copy(l.words, W_SIGNAL, Block{ at: x.held_info, len: 128i64 }, 0i64, 128i64);
+        discard(raw write_signal(l, x.task));
+        pass false;
+    }
+    if (x.in_call || x.steps || x.held_signal != 0i64 || !(raw read_signal(l, x.task))) { pass false; }
+    int64:code = raw signal_code(l);
+    if (code > 0i64 && code <= 128i64 && (raw may_be_a_fault(s.code))) { pass false; }
+    // Right behind a system call it's easy to find
+    if (x.events.count > 0i64) {
+        TapeEvent:e = x.events[x.events.count - 1i64];
+        Block:regs = Block{ at: x.work.at + 36864i64, len: REGS_LEN };
+        if (e.kind == EventKind.Call && (raw get_regs(x.task, regs))) { if (raw same_regs(regs, raw regs_in(e.after))) { pass false; } }
+    }
+    pass raw holds_back(l, x, s.code);
+};

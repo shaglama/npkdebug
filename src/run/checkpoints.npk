@@ -69,6 +69,13 @@ func:put_register = NIL(Desk->:d, ThreadId:t, int64:reg, int64:v) never fails {
 struct:Done_ = { bool:good; int64:value; int64:made; };        // `made` is a process that the call has made
 // Has the chosen thread do a system call where it stands, and puts everything back as it was.
 func:call_there = Done_(Desk->:d, int64:number, int64:a, int64:b, int64:c) never fails {
+    bool:was = d.g.tape.paused;
+    d.g.tape.paused = true;                                      // it's our doing, and no business of a recording
+    Done_:r = raw call_untaped(d, number, a, b, c);
+    d.g.tape.paused = was;
+    pass r;
+};
+func:call_untaped = Done_(Desk->:d, int64:number, int64:a, int64:b, int64:c) never fails {
     Done_:none = Done_{ good: false, value: 0i64, made: 0i64 };
     ThreadId:t = d.s.here_thread;
     int64:task = d.s.threads[t.i].task;

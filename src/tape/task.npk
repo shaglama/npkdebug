@@ -1,0 +1,267 @@
+// What recording and playing have in common: the registers of a thread as the kernel has them, and system calls of ours in it
+// (plan doc 04 §3, WP-46).
+//
+// All of this is below the rows of Session: what's kept there of a thread's registers was written back before it went on, and is read anew
+// when it stops for somebody.
+
+mod:task;
+
+use "../contracts/linux_spec.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../live/memory.npk".*;
+use "../io/text.npk".*;
+use "./tape_store.npk".*;
+
+pub fixed int64:REGS_LEN = 216i64;
+// Where each register stands among them
+pub fixed int64:U_RBX = 40i64;
+pub fixed int64:U_R10 = 56i64;
+pub fixed int64:U_R9 = 64i64;
+pub fixed int64:U_R8 = 72i64;
+pub fixed int64:U_RAX = 80i64;
+pub fixed int64:U_RCX = 88i64;
+pub fixed int64:U_RDX = 96i64;
+pub fixed int64:U_RSI = 104i64;
+pub fixed int64:U_RDI = 112i64;
+pub fixed int64:U_ORIG = 120i64;
+pub fixed int64:U_RIP = 128i64;
+pub fixed int64:U_FLAGS = 144i64;
+pub fixed int64:U_RSP = 152i64;
+
+// What the tape says to whoever listens, besides what the kernel says
+pub fixed int64:TAPE_END = 201i64;       // the copy has come to where it was to go, or to the end of its part of the tape
+pub fixed int64:TAPE_EXIT = 202i64;      // the program is about to end
+pub fixed int64:TAPE_STOPS = 203i64;     // something came that can't be recorded
+pub fixed int64:TAPE_WRONG = 204i64;     // the copy did something else than the program
+pub fixed int64:TAPE_COPY = 205i64;      // it's time for another copy
+pub fixed int64:TAPE_QUIT = 207i64;      // somebody doesn't want to wait any longer
+pub fixed int64:TAPE_EVENT = 206i64;     // the event is done that somebody waits for
+
+pub func:regs_in = Block(int64:at) pure never fails { pass Block{ at: at, len: REGS_LEN }; };
+pub func:get_regs = bool(int64:task, Block:b) never fails { pass (raw k_ptrace(PTRACE_GETREGS, task, 0i64, b.at)) >= 0i64; };
+pub func:set_regs = bool(int64:task, Block:b) never fails { pass (raw k_ptrace(PTRACE_SETREGS, task, 0i64, b.at)) >= 0i64; };
+// The kernel begins a call anew that a signal has ended, when it goes back to the program with such registers. Nobody wants that of a copy.
+pub func:no_call_anew = NIL(Block:b) never fails {
+    int64:gave = raw int64_at(b, U_RAX);
+    if (gave >= 0i64 - 516i64 && gave <= 0i64 - 512i64) { drop put_int(b, U_ORIG, 0i64 - 1i64); }
+    pass NIL;
+};
+pub func:set_wide = bool(Live->:l, int64:task, int64:at, int64:len) never fails {
+    drop put_int(l.words, W_VECTOR, at);
+    drop put_int(l.words, W_VECTOR + 8i64, len);
+    pass (raw k_ptrace(PTRACE_SETREGSET, task, NT_X86_XSTATE =>! int64, l.words.at + W_VECTOR)) >= 0i64;
+};
+// The area of XSAVE into the pool. The answer is where it is; `len` says how much.
+pub func:keep_wide = int64(Live->:l, Tape->:x, int64:task, int64->:len) never fails {
+    (<-len) = 0i64;
+    if (x.work.len == 0i64) { x.work = raw block_new(65536i64); }
+    drop put_int(l.words, W_VECTOR, x.work.at);
+    drop put_int(l.words, W_VECTOR + 8i64, 32768i64);
+    if ((raw k_ptrace(PTRACE_GETREGSET, task, NT_X86_XSTATE =>! int64, l.words.at + W_VECTOR)) < 0i64) { pass 0i64; }
+    int64:n = raw int64_at(l.words, W_VECTOR + 8i64);
+    if (n <= 0i64 || n > 32768i64) { pass 0i64; }
+    Block:b = raw tape_room(x, n);
+    drop block_copy(b, 0i64, x.work, 0i64, n);
+    (<-len) = n;
+    pass b.at;
+};
+pub func:same_regs = bool(Block:a, Block:b) never fails {
+    // All but the number of the last call, and the flags that only stepping sets
+    for (int64:i in 0i64...23i64) {
+        uint64:u = raw get64(a, i * 8i64);
+        uint64:v = raw get64(b, i * 8i64);
+        if (i * 8i64 == U_ORIG) { continue; }
+        if (i * 8i64 == U_FLAGS) { u = u & ~65792u64; v = v & ~65792u64; }
+        if (u != v) { pass false; }
+    }
+    pass true;
+};
+
+// What a system call gives that a signal has ended: then it begins anew, unless a handler comes first. The program never sees it.
+pub func:is_restarted = bool(int64:gave) pure never fails { pass gave == 0i64 - 512i64 || gave == 0i64 - 513i64 || gave == 0i64 - 514i64 || gave == 0i64 - 516i64; };
+// What a word of waitpid says, as news that wait.
+pub func:event_word = int64(int64:event) pure never fails { pass (event << 16i64) | (SIGTRAP << 8i64) | 127i64; };
+// A step has led over an event of the tape, such as a system call, or into the handler of a signal, `enters`. The kernel has nothing to
+// say of that as a step, so it's said here, in its words.
+pub func:tell_step = Status(Live->:l, Tape->:x, bool:enters) never fails {
+    Block:b = Block{ at: x.work.at + 46848i64, len: 128i64 };
+    drop block_clear(b, 0i64, 128i64);
+    drop put32(b, 0i64, SIGTRAP =>! uint32);
+    drop put32(b, 8i64, (is (enters) : ENTERED : TRAP_TRACE) =>! uint32);
+    l.said_signal = b.at;
+    l.said_for = x.task;
+    pass Status{ told: Told.Stopped, code: SIGTRAP, event: 0i64 };
+};
+pub fixed int64:STEP_DONE = 1407i64;     // SIGTRAP << 8 | 127
+
+// One instruction of the thread, whatever it is: a system call is done too. The word of waitpid, or -1.
+pub func:one_instruction = int64(Live->:l, int64:task, int64:signal) never fails {
+    drop forget_memory(l);
+    if ((raw k_ptrace(PTRACE_SINGLESTEP, task, 0i64, signal)) < 0i64) { pass 0i64 - 1i64; }
+    int64:who = raw k_wait(task, l.words, WALL);
+    while (who == 0i64 - EINTR) unbounded { who = raw k_wait(task, l.words, WALL); }          // signals to us don't end it
+    pass is (who <= 0i64) : 0i64 - 1i64 : raw wait_word(l.words);
+};
+// Has the thread do a system call, at a place where `syscall` stands. Its registers are another call's afterwards.
+pub func:call_in = int64(Live->:l, Tape->:x, int64:task, Block:regs, int64:number, uint64[6]:args, int64->:made) never fails {
+    (<-made) = 0i64;
+    if (x.work.len == 0i64) { x.work = raw block_new(65536i64); }
+    Block:b = Block{ at: x.work.at + 40960i64, len: REGS_LEN };
+    drop block_copy(b, 0i64, regs, 0i64, REGS_LEN);
+    drop put_int(b, U_RAX, number);
+    drop put_int(b, U_ORIG, 0i64 - 1i64);
+    drop put64(b, U_RDI, args[0i64]);
+    drop put64(b, U_RSI, args[1i64]);
+    drop put64(b, U_RDX, args[2i64]);
+    drop put64(b, U_R10, args[3i64]);
+    drop put64(b, U_R8, args[4i64]);
+    drop put64(b, U_R9, args[5i64]);
+    if (!(raw set_regs(task, b))) { pass 0i64 - ESRCH; }
+    // A signal may come first. It's sent once more
+    int64[8]:late = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+    for (int64:turn in 0i64...16i64) {
+        int64:w = raw one_instruction(l, task, 0i64);
+        if (w < 0i64) { pass 0i64 - ESRCH; }
+        Status:s = raw status_of(w);
+        if (s.told == Told.Event && s.event != PTRACE_EVENT_STOP) { (<-made) = raw event_message(l, task); continue; }
+        if (s.told == Told.Event) { continue; }
+        if (s.told != Told.Stopped) { pass 0i64 - ESRCH; }
+        // Behind a call that was left out there's a stop of its own, in front of ours
+        if (s.code == SIGTRAP) { if (raw get_regs(task, b)) { if ((raw get64(b, U_RIP)) == (raw get64(regs, U_RIP))) { continue; } } break; }
+        late[turn % 8i64] = s.code;
+    }
+    if (!(raw get_regs(task, b))) { pass 0i64 - ESRCH; }
+    for (int64:i in 0i64...8i64) { if (late[i] != 0i64) { discard(raw k_tgkill(task, task, late[i])); } }
+    pass raw int64_at(b, U_RAX);
+};
+// The same where no `syscall` stands: it's put there for a moment, and all is as it was afterwards.
+pub func:call_here = int64(Live->:l, Tape->:x, int64:task, int64:number, uint64[6]:args, int64->:made) never fails {
+    if (x.work.len == 0i64) { x.work = raw block_new(65536i64); }
+    Block:regs = Block{ at: x.work.at + 41216i64, len: REGS_LEN };
+    Block:code = Block{ at: x.work.at + 41472i64, len: 16i64 };
+    if (!(raw get_regs(task, regs))) { pass 0i64 - ESRCH; }
+    uint64:pc = raw get64(regs, U_RIP);
+    if ((raw read_memory(l, task, pc, code, 0i64, 2i64)) != 2i64) { pass 0i64 - EFAULT; }
+    drop put16(code, 8i64, 1295u16);                             // 0f 05
+    if ((raw write_memory(l, task, pc, code, 8i64, 2i64)) != 2i64) { pass 0i64 - EFAULT; }
+    int64:r = raw call_in(l, x, task, regs, number, args, made);
+    discard(raw write_memory(l, task, pc, code, 0i64, 2i64));
+    int64:n = <-made;
+    if (n != 0i64) {
+        // The copy has our instruction too, and the registers of the call. Its first stop is its own
+        if ((raw k_wait(n, l.words, WALL)) == n) { }
+        discard(raw write_memory(l, n, pc, code, 0i64, 2i64));
+        drop block_copy(Block{ at: x.work.at + 40960i64, len: REGS_LEN }, 0i64, regs, 0i64, REGS_LEN);
+        drop no_call_anew(Block{ at: x.work.at + 40960i64, len: REGS_LEN });
+        discard(raw set_regs(n, Block{ at: x.work.at + 40960i64, len: REGS_LEN }));
+    }
+    discard(raw set_regs(task, regs));
+    drop forget_memory(l);
+    pass r;
+};
+pub fixed int64:NR_CLONE_HERE = 56i64;
+pub fixed uint64:COPY_FLAGS = 32785u64;                         // CLONE_PARENT | SIGCHLD
+// A copy of a process that stands still, or 0.
+pub func:copy_of_task = int64(Live->:l, Tape->:x, int64:task) never fails {
+    int64:made = 0i64;
+    uint64[6]:args = [COPY_FLAGS, 0u64, 0u64, 0u64, 0u64, 0u64];
+    discard(raw call_here(l, x, task, NR_CLONE_HERE, args, @made));
+    pass made;
+};
+pub func:end_copy = NIL(Live->:l, int64:process) never fails {
+    if (process <= 0i64) { pass NIL; }
+    if ((raw k_kill(process, SIGKILL)) < 0i64) { pass NIL; }
+    // ends when the kernel has told of its end, or knows nothing of it
+    while (true) unbounded {
+        int64:who = raw k_wait(process, l.words, WALL);
+        if (who == 0i64 - EINTR) { continue; }
+        if (who <= 0i64) { break; }
+        Status:s = raw status_of(raw wait_word(l.words));
+        if (s.told == Told.Exited || s.told == Told.Killed) { break; }
+    }
+    if (l.memory_of == process) { drop memory_is_new(l); }
+    pass NIL;
+};
+
+// --- the same state -----------------------------------------------------------------------------------------------------------------------------
+
+// What the kernel says of the memory of a process, into a list: from, to, and whether the program may write there and it's its own.
+#[derive(Copy)]
+pub struct:Piece = { uint64:from_; uint64:to; bool:writes_; bool:runs_; bool:shared_; };
+pub func:pieces_of = List<Piece>(int64:process) never fails {
+    List<Piece>:r = raw list_init::<Piece>(32i64);
+    Buf:p = raw buf_new();
+    drop put(@p, "/proc/");
+    drop put_signed(@p, process);
+    drop put(@p, "/maps");
+    int64:f = raw k_open(raw buf_take(@p), 0i64);
+    if (f < 0i64) { pass move(r); }
+    Block:b = raw block_new(65536i64);
+    int64:have = 0i64;
+    // ends with the file
+    while (true) unbounded {
+        int64:n = raw k_read(f, b.at + have, 65536i64 - have);
+        if (n <= 0i64) { break; }
+        have = have + n;
+        string:t = raw text_at(b, 0i64, have);
+        int64:at = 0i64;
+        while (at < have) decreases have - at {
+            int64:ends = raw find_byte(t, 10u8, at);
+            if (ends < 0i64) { break; }
+            Number:from_ = raw digits(t, at, 16u64);
+            int64:dash = raw find_byte(t, 45u8, at);
+            Number:to = raw digits(t, dash + 1i64, 16u64);
+            int64:blank = raw find_byte(t, 32u8, at);
+            if (from_.good && to.good && blank > 0i64 && blank + 4i64 < ends) {
+                drop list_push(@r, Piece{ from_: from_.value, to: to.value, writes_: (raw byte_at(t, blank + 2i64)) == 119u8, runs_: (raw byte_at(t, blank + 3i64)) == 120u8, shared_: (raw byte_at(t, blank + 4i64)) == 115u8 });
+            }
+            at = ends + 1i64;
+        }
+        drop block_copy(b, 0i64, b, at, have - at);
+        have = have - at;
+        if (have >= 65536i64) { break; }
+    }
+    drop k_close(f);
+    drop block_free(@b);
+    pass move(r);
+};
+fixed int64:COMPARE_AT = 65536i64;       // bytes at once
+// Whether two processes have the same registers and the same memory.
+pub func:same_state = bool(Live->:l, Tape->:x, int64:a, int64:b) never fails {
+    Block:u = Block{ at: x.work.at + 41728i64, len: REGS_LEN };
+    Block:v = Block{ at: x.work.at + 41984i64, len: REGS_LEN };
+    if (!(raw get_regs(a, u)) || !(raw get_regs(b, v))) { pass false; }
+    if (x.blurred && b == x.task) { drop put64(v, U_RCX, raw get64(u, U_RCX)); drop put64(v, 48i64, raw get64(u, 48i64)); }          // R11
+    if (!(raw same_regs(u, v))) { pass false; }
+    Block:pair = Block{ at: x.work.at + 42240i64, len: 64i64 };
+    Block:small = Block{ at: x.work.at + 42304i64, len: 16i64 };
+    // What made the difference the last time does so again, more often than not
+    if (x.differs_at != 0u64) {
+        if ((raw k_peek(a, x.differs_at, small.at, 8i64, pair)) == 8i64 && (raw k_peek(b, x.differs_at, small.at + 8i64, 8i64, pair)) == 8i64) { if ((raw get64(small, 0i64)) != (raw get64(small, 8i64))) { pass false; } }
+    }
+    List<Piece>:all = raw pieces_of(b);
+    Block:one = raw block_new(COMPARE_AT);
+    Block:two = raw block_new(COMPARE_AT);
+    bool:same_ = true;
+    for (int64:i in 0i64...all.count) {
+        Piece:p = all[i];
+        if (!same_ || !p.writes_ || p.runs_ || p.shared_) { continue; }
+        uint64:at = p.from_;
+        while (at < p.to && same_) decreases p.to -% at {
+            int64:n = is (p.to -% at < 65536u64) : (p.to -% at) =>! int64 : COMPARE_AT;
+            int64:got = raw k_peek(a, at, one.at, n, pair);
+            if (got != (raw k_peek(b, at, two.at, n, pair))) { same_ = false; break; }
+            int64:words = is (got > 0i64) : got / 8i64 : 0i64;
+            for (int64:k in 0i64...words) { if ((<-(#wild_ptr<uint64>(one.at + (k * 8i64)))) != (<-(#wild_ptr<uint64>(two.at + (k * 8i64))))) { x.differs_at = at +% ((k * 8i64) =>! uint64); same_ = false; break; } }
+            at = at +% (n =>! uint64);
+        }
+    }
+    drop block_free(@one);
+    drop block_free(@two);
+    pass same_;
+};

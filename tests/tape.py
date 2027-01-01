@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""A recording plays as it was made, forwards and backwards (AT-21, plan doc 05 §9).
+
+    tests/tape.py [--tool PROGRAM] [--show] [WORD...]
+
+Each program is recorded up to its end. Then npkdebug goes back to the beginning, plays it again five times, and goes back once more
+from stop to stop. Each time it has to come by the same places with the same registers, and at up to twenty of them a core file says
+that all memory is the same too. At random places an instruction back and one forward lead to where it was, and ninety of them forward
+one by one and back again lead by the same registers. What the program has written is there once, however often it's played.
+
+tests/programs/outside.c brings in what comes from outside, one way after the other, and stops where it knows more. Programs of the
+system stop at each of their system calls, from their first instruction on. What can't be recorded is named, and the program goes on.
+
+With WORDs only programs with one of them in their name are tried. --show prints what was typed and what came of it.
+"""
+import argparse
+import concurrent.futures
+import hashlib
+import os
+import pathlib
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests/cases")]
+import harness  # noqa: E402
+import turns  # noqa: E402
+
+LIMIT = int(os.environ.get("TAPE_LIMIT", "300"))         # seconds for one program
+WAYS = ["clocks", "ticking", "chance", "memory", "files", "children", "sockets", "waiting", "alarms", "faults", "wanted", "wide", "sorting"]
+# In the folder that `folder` makes
+SYSTEM = {
+    "true": "true", "echo": "echo one two", "cat": "cat text", "sort": "sort --parallel=1 -r text", "sort-n": "sort --parallel=1 -n numbers", "wc": "wc text numbers", "date": "date -u +%s.%N", "env": "env",
+    "id": "id", "stat": "stat text", "ls": "ls -la", "uname": "uname -a", "seq": "seq 1 3000", "head": "head -n 5 numbers", "tail": "tail -n 5 numbers", "md5sum": "md5sum text numbers",
+    "sha256sum": "sha256sum text", "base64": "base64 text", "od": "od -x -N 1600 text", "printf": "printf %08.3f 3.25", "find": "find . -name 'te*'", "grep": "grep -n o text", "sed": "sed s/o/0/g text",
+    "awk": "awk '{s+=$1}END{print(s)}' numbers", "tr": "tr a-z A-Z", "df": "df .", "expr": "expr 6 '*' 7", "cut": "cut -c 1-3 text", "shuf": "shuf -n 3 numbers", "sleep": "sleep 0.01", "mktemp": "mktemp -u",
+    "gzip": "gzip -c text", "diff": "diff text numbers", "cmp": "cmp text text", "tac": "tac text", "nl": "nl text", "sh": "sh -c 'for i in 1 2 3; do echo $i; done; x=$(echo inner); echo $x'",
+}
+REFUSED = {"thread": "a second thread", "shared": "memory that it shares with others", "program": "another program in its place", "unknown": "system call 1000"}
+
+SETUP = """set width 0
+set height 0
+set confirm off
+set pagination off
+handle all nostop noprint pass
+"""
+# A string in an expression would have npkdebug call malloc in the program, as gdb does. So there are only numbers here: core files 0-N
+# are of the program itself, 1-N of the first time that it's played, and 2-N of the way back.
+# `here` says whether the program stands at a place that's looked at, and `look` what it knows there
+PLACES = SETUP + """break main
+run WORDS > OUT
+delete
+record
+break place
+define here
+  set $here = $pc == $at
+end
+define look
+  printf "\\n@ %d %lx %lx %lx %lx %lx %lx %lx\\n", places, known, $pc, $sp, $rbp, $rdi, $rbx, $r12
+end
+set $at = 0
+define begins
+  continue
+  set $at = $pc
+  here
+end
+"""
+CALLS = SETUP + """starti WORDS > OUT
+record
+catch syscall
+define here
+  set $here = (*(unsigned short *) ($pc - 2)) == 0x50f
+end
+define look
+  printf "\\n@ %ld %lx %lx %lx %lx %lx %lx %lx\\n", $orig_rax, $rax, $pc, $sp, $rbp, $rdi, $rsi, $rdx
+end
+define begins
+  continue
+  here
+end
+"""
+# A step goes over a whole handler if its signal isn't worth a stop. So for single steps all of them are
+WALKS = """define forwards
+  set $n = 0
+  begins
+  while $here
+    look
+    if $n % EVERY == 0 && $argc
+      eval "gcore CORES/%d-%d", $arg0, $n
+    end
+    set $n = $n + 1
+    continue
+    here
+  end
+end
+define backwards
+  reverse-continue
+  here
+  while $here
+    look
+    if $n % EVERY == 1 || EVERY == 1
+      eval "gcore CORES/2-%d", $n - 1
+    end
+    set $n = $n - 1
+    reverse-continue
+    here
+  end
+end
+define state
+  printf "\\n= %lx %lx %lx %lx %lx %lx %lx %lx %lx", $rip, $rsp, $rbp, $rax, $rbx, $rcx, $rdx, $rsi, $rdi
+  printf " %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx\\n", $r8, $r9, $r10, $r11, $r12, $r13, $r14, $r15, $eflags & ~0x10000, *(long *) $sp, *(long *) ($sp - 8)
+end
+define walk
+  handle all stop
+  set $k = 0
+  while $k < 90
+    state
+    stepi
+    set $k = $k + 1
+  end
+  echo \\n## and back\\n
+  while $k > 0
+    reverse-stepi
+    state
+    set $k = $k - 1
+  end
+  handle all nostop noprint
+end
+define there
+  handle all stop
+  stepi $arg0
+  state
+  reverse-stepi
+  stepi
+  state
+  handle all nostop noprint
+end
+"""
+
+
+def folder(where):
+    """The files that the system's programs are about."""
+    (where / "text").write_text("".join(f"line {i} of some words that go on\n" for i in range(300)))
+    (where / "numbers").write_text("".join(f"{i * 7919 % 1000}\n" for i in range(1000)))
+    return where
+
+
+def script(words, kind, every, cores, out, seed):
+    """All that's typed: recorded, back to the beginning, five times forwards, back from stop to stop, and here and there."""
+    chance = random.Random(seed)
+    lines = [(PLACES if kind == "places" else CALLS) + WALKS, "echo \\n## recorded\\n", 'forwards 0', "echo \\n## rewound\\n", "record goto begin" if kind == "calls" else "delete\nreverse-continue\nbreak place"]
+    for turn in range(5):
+        lines += [f"echo \\n## played {turn}\\n", 'forwards 1' if turn == 0 else "forwards"]
+        if turn < 4:
+            lines += ["echo \\n## rewound\\n", "delete", "reverse-continue", "break place" if kind == "places" else "catch syscall"]
+    lines += ["echo \\n## back\\n", "backwards", "echo \\n## here and there\\n"]
+    for _ in range(50):
+        lines += ["continue", "here", "if $here"] + [f"  there {chance.randrange(1, 40)}" for _ in range(4)] + ["end"]
+    for _ in range(5):
+        lines += ["record goto begin", f"continue {chance.randrange(1, 12)}", "echo \\n## step by step\\n", "walk"]
+    lines += ["echo \\n## done\\n", "kill"]
+    return "\n".join(lines).replace("EVERY", str(every)).replace("CORES", str(cores)).replace("OUT", str(out)).replace("WORDS", words) + "\n"
+
+
+def parts_of(said):
+    """What was said under each heading, and the headings that come more than once as a list."""
+    parts = {}
+    for piece in re.split(r"(?m)^## ", said)[1:]:
+        name, _, text = piece.partition("\n")
+        parts.setdefault(name, []).append(text)
+    return parts
+
+
+def memory_of(core):
+    """What's in a core file: the registers, and a checksum of each piece of memory that the program may write."""
+    b = core.read_bytes()
+    at, size, count = struct.unpack_from("<Q", b, 32)[0], *struct.unpack_from("<HH", b, 54)
+    found, pieces = {}, []
+    for i in range(count):
+        kind, flags, offset, address, _, length, _, _ = struct.unpack_from("<IIQQQQQQ", b, at + i * size)
+        if kind == 1 and flags & 2:
+            # Where one piece begins and another ends says nothing
+            if pieces and pieces[-1][1] == address:
+                pieces[-1][1:] = [address + length, pieces[-1][2] + [(offset, length)]]
+            else:
+                pieces.append([address, address + length, [(offset, length)]])
+        if kind == 4:
+            p = offset
+            while p < offset + length:
+                named, long, what = struct.unpack_from("<III", b, p)
+                body = p + 12 + (named + 3 & ~3)
+                if what == 1:                                       # NT_PRSTATUS, without the number of the last system call
+                    registers = bytearray(b[body + 112:body + 112 + 216])
+                    registers[120:128] = bytes(8)
+                    found["the registers"] = registers.hex()
+                if what == 0x202:                                   # NT_X86_XSTATE
+                    # Without the note which of them are in use: for one that's 0 the processor may say either
+                    found["the wide registers"] = hashlib.sha256(b[body:body + 512] + b[body + 576:body + long]).hexdigest()
+                p = body + (long + 3 & ~3)
+    for first, end, parts in pieces:
+        found[f"{first:#x}, {end - first} bytes"] = hashlib.sha256(b"".join(b[o:o + n] for o, n in parts)).hexdigest()
+    return found
+
+
+class Memories:
+    """What's in the core files of a folder. Each one is read when the next has begun, and then it's deleted: together they'd be large."""
+
+    def __init__(self, where):
+        self.where, self.found, self.over = where, {}, threading.Event()
+        self.thread = threading.Thread(target=self.look)
+
+    def look(self):
+        while not self.over.wait(0.05):
+            self.take(1)
+        self.take(0)
+
+    def take(self, but):
+        files = sorted((p.stat().st_mtime_ns, p) for p in self.where.glob("[0-2]-*"))
+        for _, p in files[:len(files) - but]:
+            self.found[p.name] = memory_of(p)
+            p.unlink()
+
+    def __enter__(self):
+        self.thread.start()
+        return self.found
+
+    def __exit__(self, *_):
+        self.over.set()
+        self.thread.join()
+
+
+def apart(states):
+    """Without those that are the same as the one before: a step that only tells of a signal leads nowhere."""
+    return [s for i, s in enumerate(states) if i == 0 or s != states[i - 1]]
+
+
+def first_difference(a, b):
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return f"stop {i + 1} is {y!r} and not {x!r}"
+    return f"there are {len(b)} stops and not {len(a)}"
+
+
+def tried(tool, name, command, kind, seed, show):
+    """What's wrong with one program, as a list, and how many places were looked at."""
+    with turns.turn(), tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as where:
+        where = folder(pathlib.Path(where))
+        program, _, words = command.partition(" ")
+        plain = subprocess.run(["/bin/sh", "-c", "exec " + command], cwd=where, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
+        known = re.search(r"(\d+)$", plain.stdout.strip()) if kind == "places" else None
+        every = max(1, -(-int(known[1]) // 20)) if known else 23
+        (where / "typed").write_text(script(words, kind, every, where, where / "out", seed))
+        began = time.monotonic()
+        try:
+            with Memories(where) as memories:
+                r = subprocess.run([tool, "-q", "-nx", "-batch", "-ex", "set startup-with-shell on", "-x", "typed", shutil.which(program)], cwd=where, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=LIMIT)
+        except subprocess.TimeoutExpired as e:
+            return [f"{name}: it goes on for more than {LIMIT} seconds: {(e.stdout or b'')[-300:]!r}"], 0
+        # Of the C library there's no source here
+        r.stderr = re.sub(r"(?m)^(warning: )?\d+\t\S+: No such file or directory\n", "", r.stderr)
+        said = r.stdout + r.stderr
+        if show:
+            print(said)
+        parts = parts_of(r.stdout)
+        wrong = []
+        if r.returncode or "done" not in parts:
+            return [f"{name}: it ends with {r.returncode}: {said[-300:]}"], 0
+        if r.stderr.strip():
+            wrong.append(f"{name}: {r.stderr.strip()[:400]}")
+        stops = {k: [re.findall(r"(?m)^@ (.*)$", t) for t in v] for k, v in parts.items()}
+        made = stops["recorded"][0]
+        # Some systems have a `sort` that works with threads. Up to there it plays like the others
+        threads = kind == "calls" and "The program wants a second thread" in parts["recorded"][0]
+        if len(made) < 3 or ("inferior program stopped" not in parts["recorded"][0] and not threads):
+            wrong.append(f"{name}: it isn't recorded up to its end: {parts['recorded'][0][-400:]}")
+        for k, v in stops.items():
+            if k.startswith("played") and v[0] != made:
+                wrong.append(f"{name}, {k}: {first_difference(made, v[0])}")
+        if stops["back"][0] != made[::-1]:
+            wrong.append(f"{name}, back: {first_difference(made[::-1], stops['back'][0])}")
+        cores = 0
+        for n in sorted(int(name[2:]) for name in memories if name[0] == "0"):
+            good = memories[f"0-{n}"]
+            for other, which in (f"1-{n}", f"stop {n + 1} played"), (f"2-{n}", f"stop {n + 1} on the way back"):
+                if other not in memories:
+                    wrong.append(f"{name}: there's no core file of {which}")
+                    continue
+                cores += 1
+                there = memories[other]
+                bad = [k for k in sorted(good.keys() | there.keys()) if good.get(k) != there.get(k)]
+                if bad:
+                    wrong.append(f"{name}, {which}: {', '.join(bad[:4])} isn't what it was")
+        states = re.findall(r"(?m)^= (.*)$", parts["here and there"][0])
+        for i in range(0, len(states) - 1, 2):
+            if states[i] != states[i + 1]:
+                wrong.append(f"{name}: an instruction back and one forward lead from\n    {states[i]}\n    to\n    {states[i + 1]}")
+                break
+        for there, back in zip(parts["step by step"], parts["and back"]):
+            ways = [re.findall(r"(?m)^= (.*)$", t) for t in (there, back)]
+            # Begun amid a system call, the way back ends in front of its instruction
+            if ways[0] and ways[0][0].split()[3] == "ffffffffffffffda":
+                ways = [ways[0][1:], ways[1][:-1]]
+            steps, back = apart(ways[0])[::-1], apart(ways[1])
+            # The last step of all may only have told of a signal
+            if len(steps) > 1 and back and back[0] == steps[1]:
+                steps = steps[1:]
+            if not steps or back[:len(steps)] != steps:
+                wrong.append(f"{name}, step by step: {first_difference(steps, back)}")
+        if kind == "places":
+            out = (where / "out").read_text(errors="replace") if (where / "out").exists() else ""
+            if out.count("\n") != 1:
+                wrong.append(f"{name}: what it has written once is {out!r} now")
+        took = time.monotonic() - began
+        if show or took > 60:
+            print(f"{name}: {len(made)} stops, {cores} core files, {len(states) // 2} steps back and forth, {took:.1f} s")
+        return wrong, len(made)
+
+
+def refused(tool, way):
+    """What can't be recorded is named, and the program does what it does without a recording."""
+    program = harness.build("refused")
+    words = ["set confirm off", "break main", "run", "record", "continue", "record stop", "continue"]
+    r = subprocess.run([tool, "-q", "-nx", "-batch", *(w for c in words for w in ("-ex", c)), "--args", program, way], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
+    wanted = f"The program wants {REFUSED[way]}, and that can't be recorded" if way in REFUSED else "Process record: inferior program stopped."
+    wrong = []
+    if wanted not in r.stdout:
+        wrong.append(f"refused {way}: it doesn't say {wanted!r}: {r.stdout[-500:]}{r.stderr[-300:]}")
+    if r.stdout.count("it did 7") != 1 or "exited normally" not in r.stdout:
+        wrong.append(f"refused {way}: it doesn't go on as without a recording: {r.stdout[-500:]}{r.stderr[-300:]}")
+    return wrong, 1
+
+
+def main():
+    parser = argparse.ArgumentParser(usage=__doc__)
+    parser.add_argument("--tool", default=str(ROOT / "build/npkdebug"))
+    parser.add_argument("--show", action="store_true")
+    parser.add_argument("words", nargs="*")
+    a = parser.parse_args()
+    tool = os.path.abspath(a.tool)
+    jobs = {}
+    for built in ("outside", "outside-clang"):
+        for way in WAYS:
+            jobs[f"{built} {way}"] = lambda n, b=built, w=way: tried(tool, n, f"{harness.build(b)} {w}", "places", n, a.show)
+    for name, command in SYSTEM.items():
+        jobs[name] = lambda n, c=command: tried(tool, n, c, "calls", n, a.show)
+    for way in [*REFUSED, "ring"]:
+        jobs[f"refused {way}"] = lambda n, w=way: refused(tool, w)
+    chosen = {n: j for n, j in jobs.items() if not a.words or any(w in n for w in a.words)}
+    with concurrent.futures.ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
+        results = list(pool.map(lambda n: chosen[n](n), chosen))
+    wrong = [w for more, _ in results for w in more]
+    for more, _ in results:
+        print("\n".join(more[:3] + [f"    and {len(more) - 3} more"] * (len(more) > 3)), end="\n" if more else "")
+    print(f"tape: {len(chosen) - len({w.split(':')[0].split(',')[0] for w in wrong})} of {len(chosen)} programs play as they were recorded, with {sum(n for _, n in results)} stops")
+    return 1 if wrong or not chosen else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

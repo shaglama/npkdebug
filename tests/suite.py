@@ -36,6 +36,11 @@ EXPLAINED = [
     (r"lists computed", r"info scope count", "it's in several places, and gdb takes any"),
     (r"parted-fast", r"info scope .*|info locals|bt full|print .*", "gdb forgets what the addresses of a split unit's location lists count from (doc 02 §9)"),
     (r"insns (calls|scopes)", r"info locals", "variables without a value have junk that's another one in each run"),
+    (r"tape 7", r"reverse-stepi", "back over a jump gdb leaves the register where the jump has led to (doc 02 §9)"),
+    (r"tape asked 4", r"reverse-continue", "gdb goes back into a function that the program itself has never called (doc 02 §9)"),
+    (r"tape asked 5", r"until", "backwards, gdb looks for a line behind this one and comes to the beginning (doc 02 §9)"),
+    (r"tape sudden 3", r"reverse-stepi|stepi|info registers rip", "where a signal came, gdb has the same instruction twice (doc 02 §9)"),
+    (r"tape sudden 9", r"reverse-stepi?|stepi|info registers rip", "backwards, gdb doesn't go over a handler (doc 02 §9)"),
 ]
 
 
@@ -89,6 +94,8 @@ def main():
     for command, theirs, mine in wrong if a.all else wrong[:12]:
         x, y = commands.apart(theirs, mine)
         print(f"{command}\n  gdb:      {x}\n  npkdebug: {y}")
+    if commands.CUT:
+        print(f"gdb can't record to the end, for this machine's libraries have instructions that it doesn't know: {', '.join(sorted(set(commands.CUT)))}")
     print(f"{asked - len(wrong)} of {asked} have gdb's answer or one that's explained ({explained}), in {len(talks.TALKS)} talks about programs of npkcee, npkasm and npkld")
     return 1 if wrong or not asked else 0
 

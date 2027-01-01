@@ -45,8 +45,10 @@ OWN_SENTENCE["auto-load safe-path"] = (f"List of directories from which it is sa
                                        "\x02\x03There is no directory from which it is safe to auto-load files.")
 OWN_SENTENCE["history filename"] = f"The filename in which to record the command history is \"{HOLE}\"."
 OWN_SENTENCE["auto-load local-gdbinit"] = (f"Auto-loading of .npkdebuginit script from current directory is {HOLE}.")
+# Without a recording gdb doesn't take the other direction, and goes on saying the first
+OWN_SENTENCE["exec-direction"] = f"The setting exec-direction is \"{HOLE}\".\x02forward\x03Forward.\x02reverse\x03Reverse."
 # Names that gdb knows and doesn't list any more. They take part in what a short name could mean.
-OLD = ["flushregs", "goto-bookmark", "info auto-load-scripts", "save-tracepoints", "tabset", "target record"]
+OLD = ["flushregs", "info auto-load-scripts", "save-tracepoints", "tabset", "target record"]
 
 
 def ask(commands):
@@ -90,8 +92,8 @@ def ledger():
 
 
 def own_commands():
-    """Those that gdb doesn't have."""
-    return [line.split("\t")[0] for line in (ROOT / "roadmap/plan/commands.tsv").read_text().splitlines() if line.endswith("\town")]
+    """Those that gdb doesn't have, or doesn't tell of."""
+    return [line.split("\t")[0] for line in (ROOT / "roadmap/plan/commands.tsv").read_text().splitlines() if line.endswith(("\town", "\tuntold"))]
 
 
 def commands_of_gdb():
@@ -227,7 +229,7 @@ def make():
     shy = hidden()
     lines += ["// A command, its other names behind commas, and behind a bar the package that brings it, or why it's left out. A name with",
               "// ~ in front is known, but isn't offered when a word is completed. `own` stands behind the package of one that gdb doesn't have"]
-    lines += [f"pub fixed string[{len(commands)}]:COMMANDS = ["] + [f"    {text(','.join([n, *(('~' if a in shy else '') + a for a in known[n])]) + '|' + ' '.join(entry(n)))}{',' if i < len(commands) - 1 else ''}" for i, n in enumerate(commands)] + ["];", ""]
+    lines += [f"pub fixed string[{len(commands)}]:COMMANDS = ["] + [f"    {text(','.join([n, *(('~' if a in shy else '') + a for a in known[n])]) + '|' + ' '.join(w for w in entry(n) if w != 'untold'))}{',' if i < len(commands) - 1 else ''}" for i, n in enumerate(commands)] + ["];", ""]
     lines += ["// A setting, its kind, its value at the start, the values that it takes, its package, and: for numbers which of 0, -1 and",
               "// other negative ones it takes, with = in front if that means `unlimited`; for text what's said if there's none"]
     lines += [f"pub fixed string[{len(rows)}]:SETTINGS = ["]

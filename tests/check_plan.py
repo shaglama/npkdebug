@@ -225,7 +225,7 @@ for number, line in enumerate(read(LEDGER).splitlines(), 1):
     name, where, *why = line.split("\t")
     if name in ledger:
         fault(f"{LEDGER}:{number}", f"{name} is there twice")
-    if why == ["own"] and where in packages:
+    if why in (["own"], ["untold"]) and where in packages:
         ledger[name] = [where, *why]
         continue
     if (where == "out") != bool(why) or (why and why[0] not in REASONS) or (where != "out" and where not in packages):
@@ -248,10 +248,16 @@ for command in sorted(commands):
     if entry(command) is None:
         fault(LEDGER, f"gdb's {command} isn't there")
 own = {name for name, row in ledger.items() if row[-1] == "own"}
-for name in sorted(ledger.keys() - {entry(c) for c in commands} - own):
+untold = {name for name, row in ledger.items() if row[-1] == "untold"}
+for name in sorted(untold):
+    if "Undefined" in subprocess.run([*run.GDB, "-q", "-nx", "-batch", "-ex", f"help {name}"], capture_output=True, text=True).stderr:
+        fault(LEDGER, f"{name} is there, and gdb has no such command")
+for name in sorted(ledger.keys() - {entry(c) for c in commands} - own - untold):
     fault(LEDGER, f"{name} is there, and gdb has no such command")
 for name in sorted(own & commands):
     fault(LEDGER, f"{name} is said to be npkdebug's own, and gdb has it")
+for name in sorted(untold & commands):
+    fault(LEDGER, f"gdb does tell of {name}")
 counts = collections.Counter(ledger[entry(c)][-1] if ledger[entry(c)][0] == "out" else "in" for c in commands if entry(c))
 TOLD = [f"{len(commands):,}", f"{counts['in']:,} are brought and {len(commands) - counts['in']} are left out", f"{counts['inside']} about gdb's insides",
         f"{counts['other']} for other processors", f"{counts['python']} for Python", f"{counts['old']} old ones"]

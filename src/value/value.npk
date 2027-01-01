@@ -16,6 +16,7 @@ use "../io/text.npk".*;
 use "../io/names.npk".*;
 use "../live/registers.npk".*;
 use "../target/target.npk".*;
+use "../tape/changes.npk".*;
 use "../stack/frame_store.npk".*;
 use "../dwarf/placed.npk".*;
 use "../dwarf/places.npk".*;
@@ -849,9 +850,21 @@ pub func:register_is_shut = bool(Desk->:d, int64:reg) never fails {
     pass true;
 };
 
+// A register of a program that's recorded isn't changed without a word.
+pub func:register_may_change = bool(Desk->:d, int64:reg) never fails {
+    if (!(raw is_taped(@d.g, d.s.processes[d.s.here_process.i].id))) { pass true; }
+    pass raw tape_allows(d, "changing the value of a register", string_concat(string_concat("Change register ", raw copy_of(string_from_bytes(REG_NAMES[reg].ptr, REG_NAMES[reg].len))), "?"));
+};
 pub func:change_memory = bool(Desk->:d, uint64:to, Block:b, int64:at, int64:n) never fails {
     if (raw memory_is_shut(d, to, n)) { pass false; }
     if (!(raw is_present(d)) || (raw allowed(d, to, n, true)) < n) { drop no_access(d, to); pass false; }
+    if (n > 0i64 && (raw is_taped(@d.g, d.s.processes[d.s.here_process.i].id))) {
+        Buf:q = raw buf_new();
+        drop put(@q, "Write memory at address ");
+        drop put_hex(@q, to);
+        drop put_byte(@q, 63u8);
+        if (!(raw tape_allows(d, "writing to memory", raw buf_take(@q)))) { pass false; }
+    }
     if (n > 0i64 && (raw t_write(@d.s, @d.g, d.s.here_process, to, b, at, n)) != n) { drop no_access(d, to); pass false; }
     // A watched value that the user changes is no news
     for (int64:i in 0i64...d.run.watches.count) {
@@ -893,6 +906,7 @@ pub func:write_register_of = bool(Desk->:d, FrameId:f, int64:reg, int64:inside, 
     for (int64:i in 0i64...n) { if (inside + i < r.len) { r = raw set_byte_of(r, inside + i, raw get8(b, at + i)); } }
     // The kernel lets nobody change the others
     if (reg == EFLAGS) { r.first = (was & ~331221u64) | (r.first & 331221u64); }
+    if (!(raw register_may_change(d, reg))) { pass false; }
     if (!(raw t_set_register(@d.s, @d.g, d.s.here_thread, reg, r))) { drop wrong(d, Code.RunRegister, "Couldn't write registers: Invalid argument."); pass false; }
     pass true;
 };
