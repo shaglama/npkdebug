@@ -107,7 +107,7 @@ OWN = [
     # pl3_ssp is only there where the processor has a shadow stack, and npkdebug doesn't know it yet
     (r'(\^done,changed-registers=\[.*)"152",', r"\1"), (r'(\^done,register-names=\[.*)"pl3_ssp"', r'\1""'),
 ]
-NOT_OURS = re.compile(r'^[~&]"(\[Thread debugging using|Using host libthread_db|warning: Missing auto-load script|warning: Unexpected size of section `\.reg-xstate|of file |Use `info auto-load|/\S*rusty\.\\n|python-scripts)')
+NOT_OURS = re.compile(r'^[~&]"(\[Thread debugging using|Using host libthread_db|warning: Missing auto-load script|warning: (Unexpected size of s|S)ection `\.reg-xstate|of file |Use `info auto-load|/\S*rusty\.\\n|python-scripts)')
 
 
 def parts(lines, programs, known):
