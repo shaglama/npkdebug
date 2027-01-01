@@ -723,12 +723,19 @@ main () at flickering.c:23
 23	    saves();
 > print times
 $1 = 0
+>> break *comes_by
+>> continue
+> print times
+$2 = 0
+>> continue 2
+> print times
+$3 = 2
 > continue
 Reached end of recorded history; stopping.
 Following forward execution will be added to history.
 {...}
 > print times
-$2 = 3
+$4 = 3
 
 == a_signal_is_found_where_the_processor_leaves_other_bits
 program: flickering
@@ -772,6 +779,41 @@ Breakpoint 2, main () at rounds.c:15
 > continue
 Breakpoint 2, main () at rounds.c:15
 15	    __asm__ volatile("mov $0, %%ebx\n1: .rept 3000\n\tpause\n\t.endr\n\tinc %0\n\tcmpl $0, %1\n\tje 1b" : "+r"(rounds) : "m"(rang) : "cc");
+
+== a_breakpoint_comes_before_all_the_signals_that_found_it_there
+program: crowded
+>> handle SIGUSR1 SIGUSR2 SIG35 nostop noprint pass
+>> break main
+>> run
+>> record
+>> break *lets_in
+>> continue
+> print order
+$1 = 0
+>> tbreak 34
+>> continue
+> print order
+$2 = 3321
+> print words
+$3 = 45
+>> reverse-continue
+> print order
+$4 = 3321
+>> reverse-continue
+> print order
+$5 = 0
+>> reverse-continue
+>> continue
+> print order
+$6 = 0
+>> delete
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+main () at crowded.c:34
+34	    return gave != 0 || order == 0;
+> print order * 100 + words
+$7 = 332145
 
 == a_breakpoint_where_a_handler_comes_back_to_is_passed_once
 program: rounds

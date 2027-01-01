@@ -73,7 +73,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 | `talks` | AT-15 | A program made at random, and up to 40 commands made to fit it, get the same answers from both debuggers: 10,000 such talks, 1,000 on GitHub, or 300 with `--quick`. `tests/diff_gdb.py --show N` has talk `N`, and shows the shortest part of it that differs. |
 | `suite` | AT-15 | The C programs of the tests, compiled by npkcee and linked by npkld, and one that npkasm assembled, are debugged as well as GCC's: the same long talks have gdb's answers. |
 | `stress` | AT-16 | Many things at once: 200 threads pass a breakpoint, a thousand signals a second come while the program is stepped, a hundred children come and go, npkdebug attaches 500 times to a program that adds up, and is killed or asked to end at random moments. The programs count themselves whether all went right. |
-| `tape` | AT-21 | A recording plays as it was made. 63 programs: 37 of the system, and 26 about one thing each that comes from outside: the time, chance, signals, timers, sockets, children, memory. Each is recorded to its end, played five times and gone through backwards from stop to stop, with the same registers everywhere and the same memory at 20 stops. Single instructions are gone back and forth at random places. What can't be recorded is named, and the program goes on. |
+| `tape` | AT-21 | A recording plays as it was made. 65 programs: 37 of the system, and 28 about one thing each that comes from outside: the time, chance, signals, timers, sockets, children, memory. Each is recorded to its end, played five times and gone through backwards from stop to stop, with the same registers everywhere and the same memory at 20 stops. Single instructions are gone back and forth at random places. What can't be recorded is named, and the program goes on. |
 | `symbols` | AT-08 | npkdebug names 10,000 addresses in 23 programs as gdb does, also where the names are in another file or packed. |
 | `plan` | AT-04 | The plan, the list of commands, the cases, the scripts and all documents agree with each other. |
 | `tracer` | AT-05 | A small program in Nitpick traces others, and lets one go that lives on. |
@@ -84,7 +84,7 @@ The numbers are those of [the plan](../roadmap/plan/06-MASTER-PARALLEL-EXECUTION
 
 ## The cases
 
-A case is a small talk with a debugger, with every answer known: 354 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
+A case is a small talk with a debugger, with every answer known: 355 cases in `tests/cases/*.talk`, about the programs in `tests/programs`. They're the first thing that npkdebug will have to pass, and the record of what gdb says. The plan says `case:finish_shows_what_a_function_returns` where it relies on one.
 
 Where gdb does something else than the case says, the case has a line `differs`, with a letter and a reason. It then **has to** fail with gdb, unless the reason begins with `at times:`, for what gdb gets wrong by chance only. So a reason can't stay when it no longer holds, and npkdebug can't be given an expectation that nobody else shares without a word about it.
 

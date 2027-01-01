@@ -77,6 +77,10 @@ pub fixed int64:MAPS_ANEW = 0i64;        // it was born so
 #[derive(Copy)]
 pub struct:HiddenPiece = { uint64:at; int64:len; int64:how; bool:writes_; };
 
+// A signal that came at a bad time, and the place in the pool where there's what it came with.
+#[derive(Copy)]
+pub struct:HeldSignal = { int64:signal; int64:info; };
+
 pub struct:Tape = {
     TapeMode:mode;
     bool:paused;                 // what's done now is our own doing, and belongs on no tape
@@ -122,8 +126,7 @@ pub struct:Tape = {
     bool:steps;                  // one instruction was asked for
     bool:wants_calls;            // somebody above wants to hear of system calls too
     bool:signals_wait;           // one may be held back up to the next system call
-    int64:held_signal;           // it has been, and comes again
-    int64:held_info;
+    List<HeldSignal>:held_signals;   // they have been, and come again
     int64:kept_news;             // a word of waitpid that nobody has asked for yet, or -1
     uint64:arrival;              // where a trap of the tape's own stands, or 0
     uint8:arrival_byte;
@@ -157,7 +160,7 @@ pub func:tape_new = Tape() never fails {
     pass Tape{ mode: TapeMode.Off, paused: false, task: 0i64, events: raw list_init::<TapeEvent>(64i64), writes: raw list_init::<TapeWrite>(64i64), chunks: raw list_init::<Block>(4i64), used: 0i64, held: 0i64,
                sections: raw list_init::<TapeSection>(2i64), copies: raw list_init::<TapeCopy>(4i64), player: 0i64, section: 0i64, next: 0i64, spare: 0i64, spare_state: 0i64, keeps: 0i64, goal: 0i64, goal_section: 0i64, goal_next: 0i64, copied_at: 0i64, stop_at: 0i64 - 1i64, stood: false,
                near: raw list_init::<Near>(8i64), near_for: 0i64, trail: Trail{ from_: NOWHERE, pcs: raw list_init::<uint64>(256i64), sps: raw list_init::<uint64>(256i64) }, trail_row: 0i64, trail_goes: 0i64, goes: 0i64,
-               in_call: false, interrupted: false, call_waits: false, live_in_call: false, live_interrupted: false, live_signal: 0i64, live_waits: false, told: false, call_regs: 0i64, at_signal: false, over: false, steps: false, wants_calls: false, signals_wait: false, held_signal: 0i64, held_info: 0i64, kept_news: 0i64 - 1i64,
+               in_call: false, interrupted: false, call_waits: false, live_in_call: false, live_interrupted: false, live_signal: 0i64, live_waits: false, told: false, call_regs: 0i64, at_signal: false, over: false, steps: false, wants_calls: false, signals_wait: false, held_signals: raw list_init::<HeldSignal>(2i64), kept_news: 0i64 - 1i64,
                arrival: 0u64, arrival_byte: 0u8, arrival_shared: false, differs_at: 0u64, comes: false, comes_to: 0i64, comes_with: 0i64 - 1i64, missed: 0i64 - 1i64, ticks: 0u64, nanoseconds: 0i64, ticks_per_ms: 0i64, rseq_at: 0u64, rseq_len: 0u64, rseq_sign: 0u64, vdso_at: 0u64, vdso_len: 0i64, vdso_was: 0i64,
                traps_cpuid: false, processors: NO_BLOCK, processors_len: 0i64, uncopied: raw list_init::<HiddenPiece>(2i64),
                stopped_for: "", work: NO_BLOCK, asked: NO_BLOCK };
@@ -206,7 +209,7 @@ pub func:tape_clear = NIL(Tape->:x) never fails {
     x.over = false;
     x.call_regs = 0i64;
     x.steps = false;
-    x.held_signal = 0i64;
+    drop list_clear(@x.held_signals);
     x.kept_news = 0i64 - 1i64;
     x.arrival = 0u64;
     x.stopped_for = "";

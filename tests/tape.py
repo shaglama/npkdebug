@@ -34,7 +34,7 @@ import harness  # noqa: E402
 import turns  # noqa: E402
 
 LIMIT = int(os.environ.get("TAPE_LIMIT", "300"))         # seconds for one program
-WAYS = ["clocks", "ticking", "chance", "memory", "files", "children", "sockets", "waiting", "alarms", "faults", "wanted", "wide", "sorting"]
+WAYS = ["clocks", "ticking", "chance", "memory", "files", "children", "sockets", "waiting", "alarms", "seldom", "faults", "wanted", "wide", "sorting"]
 # In the folder that `folder` makes
 SYSTEM = {
     "true": "true", "echo": "echo one two", "cat": "cat text", "sort": "sort --parallel=1 -r text", "sort-n": "sort --parallel=1 -n numbers", "wc": "wc text numbers", "date": "date -u +%s.%N", "env": "env",
@@ -66,10 +66,10 @@ define look
   printf "\\n@ %d %lx %lx %lx %lx %lx %lx %lx\\n", places, known, $pc, $sp, $rbp, $rdi, $rbx, $r12
 end
 define made
-  eval "set $made_%d = 1", places
+  eval "set $made_%d_%lx = 1", places, $sp
 end
 define is_made
-  eval "set $is_made = !$_isvoid($made_%d)", places
+  eval "set $is_made = !$_isvoid($made_%d_%lx)", places, $sp
 end
 set $at = 0
 define begins
@@ -263,16 +263,27 @@ def apart(states):
 def told_again(made, back):
     """The way back without the stops that the way forward hasn't, and what's wrong with those. A signal may come at a breakpoint that was
     told a moment ago. Then the program comes by it once more behind the handler, and nobody hears of it. On the way back that's a stop
-    like any other, as in gdb. So each place whose number is missing has to be there once, with the registers of the time before."""
-    numbers = [int(s.split()[0]) for s in made]
-    missing = set(range(numbers[0], numbers[-1] + 1)) - set(numbers)
-    before = {s.split(" ", 2)[2] for s in made}
-    others = [s for s in back if int(s.split()[0]) in missing]
-    wrong = []
-    if sorted(int(s.split()[0]) for s in others) != sorted(missing):
-        wrong.append(f"the places {sorted(missing)} were passed without a word, and on the way back there are {others}")
-    wrong += [f"nobody has told of {s!r} before" for s in others if s.split(" ", 2)[2] not in before]
-    return [s for s in back if s not in others], wrong
+    like any other, as in gdb. And when it has come by there, the next signal may have come already."""
+    due, waits, number = [], None, -1
+    for s in made:
+        due.append((s, False))
+        if waits is None or int(s.split()[0]) != number:
+            waits, number = s, int(s.split()[0])
+        else:
+            # It has the number of the place that waits, so that hasn't gone on yet
+            number += 1
+            due.append((f"{number} {waits.split(' ', 2)[2]}", True))
+    others, wrong, rest = [], [], list(back)
+    for s, silent in reversed(due):
+        if not silent:
+            others += rest[:1]
+            del rest[:1]
+        elif rest and [rest[0].split()[0], rest[0].split(" ", 2)[2]] == s.split(" ", 1):
+            del rest[:1]
+        else:
+            wrong.append(f"the program comes by once more at {s!r}, and on the way back there's {rest[:1]}")
+            break
+    return others + rest, wrong
 
 
 def first_difference(a, b):

@@ -290,11 +290,11 @@ static void ticks_on(int s)
         setitimer(ITIMER_REAL, &(struct itimerval){0}, 0);
     place(s);
 }
-static void alarms(void)                                            // some come while it computes, and some during a system call
+static void rings_every(int time)                                   // some come while it computes, and some during a system call
 {
     struct sigaction a = {.sa_handler = ticks_on, .sa_flags = SA_RESTART};
     sigaction(SIGALRM, &a, 0);
-    struct itimerval each = {{0, 3000}, {0, 3000}};
+    struct itimerval each = {{0, time}, {0, time}};
     setitimer(ITIMER_REAL, &each, 0);
     unsigned long n = 0;
     while (ticks < 8) {
@@ -308,6 +308,8 @@ static void alarms(void)                                            // some come
     each.it_value.tv_usec = each.it_interval.tv_usec = 0;
     setitimer(ITIMER_REAL, &each, 0);
 }
+static void alarms(void) { rings_every(3000); }
+static void seldom(void) { rings_every(9000); }                     // then the program gets somewhere between two of them, whoever looks at it
 static void computing(void)                                         // and here they come where nothing but the program itself goes on
 {
     signal(SIGALRM, ticks_on);
@@ -433,7 +435,7 @@ static void sorting(void)
 
 static const struct { const char *name; void (*way)(void); } WAYS[] = {
     {"clocks", clocks}, {"ticking", ticking}, {"chance", chance}, {"memory", memory}, {"files", files}, {"children", children}, {"sockets", sockets},
-    {"waiting", waiting}, {"alarms", alarms}, {"computing", computing}, {"faults", faults}, {"wanted", wanted}, {"wide", wide}, {"sorting", sorting},
+    {"waiting", waiting}, {"alarms", alarms}, {"seldom", seldom}, {"computing", computing}, {"faults", faults}, {"wanted", wanted}, {"wide", wide}, {"sorting", sorting},
 };
 int main(int argc, char **argv)
 {
