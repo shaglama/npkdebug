@@ -252,7 +252,7 @@ pub func:fetched = bool(Desk->:d, ValueId:v) never fails {
         Placed:p = NOT_KEPT;
         p.site = Site.Register;
         p.number = x.address;
-        if (!(raw fetch_placed(d, p, x.frame, at, x.len))) { if (!d.failed) { drop wrong(d, Code.ExprNoPlace, "value is not available"); } pass false; }
+        if (!(raw frame_again(d, x.frame)) || !(raw fetch_placed(d, p, x.frame, at, x.len))) { if (!d.failed) { drop wrong(d, Code.ExprNoPlace, "value is not available"); } pass false; }
     }
     else {
         int64:done = 0i64;                                     // bits
@@ -260,7 +260,7 @@ pub func:fetched = bool(Desk->:d, ValueId:v) never fails {
             PieceAt:p = d.pieces[m.first_piece + i];
             int64:tmp = raw take_room(d, (p.bits / 8i64) + 16i64);
             if (done / 8i64 >= x.len) { break; }
-            if (!(raw fetch_placed(d, p.site, x.frame, tmp, (p.from_ + p.bits + 7i64) / 8i64))) {
+            if (!(raw frame_again(d, x.frame)) || !(raw fetch_placed(d, p.site, x.frame, tmp, (p.from_ + p.bits + 7i64) / 8i64))) {
                 // A structure may have members that are there, and others that aren't
                 TypeKind:k = raw value_kind(d, v);
                 if (d.failed || !((raw is_struct_kind(k)) || k == TypeKind.Array)) { if (!d.failed) { drop optimized_out(d); } pass false; }
@@ -358,7 +358,12 @@ pub func:number_in = int128(Desk->:d, ValueId:v) never fails {
     if (t.kind == TypeKind.Array || t.kind == TypeKind.Function) { pass d.s.values[v.i].address => int128; }
     uint128:b = raw bits_of(d, v);
     if (d.failed) { pass 0i128; }
-    if (t.kind == TypeKind.Float) { pass raw clamped(raw whole_of(raw real_from(b, raw format_of(d, p)))); }
+    if (t.kind == TypeKind.Float) {
+        Real:r = raw real_from(b, raw format_of(d, p));
+        // What's no number becomes the largest one, but nothing if it has only two bytes. So gdb does it
+        if (r.kind == RealKind.NoNumber && d.s.values[v.i].len == 2i64) { pass 0i128; }
+        pass raw clamped(raw whole_of(r));
+    }
     if (t.kind == TypeKind.Decimal) { pass raw whole_of(raw real_of_decimal(b, d.s.values[v.i].len)); }
     if (t.kind == TypeKind.Pointer || (raw is_reference_kind(t.kind)) || t.kind == TypeKind.MemberPointer) { pass (b & ((~0u64) => uint128)) =>! int128; }
     pass raw signed_from(b, d.s.values[v.i].len, t.has_sign);
@@ -366,7 +371,11 @@ pub func:number_in = int128(Desk->:d, ValueId:v) never fails {
 pub func:address_in = uint64(Desk->:d, ValueId:v) never fails { pass ((raw number_in(d, v)) =>! uint128) =>! uint64; };
 pub func:real_in = Real(Desk->:d, ValueId:v) never fails {
     TypeKind:k = raw value_kind(d, v);
-    if (k == TypeKind.Float) { pass raw real_from(raw bits_of(d, v), raw format_of(d, d.s.values[v.i].type)); }
+    if (k == TypeKind.Float) {
+        Real:r = raw real_from(raw bits_of(d, v), raw format_of(d, d.s.values[v.i].type));
+        if (r.kind == RealKind.Broken && !d.failed) { drop wrong(d, Code.ExprTypes, "Invalid floating value found in program."); }
+        pass r;
+    }
     if (k == TypeKind.Decimal) { pass raw real_of_decimal(raw bits_of(d, v), d.s.values[v.i].len); }
     int128:n = raw number_in(d, v);
     if (!d.s.types[(raw plain_type(d, d.s.values[v.i].type)).i].has_sign) { pass raw real_of_unsigned(n =>! uint128, false); }
@@ -664,6 +673,8 @@ pub func:cast_to = ValueId(Desk->:d, TypeId:to, ValueId:given) never fails {
     }
     if (t.kind == TypeKind.Boolean && (number_from || real_from_)) { pass raw value_of(d, to, is (raw is_true(d, v)) : 1i128 : 0i128); }
     if ((t.kind == TypeKind.Float) && ((number_from && s.kind != TypeKind.Pointer && s.kind != TypeKind.MemberPointer) || real_from_)) {
+        // Nothing is asked of a number that only gets another name
+        if (s.kind == TypeKind.Float && s.size == t.size) { pass raw value_of_bits(d, to, raw bits_of(d, v)); }
         Real:r = raw real_in(d, v);
         if (d.failed) { pass NO_VALUE; }
         pass raw value_of_real(d, to, r);
@@ -867,6 +878,7 @@ func:set_byte_of = RegBytes(RegBytes:r, int64:i, uint8:v) pure never fails {
 pub func:write_register_of = bool(Desk->:d, FrameId:f, int64:reg, int64:inside, Block:b, int64:at, int64:n) never fails {
     if (!(raw runs(d))) { drop wrong(d, Code.RunRegister, "No registers."); pass false; }
     if (raw is_core(d)) { drop wrong(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass false; }
+    if (!(raw frame_again(d, f))) { pass false; }
     if (reg <= RIP && f.i != 0i64) {
         KeptReg:k = d.frames[d.frames[f.i].physical].regs[reg];
         if (k.how == Kept.InMemory) { pass raw change_memory(d, k.value +% (inside =>! uint64), b, at, n); }

@@ -38,6 +38,7 @@ use "./frame_store.npk".*;
 use "./rules.npk".*;
 use "./jumped.npk".*;
 use "../lang/language.npk".*;
+use "../insn/decode.npk".*;
 
 // --- one step out ---------------------------------------------------------------------------------------------------------------------------------
 
@@ -84,6 +85,7 @@ func:by_rules = bool(Desk->:d, int64:row, RuleSet->:x, FrameMore->:up, ImageId:i
             Placed:p = raw follow_from(d, @a, r.expression, cfa);
             d.failed = was;
             if (p.site != Site.Memory) { u.regs[k] = LOST; }
+            else if (r.how == Rule.AtExpression && !x.by_expression && !x.of_signal && (raw is_from_rbp(r.expression)) && (raw is_outside(d, @f, p.number, cfa))) { u.regs[k] = f.regs[k]; }
             else { u.regs[k] = KeptReg{ how: is (r.how == Rule.AtExpression) : Kept.InMemory : Kept.Known, value: p.number }; if (r.how == Rule.AtExpression) { u.pushed = u.pushed | (1u64 << (k =>! uint64)); } }
         }
     }
@@ -94,6 +96,14 @@ func:by_rules = bool(Desk->:d, int64:row, RuleSet->:x, FrameMore->:up, ImageId:i
     pass true;
 };
 
+// Whether a function can't have kept a register at a place, for it's no place of its frame. GCC says of one that has aligned its stack
+// that its caller's registers are at %rbp minus something, and goes on saying so behind the instruction that gives %rbp back to the
+// caller. But by then each of them is what it was.
+func:is_outside = bool(Desk->:d, FrameMore->:f, uint64:at, uint64:cfa) never fails {
+    RegSaid:sp = raw kept_value(d, f, RSP);
+    pass sp.good && sp.value <= cfa && (at >= cfa || at +% 128u64 < sp.value);
+};
+func:is_from_rbp = bool(Block:e) never fails { pass e.len > 1i64 && (raw get8(e, 0i64)) == ((OP_BREG0 + 6u64) =>! uint8); };
 func:follow_from = Placed(Desk->:d, Asking->:a, Block:e, uint64:first) never fails {
     Block:b = raw block_new(e.len + 16i64);
     drop put8(b, 0i64, OP_CONST8U =>! uint8);
@@ -146,6 +156,51 @@ pub func:first_steps = FirstSteps(Desk->:d, uint64:start, uint64:pc, uint64:sp, 
     }
     pass x;
 };
+// What the instructions from here to the next `ret` do to the stack, if nothing leads away in between. That's certain, however the function
+// began: what they take away is what was there. `good` is false if it can't be seen.
+#[derive(Copy)]
+struct:LastSteps = { bool:good; uint64:back; int64:pulled; int32[8]:registers; uint64[8]:places; };      // where the return address is, and where registers come from
+func:last_steps = LastSteps(Desk->:d, uint64:pc, uint64:sp, uint64:bp) never fails {
+    LastSteps:x = LastSteps{ good: false, back: sp, pulled: 0i64, registers: [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32], places: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] };
+    Block:b = Block{ at: d.b.at + 64608i64, len: 128i64 };
+    drop block_clear(b, 0i64, 128i64);
+    int64:got = raw memory(d, pc, b, 0i64, 96i64);
+    int64:p = 0i64;
+    for (int64:i in 0i64...12i64) {
+        if (x.good || p < 0i64 || p >= got) { continue; }
+        uint8:first = raw get8(b, p);
+        uint8:second = raw get8(b, p + 1i64);
+        uint32:three = (raw get32(b, p)) & 16777215u32;
+        if (first == 195u8 || (first == 243u8 && second == 195u8)) { x.good = true; continue; }
+        bool:long_ = first == 65u8 && second >= 88u8 && second < 96u8;
+        if (long_ || (first >= 88u8 && first < 96u8)) {        // pop
+            int64:which = raw reg_from_insn((is (long_) : (second - 80u8) : (first - 88u8)) => uint64);
+            if (which == RSP || x.pulled >= 8i64) { p = 0i64 - 1i64; continue; }
+            x.registers[x.pulled] = which =>! int32;
+            x.places[x.pulled] = x.back;
+            x.pulled = x.pulled + 1i64;
+            x.back = x.back +% 8u64;
+            p = p + (is (long_) : 2i64 : 1i64);
+            continue;
+        }
+        if (first == 201u8 && x.pulled < 8i64) { x.registers[x.pulled] = RBP =>! int32; x.places[x.pulled] = bp; x.pulled = x.pulled + 1i64; x.back = bp +% 8u64; p = p + 1i64; continue; }      // leave
+        if (three == 0C48348hexu32) { x.back = x.back +% ((raw get8(b, p + 3i64)) => uint64); p = is ((raw get8(b, p + 3i64)) < 128u8) : p + 4i64 : 0i64 - 1i64; continue; }          // add $N,%rsp
+        if (three == 0C48148hexu32) { x.back = x.back +% ((raw get32(b, p + 3i64)) => uint64); p = p + 7i64; continue; }
+        Insn:n = raw decode(b, p, got - p);
+        p = is (n.good && n.len > 0i64 && !(raw moves_away(raw get8(b, n.opcode_at), raw get8(b, n.opcode_at + 1i64))) && !(raw touches_stack(n))) : p + n.len : 0i64 - 1i64;
+    }
+    pass x;
+};
+// Jumps, calls, and what puts something on the stack.
+func:moves_away = bool(uint8:first, uint8:second) pure never fails {
+    if ((first >= 112u8 && first < 128u8) || (first >= 224u8 && first < 228u8) || (first >= 232u8 && first < 236u8) || (first >= 80u8 && first < 88u8)) { pass true; }
+    if (first == 194u8 || first == 200u8 || first == 202u8 || first == 203u8 || (first >= 204u8 && first < 208u8) || first == 104u8 || first == 106u8 || first == 244u8 || first == 255u8 || first == 143u8 || first == 156u8 || first == 157u8) { pass true; }
+    pass first == 15u8 && ((second >= 128u8 && second < 144u8) || second == 5u8 || second == 7u8 || second == 11u8 || second == 52u8 || second == 53u8 || second == 160u8 || second == 161u8 || second == 168u8 || second == 169u8);
+};
+// Whether rsp or rbp may be what it writes: 4 and 5 in an instruction. Registers of other kinds with these numbers count too, which does
+// no harm.
+func:touches_stack = bool(Insn:n) pure never fails { pass n.reg == 4i64 || n.reg == 5i64 || n.low == 4i64 || n.low == 5i64 || (!n.memory && (n.rm == 4i64 || n.rm == 5i64)); };
+
 // Without rules: by what functions begin and end with, and by the frame pointer.
 func:by_guess = bool(Desk->:d, int64:row, FrameMore->:up) never fails {
     FrameMore:f = d.frames[row];
@@ -154,7 +209,22 @@ func:by_guess = bool(Desk->:d, int64:row, FrameMore->:up) never fails {
     RegSaid:bp = raw kept_value(d, @f, RBP);
     if (!pc.good || !sp.good) { pass false; }
     Named:n = raw symbol_at(@d.s, @d.f, pc.value, true);
-    // At its end a function has taken all of that away again
+    // Near its end a function takes all of that away again, and how is in front of us
+    LastSteps:l = raw last_steps(d, pc.value, sp.value, is (bp.good) : bp.value : 0u64);
+    if (l.good && l.back != 0u64) {
+        f.cfa = l.back +% 8u64;
+        f.has_cfa = true;
+        f.guessed = true;
+        d.frames[row] = f;
+        FrameMore:e = raw no_frame_more();
+        e.regs = f.regs;
+        e.regs[RSP] = KeptReg{ how: Kept.Known, value: l.back +% 8u64 };
+        e.regs[RIP] = KeptReg{ how: Kept.InMemory, value: l.back };
+        e.pushed = 1u64 << (RIP =>! uint64);
+        for (int64:i in 0i64...l.pulled) { e.regs[l.registers[i] => int64] = KeptReg{ how: Kept.InMemory, value: l.places[i] }; e.pushed = e.pushed | (1u64 << ((l.registers[i] => int64) =>! uint64)); }
+        <-up = e;
+        pass true;
+    }
     FirstSteps:x = is (raw at_return(d, pc.value)) : raw no_steps(sp.value) : raw first_steps(d, is (n.symbol.i != 0i64) : n.address : 0u64, pc.value, sp.value, bp.value);
     uint64:at = x.base +% 8u64;                                // where the return address is
     if (at == 0u64) { pass false; }
@@ -366,6 +436,14 @@ pub func:has_frame = bool(Desk->:d, int64:level) never fails {
     int64:row = d.frames[level + 1i64].physical;
     if (!d.frames[row].has_cfa) { drop learn_cfa(d, row); }
     pass true;
+};
+
+// Whoever writes into the program forgets its frames, and an expression may go on after that. Then they're looked for again.
+pub func:frame_again = bool(Desk->:d, FrameId:f) never fails {
+    if (f.i < d.frames.count) { pass true; }
+    if (raw has_frame(d, f.i - 1i64)) { pass true; }
+    if (!d.failed) { drop wrong(d, Code.RunNoProgram, "No frame selected."); }
+    pass false;
 };
 
 // The frame that commands are about: the chosen one, or the innermost. NO_FRAME if no program stands still.

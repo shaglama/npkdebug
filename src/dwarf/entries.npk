@@ -213,3 +213,44 @@ pub func:place_of = Place(Session->:s, DebugInfo->:g, DieRef:e) never fails {
     Walk:w = raw walk_of(s, g, e.of);
     pass Place{ walk: w, entry: raw entry_at(@g.abbrevs, @w, e.at) };
 };
+
+// Whether some variable of a unit is in several places, one after the other. Then the compiler has followed it everywhere.
+pub func:has_place_lists = bool(Session->:s, DebugInfo->:g, UnitId:u) never fails {
+    while (g.with_lists.count <= u.i) decreases (u.i - g.with_lists.count) + 1i64 { drop list_push(@g.with_lists, 0i64); }
+    if (g.with_lists[u.i] != 0i64) { pass g.with_lists[u.i] == 2i64; }
+    g.with_lists[u.i] = 1i64;
+    Walk:w = raw walk_of(s, g, u);
+    int64:o = w.head.offset_len => int64;
+    int64:v = w.head.version => int64;
+    // Which kinds of entries say so
+    List<bool>:tells = raw list_init::<bool>(w.table.count + 1i64);
+    bool:some = false;
+    for (int64:i in w.table.first...(w.table.first + w.table.count)) {
+        Abbrev:a = g.abbrevs.rows[i];
+        bool:is_one = false;
+        if ((a.tag => int64) == (TAG_VARIABLE =>! int64) || (a.tag => int64) == (TAG_FORMAL_PARAMETER =>! int64)) {
+            for (int64:k in (a.first => int64)...((a.first => int64) + (a.count => int64))) {
+                AbbrevPart:p = g.abbrevs.parts[k];
+                uint64:form = (p.form => int64) =>! uint64;
+                if ((p.attribute => int64) == (AT_LOCATION =>! int64) && (form == FORM_SEC_OFFSET || form == FORM_LOCLISTX || (v < 4i64 && (form == FORM_DATA4 || form == FORM_DATA8)))) { is_one = true; }
+            }
+        }
+        if (is_one) { some = true; }
+        drop list_push(@tells, is_one);
+    }
+    if (!some) { pass false; }
+    // Several units may share a table, so it has to be seen
+    uint8[]:b = raw bytes_in(w.section);
+    Cur:r = raw cur_of(b, w.head.first_entry, w.head.ends);
+    while (r.at < w.head.ends && !r.bad) unbounded {           // each round takes a byte or more
+        uint64:code = raw r_uleb(b, @r);
+        if (code == 0u64) { continue; }
+        int64:row = raw abbrev_row(@g.abbrevs, w.table, code);
+        if (row < 0i64) { break; }
+        if (tells[row - w.table.first]) { g.with_lists[u.i] = 2i64; pass true; }
+        Abbrev:a = g.abbrevs.rows[row];
+        if (a.len >= 0i32) { drop skip(@r, a.len => int64); continue; }
+        for (int64:k in (a.first => int64)...((a.first => int64) + (a.count => int64))) { AbbrevPart:p = g.abbrevs.parts[k]; if (p.len >= 0i32) { drop skip(@r, p.len => int64); } else { drop skip_form(b, @r, (p.form => int64) =>! uint64, o, v); } }
+    }
+    pass false;
+};

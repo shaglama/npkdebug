@@ -406,6 +406,53 @@ pub func:put_enum = NIL(Desk->:d, Buf->:o, TypeId:t, int128:n) never fails {
     pass NIL;
 };
 
+// The same of more than 16 bytes, such as two numbers of the largest kind that are one value.
+func:put_wide_bits = NIL(Desk->:d, Buf->:o, ValueId:v, uint8:f) never fails {
+    Value:x = d.s.values[v.i];
+    if (f != 100u8 && f != 117u8 && f != 102u8) {
+        int64:each = is (f == 116u8) : 1i64 : is (f == 111u8) : 3i64 : 4i64;
+        int64:count = ((x.len * 8i64) + (each - 1i64)) / each;
+        drop put(o, is (each == 4i64) : "0x" : "");
+        bool:begun = f == 122u8;
+        int64:k = count;
+        while (k > 0i64) decreases k {
+            k = k - 1i64;
+            uint64:digit = 0u64;
+            for (int64:b in 0i64...each) {
+                int64:bit = (k * each) + b;
+                if (bit < x.len * 8i64) { if ((((raw get8(d.vals.room, x.bytes_at + (bit / 8i64))) >> ((bit % 8i64) =>! uint8)) & 1u8) != 0u8) { digit = digit | (1u64 << (b =>! uint64)); } }
+            }
+            if (!begun && digit == 0u64 && k > 0i64) { continue; }
+            if (!begun && each == 3i64 && digit != 0u64) { drop put_byte(o, 48u8); }
+            begun = true;
+            drop put_byte(o, (is (digit < 10u64) : 48u64 + digit : 87u64 + digit) =>! uint8);
+        }
+        pass NIL;
+    }
+    // By ten: what's left of the number is divided until nothing is
+    List<uint64>:words = raw list_init::<uint64>(4i64);
+    for (int64:i in 0i64...(x.len / 8i64)) { drop list_push(@words, raw get64(d.vals.room, x.bytes_at + (i * 8i64))); }
+    List<uint64>:groups = raw list_init::<uint64>(4i64);
+    bool:more = true;
+    while (more) unbounded {                                   // each round takes 18 digits away
+        uint128:rest = 0u128;
+        more = false;
+        int64:i = words.count;
+        while (i > 0i64) decreases i {
+            i = i - 1i64;
+            uint128:part_ = (rest << 64u128) | (words[i] => uint128);
+            words[i] = (part_ / 1000000000000000000u128) =>! uint64;
+            rest = part_ % 1000000000000000000u128;
+            if (words[i] != 0u64) { more = true; }
+        }
+        drop list_push(@groups, rest =>! uint64);
+    }
+    int64:g = groups.count - 1i64;
+    drop put_unsigned(o, groups[g]);
+    while (g > 0i64) decreases g { g = g - 1i64; drop put_base(o, groups[g], 10u64, 18i64); }
+    pass NIL;
+};
+
 // A number by a letter: of its bits, whatever its type is.
 pub func:put_formatted = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
     TypeId:p = raw plain_type(d, raw value_type(d, v));
@@ -413,7 +460,10 @@ pub func:put_formatted = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails
     uint128:bits = raw bits_of(d, v);
     if (d.failed) { pass NIL; }
     int64:size = d.s.values[v.i].len;
-    if (size > 16i64) { size = 16i64; }
+    if (size > 16i64) {
+        if (size % 8i64 == 0i64 && size <= 64i64 && (raw find_byte("xzotduf", l.format, 0i64)) >= 0i64) { drop put_wide_bits(d, o, v, l.format); pass NIL; }
+        size = 16i64;
+    }
     int64:width_bits = size * 8i64;
     uint8:f = l.format;
     bool:real = t.kind == TypeKind.Float || t.kind == TypeKind.Decimal;
@@ -529,6 +579,8 @@ pub func:put_trouble = NIL(Desk->:d, Buf->:o) never fails {
     string:why = raw buf_copy(@d.said);
     if (raw same(why, "value has been optimized out")) { drop put_styled(d, o, STYLE_METADATA, "<optimized out>"); pass NIL; }
     if (raw same(why, "value is not available")) { drop put_styled(d, o, STYLE_METADATA, "<unavailable>"); pass NIL; }
+    // Memory that can't be read has words of its own
+    if (d.code != Code.RunMemory) { drop put_styled(d, o, STYLE_METADATA, string_concat(string_concat("<error reading variable: ", why), ">")); pass NIL; }
     drop put(o, "<error: ");
     drop put_styled(d, o, STYLE_METADATA, why);
     drop put_byte(o, 62u8);
@@ -611,7 +663,10 @@ pub func:put_array = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
         // Nobody knows how long it is, so all there is to say is where
         if (count == 0i64 && each > 0i64 && d.s.values[v.i].whereabouts != Whereabouts.Memory) { drop put(o, is (l.rust) : "[]" : "{}"); pass NIL; }
         if (each == 0i64 && count > 0i64) { drop put(o, "{"); for (int64:i in 0i64...(is (count > 10i64) : 10i64 : count)) { if (i > 0i64) { drop put(o, ", "); } drop put_inner(d, o, raw element_value(d, v, i => int128), l, depth + 1i64); } drop put(o, "}"); pass NIL; }
-        if (l.symbol) { drop put_place_to(d, o, d.s.values[v.i].address, l); } else if (l.address) { drop put_hex(o, d.s.values[v.i].address); }
+        uint64:a = d.s.values[v.i].address;
+        if (l.symbol) { drop put_place_to(d, o, a, l); } else if (l.address) { drop put_hex(o, a); }
+        // Characters say themselves where they end
+        if (count < 0i64 && a != 0u64 && !l.rust && d.s.values[v.i].whereabouts == Whereabouts.Memory && (raw is_text_type(d, element, l.format))) { if (l.symbol || l.address) { drop put_byte(o, 32u8); } drop put_text_at(d, o, a, element, 0i64 - 1i64, l); }
         pass NIL;
     }
     bool:vector = d.types.more[p.i].vector;
@@ -790,8 +845,9 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
     }
     if (!(raw fetched(d, v))) { pass NIL; }
     bool:has_format = l.format != 0u8 && l.format != 115u8;
-    if (k == TypeKind.Complex && (l.format == 97u8 || l.format == 99u8)) { drop wrong(d, Code.ExprTypes, "Value can't be converted to integer."); pass NIL; }
-    if (k == TypeKind.Complex && !has_format) {
+    // By itself it's one number of so many bits, and within something its halves are two
+    if (k == TypeKind.Complex && depth == 0i64 && (l.format == 97u8 || l.format == 99u8)) { drop wrong(d, Code.ExprTypes, "Value can't be converted to integer."); pass NIL; }
+    if (k == TypeKind.Complex && (!has_format || depth > 0i64)) {
         ValueId:r = raw real_half(d, v);
         ValueId:i = raw other_half(d, v);
         if (d.failed) { pass NIL; }

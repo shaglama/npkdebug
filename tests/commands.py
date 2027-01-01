@@ -543,7 +543,7 @@ OPTIONS = r"""
 -batch calls 999999 -ex pwd
 -batch -tty /dev/null calls -ex run -ex 'show inferior-tty'
 -batch calls -ex 'set inferior-tty /tmp/nosuch' -ex run
--batch calls -ex 'set inferior-tty /dev/null' -ex 'break leaf' -ex run -ex 'call puts("x")' -ex continue -ex 'set inferior-tty' -ex 'delete' -ex run
+-batch calls -ex 'set inferior-tty /dev/null' -ex 'break leaf' -ex run -ex 'call (int)puts("x")' -ex continue -ex 'set inferior-tty' -ex 'delete' -ex run
 -batch -ex 'tty /dev/null' -ex 'show inferior-tty' calls -ex run
 -batch -x nosuch calls
 -batch nosuch -ex 'print 1'

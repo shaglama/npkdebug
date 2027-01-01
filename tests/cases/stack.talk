@@ -328,3 +328,36 @@ $1 = 6
 #0  mixed (n=6, n@entry=6) at twice.c:6
 #1  {addr} in seldom (n=1, n@entry=1) at twice.c:19
 #2  {addr} in main (argc=1, argc@entry=<optimized out>, argv=<optimized out>, argv@entry=<optimized out>) at twice.c:27
+
+== a_function_without_rules_has_a_caller_at_its_end
+program: beginnings
+differs: A nothing says what this function in assembly does to the stack. gdb goes by its beginning, and is lost at its end
+>> break *f3+16
+>> run
+> bt
+#0  f3 () at beginnings.S:20
+#1  {addr} in main () at beginnings.S:72
+> stepi
+21	    ret
+> bt
+#0  f3 () at beginnings.S:21
+#1  {addr} in main () at beginnings.S:72
+> finish
+main () at beginnings.S:73
+73	    call f4
+
+== the_end_of_a_function_that_has_aligned_its_stack
+program: aligned
+differs: A the compiler's rules look for the caller's registers by way of %rbp, which has the caller's value again by now, and gdb believes them
+>> break 23
+>> run
+>> source {script}
+| while *(unsigned char *) $pc != 0xc3
+|   stepi
+| end
+>> set $mine = $rbp
+> up
+#1  {addr} in main () at aligned.c:31
+31	        sum += aligned(i, 2, sum, i * 3);
+> print $rbp == $mine
+$1 = 1

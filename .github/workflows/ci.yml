@@ -5,8 +5,13 @@
 #   nikos   needs NIKOS, which would have to be built together with LLVM's libraries
 # Run scripts/verify_all.sh on a machine that has it at every checkpoint (docs/TESTING.md).
 #
-# One has machines of its own:
+# Some have machines of their own, so that nobody waits for long:
 #   planted   builds npkdebug anew for each fault, so several machines share the faults
+#   talks     compares very many answers with gdb's
+#   suite     does the same for programs of npkcee, npkasm and npkld
+#   dwarf     asks llvm-dwarfdump and the compilers about very many files
+#   malformed gives npkdebug thousands of damaged ones
+#   unwind    steps through programs one instruction at a time
 name: CI
 
 on:
@@ -29,7 +34,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: gates, run: --skip nikos --skip planted }
+          - { name: gates, run: --skip nikos --skip planted --skip talks --skip suite --skip dwarf --skip malformed --skip unwind }
+          - { name: talks, run: talks suite }
+          - { name: second opinions, run: dwarf malformed unwind }
           - { name: planted 1, run: planted, part: 1/4 }
           - { name: planted 2, run: planted, part: 2/4 }
           - { name: planted 3, run: planted, part: 3/4 }

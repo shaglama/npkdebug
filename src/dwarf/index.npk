@@ -290,6 +290,7 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
             if (what == What.Other) { drop skip_entry(b, @r, @c.kinds, t, a, @u, at); continue; }
             Around:here_ = c.around[c.around.count - 1i64];
             Saying:name = NOT_SAID;
+            Saying:for_linker = NOT_SAID;
             bool:declared = false;
             bool:has_code = false;
             bool:has_place = false;
@@ -305,6 +306,7 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
                 uint64:x = (p.attribute => int64) =>! uint64;
                 uint64:form = (p.form => int64) =>! uint64;
                 if (x == AT_NAME) { name = raw read_said(d, @u, b, section, @r, form, p.constant); }
+                else if (x == AT_LINKAGE_NAME && plain && (what == What.Function || what == What.Variable)) { for_linker = raw read_said(d, @u, b, section, @r, form, p.constant); }
                 else if (x == AT_LINKAGE_NAME && what == What.Tag) { Saying:v = raw name_for_linker(raw read_said(d, @u, b, section, @r, form, p.constant)); if (name.what == Said.Nothing) { name = v; } }
                 else if (x == AT_DECLARATION) { declared = (raw read_said(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
                 else if (x == AT_EXTERNAL) { is_global = (raw read_said(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
@@ -321,6 +323,8 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
                 }
             }
             if (r.bad) { break; }
+            // In C, what goes by another name for the linker goes by that one
+            if (for_linker.what == Said.Text && for_linker.len > 0i64) { name = for_linker; }
             NameKind:kind = NameKind.Function;
             bool:counts = false;
             bool:goes_in = false;
@@ -331,7 +335,8 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
             else if (what == What.Enum) { kind = NameKind.Tag; counts = !declared; goes_in = true; }
             else if (what == What.Constant) { kind = NameKind.Constant; counts = true; }
             else { kind = NameKind.Space; counts = true; goes_in = true; }
-            bool:elsewhere = what == What.Variable && declared && !has_place && is_global;
+            // One that everybody sees and that has no place is only declared too: `extern int x __attribute__((alias("y")))`
+            bool:elsewhere = what == What.Variable && !has_place && !dropped && is_global;
             if (elsewhere) { counts = true; }
             // A class whose type unit has the rest of it: what's in it belongs to it all the same
             bool:named_only = goes_in && !plain && declared && (what == What.Tag || what == What.Enum) && a.children;
@@ -424,10 +429,13 @@ func:name_later = NIL(Dwarf->:d, Unit->:u, Block:section, uint8[]:b, AbbrevTable
         Abbrev:a = c.kinds.rows[n];
         int64:next = 0i64 - 1i64;
         int64:first = a.first => int64;
+        // Which of its names counts
+        uint64:named_by = AT_NAME;
+        if (raw is_c(u.language)) { for (int64:k in first...(first + (a.count => int64))) { if ((c.kinds.parts[k].attribute => int64) =>! uint64 == AT_LINKAGE_NAME) { named_by = AT_LINKAGE_NAME; } } }
         for (int64:k in first...(first + (a.count => int64))) {
             AbbrevPart:p = c.kinds.parts[k];
             Saying:v = raw read_said(d, u, b, section, @r, (p.form => int64) =>! uint64, p.constant);
-            if ((p.attribute => int64) =>! uint64 == AT_NAME && v.what == Said.Text && v.len > 0i64) {
+            if ((p.attribute => int64) =>! uint64 == named_by && v.what == Said.Text && v.len > 0i64) {
                 // The innermost namespace or class around it
                 int64:in_row = 0i64 - 1i64;
                 int64:from_ = 0i64 - 1i64;
@@ -533,6 +541,11 @@ pub func:entry_name = Saying(Session->:s, DebugInfo->:g, DieRef:e) never fails {
     for (int64:turn in 0i64...8i64) {
         if (at.of.i == 0i64) { break; }
         Place:p = raw place_of(s, g, at);
+        // gdb calls a function in C as the linker does: __GI___libc_malloc
+        if ((p.entry.tag == TAG_SUBPROGRAM || p.entry.tag == TAG_VARIABLE) && (raw is_c(s.units[at.of.i].language))) {
+            Saying:for_linker = raw said_by(@g.abbrevs, @p.walk, p.entry, AT_LINKAGE_NAME);
+            if (for_linker.what == Said.Text && for_linker.len > 0i64) { pass for_linker; }
+        }
         Saying:n = raw said_by(@g.abbrevs, @p.walk, p.entry, AT_NAME);
         if (n.what == Said.Text && n.len > 0i64) { pass n; }
         if (p.entry.tag == TAG_STRUCTURE_TYPE || p.entry.tag == TAG_CLASS_TYPE || p.entry.tag == TAG_UNION_TYPE) {

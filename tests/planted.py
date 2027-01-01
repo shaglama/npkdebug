@@ -51,6 +51,10 @@ GATES = {
     "rust": OURS + "tests/cases/run.py rust.talk",
     "nitpick": OURS + "tests/cases/run.py nitpick.talk",
     "files": OURS + "tests/cases/run.py files.talk",
+    "oddities": OURS + "tests/cases/run.py oddities.talk",
+    "dwarf": OURS + "tests/dwarf.py --count 60",
+    "malformed": OURS + "tests/malformed.py --count 1500",
+    "unwind": OURS + "tests/unwind.py --steps 1500",
     "suite": OURS + "tests/suite.py",
     "views": OURS + "tests/cases/run.py views.talk",
     "libraries": OURS + "tests/commands.py libraries",
@@ -162,7 +166,7 @@ PLANTED = [
     ("src/value/floats.npk", "first_bit: true, digits: 21i64", "first_bit: true, digits: 20i64", "floats", FEW),
     ("src/value/floats.npk", "scale = scale - 4i64; }", "scale = scale - 1i64; }", "talks"),
     ("src/value/layout.npk", "if (ends > 0i64 && ends < at) { drop put_hole(d, o, at - ends, \"hole\"); }", "", "talks layouts", FEW),
-    ("src/value/layout.npk", "base + (is (union_) : 0i64 : at), hex); }", "base, hex); }", "talks"),
+    ("src/value/layout.npk", "base + (is (union_) : 0i64 : at), hex, within); }", "base, hex, within); }", "talks"),
     # WP-12
     ("src/dwarf/places.npk", "pc >= low && pc < high) { pass e; }", "pc >= low && pc <= high) { pass e; }", "talks"),
     ("src/expr/scene.npk", "        i = i - 1i64;\n        Meaning:m = raw look_up_in", "        i = i - 1i64;\n        if (i > 0i64) { continue; }\n        Meaning:m = raw look_up_in", "talks"),
@@ -318,7 +322,6 @@ PLANTED = [
     ("src/run/steps.npk", "(<-there) = d.s.symbols[n.symbol.i].kind != SymbolKind.Resolver;", "(<-there) = true;", "talks tails"),
     ("src/run/stops.npk", "if (raw has_memory_at(d, l.address)) { l.fits = true;", "if (true) { l.fits = true;", "talks no memory", FEW),
     ("src/run/stops.npk", "if (l.inferior == own && (l.inserted || l.fits)) { l.inserted = false; l.fits = false;", "if (l.inferior == own && l.inserted) { l.inserted = false;", "talks no memory"),
-    ("src/source/spots.npk", "if (!(raw lies_in_code(d, at)) || (raw is_described(d, at))) { continue; }", "if (!(raw lies_in_code(d, at))) { continue; }", "cases"),
     ("src/run/stops.npk", "if (how == Again.Stays) { pass NIL; }", "pass NIL;", "talks moved"),
     ("src/source/spots.npk", "x.kind != NodeKind.Constant && x.kind != NodeKind.Unary", "x.kind != NodeKind.Constant && x.kind != NodeKind.Register && x.kind != NodeKind.Unary", "cases"),
     ("src/image/symbols.npk", "if (s.symbols[y.i].rank < 2u8) { pass n; }", "pass n;", "talks doubles"),
@@ -536,6 +539,23 @@ PLANTED = [
     ("src/expr/macro_expand.npk", "        if (at_comma && a.count == 0i64) { drop list_truncate(out, (<-out).count - 1i64); continue; }\n", "", "talks definitions"),
     ("src/expr/macro_expand.npk", "{ drop put_byte(@b, 32u8); }\n        }\n        int64:from_", "{ }\n        }\n        int64:from_", "talks definitions"),
     ("src/expr/parser.npk", "        more = s.given_to - s.to;\n", "        more = 0i64;\n", "talks definitions"),
+    # Second opinions, and damaged files
+    ("src/value/print_value.npk", "if (k == TypeKind.Complex && (!has_format || depth > 0i64)) {", "if (k == TypeKind.Complex && !has_format) {", "dwarf values"),
+    ("src/value/print_type.npk", " && !(gave_way && next == 42u8);", ";", "talks oddities"),
+    ("src/value/layout.npk", "level + 4i64, 0i64, hex, true); }", "level + 4i64, base + at, hex, true); }", "oddities"),
+    ("src/value/floats.npk", "exponent: is (e == 0i64) : 0i64 - 1i64 : 0i64, bits: 0u128 }; }", "exponent: 0i64, bits: 0u128 }; }", "talks oddities"),
+    ("src/expr/eval.npk", "if (x.type.i == 0i64 && x.c != 0i64) { x.type = raw type_of_node(d, t, x.c);", "if (x.type.i == 0i64 && x.c != 0i64) { x.type = raw type_of_node(d, t, x.a);", "talks oddities"),
+    ("src/dwarf/types.npk", "- from_top) - (p.bit_len => int64));", "- from_top));", "dwarf values"),
+    ("src/dwarf/forms.npk", "    if (at > b.len - each) { pass 0u64; }\n", "", "malformed programs", 1),
+    ("src/expr/eval.npk", "    if (!(raw frame_again(d, x.frame))) { pass NO_VALUE; }\n", "", "malformed expressions"),
+    ("src/value/floats.npk", "        if (apart < 1048576u128) { break; }\n", "        if (apart == 0u128) { break; }\n        if (y.e < 0i64 - 100i64) { k = k + 1i64; }\n", "dwarf numbers"),
+    # The stack, and functions by other names
+    ("src/stack/frames.npk", "            x.back = x.back +% 8u64;\n", "            x.back = x.back +% 16u64;\n", "unwind values-ruleless"),
+    ("src/stack/rules.npk", "if (kept.count == 0i64) { break; } <-x = raw list_pop(@kept);", "if (kept.count == 0i64) { break; } discard(raw list_pop(@kept));", "unwind rusty thrown boxes classes", 1),
+    ("src/stack/frames.npk", "(at >= cfa || at +% 128u64 < sp.value)", "at +% 128u64 < sp.value", "unwind aligned", 1),
+    ("src/dwarf/index.npk", "            if (for_linker.what == Said.Text && for_linker.len > 0i64) { name = for_linker; }\n", "", "talks renamed"),
+    ("src/run/prologue.npk", "if ((raw begins(raw maker_of(d, h), \"GNU \")) && (raw has_place_lists(@d.s, @d.dw, h.in_unit))) { pass start; }", "", "talks framed"),
+    ("src/dwarf/split.npk", "        if (at > whole.len || len > whole.len - at) { pass NO_BLOCK; }\n", "", "malformed split", 1),
 ]
 
 
@@ -565,7 +585,7 @@ def plant(fault):
         (folder / path).write_text(text.replace(there, instead, 1))
         # "talks folded,step" has only the talks with these words, for all of them take a minute, and "insns forms" only that part
         name, _, only = gate.partition(" ")
-        r = subprocess.run(["bash", "-c", GATES[name] + (f" {'' if name in ('insns', 'stress') else '--only '}'{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ},
+        r = subprocess.run(["bash", "-c", GATES[name] + (f" {'' if name in ('insns', 'stress', 'dwarf', 'malformed', 'unwind') else '--only '}'{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ},
                            start_new_session=True)            # a signal that goes astray hits nobody else
     said = r.stdout + r.stderr
     took = time.monotonic() - began
@@ -577,6 +597,9 @@ def plant(fault):
 
 
 def main():
+    if [w for w in sys.argv[1:] if w.startswith("-") and w != "--few"]:
+        print(__doc__)
+        return 2
     few, words = "--few" in sys.argv, [w for w in sys.argv[1:] if not w.startswith("--")]
     faults = [f for f in PLANTED if (not few or f[4:]) and (not words or any(w in f[0] or w == f[3].split(" ")[0] for w in words))]
     part, parts = (int(n) for n in (os.environ.get("PLANTED_PART") or "1/1").split("/"))

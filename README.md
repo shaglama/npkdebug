@@ -22,10 +22,12 @@ It's one of a family: the C compiler [npkcee](https://github.com/shaglama/npkcee
 | | |
 | :--- | :--- |
 | [The plan](roadmap/plan/README.md) | what npkdebug does, and 58 packages of work with 11 checkpoints |
-| [The cases](docs/TESTING.md#the-cases) | 317 cases: small talks with a debugger, with every answer known and tried with gdb. Eighty of them show where npkdebug does better, or will, [each with its reason](roadmap/plan/02-COMMANDS-AND-ANSWERS-SPEC.md#9-where-npkdebug-differs-from-gdb-171) |
-| [The long talks](docs/TESTING.md#the-long-talks) | over 48,000 answers of gdb about 92 programs, compared word for word, in a script and again as somebody would type them on a screen of 80 columns, with the same colours |
+| [The cases](docs/TESTING.md#the-cases) | 324 cases: small talks with a debugger, with every answer known and tried with gdb. Eighty-six of them show where npkdebug does better, or will, [each with its reason](roadmap/plan/02-COMMANDS-AND-ANSWERS-SPEC.md#9-where-npkdebug-differs-from-gdb-171) |
+| [The long talks](docs/TESTING.md#the-long-talks) | over 49,000 answers of gdb about 103 programs, compared word for word, in a script and again as somebody would type them on a screen of 80 columns, with the same colours |
 | [The random talks](docs/TESTING.md#the-gates) | 10,000 talks about C programs that are made at random: breakpoints, steps, watched values and expressions in code of GCC and Clang from `-O0` to `-O2`, with the same answers from both debuggers |
 | [The instructions](docs/TESTING.md#the-gates) | 13,764 forms of x86-64 instructions with gdb's text in both ways of writing, and all code of the C library read the same way as gdb does, in a third of its time |
+| [Second opinions](docs/TESTING.md#the-gates) | addresses, names, types and values compared with what llvm-dwarfdump and the compilers say of them, and the caller of every function at each of 47,000 single instructions |
+| [Damaged files](docs/TESTING.md#the-gates) | programs, debug information, core files, scripts and messages with bytes changed, missing and doubled: none of them makes npkdebug crash, hang or eat the memory |
 | [A tracer](tests/seed/tracer.npk) | 178 lines of Nitpick that start a program, stop it at a place, and let it go: the smallest debugger, and the proof that it can be done |
 | [Views](docs/VIEWS.md) | how values are shown, and how to say that for types of your own |
 | [Editors](docs/EDITORS.md) | how an editor uses npkdebug, over the Debug Adapter Protocol or gdb's machine interface |
