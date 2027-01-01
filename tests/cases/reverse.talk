@@ -681,6 +681,17 @@ differs: D its recorder keeps what each instruction has written
 > continue
 Process record: inferior program stopped.
 
+== what_came_out_otherwise_in_memory_is_named
+program: leftovers
+differs: D its recorder keeps what each instruction has written
+>> break main
+>> run more
+>> record
+>> tbreak 25
+>> continue
+> reverse-continue
+! The recording doesn't play as it was made: system call 231 where the tape has its end, with other memory at {addr}
+
 == a_recording_leaves_no_trap_flag
 program: flags
 >> break 6
@@ -696,6 +707,48 @@ $2 = 0
 >> stepi
 > print $eflags & 256
 $3 = 0
+
+== a_place_is_found_where_the_processor_leaves_other_bits
+program: flickering
+>> break 23
+>> run
+>> delete
+>> record
+>> tbreak *comes_by if times == 3
+>> continue
+> reverse-continue
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+main () at flickering.c:23
+23	    saves();
+> print times
+$1 = 0
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+{...}
+> print times
+$2 = 3
+
+== a_signal_is_found_where_the_processor_leaves_other_bits
+program: flickering
+>> handle SIGALRM nostop noprint pass
+>> break 26
+>> run
+>> delete
+>> record
+>> tbreak rings
+>> continue
+> reverse-continue
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+main () at flickering.c:26
+26	    setitimer(ITIMER_REAL, &once, 0);
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+rings (s=14) at flickering.c:9
+9	static void rings(int s) { rang = s; }
 
 == a_breakpoint_comes_before_the_signal_that_found_it_there
 program: rounds

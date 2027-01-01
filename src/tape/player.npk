@@ -15,6 +15,7 @@ use "../live/memory.npk".*;
 use "../live/interrupts.npk".*;
 use "./tape_store.npk".*;
 use "./task.npk".*;
+use "./place.npk".*;
 use "./recorder.npk".*;
 
 func:player_regs = Block(Tape->:x) never fails { pass Block{ at: x.work.at + 45056i64, len: REGS_LEN }; };
@@ -36,7 +37,12 @@ func:goal_event = int64(Tape->:x) never fails { pass is (x.goal != 0i64 && x.goa
 // Whether the player stands where it is to stop.
 pub func:is_there = bool(Live->:l, Tape->:x) never fails {
     if (x.next != (raw goal_event(x))) { x.missed = SAME; pass false; }
-    int64:what = raw difference(l, x, x.player, raw goal_process(x), x.in_call);
+    int64:goal = raw goal_process(x);
+    int64:what = raw difference(l, x, x.player, raw stands_as(goal), x.in_call);
+    if (what == MISSED_MEMORY && x.comes_to != goal) {
+        if (raw is_closest(l, x, x.player, raw stands_as(goal))) { what = SAME; }
+        else if (x.comes) { x.comes_to = goal; }
+    }
     if (what != U_RIP) { x.missed = what; }
     pass what == SAME;
 };
@@ -56,28 +62,12 @@ func:signal_due = bool(Live->:l, Tape->:x) never fails {
     if (x.next >= (raw goal_event(x))) { pass false; }
     TapeEvent:e = x.events[x.next];
     if (e.kind != EventKind.Signal || e.in_call) { pass false; }
-    Block:b = raw player_regs(x);
-    if (!(raw get_regs(x.player, b))) { pass false; }
-    if (!(raw same_regs(b, raw regs_in(e.before)))) { pass false; }
-    Block:pair = Block{ at: x.work.at + 42240i64, len: 64i64 };
-    Block:small = Block{ at: x.work.at + 42304i64, len: 16i64 };
-    for (int64:i in e.first_place...(e.first_place + e.place_count)) {
-        TapeWrite:w = x.writes[i];
-        // What made the difference the last time does so again, more often than not
-        if (x.differs_at >= w.to && x.differs_at -% w.to < (w.len =>! uint64) -% 7u64) {
-            if ((raw k_peek(x.player, x.differs_at, small.at, 8i64, pair)) == 8i64) { if ((raw get64(small, 0i64)) != (raw get64(Block{ at: w.at, len: w.len }, (x.differs_at -% w.to) =>! int64))) { pass false; } }
-        }
+    int64:what = raw difference(l, x, x.player, raw at_signal_of(x.next), false);
+    if (what == MISSED_MEMORY && x.comes_with != x.next) {
+        if (raw is_closest(l, x, x.player, raw at_signal_of(x.next))) { what = SAME; }
+        else if (x.comes) { x.comes_with = x.next; }
     }
-    Block:there = raw block_new(65536i64);
-    bool:same_ = true;
-    for (int64:i in e.first_place...(e.first_place + e.place_count)) {
-        TapeWrite:w = x.writes[i];
-        int64:n = is (w.len < 65536i64) : w.len : 65536i64;
-        if (!same_ || (raw k_peek(x.player, w.to, there.at, n, pair)) != n) { continue; }
-        for (int64:k in 0i64...(n / 8i64)) { if ((raw get64(there, k * 8i64)) != (raw get64(Block{ at: w.at, len: w.len }, k * 8i64))) { x.differs_at = w.to +% ((k * 8i64) =>! uint64); same_ = false; break; } }
-    }
-    drop block_free(@there);
-    pass same_;
+    pass what == SAME;
 };
 
 // --- events ---------------------------------------------------------------------------------------------------------------------------------------

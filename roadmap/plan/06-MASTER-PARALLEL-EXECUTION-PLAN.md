@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 351 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 354 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -87,7 +87,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-44` | 8 | `open` | `src/made/condition.npk`, `src/made/places.npk` | `PORT-09, PORT-12 -> NONE` | `WP-43` | `AT-08`, `AT-20` |
 | `WP-45` | 8 | `open` | `src/made/ring.npk`, `src/cmd/trace.npk` | `PORT-12, PORT-13 -> NONE` | `WP-44` | `AT-20` |
 | `WP-46` | 8 | `open` | `src/tape/tape_store.npk`, `src/tape/recorder.npk`, `src/tape/call_table.npk`, `src/tape/inputs.npk`, `src/tape/handling.npk`, `src/tape/changes.npk`, `src/tape/task.npk`, `tests/tape.py` | `PORT-04, PORT-12 -> NONE` | `WP-43` | `AT-21` |
-| `WP-47` | 8 | `open` | `src/tape/player.npk`, `src/tape/format.npk`, `src/cmd/tape_commands.npk` | `PORT-04, PORT-12 -> PORT-14` | `WP-46` | `AT-21` |
+| `WP-47` | 8 | `open` | `src/tape/player.npk`, `src/tape/place.npk`, `src/tape/format.npk`, `src/cmd/tape_commands.npk` | `PORT-04, PORT-12 -> PORT-14` | `WP-46` | `AT-21` |
 | `WP-48` | 8 | `open` | `src/tape/trail.npk`, `src/run/back.npk` | `PORT-11, PORT-14 -> NONE` | `WP-47` | `AT-08`, `AT-21` |
 | `WP-49` | 8 | `open` | `src/tape/questions.npk` | `PORT-09, PORT-14 -> NONE` | `WP-48` | `AT-21` |
 | `WP-50` | 8 | `open` | `src/explain/fault.npk`, `src/explain/words.npk`, `src/explain/locks.npk`, `src/explain/report.npk`, `docs/report.schema.json`, `tests/explain.py` | `PORT-10, PORT-11, PORT-14 -> NONE` | `WP-34`, `WP-39`, `WP-49` | `AT-23` |
