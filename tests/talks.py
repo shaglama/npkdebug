@@ -581,10 +581,17 @@ def questions(name):
     return talk
 
 
+made = harness.build                                      # tests/suite.py has another one for the program that a talk is about
+
+
 def alone(name, program, file):
     """The parts of tests/questions/FILE.txt, each in a run of its own: what they leave behind isn't easily put away."""
+    def other(m):
+        """A program that's named in the talk has to be there."""
+        return str(made(m[1]) if m[1] in harness.PROGRAMS else harness.BUILT / m[1])
+
     def talk(part):
-        return lambda: part.strip().replace("PROGRAMS/", str(harness.BUILT) + "/").split("\n")
+        return lambda: re.sub(r"PROGRAMS/([\w.+-]+)", other, part.strip()).split("\n")
     parts = (harness.ROOT / "tests/questions" / f"{file}.txt").read_text().split("---\n")
     return {f"{name} {i + 1}": (program, talk(p)) for i, p in enumerate(parts)}
 
