@@ -348,7 +348,7 @@ PLANTED = [
     ("src/run/stops.npk", "bool:unfit = !(raw condition_fits(d, c, l.address, l.function));", "bool:unfit = false;", "talks"),
     ("src/dwarf/lines.npk", "if (!ends && !statement && address == marked_at && has_mark && shown != last_file) { continue; }", "", "random"),
     ("src/cmd/display.npk", "Scene:s = x.made_in;", "Scene:s = raw scene_here(d);", "talks displays"),
-    ("src/run/going.npk", "            if (raw wants_trap(d, t, pc)) { if (raw hit_at(d, pc)) { stays = true; } }\n", "", "random"),
+    ("src/run/going.npk", "            if (raw wants_trap(d, t, pc)) { d.s.threads[t.i].told_at = pc; if (raw hit_at(d, pc)) { stays = true; } }\n", "", "random"),
     ("src/run/going.npk", "raw one_step(d, t, one || (raw needs_steps(d)), meanwhile)", "raw one_step(d, t, one, meanwhile)", "talks watching", FEW),
     ("src/run/steps.npk", "{ b.high = behind +% bias; }", "{ }", "random"),
     ("src/run/stops.npk", "    if ((raw function_start(@d.dw, @w, p.entry)) == address) { pass true; }\n", "", "random"),
@@ -463,6 +463,8 @@ PLANTED = [
     ("src/cmd/table.npk", "((typed && d.by_hand) || (raw is_on(d, S_VERBOSE)))", "(typed && d.by_hand)", "set"),
     ("src/cmd/line_editor.npk", "if (c == 27u8 && (raw byte_at(p, i + 1i64)) == 91u8) {", "if (false) {", "terminal prompt"),
     ("src/cmd/line_editor.npk", "        last_line = i + 1i64;\n", "", "terminal prompt"),
+    # WP-29, threads that stand right in front of a breakpoint
+    ("src/run/going.npk", "d.s.threads[i].told_at == at && ", "", "stress threads", FEW),
 ]
 
 

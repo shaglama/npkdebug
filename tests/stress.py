@@ -56,13 +56,18 @@ def threads(tool, busy):
             return expect("threads", said_by(tool, ["break pass", "ignore 1 100000", "run", "info breakpoints"], busy, "threads"), r"passed 200 odd 100\n", r"already hit 200 times")
         if kind == "some":
             return expect("threads with a condition", said_by(tool, ["break pass if n % 2 == 1", "ignore 1 100000", "run", "info breakpoints"], busy, "threads"), r"passed 200 odd 100\n", r"already hit 100 times")
+        if kind == "crowd":
+            # Most of the time the others stand right in front of the breakpoint, and have still to come by it
+            source = (ROOT / "tests/programs/crowd.c").read_text().splitlines()
+            line = next(i for i, text in enumerate(source, 1) if "++*" in text)
+            return expect("a crowd", said_by(tool, [f"break {line}", "ignore 1 100000", "run", "info breakpoints"], str(harness.build("crowd"))), r"passed 4000\n", r"already hit 4000 times")
         # Each stop is a stop of the user's, who goes on
         said = said_by(tool, ["break pass", "run", *["continue"] * 200], busy, "threads")
         n = [int(x) for x in re.findall(r"hit Breakpoint 1, pass \(n=(\d+)\)", said)]
         return expect("threads one by one", said, r"passed 200 odd 100\n") + ([] if sorted(n) == list(range(200)) else [f"threads one by one: these came: {sorted(n)}"])
 
     # Now and then the news of a new thread come in another order, so it's done often, and several at a time
-    kinds = ["all", "some", "each"] * 3 + ["each"] * 200
+    kinds = ["all", "some", "each", "crowd"] * 3 + ["each"] * 200
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         return len(kinds), [x for bad in pool.map(one, kinds) for x in bad]
 
