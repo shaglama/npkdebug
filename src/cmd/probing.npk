@@ -15,6 +15,7 @@ use "../image/probes.npk".*;
 use "../run/run_store.npk".*;
 use "./gdb_names.npk".*;
 use "./table.npk".*;
+use "../front/colours.npk".*;
 
 pub struct:ProbeRow = { string:provider; string:name; string:object; uint64:address; uint64:counter; };
 
@@ -94,25 +95,26 @@ func:info_probes = NIL(Desk->:d, string:words, bool:stap) never fails {
         if (all[rows[i]].name.len > names) { names = all[rows[i]].name.len; }
         if (all[rows[i]].object.len > objects) { objects = all[rows[i]].object.len; }
     }
-    drop say(d, "Type ");
-    drop in_column(d, "Provider", providers);
-    drop in_column(d, "Name", names);
-    drop in_column(d, "Where", 18i64);
+    drop say_styled(d, STYLE_TITLE, "Type");
+    drop say(d, " ");
+    drop in_column(d, raw styled(d, STYLE_TITLE, "Provider"), providers);
+    drop in_column(d, raw styled(d, STYLE_TITLE, "Name"), names);
+    drop in_column(d, raw styled(d, STYLE_TITLE, "Where"), 18i64);
     // The place of a probe's counter, if one of these has any
     int64:counters = 9i64;
     for (int64:i in 0i64...rows.count) { if (all[rows[i]].counter != 0u64) { counters = 18i64; } }
-    drop in_column(d, "Semaphore", counters);
-    drop in_column(d, "Object", objects);
+    drop in_column(d, raw styled(d, STYLE_TITLE, "Semaphore"), counters);
+    drop in_column(d, raw styled(d, STYLE_TITLE, "Object"), objects);
     drop say(d, "\n");
     for (int64:i in 0i64...rows.count) {
         int64:k = rows[i];
         drop say(d, "stap ");
         drop in_column(d, string_from_bytes(all[k].provider.ptr, all[k].provider.len), providers);
         drop in_column(d, string_from_bytes(all[k].name.ptr, all[k].name.len), names);
-        drop put_address(@d.out, all[k].address);
+        drop put_styled_long(d, @d.out, all[k].address);
         drop say(d, " ");
         int64:from_ = d.out.len;
-        if (all[k].counter != 0u64) { drop put_address(@d.out, all[k].counter); }
+        if (all[k].counter != 0u64) { drop put_styled_long(d, @d.out, all[k].counter); }
         drop pad(@d.out, from_, counters);
         drop say(d, " ");
         drop in_column(d, string_from_bytes(all[k].object.ptr, all[k].object.len), objects);

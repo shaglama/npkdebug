@@ -248,6 +248,7 @@ func:let_go = NIL(Desk->:d, ThreadId:t, Going:how) never fails {
     if (d.run.last_signal_of.i == t.i) { d.run.last_signal_of = NO_THREAD; }
     // Over an instruction where it stands because of a debug register, it goes without that
     if (d.run.slots.count > 0i64 || d.run.armed.count > 0i64) { drop arm_thread(d, t, how == Going.Step && (raw wants_trap(d, t, raw register_of(d, t, RIP)))); }
+    d.s.threads[t.i].told_at = 0u64;
     discard(raw t_go(@d.s, @d.g, t, how, raw signal_for(d, t)));
     pass NIL;
 };
@@ -528,7 +529,7 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
             drop come_to(d, t);
             bool:stays = raw watches_hit(d, slots, true, false);
             // Also if the value is still the same: whoever goes on from here passes that trap by
-            if (raw wants_trap(d, t, pc)) { if (raw hit_at(d, pc)) { stays = true; } }
+            if (raw wants_trap(d, t, pc)) { d.s.threads[t.i].told_at = pc; if (raw hit_at(d, pc)) { stays = true; } }
             if (stays) { d.run.goal_met = raw is_goal(d, pc); d.run.goal_too = raw goal_reached(d, pc); d.run.why = Why.Place; pass Verdict.Stay; }
             if (code == TRAP_HWBKPT) { if (raw goal_reached(d, pc)) { d.run.why = Why.Trap; pass Verdict.Stay; } }
             drop come_to(d, was);
@@ -539,6 +540,7 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
             // A place of ours that a step has led to counts as well
             if (raw wants_trap(d, t, pc)) {
                 drop come_to(d, t);
+                d.s.threads[t.i].told_at = pc;
                 if (raw hit_at(d, pc)) { d.run.goal_met = raw is_goal(d, pc); d.run.goal_too = raw goal_reached(d, pc); d.run.why = Why.Place; pass Verdict.Stay; }
                 if (raw goal_reached(d, pc)) { d.run.why = Why.Trap; pass Verdict.Stay; }
             }
@@ -547,6 +549,7 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
         if (raw wants_trap(d, t, pc -% 1u64)) {
             uint64:at = pc -% 1u64;
             drop set_pc(d, t, at);
+            d.s.threads[t.i].told_at = at;
             if (raw has_come_again(d, t, at)) { pass Verdict.GoOn; }
             ThreadId:was = d.s.here_thread;
             drop come_to(d, t);
@@ -676,7 +679,10 @@ func:one_step = Verdict(Desk->:d, ThreadId:t, bool:wanted, bool:came_now) never 
             if (code == ENTERED && came_now) { drop come_again(d, t, pc, sp); }
             if (code == TRAP_TRACE || code == ENTERED || code == TRAP_BRKPT) { pass Verdict.Done; }
         }
-        pass raw judged(d, h, true);
+        Verdict:v = raw judged(d, h, true);
+        // A signal came first, and it still stands where it stood
+        if (v == Verdict.GoOn && (raw register_of(d, t, RIP)) == pc && (raw register_of(d, t, RSP)) == sp) { d.s.threads[t.i].told_at = pc; }
+        pass v;
     }
     pass Verdict.Done;
 };
@@ -828,7 +834,9 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
             for (int64:i in 1i64...d.s.threads.count) {
                 ThreadId:o = ThreadId{ i: i };
                 if (i == t.i || !(raw is_ours(d, i)) || d.s.threads[i].state != RunState.Stopped || d.s.threads[i].status >= 0i64) { continue; }
-                if (raw wants_trap(d, o, raw register_of(d, o, RIP))) { Verdict:v = raw one_step(d, o, false, true); if (d.run.why != Why.Nothing) { break; } if (v == Verdict.GoOn || (raw has_kept_news(d))) { again_ = true; } }
+                // Who was stopped right in front of a trap hasn't come by it yet, and will run into it
+                uint64:at = raw register_of(d, o, RIP);
+                if (d.s.threads[i].told_at == at && (raw wants_trap(d, o, at))) { Verdict:v = raw one_step(d, o, false, true); if (d.run.why != Why.Nothing) { break; } if (v == Verdict.GoOn || (raw has_kept_news(d))) { again_ = true; } }
             }
         }
         if (d.run.why != Why.Nothing) { break; }

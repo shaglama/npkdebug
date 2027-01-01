@@ -28,6 +28,7 @@ import contextlib
 import itertools
 import os
 import pathlib
+import pty
 import random
 import re
 import shlex
@@ -36,6 +37,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading as threading_
+import tty
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "cases"))
 import harness  # noqa: E402
@@ -263,13 +266,100 @@ def talks(ours):
 # --- typed --------------------------------------------------------------------------------------------------------------
 
 
+def at_a_screen(words, text, folder, env=None):
+    """What a program writes when a terminal shows it. What it reads comes from a pipe."""
+    ours, theirs = pty.openpty()
+    tty.setraw(theirs)
+    process = subprocess.Popen(words, stdin=subprocess.PIPE, stdout=theirs, stderr=theirs, env=env or ENV, cwd=folder, start_new_session=True)
+    os.close(theirs)
+    said = []
+
+    def read():
+        while True:
+            try:
+                part = os.read(ours, 1 << 16)
+            except OSError:
+                return
+            if not part:
+                return
+            said.append(part)
+
+    reader = threading_.Thread(target=read)
+    reader.start()
+    try:
+        process.communicate(text.encode(), timeout=400)
+    finally:
+        process.kill()
+        reader.join(20)
+        os.close(ours)
+    return b"".join(said).decode(errors="replace")
+
+
+def painted(text, exact=False):
+    """A text without the signs for a terminal, and which colour each part of it has: where it begins and ends, and how it looks.
+    A colour with a number below 8 is the one with that name, unless it's to be exact."""
+    plain, parts, look, at = [], [], (), 0
+    for piece in re.split(r"(\x1b\[[\d;]*m)", text):
+        if piece.startswith("\x1b["):
+            numbers, now = [int(n or 0) for n in piece[2:-1].split(";")], dict(look)
+            while numbers:
+                n = numbers.pop(0)
+                if n in (38, 48):
+                    many = 2 if numbers[0] == 5 else 4
+                    now[n] = tuple(numbers[:many])
+                    del numbers[:many]
+                    if many == 2 and now[n][1] < 8 and not exact:
+                        now[n] = (n - 8 + now[n][1],)
+                elif n == 0:
+                    now = {}
+                elif n in (1, 2):
+                    now[22] = n
+                elif n == 4:
+                    now[24] = n
+                elif n in (22, 23, 24, 27, 39, 49):
+                    now.pop(n - 1 if n in (39, 49) else n, None)
+                else:
+                    now[38 if n < 40 else 48] = (n,)
+            look = tuple(sorted(now.items()))
+        elif piece:
+            if look:
+                parts.append((at, at + len(piece), look))
+            plain.append(piece)
+            at += len(piece)
+    plain, whole = "".join(plain), []
+    for a, b, how in parts:
+        # Nobody sees which colour a blank has
+        a, b = a + len(plain[a:b]) - len(plain[a:b].lstrip()), b - len(plain[a:b]) + len(plain[a:b].rstrip())
+        if a >= b:
+            continue
+        if whole and whole[-1][2] == how and not plain[whole[-1][1]:a].strip():
+            whole[-1] = (whole[-1][0], b, how)
+        else:
+            whole.append((a, b, how))
+    return plain, whole
+
+
+def without_source(text, parts):
+    """The same without the colours inside of source lines."""
+    lines = [(m.start(1), m.end(1)) for m in re.finditer(r"(?m)^(?:0x[0-9a-f]+\t)?\d+\t(.*)$", text)]
+    return text, [p for p in parts if not any(a <= p[0] < b for a, b in lines)]
+
+
+def shown_colours(text, parts):
+    """For people: what has which colour."""
+    names = {30: "black", 31: "red", 32: "green", 33: "yellow", 34: "blue", 35: "magenta", 36: "cyan", 37: "white"}
+    def name(how):
+        return ",".join(({1: "bold", 2: "dim", 4: "underlined"}[v] if k in (22, 24) else ("on " if k == 48 else "") + (names.get(v[0]) or str(v))) for k, v in how)
+    return " ".join(f"{name(how)}[{text[a:b]}]" for a, b, how in parts)
+
+
 def type_in(tool, commands, program, folder=harness.SOURCES):
     """What's said to each of the commands when somebody types them, one after the other, and not with -batch."""
     text = ""
     for i, c in enumerate(commands):
         c, *answers = c.split(" <<< ")
         text += f"echo @@{i}@@\\n\n{c}\n" + "".join(a.replace("|", "\n") + "\n" for a in answers)
-    said = subprocess.run([*tool, "-q", "-nx", program], input=text, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=ENV, cwd=folder, timeout=400).stdout
+    said = at_a_screen([*tool, "-q", "-nx", program], text, folder)
     said = re.sub(rf"(?m)^(?:{harness.OF_ITSELF.pattern}|\[Thread debugging using libthread_db enabled\])\n", "", re.sub(r"\((gdb|npkdebug)\) ", "", said))
     parts = re.split(r"@@(\d+)@@\n", said)
     out = dict(zip(parts[1::2], parts[2::2]))
@@ -277,6 +367,8 @@ def type_in(tool, commands, program, folder=harness.SOURCES):
 
 
 # Those read from standard input themselves, or write files that the other debugger writes too
+# Programs in Rust and in assembly, whose source has colours by rules of our own (front/highlight.npk)
+OWN_COLOURS = re.compile(r"rusty|bare$|beginnings$")
 NOT_TYPED = re.compile(r"explore|surroundings|files of memory|logging")
 
 
@@ -286,14 +378,22 @@ def typed(ours):
         # Of Rust's names some give way to a `?` in `even`, and then the lines aren't as long any more
         commands = [c if c != "set width 0" or "rusty" in name else "set width 80" for c in [*talks_.SETUP, *talk()]]
         def told(tool):
+            both = [painted(x) for x in type_in(tool, commands, str(harness.build(program)))]
             # Of some warnings of gdb about itself, only the sign is left
-            return [re.sub("⚠️ (?!warning)", "", talks_.even(name, talks_.plain(x))) for x in type_in(tool, commands, str(harness.build(program)))]
+            return [re.sub("⚠️ (?!warning)", "", talks_.even(name, talks_.plain(x))) for x, _ in both], both
 
         allowed = [p for p, _ in [*talks_.ALLOWED, *talks_.ALLOWED_IN.get(name, [])]]
-        theirs, mine = told(run.GDB), told(ours)
+        (theirs, their_colours), (mine, our_colours) = told(run.GDB), told(ours)
         if theirs != mine:
-            theirs = told(run.GDB)                             # it may have fallen silent, as in the talks
-        return len(commands), [(f"{name}: {c}", x, y) for c, x, y in zip(commands, theirs, mine) if x != y and not any(re.fullmatch(p, c) for p in allowed)]
+            theirs, their_colours = told(run.GDB)              # it may have fallen silent, as in the talks
+        bad = [(f"{name}: {c}", x, y) for c, x, y in zip(commands, theirs, mine) if x != y and not any(re.fullmatch(p, c) for p in allowed)]
+        # The colours count where the texts are the same letter by letter
+        if OWN_COLOURS.match(program):
+            their_colours, our_colours = ([without_source(*x) for x in both] for both in (their_colours, our_colours))
+        for c, (x, a), (y, b) in zip(commands, their_colours, our_colours):
+            if x == y and a != b:
+                bad.append((f"{name}: colours of {c}", shown_colours(x, a), shown_colours(y, b)))
+        return len(commands), bad
 
     asked, wrong = 0, []
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
@@ -319,8 +419,12 @@ def ways(ours):
                 said = re.sub(r"\[Thread debugging using libthread_db enabled\]\n", "", said.split("A debugging session is active.")[0])
                 return re.sub(r"\n+", "\n", talks_.plain(said).lstrip(">"))
 
-            x, y = told(run.GDB), told(ours)
-        return [(f"{command!r} {'in a command' if own else 'typed'} after {before}", x, y)] if x != y else []
+            # Where a colour begins and ends counts as it looks, and not as it's written
+            x, y = (without_source(*painted(told(t))) for t in (run.GDB, ours))
+        what = f"{command!r} {'in a command' if own else 'typed'} after {before}"
+        if x[0] != y[0]:
+            return [(what, x[0], y[0])]
+        return [("colours of " + what, shown_colours(*x), shown_colours(*y))] if x != y else []
 
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         return len(asked), [x for bad in pool.map(one, asked) for x in bad]
@@ -337,7 +441,8 @@ def narrow(ours):
     for width in (0, 25, 30, 40, 50, 60, 72, 80, 100, 132):
         commands += [f"set width {width}", *questions, "kill", "delete"]
     program = str(harness.build("wide"))
-    theirs, mine = ([talks_.plain(x) for x in type_in(t, commands, program)] for t in (run.GDB, ours))
+    # Only where lines break counts here. Whether gdb puts signs for a colour around nothing is nobody's affair
+    theirs, mine = ([painted(talks_.plain(x))[0] for x in type_in(t, commands, program)] for t in (run.GDB, ours))
     return len(commands), [(f"narrow: {c}", x, y) for c, x, y in zip(commands, theirs, mine) if x != y]
 
 
@@ -486,6 +591,77 @@ def refused(ours):
         asked += len(theirs)
         wrong += [(f"refused: answer {i}", x, y) for i, (x, y) in enumerate(itertools.zip_longest(theirs, mine, fillvalue="(nothing)")) if x != y]
     return asked, wrong
+
+
+OWN_RECORDED = harness.ROOT / "tests/questions/own-colours.txt"
+
+
+def headers(ours):
+    """What colours source text has: the headers of the system, 30 as C and 30 as C++."""
+    wrong, asked = [], 0
+    with tempfile.TemporaryDirectory(prefix="npkdebug-headers-") as d:
+        for suffix, compiler, folder, pattern in (("c", "gcc", "/usr/include", "*.h"), ("cc", "g++", "/usr/include/c++/15", "*")):
+            files = [p for p in sorted(pathlib.Path(folder).glob(pattern)) if p.is_file() and 3000 < p.stat().st_size < 200000]
+            files = files[::max(1, len(files) // 30)][:30]
+            source = pathlib.Path(d, f"all.{suffix}")
+            source.write_text("".join(f'#line 1 "{f}"\nint f{i}(void) {{ return 0; }}\n' for i, f in enumerate(files)) + "int main(void) { return 0; }\n")
+            subprocess.run([compiler, "-g", source, "-o", source.with_suffix("")], check=True)
+            commands = ["set style enabled on", "set listsize unlimited"]
+            for i, f in enumerate(files):
+                commands += [f"echo @@{i}@@\\n", f"list '{f}':1,100000"]
+            words = ["-q", "-nx", "-batch", *(w for c in commands for w in ("-ex", c)), str(source.with_suffix(""))]
+            theirs, mine = ([[painted(line) for line in part.split("\n")] for part in re.split(r"@@\d+@@\n", at_a_screen([*tool, *words], "", d))[1:]] for tool in (run.GDB, ours))
+            for f, x, y in zip(files, theirs, mine):
+                asked += len(x)
+                wrong += [(f"headers: {f}: {a[0][:60]}", shown_colours(*a), shown_colours(*b)) for a, b in itertools.zip_longest(x, y, fillvalue=("", [])) if a != b]
+    return asked, wrong
+
+
+# Each kind of terminal, and what COLORTERM says of it. The last two are made here
+TERMINALS = [("xterm", ""), ("xterm", "truecolor"), ("xterm", "yes"), ("xterm-256color", ""), ("xterm-256color", "24bit"), ("vt100", ""), ("vt100", "truecolor"), ("dumb", ""), ("nosuch", ""), ("", ""), (None, ""), ("sixteen", ""),
+             ("many", "")]
+SIXTEEN = "sixteen|sixteen colours, colors#16, pairs#64, use=xterm,\nmany|as many as there are, colors#0x1000000, pairs#0x10000, use=xterm,\n"
+
+
+def terminals(ours):
+    """A colour that a terminal doesn't have becomes the nearest that it has."""
+    some = random.Random(1)
+    wanted = ["none", "black", "red", "white", *map(str, range(0, 256, 5)), "7", "8", "9", "16", *("#%06x" % some.randrange(1 << 24) for _ in range(60)), "#010101", "#de382b", "#808080", "#FFFFFF"]
+    words = ["-ex", "show style enabled", "-ex", "set style enabled on"]
+    for c in wanted:
+        for ground in ("foreground", "background"):
+            words += ["-ex", f"set style filename {ground} {c}", "-ex", f"show style filename {ground}", "-ex", "info line leaf"]
+    count, wrong = 0, []
+    with tempfile.TemporaryDirectory(prefix="npkdebug-terminals-") as folder:
+        (pathlib.Path(folder) / "kinds").write_text(SIXTEEN)
+        subprocess.run(["tic", "-x", "-o", folder, f"{folder}/kinds"], check=True)
+
+        def told(asked):
+            tool, (kind, more) = asked
+            env = {**ENV, "TERM": kind, "COLORTERM": more, "TERMINFO": folder, "HOME": folder}
+            said = at_a_screen([*tool, "-q", "-nx", "-batch", *words, str(harness.build("calls"))], "", harness.SOURCES, {k: v for k, v in env.items() if v is not None})
+            return said.splitlines()
+
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            both = list(pool.map(told, [(tool, t) for t in TERMINALS for tool in (["gdb"], ours)]))
+    for t, theirs, mine in zip(TERMINALS, both[::2], both[1::2]):
+        x, y = [painted(a, True) for a in theirs], [painted(b, True) for b in mine]
+        count += len(x)
+        wrong += [(f"terminals: {t}", shown_colours(*a), shown_colours(*b)) for a, b in itertools.zip_longest(x, y, fillvalue=("(nothing)", [])) if a != b]
+    return count, wrong
+
+
+def own_colours(ours):
+    """Source in Rust, assembly and Nitpick, whose colours go by rules of our own: tests/questions/own-colours.txt has what they should be."""
+    names = ["tokens.rs", "tokens.S", "tokens.npk"]
+    words = [w for c in ("set style enabled on", "set listsize unlimited", *(f"list {n}:1,100" for n in names)) for w in ("-ex", c)]
+    said = at_a_screen([*ours, "-q", "-nx", "-batch", *words, str(harness.build("coloured"))], "", harness.SOURCES)
+    mine = [f"{text}\n    {shown_colours(text, [p for p in parts if p[0] > text.index(chr(9))])}" for text, parts in map(painted, said.splitlines()) if "\t" in text and not text.startswith("⚠")]
+    if OWN_RECORDED.is_file():
+        want = re.split(r"\n(?=\d)", OWN_RECORDED.read_text().rstrip("\n"))
+        return len(want), [("own colours", x, y) for x, y in itertools.zip_longest(want, mine, fillvalue="(nothing)") if x != y]
+    OWN_RECORDED.write_text("\n".join(mine) + "\n")
+    raise SystemExit(f"{OWN_RECORDED} is new. Read it")
 
 
 def threads(ours):
@@ -722,7 +898,7 @@ def main():
     if a.only:
         talks_.TALKS = {k: v for k, v in talks_.TALKS.items() if any(w in k for w in a.only.split(","))}
         assert talks_.TALKS, f"no talk has {a.only} in its name"
-    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "typed": typed, "ways": ways, "narrow": narrow, "libraries": libraries, "beginnings": beginnings, "options": options, "refused": refused, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
+    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "typed": typed, "ways": ways, "narrow": narrow, "libraries": libraries, "beginnings": beginnings, "options": options, "refused": refused, "headers": headers, "own": own_colours, "terminals": terminals, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
     bad = 0
     chosen = a.parts or list(parts)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:

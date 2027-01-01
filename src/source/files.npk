@@ -19,6 +19,9 @@ use "../dwarf/lines.npk".*;
 use "../cmd/gdb_names.npk".*;
 use "../cmd/table.npk".*;
 use "../cmd/settings.npk".*;
+use "../front/colours.npk".*;
+use "../front/highlight.npk".*;
+use "../lang/language.npk".*;
 
 // A file may have several rows, one for each name that units have for it.
 pub func:same_file = bool(Desk->:d, int64:a, int64:b) never fails { pass d.src.files[a].first == d.src.files[b].first; };
@@ -88,7 +91,7 @@ func:made_at = int64(Desk->:d, UnitId:u) never fails {
 pub func:open_source = int64(Desk->:d, int64:file) never fails {
     for (int64:i in 0i64...d.opened.count) { if (d.opened[i].file == file) { pass i; } }
     OpenSource:o = OpenSource{ file: file, bytes: FileBytes{ fault: 0i64 - 2i64, held: NO_BLOCK, len: 0i64, mapped: false, changed: 0i64 }, starts: raw list_init::<int64>(256i64),
-                               path: "" };
+                               path: "", states: raw list_init::<uint8>(256i64) };
     string:path = raw whereabouts(d, file);
     if (path.len > 0i64) {
         o.bytes = raw file_bytes(path);
@@ -132,14 +135,64 @@ pub func:source_line = string(Desk->:d, int64:o, int64:line) never fails {
 
 // Says one line with its number. If the file isn't there, that's said once, and then only its name until another file is shown, or the
 // same one for another unit. Without a unit it's the one of before.
+// The language of a source file, for its colours: by its name, and else that of the unit it belongs to.
+func:tongue_of = Tongue(Desk->:d, int64:o) never fails {
+    string:path = raw copy_of(string_from_bytes(d.opened[o].path.ptr, d.opened[o].path.len));
+    if (raw ends_in(path, ".npk")) { pass Tongue.Nitpick; }
+    if (raw ends_in(path, ".rs")) { pass Tongue.Rust; }
+    if ((raw ends_in(path, ".S")) || (raw ends_in(path, ".s")) || (raw ends_in(path, ".asm"))) { pass Tongue.Assembly; }
+    if (raw ends_in(path, ".c")) { pass Tongue.C; }
+    UnitId:u = d.src.files[d.opened[o].file].unit_;
+    string:said_ = is (u.i == 0i64) : "" : raw language_word(d.s.units[u.i].language);
+    if (raw same(said_, "c")) { pass Tongue.C; }
+    if (raw same(said_, "c++")) { pass Tongue.Cpp; }
+    if (raw same(said_, "rust")) { pass Tongue.Rust; }
+    pass Tongue.Plain;
+};
+// Signs that a terminal would take for something else are shown as ^L and the like.
+func:show_controls = NIL(Desk->:d, int64:from_) never fails {
+    bool:some = false;
+    for (int64:i in from_...d.out.len) { int8:c = d.out.ptr[i]; if ((c >= 0i8 && c < 32i8 && c != 9i8) || c == 127i8) { some = true; } }
+    if (!some) { pass NIL; }
+    string:t = raw copy_of(raw from(raw buf_view(@d.out), from_));
+    drop buf_truncate(@d.out, from_);
+    for (int64:i in 0i64...t.len) {
+        uint8:c = raw byte_at(t, i);
+        if ((c < 32u8 && c != 9u8) || c == 127u8) { drop put_byte(@d.out, 94u8); drop put_byte(@d.out, c ^ 64u8); } else { drop put_byte(@d.out, c); }
+    }
+    pass NIL;
+};
+// A line of a source file, in colours if there are some.
+func:say_code = NIL(Desk->:d, int64:o, int64:line) never fails {
+    int64:from_ = d.out.len;
+    drop say_code_as_it_is(d, o, line);
+    drop show_controls(d, from_);
+    pass NIL;
+};
+func:say_code_as_it_is = NIL(Desk->:d, int64:o, int64:line) never fails {
+    if (!(raw has_colours(d)) || !(raw is_on(d, S_STYLE_SOURCES))) { drop say(d, raw source_line(d, o, line)); pass NIL; }
+    Tongue:tongue = raw tongue_of(d, o);
+    // What each line begins in, up to this one
+    Buf:none = raw buf_new();
+    int64:k = d.opened[o].states.count;
+    while (k < line) decreases line - k {
+        uint8:state = is (k == 0i64) : 0u8 : raw put_code(d, @none, false, raw source_line(d, o, k), tongue, d.opened[o].states[k - 1i64]);
+        drop list_push(@d.opened[o].states, state);
+        k = k + 1i64;
+    }
+    drop buf_free(@none);
+    if (line > 0i64) { discard(raw put_code(d, @d.out, true, raw source_line(d, o, line), tongue, d.opened[o].states[line - 1i64])); }
+    pass NIL;
+};
 pub func:say_source_line = NIL(Desk->:d, int64:file, int64:line) never fails { drop say_line_of_unit(d, file, line, UnitId{ i: 0i64 }); pass NIL; };
 pub func:say_line_of_unit = NIL(Desk->:d, int64:file, int64:line, UnitId:u) never fails {
     int64:o = raw open_source(d, file);
     if (raw is_open(d, o)) {
         d.missing = 0i64;
-        drop say_number(d, line);
+        drop put_styled_line(d, @d.out, line);
         drop say(d, "\t");
-        drop say_line(d, raw source_line(d, o, line));
+        drop say_code(d, o, line);
+        drop say_line(d, "");
         pass NIL;
     }
     if ((raw is_on(d, S_SOURCE_OPEN)) && (d.missing != o + 1i64 || (u.i != 0i64 && d.missing_unit.i != u.i))) {
@@ -148,14 +201,15 @@ pub func:say_line_of_unit = NIL(Desk->:d, int64:file, int64:line, UnitId:u) neve
         Buf:w = raw buf_new();
         drop put_signed(@w, line);
         drop put_byte(@w, 9u8);
-        drop put(@w, raw shown_name(d, file));
+        drop put_styled(d, @w, STYLE_FILE, raw shown_name(d, file));
         drop put(@w, ": No such file or directory");
         drop warn(d, raw buf_view(@w));
         drop buf_free(@w);
         pass NIL;
     }
-    drop say_number(d, line);
+    drop put_styled_line(d, @d.out, line);
     drop say(d, "\tin ");
-    drop say_line(d, raw shown_name(d, file));
+    drop say_styled(d, STYLE_FILE, raw shown_name(d, file));
+    drop say_line(d, "");
     pass NIL;
 };

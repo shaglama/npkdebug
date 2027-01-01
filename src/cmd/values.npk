@@ -33,6 +33,9 @@ use "./running.npk".*;
 use "../lang/cpp_casts.npk".*;
 use "../view/show.npk".*;
 use "../lang/short_names.npk".*;
+use "../front/colours.npk".*;
+use "../run/forks.npk".*;
+use "./display.npk".*;
 
 // --- options and formats ------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -178,8 +181,7 @@ func:print = NIL(Desk->:d, string:words, bool:void_too, string:command) never fa
     if (d.failed) { drop buf_free(@o); pass NIL; }
     if (d.s.values[v.i].whereabouts != Whereabouts.Gone && !(raw fetched(d, v))) { drop buf_free(@o); pass NIL; }
     int64:n = raw put_in_history(d, v);
-    drop put_byte(@d.out, 36u8);
-    drop say_number(d, n);
+    drop say_styled(d, STYLE_VARIABLE, raw numbered("$", n));
     drop say(d, " = ");
     drop say_line(d, raw buf_take(@o));
     pass NIL;
@@ -289,7 +291,7 @@ func:write_type = NIL(Desk->:d, string:given, bool:opened) never fails {
     if (opened) {
         // Code that nobody knows anything about is a function at least
         TypeId:to = is (d.s.types[t.i].kind == TypeKind.Pointer) : d.s.types[t.i].target : t;
-        if (raw is_bare_code(d, to)) { drop say_line(d, is (to.i == t.i) : "<unknown return type> ()" : "<unknown return type> (*)()"); pass NIL; }
+        if (raw is_bare_code(d, to)) { drop say_styled(d, STYLE_METADATA, "<unknown return type>"); drop say_line(d, is (to.i == t.i) : " ()" : " (*)()"); pass NIL; }
     }
     if (opened) { d.types.for_screen = true; drop put_opened(d, @d.out, t, "", 0i64, 1i64); d.types.for_screen = false; drop say_line(d, ""); pass NIL; }
     // The name of a typedef gives way to what it's for, once
@@ -345,8 +347,9 @@ pub func:show_convenience = NIL(Desk->:d) never fails {
         drop put_byte(@d.out, 36u8);
         drop say(d, name);
         drop say(d, " = ");
-        drop put_value(d, @d.out, v, @l);
-        if (d.failed) { drop put_trouble(d, @d.out); }
+        // What can't be worked out has no value
+        if (!d.failed) { drop put_value(d, @d.out, v, @l); }
+        if (d.failed) { drop trouble_here(d); }
         drop say_line(d, "");
         drop values_drop(d, m);
     }

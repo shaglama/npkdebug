@@ -29,6 +29,7 @@ use "./breaks.npk".*;
 use "./typed.npk".*;
 use "./values.npk".*;
 use "./examine.npk".*;
+use "../front/colours.npk".*;
 
 // The innermost block that a name of an expression belongs to, or none if it means the same everywhere.
 pub func:block_of_words = DieRef(Desk->:d, string:words, int64:at) never fails {
@@ -118,12 +119,20 @@ func:show_one = NIL(Desk->:d, int64:i) never fails {
     // It takes the whole value or none of it, where `print` shows as much of an array as there may be
     if (!d.failed) { Value:x_ = d.s.values[v.i]; discard(raw most_bytes(d, @x_)); }
     if (!d.failed) { drop put_value(d, @d.out, v, @l); }
-    if (d.failed) { drop put_trouble(d, @d.out); }
+    if (d.failed) { drop trouble_here(d); }
     drop say_line(d, "");
     drop values_drop(d, m);
     pass NIL;
 };
-func:say_trouble = NIL(Desk->:d) never fails { d.failed = false; string:why = raw buf_copy(@d.said); drop say(d, "<error: "); drop say(d, why); drop say_line(d, ">"); pass NIL; };
+// The whole of it is a note here, while it's only its words in a value.
+pub func:trouble_here = NIL(Desk->:d) never fails {
+    string:why = raw buf_copy(@d.said);
+    d.failed = false;
+    if ((raw same(why, "value has been optimized out")) || (raw same(why, "value is not available"))) { drop put_trouble(d, @d.out); pass NIL; }
+    drop say_styled(d, STYLE_METADATA, string_concat(string_concat("<error: ", why), ">"));
+    pass NIL;
+};
+func:say_trouble = NIL(Desk->:d) never fails { d.failed = false; string:why = raw buf_copy(@d.said); drop say_styled(d, STYLE_METADATA, string_concat(string_concat("<error: ", why), ">")); drop say_line(d, ""); pass NIL; };
 
 pub func:show_displays = NIL(Desk->:d) never fails {
     if (d.failed) { pass NIL; }

@@ -29,6 +29,7 @@ use "../dwarf/units.npk".*;
 use "../value/abi.npk".*;
 use "../cmd/settings.npk".*;
 use "../cmd/gdb_names.npk".*;
+use "../front/colours.npk".*;
 
 // Whether types and values are written as Rust has it.
 pub func:speaks_rust = bool(Desk->:d) never fails { pass raw same(raw language_at(d, UnitId{ i: 0i64 }), "rust"); };
@@ -120,7 +121,7 @@ func:put_variant_parts = NIL(Desk->:d, Buf->:o, TypeId:t) never fails {
     for (int64:i in 0i64...n) {
         TypePart:x = raw type_part(d, p, i);
         if (i > 0i64) { drop put(o, ", "); }
-        if (!numbered) { drop put(o, raw name_text(@d.s, x.name)); drop put(o, ": "); }
+        if (!numbered) { drop put_styled(d, o, STYLE_VARIABLE, raw name_text(@d.s, x.name)); drop put(o, ": "); }
         drop put_rust_type(d, o, x.type, 0i64);
     }
     drop put_byte(o, is (numbered) : 41u8 : 125u8);
@@ -141,7 +142,7 @@ pub func:put_rust_opened = NIL(Desk->:d, Buf->:o, TypeId:t, int64:indent) never 
     if (k.kind == TypeKind.Variant && !k.declared_only) { if ((raw part_count(d, b)) == 0i64) { form = RustForm.Unit; } }
     drop put(o, is (form == RustForm.Enum) : "enum " : is (form == RustForm.Union) : "union " : "struct ");
     drop put(o, name);
-    if (k.declared_only) { if (name.len > 0i64) { drop put_byte(o, 32u8); } drop put(o, "{\n"); drop put_times(o, 32u8, indent + 2i64); drop put(o, "<incomplete type>\n"); drop put_times(o, 32u8, indent); drop put_byte(o, 125u8); pass NIL; }
+    if (k.declared_only) { if (name.len > 0i64) { drop put_byte(o, 32u8); } drop put(o, "{\n"); drop put_times(o, 32u8, indent + 2i64); drop put_styled(d, o, STYLE_METADATA, "<incomplete type>"); drop put_byte(o, 10u8); drop put_times(o, 32u8, indent); drop put_byte(o, 125u8); pass NIL; }
     if (form == RustForm.Unit) { pass NIL; }
     if (name.len > 0i64) { drop put_byte(o, 32u8); }
     bool:round = form == RustForm.TupleStruct;
@@ -150,9 +151,9 @@ pub func:put_rust_opened = NIL(Desk->:d, Buf->:o, TypeId:t, int64:indent) never 
     for (int64:i in 0i64...n) {
         TypePart:x = raw type_part(d, b, i);
         drop put_times(o, 32u8, indent + 2i64);
-        if (form == RustForm.Enum) { drop put(o, raw last_part(raw name_text(@d.s, x.name))); if (k.kind != TypeKind.Enumeration) { drop put_variant_parts(d, o, x.type); } }
+        if (form == RustForm.Enum) { drop put_styled(d, o, STYLE_VARIABLE, raw last_part(raw name_text(@d.s, x.name))); if (k.kind != TypeKind.Enumeration) { drop put_variant_parts(d, o, x.type); } }
         else {
-            if (!round) { drop put(o, raw name_text(@d.s, x.name)); drop put(o, ": "); }
+            if (!round) { drop put_styled(d, o, STYLE_VARIABLE, raw name_text(@d.s, x.name)); drop put(o, ": "); }
             if ((raw type_name(d, raw plain_type(d, x.type))).len == 0i64 && (raw is_struct_kind(d.s.types[(raw plain_type(d, x.type)).i].kind))) { drop put_rust_opened(d, o, x.type, indent + 2i64); }
             else { drop put_rust_type(d, o, x.type, 0i64); }
         }
@@ -271,7 +272,7 @@ func:put_fields = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth, bool:
         if (i > 0i64) { drop put_byte(o, 44u8); if (!in_lines) { drop put_byte(o, 32u8); } }
         if (in_lines) { drop indent(d, o, 2i64 + (2i64 * depth)); }
         string:name = raw copy_of(raw name_text(@d.s, x.name));
-        if (!round && name.len > 0i64) { drop put(o, name); drop put(o, ": "); }
+        if (!round && name.len > 0i64) { drop put_styled(d, o, STYLE_VARIABLE, name); drop put(o, ": "); }
         Mark:m = raw values_mark(d);
         ValueId:e = raw field_value(d, v, x);
         if (!d.failed) { drop put_inner(d, o, e, l, depth + 1i64); }
@@ -292,7 +293,7 @@ func:put_rust_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) 
     d.failed = false;
     string:why = raw buf_copy(@d.said);
     o.len = from_;
-    if (raw same(why, "value has been optimized out")) { drop put(o, "<optimized out>"); pass NIL; }
+    if (raw same(why, "value has been optimized out")) { drop put_styled(d, o, STYLE_METADATA, "<optimized out>"); pass NIL; }
     drop put(o, "<error reading variable: ");
     drop put(o, why);
     drop put_byte(o, 62u8);
@@ -314,7 +315,7 @@ func:put_rust_parts = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) n
     if (l.plain_only) { drop put(o, "..."); pass NIL; }
     if (form == RustForm.Tuple) { drop put_fields(d, o, v, l, depth, true, false); pass NIL; }
     drop put(o, name);
-    if (d.s.types[p.i].declared_only) { drop put(o, " <incomplete type>"); pass NIL; }
+    if (d.s.types[p.i].declared_only) { drop put_byte(o, 32u8); drop put_styled(d, o, STYLE_METADATA, "<incomplete type>"); pass NIL; }
     if (form == RustForm.Unit) { pass NIL; }
     if (form == RustForm.Slice) {
         ValueId:first = raw part_named(d, v, 0i64);
@@ -380,10 +381,11 @@ pub func:put_rust_inner = bool(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:dep
         uint64:a = raw address_in(d, v);
         if (d.failed) { pass true; }
         bool:said_ = false;
-        if (l.address) { drop put_hex(o, a); said_ = true; }
+        // The text behind b"text" is an array of known length. The address before it has no colour
+        bool:text = d.s.types[to.i].kind == TypeKind.Array && (raw is_byte(d, d.s.types[to.i].target)) && (raw array_len(d, to)) >= 0i64;
+        if (l.address) { if (text) { drop put_hex(o, a); } else { drop put_styled_address(d, o, a); } said_ = true; }
         if (l.symbol) { if (raw put_symbol(d, o, a, said_, false)) { said_ = true; } }
-        // The text behind b"text" is an array of known length
-        if (d.s.types[to.i].kind == TypeKind.Array && a != 0u64 && (raw is_byte(d, d.s.types[to.i].target)) && (raw array_len(d, to)) >= 0i64) {
+        if (text) {
             if (said_) { drop put_byte(o, 32u8); }
             drop put_text_there(d, o, a, raw array_len(d, to), "b", l);
             if (d.failed) { drop put_byte(o, 98u8); drop put_trouble(d, o); }
@@ -394,7 +396,7 @@ pub func:put_rust_inner = bool(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:dep
         int64:n = (raw number_in(d, v)) =>! int64;
         if (d.failed) { pass true; }
         int64:count = raw part_count(d, p);
-        for (int64:i in 0i64...count) { TypePart:x = raw type_part(d, p, i); if (x.at == n) { drop put(o, raw name_text(@d.s, x.name)); pass true; } }
+        for (int64:i in 0i64...count) { TypePart:x = raw type_part(d, p, i); if (x.at == n) { drop put_styled(d, o, STYLE_VARIABLE, raw name_text(@d.s, x.name)); pass true; } }
         drop put_signed(o, n);
         pass true;
     }

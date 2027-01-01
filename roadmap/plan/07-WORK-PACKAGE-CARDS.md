@@ -555,6 +555,8 @@ Many settings were taken and shown, and nothing came of them. Each has been trie
 
 **Done when** a terminal is as it was after every way to end, a crash included.
 
+**As built, the colours.** Who writes a name or an address puts two marks around it, and `show_colours` makes colours of them when the text is written out: so widths, broken lines and logs don't count them. `highlight.npk` goes through a source line letter by letter. Its rules for C and C++ were measured with gdb, and 60 headers of the system have the same colours in both, all 35,243 lines (`tests/commands.py headers`). The typed talks compare colours too, and `terminals` asks 13 kinds of terminal for colours that they don't have.
+
 ### WP-41 — The remote's client
 
 **Read.** Doc 03 §11. gdb's manual on the remote protocol. `../nitpick-sockets`.

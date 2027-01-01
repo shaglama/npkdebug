@@ -45,6 +45,7 @@ use "../run/prologue.npk".*;
 use "./disassemble.npk".*;
 use "../lang/language.npk".*;
 use "../view/show.npk".*;
+use "../front/colours.npk".*;
 
 // --- where a frame is ------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -111,8 +112,8 @@ func:put_shown = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, string:name) never 
     if (d.failed) {
         d.failed = false;
         string:why = raw buf_copy(@d.said);
-        if (raw same(why, "value has been optimized out")) { drop put(o, "<optimized out>"); pass NIL; }
-        if (raw same(why, "value is not available")) { drop put(o, "<unavailable>"); pass NIL; }
+        if (raw same(why, "value has been optimized out")) { drop put_styled(d, o, STYLE_METADATA, "<optimized out>"); pass NIL; }
+        if (raw same(why, "value is not available")) { drop put_styled(d, o, STYLE_METADATA, "<unavailable>"); pass NIL; }
         // Where it stands by itself, it's named again
         drop put(o, is (name.len > 0i64) : "<error reading variable " : "<error reading variable: ");
         if (name.len > 0i64) { drop put(o, name); drop put(o, " ("); }
@@ -190,7 +191,7 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
         drop may_break(d, o, 4i64);
         string:entries = raw copy_of(asked);
         string:name = raw name_at(d, all[i]);
-        if (raw same(arguments, "none")) { drop put(o, name); drop put(o, "=..."); continue; }
+        if (raw same(arguments, "none")) { drop put_styled(d, o, STYLE_VARIABLE, name); drop put(o, "=..."); continue; }
         Mark:m = raw values_mark(d);
         ValueId:v = raw value_of_argument(d, all[i], f);
         string:why = "";
@@ -225,25 +226,24 @@ func:put_arguments = NIL(Desk->:d, Buf->:o, FrameId:f, string:arguments, string:
         else if (raw same(entries, "if-needed")) { shows = !(gone && has_entry); shows_entry = !shows; }
         else if (raw same(entries, "both")) { shows_entry = true; }
         if (shows) {
-            drop put(o, name);
-            if (both_names) { drop put_byte(o, 61u8); drop put(o, name); drop put(o, "@entry"); }
+            drop put_styled(d, o, STYLE_VARIABLE, is (both_names) : string_concat(string_concat(string_concat(name, "="), name), "@entry") : raw copy_of(name));
             drop put_byte(o, 61u8);
             if (bad) { d.failed = true; drop buf_clear(@d.said); drop put(@d.said, said_); }
             if (!bad && l.plain_only && !(raw is_scalar(d, raw value_type(d, v))) && !(raw is_viewed(d, raw value_type(d, v), @l))) { drop put(o, "..."); }
-            else { drop put_argument(d, o, v, @l); }
+            else { d.uncoloured = true; drop put_argument(d, o, v, @l); d.uncoloured = false; }
         }
         if (shows_entry) {
             if (shows) { drop put(o, ", "); drop may_break(d, o, 4i64); }
-            drop put(o, name);
-            drop put(o, "@entry=");
+            drop put_styled(d, o, STYLE_VARIABLE, string_concat(name, "@entry"));
+            drop put_byte(o, 61u8);
             if (!has_entry) { drop put(o, "<optimized out>"); }
             else if (refers && data.said) {
                 drop put_byte(o, 64u8);
                 drop put_hex(o, raw address_in(d, at_entry));
                 drop put(o, ": ");
-                if (!data.known) { drop put(o, "<optimized out>"); } else { drop put_argument(d, o, raw value_of_bits(d, to, data.bits => uint128), @l); }
+                if (!data.known) { drop put(o, "<optimized out>"); } else { d.uncoloured = true; drop put_argument(d, o, raw value_of_bits(d, to, data.bits => uint128), @l); d.uncoloured = false; }
             }
-            else { drop put_argument(d, o, at_entry, @l); }
+            else { d.uncoloured = true; drop put_argument(d, o, at_entry, @l); d.uncoloured = false; }
         }
         drop values_drop(d, m);
     }
@@ -257,7 +257,8 @@ pub func:put_frame = NIL(Desk->:d, FrameId:f, bool:level, int64:given, string:ar
     Frame:x = d.s.frames[f.i];
     if (x.kind == FrameKind.Called || x.kind == FrameKind.Handler) {
         if (level) { drop put_byte(@d.out, 35u8); int64:from_ = d.out.len; drop put_signed(@d.out, x.level); drop pad(@d.out, from_, 3i64); }
-        drop put(@d.out, is (x.kind == FrameKind.Called) : "<function called from gdb>\n" : "<signal handler called>\n");
+        drop say_styled(d, STYLE_METADATA, is (x.kind == FrameKind.Called) : "<function called from gdb>" : "<signal handler called>");
+        drop say_line(d, "");
         pass NIL;
     }
     FrameLine:at = raw frame_line(d, f);
@@ -275,25 +276,25 @@ pub func:put_frame = NIL(Desk->:d, FrameId:f, bool:level, int64:given, string:ar
             drop pad(@d.out, from_, 3i64);
         }
         bool:shows = !at.exact || !has_line || at.nearby || (raw same(info, "location-and-address"));
-        if (address && shows) { drop put_address(@d.out, x.pc); drop put(@d.out, " in "); }
+        if (address && shows) { drop put_styled_long(d, @d.out, x.pc); drop put(@d.out, " in "); }
         string:name = raw frame_function(d, f);
-        drop put(@d.out, raw either(name.len > 0i64, name, "??"));
+        drop say_styled(d, STYLE_FUNCTION, raw either(name.len > 0i64, name, "??"));
         drop may_break(d, @d.out, 3i64);
         drop put(@d.out, " (");
         drop put_arguments(d, @d.out, f, arguments, entries);
         drop put_byte(@d.out, 41u8);
         if (!(raw same(info, "short-location"))) {
-            if (has_line) { drop may_break(d, @d.out, 3i64); drop put(@d.out, is (at.nearby) : " near " : " at "); drop put(@d.out, raw frame_file(d, at.file)); drop put_byte(@d.out, 58u8); drop put_signed(@d.out, at.line); }
+            if (has_line) { drop may_break(d, @d.out, 3i64); drop put(@d.out, is (at.nearby) : " near " : " at "); drop say_styled(d, STYLE_FILE, raw frame_file(d, at.file)); drop put_byte(@d.out, 58u8); drop put_styled_line(d, @d.out, at.line); }
             else {
                 ImageId:i = raw image_at(@d.s, raw look_at(d, f));
-                if (i.i != 0i64) { if (d.s.images[i.i].kind == ImageKind.Library) { drop may_break(d, @d.out, 2i64); drop put(@d.out, " from "); drop put(@d.out, raw name_text(@d.s, d.s.images[i.i].path)); } }
+                if (i.i != 0i64) { if (d.s.images[i.i].kind == ImageKind.Library) { drop may_break(d, @d.out, 2i64); drop put(@d.out, " from "); drop say_styled(d, STYLE_FILE, raw copy_of(raw name_text(@d.s, d.s.images[i.i].path))); } }
             }
         }
         drop put_byte(@d.out, 10u8);
     }
     if ((what & SAY_LINE) != 0i64 && has_line) {
         // Amid a line, the address says so
-        if (what == SAY_LINE && address && !at.exact) { drop put_address(@d.out, x.pc); drop put_byte(@d.out, 9u8); }
+        if (what == SAY_LINE && address && !at.exact) { drop put_styled_long(d, @d.out, x.pc); drop put_byte(@d.out, 9u8); }
         drop show_frame_line(d, at.file, at.line);
     }
     if ((what & SAY_LINE) != 0i64) { if (!at.calls) { drop show_line_code(d, f, at.file, at.line); } }
@@ -361,7 +362,7 @@ func:put_variable = NIL(Desk->:d, DieRef:e, FrameId:f, int64:indent) never fails
     Look:l = raw look_now(d);
     Mark:m = raw values_mark(d);
     drop put_times(@d.out, 32u8, indent);
-    drop put(@d.out, raw name_at(d, e));
+    drop say_styled(d, STYLE_VARIABLE, raw name_at(d, e));
     drop put(@d.out, " = ");
     ValueId:v = is (raw is_parameter(d, e)) : raw value_of_argument(d, e, f) : raw value_of_entry(d, e, f);
     d.wrap_indent = indent;
@@ -674,7 +675,7 @@ func:info_frame = NIL(Desk->:d, int64:level, bool:named) never fails {
     }
     if (name.len > 0i64) { drop may_break(d, @d.out, 3i64); drop say(d, " in "); drop say(d, name); }
     FrameLine:at = raw frame_line(d, f);
-    if (at.line > 0i64) { drop may_break(d, @d.out, 3i64); drop say(d, is (at.nearby) : " (near " : " ("); drop say(d, raw frame_file(d, at.file)); drop say(d, ":"); drop say_number(d, at.line); drop say(d, ")"); }
+    if (at.line > 0i64) { drop may_break(d, @d.out, 3i64); drop say(d, is (at.nearby) : " (near " : " ("); drop say_styled(d, STYLE_FILE, raw frame_file(d, at.file)); drop say(d, ":"); drop say_number(d, at.line); drop say(d, ")"); }
     drop say(d, "; ");
     drop may_break(d, @d.out, 4i64);
     drop say(d, "saved rip = ");
@@ -688,7 +689,7 @@ func:info_frame = NIL(Desk->:d, int64:level, bool:named) never fails {
     if (more && !folded && d.s.frames[f.i + 1i64].kind == FrameKind.Jumped) { back.value = d.s.frames[f.i + 1i64].pc; }
     // It may be that the way out is known to be wrong
     string:ends = raw copy_of(raw either(first, "outermost", raw either(!more && !folded, string_from_bytes(d.stack_ends.ptr, d.stack_ends.len), "")));
-    if (back.good && ends.len == 0i64) { drop put_at(d, back.value); } else { drop say(d, "<not saved>"); }
+    if (back.good && ends.len == 0i64) { drop put_at(d, back.value); } else { drop say_styled(d, STYLE_METADATA, "<not saved>"); }
     drop say(d, "\n");
     // It jumped to the next one instead of calling it, and nothing of it is left on the stack
     bool:gone = d.s.frames[f.i].kind == FrameKind.Jumped;

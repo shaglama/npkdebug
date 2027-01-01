@@ -16,6 +16,7 @@ use "./plain.npk".*;
 use "./running.npk".*;
 use "./settings.npk".*;
 use "./table.npk".*;
+use "../front/colours.npk".*;
 
 func:is_there = bool(Desk->:d, string:path) never fails { pass raw is_regular(raw k_facts(path, d.b)); };
 // $XDG_CONFIG_HOME/npkdebug/init, or ~/.npkdebuginit if that isn't there.
@@ -82,7 +83,7 @@ pub func:read_settings_here = NIL(Desk->:d) never fails {
 func:say_settings_here = NIL(Desk->:d) never fails {
     if (d.settings_here.len == 0i64) { drop say_line(d, "Local .npkdebuginit file was not found."); pass NIL; }
     drop say(d, "Local .npkdebuginit file \"");
-    drop say(d, d.settings_here);
+    drop say_styled(d, STYLE_FILE, raw copy_of(string_from_bytes(d.settings_here.ptr, d.settings_here.len)));
     drop say_line(d, is (d.settings_read) : "\" has been loaded." : "\" has not been loaded.");
     pass NIL;
 };
@@ -94,7 +95,7 @@ pub func:beginning_command = bool(Desk->:d, int64:id, string:words) never fails 
             string:all = raw either(before.len > 0i64, string_concat(string_concat(before, ":"), words), words);
             drop set_value(d, S_AUTO_LOAD_SAFE_PATH, all);
         },
-        (C_INFO_AUTO_LOAD) { drop say(d, "local-gdbinit:  "); drop say_settings_here(d); },
+        (C_INFO_AUTO_LOAD) { drop say_styled(d, STYLE_COMMAND, "local-gdbinit"); drop say(d, ":  "); drop say_settings_here(d); },
         (C_INFO_AUTO_LOAD_LOCAL_GDBINIT) { drop say_settings_here(d); },
         (*) { pass false; }
     }

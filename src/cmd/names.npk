@@ -44,6 +44,7 @@ use "../lang/rust.npk".*;
 use "../lang/demangle.npk".*;
 use "../lang/npk.npk".*;
 use "../lang/canonical.npk".*;
+use "../front/colours.npk".*;
 
 // --- lists --------------------------------------------------------------------------------------------------------------------------------
 
@@ -285,9 +286,10 @@ func:other_symbols = NIL(Desk->:d, Wanted->:w, Pattern->:p, bool:collects, List<
             if (collects) { string:own = raw copy_of(names[k]); drop list_push(out, move(own)); continue; }
             if (first && !w.quiet) { drop say_line(d, "\nNon-debugging symbols:"); }
             first = false;
-            drop put_address(@d.out, places[k]);
+            drop put_styled_long(d, @d.out, places[k]);
             drop say(d, "  ");
-            drop say_line(d, raw copy_of(names[k]));
+            drop say_styled(d, is (w.kind == NameKind.Variable) : STYLE_NONE : STYLE_FUNCTION, names[k]);
+            drop say_line(d, "");
         }
     }
     pass NIL;
@@ -311,14 +313,16 @@ func:list_names = NIL(Desk->:d, NameKind:kind, string:words) never fails {
     if (p.fault.len > 0i64 || q.fault.len > 0i64) { drop wrong_name(d, Code.CliWords, "Invalid regexp: ", raw either(p.fault.len > 0i64, p.fault, q.fault), ""); pass NIL; }
     if (!w.quiet) { drop put_heading(d, @w); }
     Listing:l = Listing{ last: raw list_init::<bool>(16i64), files: raw list_init::<int64>(16i64), lines: raw list_init::<int64>(16i64), global_: raw list_init::<bool>(16i64), names: raw list_init::<string>(16i64), texts: raw list_init::<string>(16i64) };
+    d.uncoloured = true;
     drop gather_names(d, @w, @p, @q, @l);
+    d.uncoloured = false;
     List<int64>:order = raw in_order(d, @l);
     string:file = "";
     for (int64:i in 0i64...order.count) {
         int64:row = order[i];
         if (i > 0i64) { if ((raw compared(d, @l, order[i - 1i64], row)) == 0i64) { continue; } }
         string:own = raw shown_name(d, l.files[row]);
-        if (i == 0i64 || !(raw same(own, file))) { drop say(d, "\nFile "); drop say(d, own); drop say_line(d, ":"); file = raw copy_of(own); }
+        if (i == 0i64 || !(raw same(own, file))) { drop say(d, "\nFile "); drop say_styled(d, STYLE_FILE, own); drop say_line(d, ":"); file = raw copy_of(own); }
         if (l.lines[row] > 0i64) { drop say_number(d, l.lines[row]); drop say(d, ":"); }
         drop say(d, "\t");
         drop say_line(d, raw copy_of(l.texts[row]));
@@ -407,10 +411,10 @@ func:describe = Told(Desk->:d, Buf->:o, DieRef:e, DieRef:function, bool:in_scope
     if (tag == TAG_TYPEDEF || tag == TAG_ENUMERATION_TYPE || tag == TAG_STRUCTURE_TYPE || tag == TAG_UNION_TYPE || tag == TAG_CLASS_TYPE) { drop put(o, "a typedef"); pass Told.Short; }
     if (tag == TAG_SUBPROGRAM || tag == TAG_INLINED_SUBROUTINE) {
         drop put(o, "a function at address ");
-        drop put_hex(o, (raw function_start(@d.dw, @w, p.entry)) +% bias);
+        drop put_styled_address(d, o, (raw function_start(@d.dw, @w, p.entry)) +% bias);
         pass Told.All;
     }
-    if (tag == TAG_LABEL) { drop put(o, "a label at address "); drop put_hex(o, (raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOW_PC)).number +% bias); pass Told.All; }
+    if (tag == TAG_LABEL) { drop put(o, "a label at address "); drop put_styled_address(d, o, (raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOW_PC)).number +% bias); pass Told.All; }
     Saying:fixed_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CONST_VALUE);
     if (fixed_.what == Said.Bytes) {
         Block:b = raw said_bytes(fixed_);
@@ -422,14 +426,14 @@ func:describe = Told(Desk->:d, Buf->:o, DieRef:e, DieRef:function, bool:in_scope
         drop put(o, "a constant with value ");
         drop put_signed(o, fixed_.number =>! int64);
         drop put(o, " (");
-        drop put_hex(o, fixed_.number);
+        drop put_styled_address(d, o, fixed_.number);
         drop put_byte(o, 41u8);
         pass Told.All;
     }
     Saying:v = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOCATION);
     if (v.what == Said.Nothing && (raw is_so(@d.dw.abbrevs, @w, p.entry, AT_DECLARATION))) {
         Named:y = raw symbol_named(@d.s, @d.f, raw name_at(d, e));
-        if (y.symbol.i != 0i64) { drop put(o, "static storage at address "); drop put_hex(o, y.address); pass Told.All; }
+        if (y.symbol.i != 0i64) { drop put(o, "static storage at address "); drop put_styled_address(d, o, y.address); pass Told.All; }
     }
     if (v.what == Said.Nothing) { drop put(o, "optimized out"); pass Told.Short; }
     if (v.what != Said.Bytes) { drop describe_list(d, o, @w, bias, raw base_of_function(d, function), (v.number & 9223372036854775807u64) =>! int64); pass Told.All; }
@@ -449,7 +453,7 @@ func:describe = Told(Desk->:d, Buf->:o, DieRef:e, DieRef:function, bool:in_scope
     }
     if (only.site == Site.Memory) {
         drop put(o, is (in_scope) : "in static storage at address " : "static storage at address ");
-        drop put_hex(o, only.number +% bias);
+        drop put_styled_address(d, o, only.number +% bias);
         pass Told.All;
     }
     drop describe_expression(d, o, @w, bias, raw base_of_function(d, function), x);
@@ -492,7 +496,9 @@ func:info_scope = NIL(Desk->:d, string:words) never fails {
                 n = n + 1i64;
                 drop say(d, name);
                 Buf:o = raw buf_new();
+                d.uncoloured = true;
                 Told:told = raw describe(d, @o, names[q], f.entry, true);
+                d.uncoloured = false;
                 string:text = raw buf_take(@o);
                 uint64:tag = raw tag_at(d, names[q]);
                 bool:local_thread = raw begins(text, "a thread-local");
@@ -536,7 +542,7 @@ func:info_address = NIL(Desk->:d, string:given) never fails {
     else if (m.kind == MeaningKind.Symbol) { drop say(d, given); }
     else { drop say(d, words); }
     drop say(d, "\" is ");
-    if (m.kind == MeaningKind.Symbol) { drop say(d, "at "); drop say_hex(d, m.symbol.address); drop say_line(d, " in a file compiled without debugging."); pass NIL; }
+    if (m.kind == MeaningKind.Symbol) { drop say(d, "at "); drop put_styled_address(d, @d.out, m.symbol.address); drop say_line(d, " in a file compiled without debugging."); pass NIL; }
     Buf:o = raw buf_new();
     if (m.kind == MeaningKind.TypeName) { drop put(@o, "a typedef"); }
     else if (raw is_written_down(d, m.entry)) { drop put(@o, "constant"); }

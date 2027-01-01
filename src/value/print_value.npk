@@ -36,6 +36,7 @@ use "../lang/cpp_casts.npk".*;
 use "../lang/rust.npk".*;
 use "../view/show.npk".*;
 use "./charset.npk".*;
+use "../front/colours.npk".*;
 
 // How something is to look: the settings of `set print`, and what the command said otherwise.
 #[derive(Copy)]
@@ -84,17 +85,17 @@ pub func:put_symbol = bool(Desk->:d, Buf->:o, uint64:at, bool:blank, bool:in_cod
         FunctionRow:f = raw function_here(d, h);
         if (f.entry.of.i != 0i64 && f.start == h.address -% n.offset) { own = raw function_known_as(d, f.entry, in_code); }
     }
-    drop put(o, raw either(own.len > 0i64, own, raw known_as(d, n, in_code)));
+    drop put_styled(d, o, STYLE_FUNCTION, raw either(own.len > 0i64, own, raw known_as(d, n, in_code)));
     if (n.offset != 0u64) { drop put_byte(o, 43u8); drop put_unsigned(o, n.offset); }
     if (raw is_on(d, S_PRINT_SYMBOL_FILENAME)) {
         Here:h = raw here_at(d, at);
-        if (h.line.line > 0i64) { drop put(o, " at "); drop put(o, raw shown_name(d, h.line.file)); drop put_byte(o, 58u8); drop put_signed(o, h.line.line); }
+        if (h.line.line > 0i64) { drop put(o, " at "); drop put_styled(d, o, STYLE_FILE, raw shown_name(d, h.line.file)); drop put_byte(o, 58u8); drop put_styled_line(d, o, h.line.line); }
     }
     drop put_byte(o, 62u8);
     pass true;
 };
 func:put_place_to = NIL(Desk->:d, Buf->:o, uint64:at, Look->:l) never fails {
-    if (l.address) { drop put_hex(o, at); }
+    if (l.address) { drop put_styled_address(d, o, at); }
     discard(raw put_symbol(d, o, at, l.address, false));
     pass NIL;
 };
@@ -319,8 +320,11 @@ pub func:put_text_at = NIL(Desk->:d, Buf->:o, uint64:address, TypeId:element, in
     }
     if (broken) {
         if (have > 0i64) { drop put_byte(o, 32u8); }
-        drop put(o, "<error: Cannot access memory at address ");
+        drop put(o, "<error: ");
+        drop begin_style(d, o, STYLE_METADATA);
+        drop put(o, "Cannot access memory at address ");
         drop put_hex(o, address +% ((have * width) =>! uint64));
+        drop end_style(d, o);
         drop put_byte(o, 62u8);
     }
     pass NIL;
@@ -385,7 +389,7 @@ func:put_tens = NIL(Buf->:o, Tens:t) never fails {
 
 pub func:put_enum = NIL(Desk->:d, Buf->:o, TypeId:t, int128:n) never fails {
     int64:count = raw part_count(d, t);
-    for (int64:i in 0i64...count) { TypePart:p = raw type_part(d, t, i); if ((p.at => int128) == n) { drop put(o, raw name_text(@d.s, p.name)); pass NIL; } }
+    for (int64:i in 0i64...count) { TypePart:p = raw type_part(d, t, i); if ((p.at => int128) == n) { drop put_styled(d, o, STYLE_VARIABLE, raw name_text(@d.s, p.name)); pass NIL; } }
     if (!d.types.more[t.i].bit_flags || n == 0i128) { drop put_whole(o, n, d.s.types[t.i].has_sign); pass NIL; }
     int64:left_ = n =>! int64;
     bool:first = true;
@@ -394,7 +398,7 @@ pub func:put_enum = NIL(Desk->:d, Buf->:o, TypeId:t, int128:n) never fails {
         if (p.at == 0i64 || (left_ & p.at) != p.at) { continue; }
         drop put(o, is (first) : "(" : " | ");
         first = false;
-        drop put(o, raw name_text(@d.s, p.name));
+        drop put_styled(d, o, STYLE_VARIABLE, raw name_text(@d.s, p.name));
         left_ = left_ & ~p.at;
     }
     if (left_ != 0i64) { drop put(o, is (first) : "(unknown: " : " | unknown: "); drop put_hex(o, left_ =>! uint64); }
@@ -431,7 +435,7 @@ pub func:put_formatted = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails
     else if (f == 116u8) { drop put_bits(o, cut, 1u128, is (l.size != 0u8) : width_bits : 0i64, l.nibbles); }           // t
     else if (f == 117u8) { drop put_big(o, cut); }                                                          // u
     else if (f == 100u8) { drop put_whole(o, raw signed_from(raw widened(bits, width_bits), 16i64, true), true); }            // d
-    else if (f == 97u8) { uint64:at = raw address_in(d, v); drop put_hex(o, at); discard(raw put_symbol(d, o, at, true, true)); }                   // a
+    else if (f == 97u8) { uint64:at = raw address_in(d, v); drop put_styled_address(d, o, at); discard(raw put_symbol(d, o, at, true, true)); }                   // a
     else if (f == 99u8) {                                                                                   // c
         int64:one = is (size > 1i64 && !(t.kind == TypeKind.Character)) : 1i64 : size;
         int128:n = raw signed_from(bits, one, sign);
@@ -507,8 +511,8 @@ func:put_register_flags = NIL(Desk->:d, Buf->:o, TypeId:t, uint128:n) never fail
         TypePart:p = raw type_part(d, t, i);
         uint128:x = (n >> ((p.bit_at => int64) =>! uint128)) & ((1u128 << ((p.bit_len => int64) =>! uint128)) - 1u128);
         string:name = raw name_text(@d.s, p.name);
-        if (p.bit_len == 1i32) { if (x == 1u128 && name.len > 0i64) { drop put_byte(o, 32u8); drop put(o, name); } }
-        else if (x != 0u128) { drop put_byte(o, 32u8); drop put(o, name); drop put_byte(o, 61u8); drop put_big(o, x); }
+        if (p.bit_len == 1i32) { if (x == 1u128 && name.len > 0i64) { drop put_byte(o, 32u8); drop put_styled(d, o, STYLE_VARIABLE, name); } }
+        else if (x != 0u128) { drop put_byte(o, 32u8); drop put_styled(d, o, STYLE_VARIABLE, name); drop put_byte(o, 61u8); drop put_big(o, x); }
     }
     drop put(o, " ]");
     pass NIL;
@@ -518,14 +522,15 @@ func:put_register_flags = NIL(Desk->:d, Buf->:o, TypeId:t, uint128:n) never fail
 
 pub func:indent = NIL(Desk->:d, Buf->:o, int64:n) never fails { drop put_byte(o, 10u8); drop put_times(o, 32u8, n + d.wrap_indent); pass NIL; };
 
+func:put_repeats = NIL(Desk->:d, Buf->:o, int64:n) never fails { drop begin_style(d, o, STYLE_METADATA); drop put(o, "<repeats "); drop put_signed(o, n); drop put(o, " times>"); drop end_style(d, o); pass NIL; };
 // Says what stands in the way of a part, and goes on with the next one.
 pub func:put_trouble = NIL(Desk->:d, Buf->:o) never fails {
     d.failed = false;
     string:why = raw buf_copy(@d.said);
-    if (raw same(why, "value has been optimized out")) { drop put(o, "<optimized out>"); pass NIL; }
-    if (raw same(why, "value is not available")) { drop put(o, "<unavailable>"); pass NIL; }
+    if (raw same(why, "value has been optimized out")) { drop put_styled(d, o, STYLE_METADATA, "<optimized out>"); pass NIL; }
+    if (raw same(why, "value is not available")) { drop put_styled(d, o, STYLE_METADATA, "<unavailable>"); pass NIL; }
     drop put(o, "<error: ");
-    drop put(o, why);
+    drop put_styled(d, o, STYLE_METADATA, why);
     drop put_byte(o, 62u8);
     pass NIL;
 };
@@ -534,12 +539,12 @@ func:put_pointer = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l) never fails {
     TypeId:p = raw plain_type(d, raw value_type(d, v));
     TypeId:to = d.s.types[p.i].target;
     TypeKind:tk = d.s.types[(raw plain_type(d, to)).i].kind;
-    if (d.vals.more[v.i].to.of.i != 0i64) { drop put(o, "<synthetic pointer>"); pass NIL; }
+    if (d.vals.more[v.i].to.of.i != 0i64) { drop put_styled(d, o, STYLE_METADATA, "<synthetic pointer>"); pass NIL; }
     uint64:a = raw address_in(d, v);
     if (d.failed) { pass NIL; }
     if (tk == TypeKind.Function) { drop put_place_to(d, o, a, l); pass NIL; }
     bool:said_ = false;
-    if (l.address) { drop put_hex(o, a); said_ = true; }
+    if (l.address) { if (l.symbol) { drop put_styled_address(d, o, a); } else { drop put_hex(o, a); } said_ = true; }
     if (l.symbol) { if (raw put_symbol(d, o, a, said_, false)) { said_ = true; } }
     if (a != 0u64 && (raw is_text_type(d, to, l.format))) { if (said_) { drop put_byte(o, 32u8); } drop put_text_at(d, o, a, to, 0i64 - 1i64, l); }
     pass NIL;
@@ -583,14 +588,14 @@ func:needs_cut = bool(Desk->:d, ValueId:v, int64:whole) never fails {
 func:put_unread = NIL(Desk->:d, Buf->:o, TypeId:t, Look->:l, int64:depth) never fails {
     TypeId:p = raw plain_type(d, t);
     int64:n = is (raw is_struct_kind(d.s.types[p.i].kind)) : raw part_count(d, p) : 0i64;
-    if (n == 0i64 || depth > 20i64) { drop put(o, "<unavailable>"); pass NIL; }
+    if (n == 0i64 || depth > 20i64) { drop put_styled(d, o, STYLE_METADATA, "<unavailable>"); pass NIL; }
     drop put_byte(o, 123u8);
     for (int64:i in 0i64...n) {
         TypePart:x = raw type_part(d, p, i);
         if (i > 0i64) { drop put_byte(o, 44u8); if (!l.pretty) { drop put_byte(o, 32u8); } }
         if (l.pretty) { drop indent(d, o, 2i64 + (2i64 * depth)); } else if (!l.rust) { drop may_break(d, o, 2i64 + (2i64 * depth)); }
         string:name = raw copy_of(raw name_text(@d.s, x.name));
-        if (name.len > 0i64) { drop put(o, name); drop put(o, is (l.rust) : ": " : " = "); }
+        if (name.len > 0i64) { drop put_styled(d, o, STYLE_VARIABLE, name); drop put(o, is (l.rust) : ": " : " = "); }
         drop put_unread(d, o, x.type, l, depth + 1i64);
     }
     if (l.pretty) { drop indent(d, o, 2i64 * depth); }
@@ -648,9 +653,8 @@ pub func:put_array = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
         }
         drop values_drop(d, m);
         if (same_ > turn || (unread && same_ > 1i64)) {
-            drop put(o, " <repeats ");
-            drop put_signed(o, same_);
-            drop put(o, " times>");
+            drop put_byte(o, 32u8);
+            drop put_repeats(d, o, same_);
             i = i + same_;
             shown = shown + turn;
         } else { i = i + 1i64; shown = shown + 1i64; }
@@ -708,7 +712,7 @@ func:put_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never
         if (x.base) { drop put_byte(o, 60u8); drop put(o, raw type_name(d, raw plain_type(d, x.type))); drop put(o, "> = "); }
         else {
             if (x.shared) { drop put(o, "static "); }
-            if (name.len > 0i64) { drop put(o, name); drop put(o, " = "); }
+            if (name.len > 0i64) { drop put_styled(d, o, is (x.shared) : STYLE_NONE : STYLE_VARIABLE, name); drop put(o, " = "); }
         }
         ValueId:e = is (x.shared) : raw shared_member(d, p, x) : is (x.base) : raw base_value(d, v, p, x) : raw field_value(d, v, x);
         // A member without a name is on the same level as those around it
@@ -723,7 +727,7 @@ func:put_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never
         if (d.failed) { drop put_trouble(d, o); }
         drop values_drop(d, m);
     }
-    if (own == 0i64) { if (shown > 0i64) { drop put(o, ", "); } drop put(o, "<No data fields>"); }
+    if (own == 0i64) { if (shown > 0i64) { drop put(o, ", "); } drop put_styled(d, o, STYLE_METADATA, "<No data fields>"); }
     else if (shown == 0i64) { drop put(o, ""); }
     else if (l.pretty) { drop indent(d, o, 2i64 * depth); }
     drop put_byte(o, 125u8);
@@ -737,13 +741,13 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
     TypeKind:k = d.s.types[p.i].kind;
     if (raw is_struct_kind(k)) { if (raw put_view(d, o, v, l, depth)) { pass NIL; } }
     if (l.rust) { if (raw put_rust_inner(d, o, v, l, depth)) { pass NIL; } }
-    if (d.s.values[v.i].whereabouts == Whereabouts.Gone) { drop put(o, is (d.vals.more[v.i].missing) : "<unavailable>" : "<optimized out>"); pass NIL; }
+    if (d.s.values[v.i].whereabouts == Whereabouts.Gone) { drop put_styled(d, o, STYLE_METADATA, is (d.vals.more[v.i].missing) : "<unavailable>" : "<optimized out>"); pass NIL; }
     if (k == TypeKind.Void) { drop put(o, "void"); pass NIL; }
     if ((raw is_struct_kind(k)) || k == TypeKind.Array) {
         if (l.max_depth >= 0i64 && depth >= l.max_depth && (k != TypeKind.Array || l.rust || !(raw is_text_type(d, d.s.types[p.i].target, l.format)))) { drop put(o, "{...}"); pass NIL; }
         if (l.plain_only) { drop put(o, "..."); pass NIL; }
         if (k == TypeKind.Union && depth > 0i64 && !l.union_) { drop put(o, "{...}"); pass NIL; }
-        if (d.s.types[p.i].declared_only) { drop put(o, "<incomplete type>"); pass NIL; }
+        if (d.s.types[p.i].declared_only) { drop put_styled(d, o, STYLE_METADATA, "<incomplete type>"); pass NIL; }
         if (k == TypeKind.Array) { drop put_array(d, o, v, l, depth); } else { drop put_struct(d, o, v, l, depth); }
         pass NIL;
     }
@@ -769,12 +773,18 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
         if (d.failed) { pass NIL; }
         // What a view shows is worth more than where it is
         if (k == TypeKind.Reference && raw has_view(d, d.s.types[p.i].target, l)) { drop put_inner(d, o, raw value_at(d, d.s.types[p.i].target, a), l, depth); pass NIL; }
+        int64:from_ = o.len;
         if (l.address) { drop put_byte(o, 64u8); drop put_hex(o, a); }
         // In a structure the address is enough
         if (depth > 0i64) { pass NIL; }
         if (l.address) { drop put(o, ": "); }
         ValueId:e = raw value_at(d, d.s.types[p.i].target, a);
         drop put_inner(d, o, e, l, depth);
+        if (d.failed && d.code == Code.RunMemory) {
+            d.failed = false;
+            drop buf_truncate(o, from_);
+            drop put_styled(d, o, STYLE_METADATA, string_concat(string_concat("<error reading variable: ", raw buf_copy(@d.said)), ">"));
+        }
         if (d.failed) { drop put_trouble(d, o); }
         pass NIL;
     }
@@ -795,9 +805,7 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
     if (k == TypeKind.MemberPointer && !has_format) { drop put_member_pointer(d, o, v); pass NIL; }
     if (k == TypeKind.Unknown && p.i == d.vals.helper_type.i) {
         int64:n = d.vals.more[v.i].inside;
-        drop put(o, "<internal function ");
-        drop put(o, raw helper_name(n));
-        drop put_byte(o, 62u8);
+        drop put_styled(d, o, STYLE_METADATA, string_concat(string_concat("<internal function ", raw helper_name(n)), ">"));
         pass NIL;
     }
     if (k == TypeKind.Unknown) { drop put(o, "<unknown type>"); pass NIL; }

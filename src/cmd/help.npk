@@ -9,6 +9,7 @@ use "./table.npk".*;
 use "./settings.npk".*;
 use "./help_texts.npk".*;
 use "./script.npk".*;
+use "../front/colours.npk".*;
 
 pub struct:Help = { bool:there; string:class_; string:usage; string:text; };
 
@@ -35,16 +36,31 @@ pub func:help_of = Help(string:name) never fails {
 // The names of a command as people see them: "break, brea, bre, br, b".
 func:say_names = NIL(Desk->:d, int64:id) never fails {
     string:name = raw command_name(id);
-    drop say(d, name);
+    drop say_name(d, name);
     for (int64:n in 1i64...16i64) {
         string:o = raw name_of(id, n);
         if (o.len == 0i64) { break; }
         drop say(d, ", ");
-        drop say(d, o);
+        drop say_name(d, o);
     }
     for (int64:i in 0i64...d.own.count) {
-        if (d.own[i].target == id && !d.own[i].unlisted) { drop say(d, ", "); drop say(d, string_from_bytes(d.own[i].name.ptr, d.own[i].name.len)); }
+        if (d.own[i].target == id && !d.own[i].unlisted) { drop say(d, ", "); drop say_name(d, string_from_bytes(d.own[i].name.ptr, d.own[i].name.len)); }
     }
+    pass NIL;
+};
+
+func:say_name = NIL(Desk->:d, string:name) never fails { drop say_styled(d, STYLE_COMMAND, name); pass NIL; };
+// What stands in quotes is something to type.
+func:say_quoted = NIL(Desk->:d, string:t) never fails {
+    int64:from_ = 0i64;
+    bool:inside = false;
+    for (int64:i in 0i64...t.len) {
+        if ((raw byte_at(t, i)) != 34u8) { continue; }
+        drop say_styled(d, is (inside) : STYLE_COMMAND : STYLE_NONE, raw part(t, from_, is (inside) : i : i + 1i64));
+        from_ = is (inside) : i : i + 1i64;
+        inside = !inside;
+    }
+    drop say(d, raw from(t, from_));
     pass NIL;
 };
 
@@ -73,12 +89,13 @@ func:class_name = string(int64:i) never fails { pass raw copy_of(string_from_byt
 func:say_classes = NIL(Desk->:d) never fails {
     drop say(d, "List of classes of commands:\n\n");
     for (int64:i in 0i64...13i64) {
-        drop say(d, raw class_name(i));
+        drop say_name(d, raw class_name(i));
         drop say(d, " -- ");
         drop say_line(d, string_from_bytes(CLASS_TEXTS[i].ptr, CLASS_TEXTS[i].len));
     }
-    drop say(d, "\n\"help CLASS\" lists the commands of a class, and \"help all\" all of them.\n");
-    drop say(d, "\"help COMMAND\" tells about one, and \"apropos WORD\" looks for one.\n");
+    drop say(d, "\n");
+    drop say_quoted(d, "\"help CLASS\" lists the commands of a class, and \"help all\" all of them.\n");
+    drop say_quoted(d, "\"help COMMAND\" tells about one, and \"apropos WORD\" looks for one.\n");
     drop say(d, "Names can be shortened as long as it's clear what is meant.\n");
     pass NIL;
 };
@@ -96,7 +113,7 @@ func:say_class = NIL(Desk->:d, string:class_) never fails {
     if (raw same(class_, "aliases")) {
         for (int64:i in 0i64...d.own.count) {
             if (d.own[i].unlisted) { continue; }
-            drop say(d, string_from_bytes(d.own[i].name.ptr, d.own[i].name.len));
+            drop say_name(d, string_from_bytes(d.own[i].name.ptr, d.own[i].name.len));
             drop say(d, " -- ");
             drop say_line(d, string_from_bytes(d.own[i].text.ptr, d.own[i].text.len));
         }
@@ -118,7 +135,7 @@ func:say_all = NIL(Desk->:d) never fails {
 pub func:say_parts = NIL(Desk->:d, int64:id) never fails {
     string:name = raw command_name(id);
     drop say(d, "List of \"");
-    drop say(d, name);
+    drop say_name(d, name);
     drop say(d, "\" subcommands:\n\n");
     for (int64:i in 0i64...COMMAND_COUNT) {
         string:n = raw command_name(i);
@@ -132,7 +149,7 @@ pub func:help_command = NIL(Desk->:d, int64:id) never fails {
     if (id >= COMMAND_COUNT) {
         int64:i = id - COMMAND_COUNT;
         if (d.own[i].target >= 0i64) { drop help_command_of(d, d.own[i].target); pass NIL; }
-        drop say(d, string_from_bytes(d.own[i].name.ptr, d.own[i].name.len));
+        drop say_name(d, string_from_bytes(d.own[i].name.ptr, d.own[i].name.len));
         drop say(d, " = ");
         drop say_line(d, string_from_bytes(d.own[i].text.ptr, d.own[i].text.len));
         pass NIL;
@@ -151,7 +168,7 @@ func:help_command_of = NIL(Desk->:d, int64:id) never fails {
         string:text = raw copy_of(string_from_bytes(d.own[i].text.ptr, d.own[i].text.len));
         if (d.own[i].target != id || (raw same(text, raw command_name(id)))) { continue; }
         drop say(d, "  alias ");
-        drop say(d, string_from_bytes(d.own[i].name.ptr, d.own[i].name.len));
+        drop say_name(d, string_from_bytes(d.own[i].name.ptr, d.own[i].name.len));
         drop say(d, " = ");
         drop say_line(d, text);
     }
@@ -168,8 +185,7 @@ pub func:help_setting = NIL(Desk->:d, string:words) never fails {
     defer { drop buf_free(@name); }
     SettingAt:s = raw find_setting(words, @name);
     if (s.id < 0i64) { drop wrong_name(d, Code.CliCommand, "Undefined set command: \"", words, "\".  Try \"help set\"."); pass NIL; }
-    drop say(d, "set ");
-    drop say(d, raw setting_name(s.id));
+    drop say_name(d, string_concat("set ", raw setting_name(s.id)));
     string:r = string_from_bytes(SETTINGS[s.id].ptr, SETTINGS[s.id].len);
     string:kind = raw between_bars(r, 1i64);
     string:takes = raw copy_of(raw between_bars(r, 3i64));
@@ -225,8 +241,7 @@ pub func:apropos = NIL(Desk->:d, string:words) never fails {
     }
     for (int64:i in 0i64...SETTING_COUNT) {
         if (!(raw has_word(raw setting_name(i), word)) && !(raw has_word(string_from_bytes(SENTENCES[i].ptr, SENTENCES[i].len), word))) { continue; }
-        drop say(d, "set ");
-        drop say(d, raw setting_name(i));
+        drop say_name(d, string_concat("set ", raw setting_name(i)));
         drop say(d, " -- ");
         drop say_sentence(d, i);
     }

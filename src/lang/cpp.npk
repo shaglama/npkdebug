@@ -31,6 +31,7 @@ use "../cmd/running.npk".*;
 use "./cpp_casts.npk".*;
 use "../dwarf/scopes.npk".*;
 use "../source/spots.npk".*;
+use "../front/colours.npk".*;
 
 pub func:scene_of_type = Scene(Desk->:d, TypeId:t) never fails {
     Scene:s = NO_SCENE;
@@ -255,7 +256,15 @@ pub func:put_member_pointer = NIL(Desk->:d, Buf->:o, ValueId:v) never fails {
     if (d.s.types[(raw plain_type(d, d.s.types[p.i].target)).i].kind != TypeKind.Function) {
         if (first == ~0u64) { drop put(o, "NULL"); pass NIL; }
         string:own = raw member_at(d, owner, first =>! int64, 0i64);
-        if (own.len > 0i64) { drop put_byte(o, 38u8); drop put(o, own); pass NIL; }
+        if (own.len > 0i64) { 
+            // Only the last name is the member's
+            int64:last = own.len;
+            while (last > 0i64) decreases last { if ((raw byte_at(own, last - 1i64)) == 58u8) { break; } last = last - 1i64; }
+            drop put_byte(o, 38u8);
+            drop put(o, raw part(own, 0i64, last));
+            drop put_styled(d, o, STYLE_VARIABLE, raw from(own, last));
+            pass NIL;
+        }
         drop put_signed(o, first =>! int64);
         pass NIL;
     }
@@ -274,9 +283,9 @@ pub func:put_member_pointer = NIL(Desk->:d, Buf->:o, ValueId:v) never fails {
     drop put_byte(o, 40u8);
     drop put(o, raw shown_type(d, raw value_type(d, v)));
     drop put(o, ") ");
-    drop put_hex(o, first);
+    drop put_styled_address(d, o, first);
     Named:n = raw symbol_at(@d.s, @d.f, first, true);
-    if (n.symbol.i != 0i64 && n.offset == 0u64) { drop put(o, " <"); drop put(o, raw known_as(d, n, false)); drop put_byte(o, 62u8); }
+    if (n.symbol.i != 0i64 && n.offset == 0u64) { drop put(o, " <"); drop put_styled(d, o, STYLE_FUNCTION, raw known_as(d, n, false)); drop put_byte(o, 62u8); }
     if (adjust != 0u64) { drop put(o, ", this adjustment "); drop put_unsigned(o, adjust); }
     pass NIL;
 };

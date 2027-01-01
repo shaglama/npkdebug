@@ -37,6 +37,7 @@ use "./forks.npk".*;
 use "./spaces.npk".*;
 use "../io/names.npk".*;
 use "../expr/eval.npk".*;
+use "../front/colours.npk".*;
 
 // --- a system call of ours in the program --------------------------------------------------------------------------------------------------
 
@@ -264,9 +265,11 @@ func:info_checkpoints = NIL(Desk->:d, string:words) never fails {
     bool:several = raw has_several(d);
     int64:widest = 9i64;
     for (int64:i in 0i64...d.run.copies.count) { string:t = raw numbered("process ", d.s.processes[d.run.copies[i].process.i].id); if (t.len > widest) { widest = t.len; } }
-    drop say(d, is (several) : "   Id Active Target Id" : "  Id Active Target Id");
-    drop put_times(@d.out, 32u8, widest - 9i64);
-    drop say(d, " Frame \n");
+    Buf:titles = raw buf_new();
+    drop put(@titles, is (several) : "   Id Active Target Id" : "  Id Active Target Id");
+    drop put_times(@titles, 32u8, widest - 9i64);
+    drop put(@titles, " Frame ");
+    drop say_titles(d, raw buf_take(@titles));
     int64:here_ = raw inferior_here(d);
     // By program, and then by number
     for (int64:k in 0i64...d.run.inferiors.count) {
@@ -288,13 +291,13 @@ func:info_checkpoints = NIL(Desk->:d, string:words) never fails {
             drop pad(@d.out, from_, widest);
             drop say(d, " at ");
             uint64:pc = raw register_of(d, raw first_thread_of(d, x.process), RIP);
-            drop put_address(@d.out, pc);
+            drop put_styled_long(d, @d.out, pc);
             drop enter_space(d, d.run.inferiors[k].space);
             Here:h = raw here_at(d, pc);
-            if (h.line.line > 0i64) { drop say(d, ", file "); drop say(d, raw name_text(@d.s, d.src.files[h.line.file].shown)); drop say(d, ", line "); drop say_number(d, h.line.line); }
+            if (h.line.line > 0i64) { drop say(d, ", file "); drop say_styled(d, STYLE_FILE, raw copy_of(raw name_text(@d.s, d.src.files[h.line.file].shown))); drop say(d, ", line "); drop put_styled_line(d, @d.out, h.line.line); }
             else {
                 Named:n = raw symbol_at(@d.s, @d.f, pc, false);
-                if (n.symbol.i != 0i64) { drop say(d, ", <"); drop say(d, raw symbol_name(@d.s, @d.f, n.image, n.symbol)); drop say(d, ">"); }
+                if (n.symbol.i != 0i64) { drop say(d, ", <"); drop say_styled(d, STYLE_FUNCTION, raw symbol_name(@d.s, @d.f, n.image, n.symbol)); drop say(d, ">"); }
             }
             drop say(d, "\n");
         }
