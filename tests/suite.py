@@ -34,6 +34,7 @@ EXPLAINED = [
     (r"placeless", r"continue", "gdb takes a call for the end of the block"),
     (r"lists scopes-fast", r"info scope nested", "it's in several places, and gdb takes any"),
     (r"lists computed", r"info scope count", "it's in several places, and gdb takes any"),
+    (r"parted-fast", r"info scope .*|info locals|bt full|print .*", "gdb forgets what the addresses of a split unit's location lists count from (doc 02 §9)"),
     (r"insns (calls|scopes)", r"info locals", "variables without a value have junk that's another one in each run"),
 ]
 
@@ -43,7 +44,7 @@ def made_by_npkcee():
     ld = harness.ROOT / ".tools/suite/npkld/build/npkld"
     out = {}
     for name, (source, command) in harness.PROGRAMS.items():
-        if source.endswith(".c") and command.startswith(harness.CC) and not name.endswith(".so"):
+        if source.endswith(".c") and command.startswith(harness.CC) and " c++ " not in command and not name.endswith(".so"):
             out[name] = source, command.replace(harness.CC, NPKCEE.format(ld=ld)).replace(" -Wall", " -w")
     return out
 

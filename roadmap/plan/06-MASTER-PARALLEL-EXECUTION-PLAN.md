@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 312 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 317 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -53,7 +53,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-10` | 2 | `done` | `src/dwarf/lines.npk`, `src/source/files.npk`, `src/source/spots.npk`, `src/source/list.npk`, `src/base/pattern.npk` | `PORT-06, PORT-13 -> NONE` | `WP-09` | `AT-08` |
 | `WP-11` | 2 | `open` | `src/dwarf/types.npk`, `src/dwarf/type_store.npk`, `src/value/print_type.npk`, `src/value/layout.npk` | `PORT-06, PORT-13 -> NONE` | `WP-09` | `AT-08` |
 | `WP-12` | 2 | `open` | `src/dwarf/scopes.npk`, `src/dwarf/places.npk`, `src/dwarf/placed.npk`, `src/dwarf/describe.npk`, `src/expr/scene.npk`, `src/cmd/names.npk` | `PORT-04, PORT-06 -> PORT-07` | `WP-10`, `WP-11` | `AT-07`, `AT-08` |
-| `WP-13` | 2 | `open` | `src/dwarf/split.npk`, `src/dwarf/macros.npk`, `src/expr/macro_expand.npk` | `PORT-06 -> NONE` | `WP-12` | `AT-08` |
+| `WP-13` | 2 | `open` | `src/dwarf/split.npk`, `scripts/packers.sh`, `src/dwarf/macros.npk`, `src/expr/macro_expand.npk`, `src/cmd/macro_commands.npk` | `PORT-06 -> NONE` | `WP-12` | `AT-08` |
 | `WP-14` | 2 | `open` | `tests/dwarf.py`, `tests/type_maker.py`, `tests/malformed.py` | `PORT-06, PORT-07 -> NONE` | `WP-13` | `AT-11`, `AT-12` |
 | `WP-15` | 3 | `open` | `src/value/value.npk`, `src/value/value_store.npk`, `src/value/print_value.npk`, `src/value/floats.npk`, `src/value/register_value.npk`, `src/cmd/values.npk`, `src/cmd/printing.npk`, `tests/talks.py` | `PORT-07, PORT-13 -> PORT-08` | `WP-14` | `AT-07`, `AT-08` |
 | `WP-16` | 3 | `open` | `src/expr/tree.npk`, `src/expr/parser.npk` | `PORT-06 -> NONE` | `WP-14` | `AT-07` |

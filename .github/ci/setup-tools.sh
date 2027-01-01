@@ -81,5 +81,8 @@ scripts/z3.sh
 # 5. The Rust compiler for a program that the cases debug, the same way
 scripts/rustc.sh --version
 
-# 6. The suite's own C compiler, assembler and linker, for the gate `suite`. Its script takes them from their pinned commits
+# 6. What splits, packs and shares debug information for some of the programs
+scripts/packers.sh dwz --version
+
+# 7. The suite's own C compiler, assembler and linker, for the gate `suite`. Its script takes them from their pinned commits
 scripts/suite.sh

@@ -42,6 +42,35 @@ $1 = {name = "hello\000\000\000\000\000\000", c = GREEN, p = {{x = 1, y = 2}, {x
 > print varying
 $2 = {0, 1, 4}
 
+== variables_of_a_program_that_clang_has_split
+program: parted-packed
+differs: A gdb forgets where the addresses of such a list count from, so it says of each variable that it's optimized out
+>> break parted_two.c:9
+>> run
+> info locals
+sum = 12
+name = {addr} "two"
+> print sum
+$1 = 12
+
+== lines_are_known_without_the_split_files
+program: parted-missing
+differs: A gdb knows nothing of a program whose .dwo files are missing, and complains each time that it's asked
+>> break in_two
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} {dir}/parted_two.c:7
+> run
+Breakpoint 1, in_two () at {dir}/parted_two.c:7
+7	    int sum = p->a + p->b;
+> next
+8	    const char *name = names[kind];
+> bt
+#0  in_two () at {dir}/parted_two.c:8
+#1  {addr} in main () at {dir}/parted.c:18
+> print sum
+! No symbol "sum" in current context.
+
 == compressed_debug_information_is_read
 program: values-packed
 >> break show

@@ -680,6 +680,11 @@ TALKS = {
     **alone("letters", "values", "letters"), **alone("large", "large", "large"), "left out": ("left-out", questions("left-out")), "sizes": ("sizes", questions("sizes")), **alone("offsets", "calls", "offsets"), **alone("surroundings", "calls", "surroundings"),
     **{f"views {w}": ("containers", questions(f"views-{w}")) for w in ("values", "settings", "methods", "types", "arguments", "damaged", "names")}, "views inside": ("wrapped", questions("views-inside")),
     "LLVM's library": ("containers-libcxx", questions("llvm-library")),
+    "parted-many": ("parted-many", questions("many")),
+    "rooms": ("rooms", questions("rooms")),
+    **{p: (p, questions("definitions")) for p in ("definitions", "definitions-4", "definitions-old", "definitions-split", "definitions-clang")},
+    "tongues": ("tongues", questions("tongues")),
+    **{p: (p, questions("parted")) for p in ("parted", "parted-fast", "parted-4", "parted-types", "parted-types5", "parted-packed", "parted-packed4", "parted-shared", "parted-alone")},
     **{p: (p, questions(p)) for p in ("constness", "named", "explored", "explored-too")},
     **{p: (p, questions("arguments")) for p in ("arguments", "arguments-clang")},
     **alone("mixed", "mixed", "mixed"), "unreadable": ("unreadable", questions("unreadable")), "coloured": ("coloured", questions("colours")), **alone("styles", "calls", "styles"), **alone("interpreter", "calls", "interpreter"),
@@ -742,6 +747,11 @@ ALLOWED = [
 ]
 # And in one talk only
 ALLOWED_IN = {
+    **{n: [(r"info macro (-all )?[DKE]", "gdb doesn't find what `macro define` has defined, though `print` takes it"), (r"macro expand L\(1\)", "`#x ## y` is good C")]
+       for n in ("definitions", "definitions-4", "definitions-old", "definitions-split", "definitions-clang")},
+    "rooms": [(r"info address number|print 'room.c'::number", "gdb takes any of the two"), (r"info sources", "gdb begins with the file that it has read last")],
+    "parted-packed": [(r"info (scope|locals).*|bt full|print \*?p|print sum|print name|info args", "gdb forgets what the addresses of LLVM's split location lists count from, so it finds no variable there")],
+    "parted-types5": [(r"list .*:\d+.*", "gdb takes a file for two if its units have two names for it")],
     **{f"surroundings {n}": [(r"edit \*.*", "gdb says it behind what the editor says, when it isn't at a terminal"), (r"info auto-load local-gdbinit", "npkdebug has a file of its own")] for n in range(1, 10)},
     "library types": [(r"(whatis|break) std::(vector|map)<.*", "gdb knows these only with all that the library fills in"), (r"info breakpoints", "one of them only npkdebug has found")],
     **{n: [(r"ptype va", "gdb says that a function with any parameters has none"), (r"whatis (Ch<'a'>|L<-5l?>)", "gdb knows the first only as Ch<(char)97>, and has other words for what isn't there")] for n in ("arguments", "arguments-clang")},
@@ -777,7 +787,7 @@ def plain(text):
 
 def even(name, text):
     """An answer without what's gdb's mistake in this talk."""
-    if name.startswith("folded") and text.startswith("Line "):
+    if (name.startswith("folded") or name == "rooms") and text.startswith("Line "):
         # gdb goes over the copies by where it keeps them in its own memory
         text = "\n".join(sorted(text.splitlines()))
     if name == "spaces" and "loaded in linker namespace" in text:
@@ -789,6 +799,9 @@ def even(name, text):
         text = re.sub(r"(?m)^(\t\w+ already hit) \d+ times?$", r"\1", text)
         # gdb names a command that isn't there
         text = text.replace('"set set detach-on-fork"', '"set detach-on-fork"')
+    if name == "definitions-clang":
+        # `#include "x.h"` is ./x.h for Clang, and gdb leaves that as it is
+        text = text.replace("/./", "/")
     if name == "tails":
         # It gives up on the value at the entry if the function ends with a jump into a library (doc 02 §9)
         text = re.sub(r"(says \(s=)s@entry=", r"\1", text)

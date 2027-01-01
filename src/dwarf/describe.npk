@@ -267,6 +267,15 @@ pub func:describe_list = NIL(Desk->:d, Buf->:o, Walk->:w, uint64:bias, Block:fra
             else if (kind == LLE_START_LENGTH) { low = raw r64(b, @r); high = low +% (raw r_uleb(b, @r)); }
             else if (kind == LLE_DEFAULT_LOCATION) { counts = false; }
             else { break; }
+        } else if (u.other.i != 0i64) {
+            // GNU's way for a split unit of version 4
+            uint64:kind = (raw r8(b, @r)) => uint64;
+            if (r.bad || kind == 0u64) { break; }
+            if (kind == 1u64) { base = raw indexed_address(@x, @u, raw r_uleb(b, @r)); drop put(o, "  Base address "); drop put_hex(o, base); continue; }
+            if (kind == 2u64) { uint64:i = raw r_uleb(b, @r); uint64:k = raw r_uleb(b, @r); low = raw indexed_address(@x, @u, i); high = raw indexed_address(@x, @u, k); }
+            else if (kind == 3u64) { uint64:i = raw r_uleb(b, @r); low = raw indexed_address(@x, @u, i); high = low +% ((raw r32(b, @r)) => uint64); }
+            else if (kind == 4u64) { low = base +% ((raw r32(b, @r)) => uint64); high = base +% ((raw r32(b, @r)) => uint64); }
+            else { break; }
         } else {
             low = raw r64(b, @r);
             high = raw r64(b, @r);

@@ -29,6 +29,7 @@ use "../cmd/complete.npk".*;
 use "../run/forks.npk".*;
 use "../dwarf/forms.npk".*;
 use "../run/run_store.npk".*;
+use "../dwarf/macros.npk".*;
 
 // --- names ------------------------------------------------------------------------------------------------------------------------------------
 
@@ -137,12 +138,6 @@ func:list_lines = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
 
 // --- files ------------------------------------------------------------------------------------------------------------------------------------
 
-func:has_macros = bool(Desk->:d, int64:file) never fails {
-    UnitId:u = d.src.files[file].unit_;
-    if (u.i == 0i64) { pass false; }
-    for (int64:k in 1i64...d.dw.files.count) { Dwarf:x = d.dw.files[k]; if (u.i >= x.first_unit && u.i < x.first_unit + x.unit_count) { pass x.macros.len > 0i64 || x.old_macros.len > 0i64; } }
-    pass false;
-};
 func:list_sources = NIL(Desk->:d, Given->:g, Buf->:o) never fails {
     bool:grouped = false;
     int64:which = 0i64;
@@ -225,7 +220,7 @@ pub func:file_command = bool(Desk->:d, Given->:g, Buf->:o) never fails {
         if (d.shown.file == 0i64) { drop misused(d, g, "No symbol table is loaded.  Use the \"file\" command."); pass true; }
         drop field_number(o, "line", is (d.shown.line > 0i64) : d.shown.line : d.shown.first);
         drop put_file(d, o, d.shown.file);
-        drop field(o, "macro-info", is (raw has_macros(d, d.shown.file)) : "1" : "0");
+        drop field(o, "macro-info", is (raw has_macros(@d.s, @d.dw, d.src.files[d.shown.file].unit_)) : "1" : "0");
         pass true;
     }
     if (raw same(name, "environment-pwd")) {

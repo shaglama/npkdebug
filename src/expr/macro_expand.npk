@@ -1,0 +1,490 @@
+// What's left of a text when its macros are replaced (plan doc 01 §9, WP-13): `macro expand`, and every expression in C and C++.
+//
+// The rules are those of the preprocessor. A text becomes tokens, each with the blanks in front of it and with the macros that it came
+// out of: none of these counts for it again. What an argument is replaced by was worked out before it's put in, but not beside # and ##.
+// All texts lie in one pool, and a token only knows where.
+
+mod:macro_expand;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../dwarf/macros.npk".*;
+use "../dwarf/lines.npk".*;
+use "../source/spots.npk".*;
+use "../cmd/table.npk".*;
+use "./scene.npk".*;
+
+// --- tokens -----------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+enum:Kind = { Name; Number; Quoted; Sign; Nothing; };          // Nothing: what an empty macro leaves, with its blanks
+#[derive(Copy)]
+struct:Tok = {
+    Kind:kind;
+    int64:blank; int64:blank_len;                              // blanks and remarks in front of it
+    int64:at; int64:len;
+    int64:hide;                                                // a row of Expander.hides, or 0
+    int64:from_; int64:to;                                     // what it stands for in the given text
+    bool:made;                                                 // by a macro
+};
+#[derive(Copy)]
+struct:Hide = { int64:at; int64:len; int64:next; };            // the name of a macro, and the next one
+
+// A piece of the new text that a macro has made, and the piece of the given one that it stands for.
+#[derive(Copy)]
+pub struct:MadePiece = { int64:from_; int64:to; int64:given; int64:given_to; };
+pub struct:Expanded = { string:text; List<MadePiece>:made; bool:good; };
+
+struct:Expander = { Buf:pool; List<Hide>:hides; List<Tok>:params; MacroPlace:place; int64:left; bool:strict; };      // `strict`: a quote without an end is wrong
+
+func:text_in_pool = string(Expander->:e, int64:at, int64:len) never fails { pass raw copy_of(raw part(raw buf_view(@e.pool), at, at + len)); };      // a copy, for the pool may move
+func:is_it = bool(Expander->:e, Tok:t, string:s) never fails { pass t.len == s.len && (raw same(raw text_in_pool(e, t.at, t.len), s)); };
+
+// How long the token at the beginning of a text is, or -1 for a quote without an end.
+func:token_len = int64(string:s) never fails {
+    uint8:c = raw byte_at(s, 0i64);
+    uint8:n = raw byte_at(s, 1i64);
+    if ((raw is_digit(c)) || (c == 46u8 && (raw is_digit(n)))) {
+        int64:i = 1i64;
+        while (i < s.len) decreases s.len - i {
+            uint8:x = raw byte_at(s, i);
+            uint8:p = raw byte_at(s, i - 1i64) | 32u8;
+            if (!((raw is_word(x)) || x == 46u8 || ((x == 43u8 || x == 45u8) && (p == 101u8 || p == 112u8)))) { break; }
+            i = i + 1i64;
+        }
+        pass i;
+    }
+    int64:quote = 0i64;
+    if (c == 76u8 || c == 117u8 || c == 85u8) { quote = is (c == 117u8 && n == 56u8) : 2i64 : 1i64; }
+    uint8:q = raw byte_at(s, quote);
+    if (q == 34u8 || q == 39u8) {
+        int64:i = quote + 1i64;
+        while (i < s.len) decreases s.len - i { uint8:x = raw byte_at(s, i); if (x == q) { pass i + 1i64; } i = i + (is (x == 92u8) : 2i64 : 1i64); }
+        pass 0i64 - 1i64;
+    }
+    if ((raw starts_name(c)) || c == 36u8) {
+        int64:i = 1i64;
+        while (i < s.len) decreases s.len - i { uint8:x = raw byte_at(s, i); if (!(raw is_word(x)) && x != 36u8) { break; } i = i + 1i64; }
+        pass i;
+    }
+    uint8:m = raw byte_at(s, 2i64);
+    if ((c == 60u8 && n == 60u8 && m == 61u8) || (c == 62u8 && n == 62u8 && m == 61u8) || (c == 46u8 && n == 46u8 && m == 46u8) || (c == 45u8 && n == 62u8 && m == 42u8)) { pass 3i64; }
+    if (n == 61u8 && (raw find_byte("=!<>+-*/%&|^", c, 0i64)) >= 0i64) { pass 2i64; }
+    if (n == c && (raw find_byte("+-&|<>:#", c, 0i64)) >= 0i64) { pass 2i64; }
+    if ((c == 45u8 && n == 62u8) || (c == 46u8 && n == 42u8)) { pass 2i64; }
+    pass 1i64;
+};
+func:kind_of = Kind(string:s) never fails {
+    uint8:c = raw byte_at(s, 0i64);
+    uint8:ends = raw byte_at(s, s.len - 1i64);
+    if ((ends == 34u8 || ends == 39u8) && s.len > 1i64) { pass Kind.Quoted; }
+    if ((raw is_digit(c)) || (c == 46u8 && s.len > 1i64 && (raw is_digit(raw byte_at(s, 1i64))))) { pass Kind.Number; }
+    pass is ((raw starts_name(c)) || c == 36u8) : Kind.Name : Kind.Sign;
+};
+func:fault = NIL(Desk->:d, string:what) never fails { if (!d.failed) { drop wrong(d, Code.ExprSyntax, what); } pass NIL; };
+func:fault_of = NIL(Desk->:d, string:what, string:name) never fails { if (!d.failed) { drop wrong_name(d, Code.ExprSyntax, what, name, "'."); } pass NIL; };
+
+// The tokens of a piece of the pool. `shift` makes places in the pool into places in the given text.
+func:cut = NIL(Desk->:d, Expander->:e, int64:at, int64:ends, int64:shift, List<Tok>->:out) never fails {
+    string:whole = raw text_in_pool(e, at, ends - at);
+    int64:i = at;
+    while (i < ends && !d.failed) decreases ends - i {
+        int64:blank = i;
+        while (i < ends) decreases ends - i {
+            string:s = raw from(whole, i - at);
+            if (raw is_blank(raw byte_at(s, 0i64))) { i = i + 1i64; continue; }
+            if (raw begins(s, "//")) { i = ends; break; }
+            if (!(raw begins(s, "/*"))) { break; }
+            int64:closed = raw find(s, "*/", 2i64);
+            if (closed < 0i64 && e.strict) { drop fault(d, "Unterminated comment in macro expansion."); pass NIL; }
+            i = is (closed < 0i64) : ends : i + closed + 2i64;
+        }
+        Tok:t = Tok{ kind: Kind.Nothing, blank: blank, blank_len: i - blank, at: i, len: 0i64, hide: 0i64, from_: i - shift, to: i - shift, made: false };
+        if (i < ends) {
+            string:s = raw from(whole, i - at);
+            int64:n = raw token_len(s);
+            if (n < 0i64) {
+                if (e.strict) { drop fault(d, is ((raw byte_at(s, 0i64)) == 39u8) : "Unmatched single quote." : "Unterminated string in expression."); pass NIL; }
+                n = s.len;
+                t.kind = Kind.Quoted;
+            } else { t.kind = raw kind_of(raw part(s, 0i64, n)); }
+            t.len = n;
+            i = i + n;
+            t.to = i - shift;
+        }
+        drop list_push(out, t);
+    }
+    pass NIL;
+};
+
+// --- what's hidden ----------------------------------------------------------------------------------------------------------------------------
+
+func:hides = bool(Expander->:e, int64:set, string:name) never fails {
+    int64:i = set;
+    while (i > 0i64) decreases i { Hide:h = e.hides[i]; if (h.len == name.len) { if (raw same(raw text_in_pool(e, h.at, h.len), name)) { pass true; } } i = h.next; }       // a row only names earlier ones
+    pass false;
+};
+func:with_hidden = int64(Expander->:e, int64:set, int64:at, int64:len) never fails {
+    if (raw hides(e, set, raw text_in_pool(e, at, len))) { pass set; }
+    drop list_push(@e.hides, Hide{ at: at, len: len, next: set });
+    pass e.hides.count - 1i64;
+};
+func:both_hide = int64(Expander->:e, int64:a, int64:b) never fails {
+    if (a == b) { pass a; }
+    int64:out = 0i64;
+    int64:i = a;
+    while (i > 0i64) decreases i { Hide:h = e.hides[i]; if (raw hides(e, b, raw text_in_pool(e, h.at, h.len))) { out = raw with_hidden(e, out, h.at, h.len); } i = h.next; }
+    pass out;
+};
+func:one_hides = int64(Expander->:e, int64:a, int64:b) never fails {
+    if (a == 0i64 || a == b) { pass b; }
+    int64:out = b;
+    int64:i = a;
+    while (i > 0i64) decreases i { Hide:h = e.hides[i]; out = raw with_hidden(e, out, h.at, h.len); i = h.next; }
+    pass out;
+};
+
+// --- definitions ------------------------------------------------------------------------------------------------------------------------------
+
+// A definition in the pool. Its parameters are rows of Expander.params.
+#[derive(Copy)]
+struct:Defined_ = { bool:found; bool:takes; bool:rest; int64:first; int64:count; int64:body; int64:body_len; int64:name; int64:name_len; };
+fixed Defined_:NOT_MEANT = Defined_{ found: false, takes: false, rest: false, first: 0i64, count: 0i64, body: 0i64, body_len: 0i64, name: 0i64, name_len: 0i64 };
+
+// One of `macro define`, or -1. These come before those of the program.
+pub func:own_macro = int64(Macros->:m, string:name) never fails {
+    for (int64:i in 0i64...m.own.count) {
+        string:t = string_from_bytes(m.own[i].ptr, m.own[i].len);
+        if (raw begins(t, name)) { if (!(raw is_word(raw byte_at(t, name.len)))) { pass i; } }
+    }
+    pass 0i64 - 1i64;
+};
+func:put_in_pool = int64(Expander->:e, string:s) never fails { int64:at = e.pool.len; drop put(@e.pool, s); pass at; };
+
+func:meant_by = Defined_(Desk->:d, Expander->:e, string:name) never fails {
+    Defined_:m = NOT_MEANT;
+    int64:own = raw own_macro(@d.macros, name);
+    int64:at = 0i64;
+    if (own >= 0i64) { string:t = raw copy_of(d.macros.own[own]); at = raw put_in_pool(e, t); }
+    else {
+        int64:i = raw macro_at(@d.macros, e.place, name);
+        if (i < 0i64) { pass raw meant_by_itself(d, e, name); }
+        at = raw put_in_pool(e, raw macro_text(d.macros.events[i]));
+    }
+    int64:ends = e.pool.len;
+    string:whole = raw text_in_pool(e, at, ends - at);
+    m.found = true;
+    m.name = at;
+    m.name_len = name.len;
+    int64:k = at + name.len;
+    m.first = e.params.count;
+    if (k < ends && (raw byte_at(whole, k - at)) == 40u8) {
+        m.takes = true;
+        k = k + 1i64;
+        while (k < ends) decreases ends - k {
+            string:s = raw from(whole, k - at);
+            uint8:c = raw byte_at(s, 0i64);
+            if (c == 41u8) { k = k + 1i64; break; }
+            if (raw begins(s, "...")) {
+                // `args...` has a name of its own
+                m.rest = true;
+                if (k == at + name.len + 1i64 || (raw find_byte(" ,(", raw byte_at(whole, (k - 1i64) - at), 0i64)) >= 0i64) {
+                    Tok:p = Tok{ kind: Kind.Name, blank: 0i64, blank_len: 0i64, at: 0i64, len: 11i64, hide: 0i64, from_: 0i64, to: 0i64, made: false };
+                    p.at = raw put_in_pool(e, "__VA_ARGS__");
+                    drop list_push(@e.params, p);
+                }
+                k = k + 3i64;
+                continue;
+            }
+            if (!(raw starts_name(c)) && c != 36u8) { k = k + 1i64; continue; }
+            int64:n = raw token_len(s);
+            if (n < 1i64) { break; }
+            drop list_push(@e.params, Tok{ kind: Kind.Name, blank: 0i64, blank_len: 0i64, at: k, len: n, hide: 0i64, from_: 0i64, to: 0i64, made: false });
+            k = k + n;
+        }
+        m.count = e.params.count - m.first;
+    }
+    while (k < ends) decreases ends - k { if (!(raw is_blank(raw byte_at(whole, k - at)))) { break; } k = k + 1i64; }
+    m.body = k;
+    m.body_len = ends - k;
+    pass m;
+};
+// The two that the preprocessor knows by itself.
+func:meant_by_itself = Defined_(Desk->:d, Expander->:e, string:name) never fails {
+    Defined_:m = NOT_MEANT;
+    if (e.place.file < 0i64) { pass m; }
+    bool:line = raw same(name, "__LINE__");
+    if (!line && !(raw same(name, "__FILE__"))) { pass m; }
+    string:own = raw copy_of(name);
+    m.found = true;
+    m.name = raw put_in_pool(e, own);
+    m.name_len = own.len;
+    m.body = e.pool.len;
+    drop put(@e.pool, raw worth_of_itself(d, e.place, line));
+    m.body_len = e.pool.len - m.body;
+    pass m;
+};
+pub func:worth_of_itself = string(Desk->:d, MacroPlace:p, bool:line) never fails {
+    Buf:b = raw buf_new();
+    if (line) { drop put_signed(@b, p.line); }
+    else { drop put_byte(@b, 34u8); drop put(@b, raw name_text(@d.s, d.src.files[d.macros.files[p.file].file].full)); drop put_byte(@b, 34u8); }
+    pass raw buf_take(@b);
+};
+
+// --- replacing --------------------------------------------------------------------------------------------------------------------------------
+
+func:parameter = int64(Expander->:e, Defined_:m, Tok:t) never fails {
+    if (t.kind != Kind.Name || !m.takes) { pass 0i64 - 1i64; }
+    for (int64:i in 0i64...m.count) { Tok:p = e.params[m.first + i]; if (p.len == t.len) { if (raw same(raw text_in_pool(e, p.at, p.len), raw text_in_pool(e, t.at, t.len))) { pass i; } } }
+    pass 0i64 - 1i64;
+};
+#[derive(Copy)]
+struct:Given_ = { int64:first; int64:count; };               // rows of a list of tokens
+
+// An argument as a text in quotes.
+func:quoted = Tok(Expander->:e, List<Tok>->:all, Given_:a) never fails {
+    Buf:b = raw buf_new();
+    drop put_byte(@b, 34u8);
+    for (int64:i in 0i64...a.count) {
+        Tok:t = (<-all)[a.first + i];
+        bool:was = false;
+        string:blank = raw copy_of(raw text_in_pool(e, t.blank, is (i == 0i64) : 0i64 : t.blank_len));
+        for (int64:k in 0i64...blank.len) { bool:is_one = raw is_blank(raw byte_at(blank, k)); if (!is_one || !was) { drop put_byte(@b, is (is_one) : 32u8 : raw byte_at(blank, k)); } was = is_one; }
+        string:own = raw copy_of(raw text_in_pool(e, t.at, t.len));
+        for (int64:k in 0i64...own.len) { uint8:c = raw byte_at(own, k); if (t.kind == Kind.Quoted && (c == 34u8 || c == 92u8)) { drop put_byte(@b, 92u8); } drop put_byte(@b, c); }
+    }
+    drop put_byte(@b, 34u8);
+    string:s = raw buf_take(@b);
+    int64:at = raw put_in_pool(e, s);
+    pass Tok{ kind: Kind.Quoted, blank: at, blank_len: 0i64, at: at, len: s.len, hide: 0i64, from_: 0i64, to: 0i64, made: true };
+};
+// Joins a token to the last one of a list.
+func:splice = NIL(Desk->:d, Expander->:e, List<Tok>->:out, Tok:b) never fails {
+    if ((<-out).count == 0i64) { drop list_push(out, b); pass NIL; }
+    Tok:a = (<-out)[(<-out).count - 1i64];
+    if (b.len == 0i64) { pass NIL; }
+    if (a.len == 0i64) { Tok:t = b; t.blank = a.blank; t.blank_len = a.blank_len; (<-out)[(<-out).count - 1i64] = t; pass NIL; }
+    string:s = string_concat(raw text_in_pool(e, a.at, a.len), raw text_in_pool(e, b.at, b.len));
+    int64:at = raw put_in_pool(e, s);
+    drop list_truncate(out, (<-out).count - 1i64);
+    int64:first = (<-out).count;
+    bool:strict = e.strict;
+    e.strict = false;
+    drop cut(d, e, at, at + s.len, 0i64, out);
+    e.strict = strict;
+    for (int64:i in first...(<-out).count) { Tok:t = (<-out)[i]; t.hide = raw both_hide(e, a.hide, b.hide); if (i == first) { t.blank = a.blank; t.blank_len = a.blank_len; } (<-out)[i] = t; }
+    pass NIL;
+};
+
+// The body of a macro with its arguments in it. `args` are rows of `given`; `all_of` is how many there are of them, and one that's missing at
+// the end is that of `...`.
+func:filled = NIL(Desk->:d, Expander->:e, Defined_:m, List<Tok>->:body, List<Tok>->:given, List<Given_>->:args, List<Tok>->:out, int64:depth) never fails {
+    bool:joins_next = false;
+    int64:n = (<-body).count;
+    int64:i = 0i64;
+    while (i < n && !d.failed) decreases n - i {
+        Tok:t = (<-body)[i];
+        i = i + 1i64;
+        if (raw is_it(e, t, "##")) {
+            if (!m.takes && (i == 1i64 || i == n)) { drop list_push(out, t); continue; }
+            if (i == 1i64 || joins_next) { drop fault(d, "Stray splicing operator"); pass NIL; }
+            if (i == n) { drop fault(d, "Splicing operator at end of macro"); pass NIL; }
+            joins_next = true;
+            continue;
+        }
+        bool:joined = joins_next;
+        joins_next = false;
+        if (m.takes && (raw is_it(e, t, "#"))) {
+            int64:p = is (i < n) : raw parameter(e, m, (<-body)[i]) : 0i64 - 1i64;
+            if (p < 0i64) { drop fault(d, "Argument to stringification operator must name a macro parameter."); pass NIL; }
+            i = i + 1i64;
+            Tok:q = raw quoted(e, given, raw argument(args, p));
+            q.blank = t.blank;
+            q.blank_len = t.blank_len;
+            if (joined) { drop splice(d, e, out, q); } else { drop list_push(out, q); }
+            continue;
+        }
+        if (m.rest && (raw is_it(e, t, "__VA_OPT__")) && i < n) {
+            if (raw is_it(e, (<-body)[i], "(")) {
+                int64:inner = 1i64;
+                int64:k = i + 1i64;
+                while (k < n) decreases n - k { if (raw is_it(e, (<-body)[k], "(")) { inner = inner + 1i64; } else if (raw is_it(e, (<-body)[k], ")")) { inner = inner - 1i64; if (inner == 0i64) { break; } } k = k + 1i64; }
+                if (depth < 60i64 && (raw argument(args, m.count - 1i64)).count > 0i64) {
+                    List<Tok>:part_ = raw list_init::<Tok>(4i64);
+                    for (int64:q in (i + 1i64)...k) { drop list_push(@part_, (<-body)[q]); }
+                    List<Tok>:more = raw list_init::<Tok>(4i64);
+                    drop filled(d, e, m, @part_, given, args, @more, depth + 1i64);
+                    for (int64:q in 0i64...more.count) { if (q == 0i64 && joined) { drop splice(d, e, out, more[q]); } else { drop list_push(out, more[q]); } }
+                }
+                i = is (k < n) : k + 1i64 : n;
+                continue;
+            }
+        }
+        int64:p = raw parameter(e, m, t);
+        if (p < 0i64) { if (joined) { drop splice(d, e, out, t); } else { drop list_push(out, t); } continue; }
+        Given_:a = raw argument(args, p);
+        bool:splices = is (i < n) : raw is_it(e, (<-body)[i], "##") : false;
+        bool:at_comma = joined && m.rest && p == m.count - 1i64 && (<-out).count > 0i64;
+        if (at_comma) { at_comma = raw is_it(e, (<-out)[(<-out).count - 1i64], ","); }
+        // GNU's `, ## args`: the comma goes if nothing comes
+        if (at_comma && a.count == 0i64) { drop list_truncate(out, (<-out).count - 1i64); continue; }
+        if (a.count == 0i64) {
+            Tok:none = t;
+            none.kind = Kind.Nothing;
+            none.len = 0i64;
+            if (joined) { drop splice(d, e, out, none); } else { drop list_push(out, none); }
+            continue;
+        }
+        List<Tok>:own = raw list_init::<Tok>(4i64);
+        for (int64:k in 0i64...a.count) { drop list_push(@own, (<-given)[a.first + k]); }
+        List<Tok>:done = raw list_init::<Tok>(4i64);
+        if (splices || (joined && !at_comma)) { done = move(own); } else { drop replace_all(d, e, @own, @done, depth + 1i64); }
+        if (d.failed) { pass NIL; }
+        for (int64:k in 0i64...done.count) {
+            Tok:x = done[k];
+            if (k == 0i64) { x.blank = t.blank; x.blank_len = is (at_comma) : 0i64 : t.blank_len; }
+            if (k == 0i64 && joined && !at_comma) { drop splice(d, e, out, x); } else { drop list_push(out, x); }
+        }
+    }
+    pass NIL;
+};
+func:argument = Given_(List<Given_>->:args, int64:i) never fails { if (i < 0i64 || i >= (<-args).count) { pass Given_{ first: 0i64, count: 0i64 }; } pass (<-args)[i]; };
+
+// Replaces until nothing is left to do. `todo` has the next token last.
+func:replace_all = NIL(Desk->:d, Expander->:e, List<Tok>->:given, List<Tok>->:out, int64:depth) never fails {
+    if (depth > 60i64) { drop fault(d, "This macro is too deep"); pass NIL; }
+    List<Tok>:todo = raw list_init::<Tok>((<-given).count + 8i64);
+    int64:n = (<-given).count;
+    while (n > 0i64) decreases n { n = n - 1i64; drop list_push(@todo, (<-given)[n]); }
+    while (todo.count > 0i64 && !d.failed) unbounded {         // each step takes from `left`, and it ends with that
+        e.left = e.left - 1i64;
+        if (e.left < 0i64) { drop fault(d, "What this macro stands for is too long"); pass NIL; }
+        Tok:t = todo[todo.count - 1i64];
+        drop list_truncate(@todo, todo.count - 1i64);
+        if (t.kind != Kind.Name) { drop list_push(out, t); continue; }
+        string:name = raw copy_of(raw text_in_pool(e, t.at, t.len));
+        if (raw hides(e, t.hide, name)) { drop list_push(out, t); continue; }
+        Defined_:m = raw meant_by(d, e, name);
+        if (!m.found) { drop list_push(out, t); continue; }
+        List<Tok>:body = raw list_init::<Tok>(8i64);
+        List<Tok>:new_ = raw list_init::<Tok>(8i64);
+        int64:hide = 0i64;
+        int64:to = t.to;
+        List<Tok>:words = raw list_init::<Tok>(4i64);
+        List<Given_>:args = raw list_init::<Given_>(2i64);
+        if (m.takes) {
+            // Without a bracket it's only a name
+            int64:k = todo.count - 1i64;
+            while (k >= 0i64) decreases k + 1i64 { if (todo[k].kind != Kind.Nothing) { break; } k = k - 1i64; }
+            bool:called = false;
+            if (k >= 0i64) { called = raw is_it(e, todo[k], "("); }
+            if (!called) { drop list_push(out, t); continue; }
+            int64:inner = 1i64;
+            k = k - 1i64;
+            Given_:a = Given_{ first: 0i64, count: 0i64 };
+            while (k >= 0i64) decreases k + 1i64 {
+                Tok:x = todo[k];
+                if (raw is_it(e, x, "(")) { inner = inner + 1i64; }
+                if (raw is_it(e, x, ")")) { inner = inner - 1i64; if (inner == 0i64) { break; } }
+                if (inner == 1i64 && (raw is_it(e, x, ",")) && !(m.rest && args.count == m.count - 1i64)) { a.count = words.count - a.first; drop list_push(@args, a); a.first = words.count; k = k - 1i64; continue; }
+                if (x.kind != Kind.Nothing || words.count > a.first) { drop list_push(@words, x); }
+                k = k - 1i64;
+            }
+            if (k < 0i64) { drop fault_of(d, "Malformed argument list for macro `", name); pass NIL; }
+            a.count = words.count - a.first;
+            drop list_push(@args, a);
+            hide = raw both_hide(e, t.hide, todo[k].hide);
+            if (todo[k].to > to) { to = todo[k].to; }
+            drop list_truncate(@todo, k);
+            if (m.count == 0i64 && args.count == 1i64 && a.count == 0i64) { drop list_clear(@args); }
+            bool:fits = args.count == m.count || (m.rest && args.count == m.count - 1i64);
+            if (!fits && !d.failed) {
+                drop wrong_name(d, Code.ExprSyntax, "Wrong number of arguments to macro `", name, "' (expected ");
+                drop put_signed(@d.said, m.count);
+                drop put(@d.said, ", got ");
+                drop put_signed(@d.said, args.count);
+                drop put(@d.said, ").");
+                pass NIL;
+            }
+        } else { hide = t.hide; }
+        drop cut(d, e, m.body, m.body + m.body_len, 0i64, @body);
+        drop filled(d, e, m, @body, @words, @args, @new_, depth);
+        if (d.failed) { pass NIL; }
+        hide = raw with_hidden(e, hide, m.name, m.name_len);
+        if (new_.count == 0i64) { Tok:none = t; none.kind = Kind.Nothing; none.len = 0i64; drop list_push(@new_, none); }
+        int64:k = new_.count;
+        while (k > 0i64) decreases k {
+            k = k - 1i64;
+            Tok:x = new_[k];
+            x.hide = raw one_hides(e, x.hide, hide);
+            x.made = true;
+            x.from_ = t.from_;
+            x.to = to;
+            if (k == 0i64) { x.blank = t.blank; x.blank_len = t.blank_len; }
+            drop list_push(@todo, x);
+        }
+    }
+    pass NIL;
+};
+
+// Replaces the macros in a text. With `strict`, a quote or a remark without an end is wrong; else whoever reads it on says so.
+pub func:expanded = Expanded(Desk->:d, string:text, MacroPlace:p, bool:strict) never fails {
+    Expanded:x = Expanded{ text: "", made: raw list_init::<MadePiece>(2i64), good: false };
+    Expander:e = Expander{ pool: raw buf_new(), hides: raw list_init::<Hide>(8i64), params: raw list_init::<Tok>(4i64), place: p, left: 1000000i64, strict: strict };
+    defer { drop buf_free(@e.pool); }
+    drop list_push(@e.hides, Hide{ at: 0i64, len: 0i64, next: 0i64 });
+    drop put(@e.pool, text);
+    List<Tok>:given = raw list_init::<Tok>(16i64);
+    List<Tok>:out = raw list_init::<Tok>(16i64);
+    drop cut(d, @e, 0i64, text.len, 0i64, @given);
+    if (!d.failed) { drop replace_all(d, @e, @given, @out, 0i64); }
+    if (d.failed) { pass x; }
+    Buf:b = raw buf_new();
+    bool:apart = false;                                        // something that a macro made lies between this token and the last one
+    Tok:last = Tok{ kind: Kind.Nothing, blank: 0i64, blank_len: 0i64, at: 0i64, len: 0i64, hide: 0i64, from_: 0i64, to: 0i64, made: false };
+    for (int64:i in 0i64...out.count) {
+        Tok:t = out[i];
+        drop put(@b, raw text_in_pool(@e, t.blank, t.blank_len));
+        // Two that would be one without a blank
+        if (t.made) { apart = true; }
+        if (t.blank_len == 0i64 && t.len > 0i64 && last.len > 0i64 && apart) {
+            string:both = string_concat(raw text_in_pool(@e, last.at, last.len), raw text_in_pool(@e, t.at, t.len));
+            if (last.kind != Kind.Quoted && (raw token_len(both)) != last.len) { drop put_byte(@b, 32u8); }
+        }
+        int64:from_ = b.len;
+        drop put(@b, raw text_in_pool(@e, t.at, t.len));
+        if (t.made) {
+            bool:same_one = false;
+            if (x.made.count > 0i64) { same_one = t.from_ < x.made[x.made.count - 1i64].given_to; }
+            if (same_one) { MadePiece:s = x.made[x.made.count - 1i64]; s.to = b.len; if (t.to > s.given_to) { s.given_to = t.to; } x.made[x.made.count - 1i64] = s; }
+            else { drop list_push(@x.made, MadePiece{ from_: from_, to: b.len, given: t.from_, given_to: t.to }); }
+        }
+        if (t.len > 0i64) { last = t; apart = t.made; }
+    }
+    x.text = raw buf_take(@b);
+    x.good = true;
+    pass x;
+};
+
+// --- places -----------------------------------------------------------------------------------------------------------------------------------
+
+// The one for `macro expand` and the like. Where nothing is known of the frame, no macros are.
+pub func:macro_place_here = MacroPlace(Desk->:d) never fails {
+    Scene:s = raw scene_here(d);
+    if (s.listed && s.frame.i != 0i64) { pass NO_MACRO_PLACE; }
+    pass raw macro_place(d, s);
+};
+// The place whose macros count for an expression: where the frame stands, or what `list` showed last.
+pub func:macro_place = MacroPlace(Desk->:d, Scene:s) never fails {
+    if (s.in_unit.i == 0i64) { pass NO_MACRO_PLACE; }
+    if (s.listed) { pass raw macro_place_at(@d.s, @d.names, @d.dw, @d.src, @d.macros, s.in_unit, d.shown.file, d.shown.line); }
+    if (s.address == 0u64) { pass NO_MACRO_PLACE; }
+    LineAt:l = raw line_at(@d.src, raw lines_of(@d.s, @d.names, @d.dw, @d.src, s.in_unit), s.address);
+    if (!l.good) { pass NO_MACRO_PLACE; }
+    pass raw macro_place_at(@d.s, @d.names, @d.dw, @d.src, @d.macros, s.in_unit, l.file, l.line);
+};

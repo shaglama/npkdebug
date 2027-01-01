@@ -7,6 +7,7 @@ use "../contracts/rows.npk".*;
 use "../contracts/session.npk".*;
 use "../io/block.npk".*;
 use "../io/text.npk".*;
+use "../image/symbols.npk".*;
 use "../dwarf/forms.npk".*;
 use "../dwarf/units.npk".*;
 use "../dwarf/scopes.npk".*;
@@ -111,6 +112,9 @@ func:behind_pushes = uint64(Desk->:d, uint64:start) never fails {
     uint64:p = raw behind_start(d, start);
     Here:at = raw here_at(d, p);
     if (!at.line.good || at.in_unit.i == 0i64) { pass p; }
-    if (at.address != at.line.low && at.line.high < f.high) { pass at.line.high +% bias; }
+    // Nobody says where a function ends whose split file is missing, so its symbol has to do
+    bool:within = at.line.high < f.high;
+    if (f.entry.of.i == 0i64) { within = (raw symbol_at(@d.s, @d.f, at.line.high +% bias, true)).address == start; }
+    if (at.address != at.line.low && within) { pass at.line.high +% bias; }
     pass p;
 };

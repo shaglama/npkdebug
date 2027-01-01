@@ -69,6 +69,22 @@ PROGRAMS = {
     "within": ("within.c", CC + " -g -O2 -no-pie {src} -o {out}"),
     "pieces-clang": ("pieces.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O2 -no-pie -w {src} -o {out}"),
     "pieces-clang4": ("pieces.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -gdwarf-4 -O2 -ffunction-sections -fdebug-ranges-base-address -no-pie -w {src} -o {out}"),
+    # Debug information that isn't all in the program: split off, packed by both tools that do that, shared with another program, or missing
+    **{f"parted{n}": ("parted.c", CC + f" {how} -no-pie {{src}} parted_two.c -o {{out}}") for n, how in (("", "-g -O0 -gsplit-dwarf"), ("-fast", "-g -O2 -gsplit-dwarf"), ("-4", "-gdwarf-4 -O2 -gsplit-dwarf"),
+                                                                                                     ("-types", "-x c++ -gdwarf-4 -O1 -gsplit-dwarf -fdebug-types-section"), ("-types5", "-x c++ -gdwarf-5 -O0 -gsplit-dwarf -fdebug-types-section"))},
+    "parted-packed": ("parted.c", "sh -c '/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O2 -gsplit-dwarf -no-pie {src} parted_two.c -o {out} && /usr/lib/llvm-20/bin/llvm-dwp -e {out} -o {out}.dwp && rm {out}-*.dwo'"),
+    "parted-packed4": ("parted.c", "sh -c '" + CC + " -x c++ -gdwarf-4 -O1 -gsplit-dwarf -fdebug-types-section -no-pie {src} parted_two.c -o {out} && ../../scripts/packers.sh dwp -e {out} -o {out}.dwp && rm {out}-*.dwo'"),
+    "parted-many": ("parted_many.c", "sh -c 'for i in 0 1 2 3; do for k in 0 1 2 3 4 5 6 7 8 9; do /usr/lib/llvm-20/bin/clang -march=x86-64 -g -O0 -gsplit-dwarf -DPART=$i$k -c {src} -o {out}-$i$k.o || exit 1; done; done; "
+                    "gcc -no-pie {out}-*.o -o {out} && /usr/lib/llvm-20/bin/llvm-dwp -e {out} -o {out}.dwp && rm {out}-*'"),
+    "parted-missing": ("parted.c", "sh -c '" + CC + " -g -O0 -gsplit-dwarf -no-pie {src} parted_two.c -o {out} && rm {out}-*.dwo'"),
+    "parted-shared": ("parted.c", "sh -c '" + CC + " -g -O1 -no-pie {src} parted_two.c -o {out} && " + CC + " -g -O2 -no-pie {src} parted_two.c -o {out}.other && ../../scripts/packers.sh dwz -m {out}.common {out} {out}.other'"),
+    "parted-alone": ("parted.c", "sh -c '" + CC + " -g -O1 -no-pie {src} parted_two.c -o {out} && ../../scripts/packers.sh dwz {out}'"),
+    # Macros, in each of the ways in which they're written down
+    **{f"definitions{n}": ("definitions.c", CC + f" {how} -O0 -no-pie -DFROM_LINE=3 -DBARE '-DWITH_ARGUMENTS(a, b)=a + b' {{src}} -o {{out}}")
+       for n, how in (("", "-g3"), ("-4", "-g3 -gdwarf-4"), ("-old", "-g3 -gdwarf-4 -gstrict-dwarf"), ("-split", "-g3 -gsplit-dwarf"))},
+    "definitions-clang": ("definitions.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -fdebug-macro -O0 -no-pie -w -DFROM_LINE=3 -DBARE '-DWITH_ARGUMENTS(a, b)=a + b' {src} -o {out}"),
+    "tongues": ("tongues.cc", "sh -c '" + CC + " -g -O0 -c tongues_part.c -o {out}.o && " + CC.replace("gcc", "g++") + " -g -O0 -no-pie {src} {out}.o -o {out}'"),
+    "rooms": ("south/room.c", CC + " -g -O0 -no-pie {src} north/room.c -o {out}"),
     "macros": ("macros.c", CC + " -g3 -O0 -no-pie {src} -o {out}"),
     "classes": ("classes.cc", CXX + " -g -O0 -no-pie {src} -o {out}"),
     **{n: (f"{n}.cc", CXX + " -std=c++20 -g -O0 -no-pie {src} -o {out}") for n in ("objects", "shapes", "members", "tables", "thrown", "given", "overloads", "library", "containers", "wrapped", "constness", "arguments", "boxes", "unreadable")},

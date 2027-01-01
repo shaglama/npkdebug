@@ -362,6 +362,16 @@ class Talk:
             elif e["event"] not in ("initialized", "continued"):
                 kept.append(e)
         a.events = []
+        # gdb may take a thread that has just ended for a new one, which then ends again. So what comes and goes in between isn't compared
+        new, gone = {}, set()
+        for i, e in enumerate(kept):
+            if e["event"] == "thread":
+                n = e["body"]["threadId"]
+                if e["body"]["reason"] == "started":
+                    new[n] = i
+                elif n in new:
+                    gone |= {new.pop(n), i}
+        kept = [e for i, e in enumerate(kept) if i not in gone]
         kept = [without(e, ["seq", "id"]) for e in kept]
         kept.sort(key=lambda e: json.dumps(without(e, MORE), sort_keys=True))
         kept.sort(key=lambda e: {"stopped": 1, "exited": 2, "terminated": 3}.get(e["event"], 0))

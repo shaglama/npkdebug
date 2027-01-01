@@ -1,0 +1,394 @@
+// Debug information that the linker never saw (plan doc 01 §2, WP-13): with `-gsplit-dwarf` a program has only the frame of each unit,
+// and says in which .dwo file the rest is. `dwp` puts all of those into one package beside the program.
+//
+// What's in such a file becomes a unit of its own, in a row of DebugInfo.files of its own, whose sections are those of the .dwo file but
+// for what the linker had to do with: addresses, lines and the old lists of ranges. An address leads to this unit, and no longer to the
+// one in the program.
+
+mod:split;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/names.npk".*;
+use "../io/paths.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/elf.npk".*;
+use "./forms.npk".*;
+use "./units.npk".*;
+use "../io/region.npk".*;
+
+// --- packages ---------------------------------------------------------------------------------------------------------------------------------
+
+// A package that was opened: where the head of its list of units is, and how long that is. There's another such list for types.
+#[derive(Copy)]
+struct:Package = { ImageId:image; Block:list; int64:columns; int64:units; int64:slots; int64:version; };
+fixed Package:NO_PACKAGE = Package{ image: ImageId{ i: 0i64 }, list: Block{ at: 0i64, len: 0i64 }, columns: 0i64, units: 0i64, slots: 0i64, version: 0i64 };
+
+func:list_of_package = Package(Session->:s, Files->:f, ImageId:image, string:name) never fails {
+    Package:p = NO_PACKAGE;
+    if (image.i == 0i64) { pass p; }
+    int64:c = raw section_named(s, f, image, name);
+    if (c == 0i64) { pass p; }
+    Block:b = raw section_block(s, f, c);
+    if (b.len < 16i64) { pass p; }
+    // GNU's has the version in four bytes, and DWARF 5 in two
+    p.version = ((raw get32(b, 0i64)) & 65535u32) => int64;
+    p.columns = (raw get32(b, 4i64)) => int64;
+    p.units = (raw get32(b, 8i64)) => int64;
+    p.slots = (raw get32(b, 12i64)) => int64;
+    p.list = b;
+    bool:good = (p.version == 2i64 || p.version == 5i64) && p.columns > 0i64 && p.columns <= 16i64 && p.units <= 100000000i64 && p.slots <= 100000000i64
+        && 16i64 + (p.slots * 12i64) + (p.columns * 4i64) + (p.units * p.columns * 8i64) <= b.len;
+    if (!good) { pass NO_PACKAGE; }
+    p.image = image;
+    pass p;
+};
+// The row of a unit in the package, or -1. Its number says itself where to look for it, and how far on if another one is there.
+func:row_in_package = int64(Package->:p, uint64:id) never fails {
+    if (p.slots == 0i64) { pass 0i64 - 1i64; }
+    uint64:slots = p.slots =>! uint64;
+    uint64:at = id % slots;
+    uint64:step = ((id >> 32u64) % slots) | 1u64;
+    for (int64:i in 0i64...p.slots) {
+        int64:k = at =>! int64;
+        int64:row = (raw get32(p.list, 16i64 + (p.slots * 8i64) + (k * 4i64))) => int64;
+        if (row == 0i64) { break; }
+        if ((raw get64(p.list, 16i64 + (k * 8i64))) == id) { pass is (row <= p.units) : row - 1i64 : 0i64 - 1i64; }
+        at = (at + step) % slots;
+    }
+    pass 0i64 - 1i64;
+};
+// What a unit has of a section, or nothing.
+func:share_of = Block(Package->:p, int64:row, Block:whole, int64:section) never fails {
+    int64:heads = 16i64 + (p.slots * 12i64);
+    for (int64:k in 0i64...p.columns) {
+        if (((raw get32(p.list, heads + (k * 4i64))) => int64) != section) { continue; }
+        int64:offsets = heads + (p.columns * 4i64);
+        int64:at = (raw get32(p.list, offsets + (((row * p.columns) + k) * 4i64))) => int64;
+        int64:len = (raw get32(p.list, offsets + ((((p.units + row) * p.columns) + k) * 4i64))) => int64;
+        if (at > whole.len || len > whole.len - at) { pass NO_BLOCK; }
+        pass Block{ at: whole.at + at, len: len };
+    }
+    pass NO_BLOCK;
+};
+fixed int64:S_INFO = 1i64;
+fixed int64:S_TYPES = 2i64;
+fixed int64:S_ABBREV = 3i64;
+fixed int64:S_LINE = 4i64;
+fixed int64:S_PLACES = 5i64;
+fixed int64:S_TEXT_OFFSETS = 6i64;
+fixed int64:S_MACRO = 7i64;              // .debug_macinfo in GNU's, where the newer one is 8
+fixed int64:S_RANGES = 8i64;
+
+func:cut_out = Dwarf(Package->:p, int64:row, Dwarf:whole) never fails {
+    Dwarf:d = whole;
+    bool:new_way = p.version == 5i64;
+    d.info = raw share_of(p, row, whole.info, S_INFO);
+    d.types = is (new_way) : NO_BLOCK : raw share_of(p, row, whole.types, S_TYPES);
+    d.abbrevs = raw share_of(p, row, whole.abbrevs, S_ABBREV);
+    d.lines = raw share_of(p, row, whole.lines, S_LINE);
+    d.places = is (new_way) : NO_BLOCK : raw share_of(p, row, whole.places, S_PLACES);
+    d.place_lists = is (new_way) : raw share_of(p, row, whole.place_lists, S_PLACES) : NO_BLOCK;
+    d.text_offsets = raw share_of(p, row, whole.text_offsets, S_TEXT_OFFSETS);
+    d.old_macros = is (new_way) : NO_BLOCK : raw share_of(p, row, whole.old_macros, S_MACRO);
+    d.macros = raw share_of(p, row, whole.macros, is (new_way) : S_MACRO : S_RANGES);
+    d.range_lists = is (new_way) : raw share_of(p, row, whole.range_lists, S_RANGES) : NO_BLOCK;
+    pass d;
+};
+
+// --- units ------------------------------------------------------------------------------------------------------------------------------------
+
+// Puts a unit and its name into the lists.
+func:add_unit = NIL(Session->:s, DebugInfo->:g, Unit:u, UnitName:n) never fails {
+    drop list_push(@s.units, u);
+    drop list_push(@g.table_of, 0i64 - 1i64);
+    drop list_push(@g.names, n);
+    pass NIL;
+};
+// Reads the units of a split file. `frame` is the one in the program that they belong to. False if the one that it names isn't there.
+func:join = bool(Session->:s, DebugInfo->:g, int64:file, UnitId:frame, Dwarf:given, Seen->:seen) never fails {
+    Dwarf:own = g.files[file];
+    Unit:x = s.units[frame.i];
+    Dwarf:d = given;
+    d.about = own.about;
+    d.image = own.image;
+    // Types that stand alone have a table of lines of their own, for the names of files
+    Dwarf:alone = d;
+    d.addresses = own.addresses;
+    d.lines = own.lines;
+    d.line_texts = own.line_texts;
+    d.ranges = own.ranges;
+    alone.addresses = own.addresses;
+    alone.ranges = own.ranges;
+    Abbrevs:one = raw abbrevs_new();
+    List<Unit>:types = raw list_init::<Unit>(4i64);
+    List<UnitName>:type_names = raw list_init::<UnitName>(4i64);
+    bool:found = false;
+    d.first_unit = s.units.count;
+    for (int64:part in 0i64...2i64) {
+        Block:section = is (part == 0i64) : d.info : d.types;
+        int64:at = 0i64;
+        while (at < section.len) decreases section.len - at {
+            Head:h = raw read_head(section, at, part == 1i64);
+            if (h.next <= at) { break; }
+            at = h.next;
+            if (!h.good) { continue; }
+            Unit:u = h.row;
+            u.image = x.image;
+            u.addresses_at = x.addresses_at;
+            u.low = x.low;
+            uint8[]:b = raw bytes_in(section);
+            Cur:r = raw cur_of(b, u.first_entry, u.ends);
+            uint64:code = raw r_uleb(b, @r);
+            drop list_clear(@one.rows);
+            drop list_clear(@one.parts);
+            AbbrevTable:table = raw read_abbrevs(@one, d.abbrevs, u.abbrevs_at, u.offset_len => int64, u.version => int64, code);
+            UnitName:n = raw read_bases(@d, @u, @one, table, true);
+            bool:type_ = u.kind == (UT_TYPE =>! uint8) || u.kind == (UT_SPLIT_TYPE =>! uint8);
+            if (type_) { if (!(raw is_new(seen, h.signature))) { continue; } u.other = frame; if (n.folder.what == Said.Nothing) { n.folder = g.names[frame.i].folder; } drop list_push(@types, u); drop list_push(@type_names, n); continue; }
+            if (found || u.split_id != x.split_id) { continue; }
+            found = true;
+            u.other = frame;
+            u.low = x.low;
+            u.addresses_at = x.addresses_at;
+            u.lines_at = x.lines_at;
+            if (u.version < 5u8) { u.ranges_at = x.ranges_at; }
+            UnitName:known = g.names[frame.i];
+            if (n.name.what == Said.Nothing) { n.name = known.name; }
+            if (n.folder.what == Said.Nothing) { n.folder = known.folder; }
+            if (n.maker.what == Said.Nothing) { n.maker = known.maker; }
+            drop add_unit(s, g, u, n);
+        }
+    }
+    if (!found) { pass false; }
+    d.unit_count = 1i64;
+    drop list_push(@g.files, d);
+    drop list_push(@g.indexes, NO_INDEX);
+    if (types.count > 0i64) {
+        alone.first_unit = s.units.count;
+        for (int64:i in 0i64...types.count) { drop add_unit(s, g, types[i], type_names[i]); }
+        alone.unit_count = types.count;
+        drop list_push(@g.files, alone);
+        drop list_push(@g.indexes, NO_INDEX);
+    }
+    // The one in the program has nothing of its own any more
+    x.other = UnitId{ i: d.first_unit };
+    x.lines_at = 0i64 - 1i64;
+    s.units[frame.i] = x;
+    pass true;
+};
+
+// A .dwo file has a section for each type that stands alone, all with one name. Here the first of them gets all that's in the others.
+func:put_together = NIL(Session->:s, Files->:f, ImageId:i, string:name) never fails {
+    int64:first = raw section_named(s, f, i, name);
+    if (first == 0i64) { pass NIL; }
+    List<int64>:all = raw list_init::<int64>(4i64);
+    int64:room = 0i64;
+    for (int64:k in first...f.sections.count) {
+        if (f.sections[k].image.i != i.i || !(raw same(raw section_name(s, f, k), name))) { continue; }
+        drop list_push(@all, k);
+        room = room + (raw section_block(s, f, k)).len;
+    }
+    if (all.count < 2i64) { pass NIL; }
+    Block:b = raw block_new(room + 8i64);
+    int64:at = 0i64;
+    for (int64:k in 0i64...all.count) { Block:x = raw section_block(s, f, all[k]); drop block_copy(b, at, x, 0i64, x.len); at = at + x.len; }
+    b.len = room;
+    f.sections[first].unpacked = b;
+    pass NIL;
+};
+
+// A .dwo file that isn't there, for who wants to say so: its name, and the number of the unit.
+pub struct:Missing = { string:name; uint64:id; int64:at; };
+
+// The types of a package that stand alone. Those from one .dwo file have their kinds of entries together, and so they make one row of files.
+func:join_types = NIL(Session->:s, DebugInfo->:g, int64:file, Package->:p, Dwarf:packed, Seen->:seen) never fails {
+    Dwarf:own = g.files[file];
+    bool:new_way = p.version == 5i64;
+    List<int64>:keys = raw list_init::<int64>(16i64);          // of each group: where its kinds of entries are
+    List<int64>:firsts = raw list_init::<int64>(16i64);        // the last one of each, and the one before each
+    List<int64>:before = raw list_init::<int64>(p.units + 1i64);
+    for (int64:row in 0i64...p.units) {
+        int64:key = (raw share_of(p, row, packed.abbrevs, S_ABBREV)).at;
+        int64:group = keys.count - 1i64;
+        if (group >= 0i64) { if (keys[group] != key) { group = 0i64 - 1i64; } }
+        if (group < 0i64) { for (int64:i in 0i64...keys.count) { if (keys[i] == key) { group = i; } } }
+        if (group < 0i64) { drop list_push(@keys, key); drop list_push(@firsts, 0i64 - 1i64); group = keys.count - 1i64; }
+        drop list_push(@before, firsts[group]);
+        firsts[group] = row;
+    }
+    Abbrevs:one = raw abbrevs_new();
+    Block:section = is (new_way) : packed.info : packed.types;
+    for (int64:group in 0i64...keys.count) {
+        Dwarf:d = raw cut_out(p, firsts[group], packed);
+        d.about = own.about;
+        d.image = own.image;
+        d.addresses = own.addresses;
+        d.ranges = own.ranges;
+        d.info = is (new_way) : section : NO_BLOCK;
+        d.types = is (new_way) : NO_BLOCK : section;
+        d.first_unit = s.units.count;
+        int64:row = firsts[group];
+        while (row >= 0i64) decreases row + 1i64 {
+            Block:part = raw share_of(p, row, section, is (new_way) : S_INFO : S_TYPES);
+            row = before[row];
+            if (part.len == 0i64) { continue; }
+            Head:h = raw read_head(section, part.at - section.at, !new_way);
+            if (!h.good || !(raw is_new(seen, h.signature))) { continue; }
+            Unit:u = h.row;
+            u.image = own.image;
+            u.other = UnitId{ i: own.first_unit };
+            uint8[]:b = raw bytes_in(section);
+            Cur:r = raw cur_of(b, u.first_entry, u.ends);
+            uint64:code = raw r_uleb(b, @r);
+            drop list_clear(@one.rows);
+            drop list_clear(@one.parts);
+            AbbrevTable:table = raw read_abbrevs(@one, d.abbrevs, u.abbrevs_at, u.offset_len => int64, u.version => int64, code);
+            UnitName:n = raw read_bases(@d, @u, @one, table, true);
+            if (n.folder.what == Said.Nothing) { n.folder = g.names[own.first_unit].folder; }
+            drop add_unit(s, g, u, n);
+        }
+        d.unit_count = s.units.count - d.first_unit;
+        if (d.unit_count == 0i64) { continue; }
+        drop list_push(@g.files, d);
+        drop list_push(@g.indexes, NO_INDEX);
+    }
+    pass NIL;
+};
+
+// A file is only read for its sections: it has no place among the images, or each address would be looked for in thousands of them. What was
+// there before it was loaded is there again, and its bytes stay.
+#[derive(Copy)]
+struct:Before = { int64:images; int64:sections; int64:symbols; int64:maps; };
+func:before_loading = Before(Session->:s, Files->:f) never fails { pass Before{ images: s.images.count, sections: f.sections.count, symbols: s.symbols.count, maps: f.maps.count }; };
+func:keep_bytes_only = NIL(Session->:s, Files->:f, DebugInfo->:g, Before:b, ImageId:about, bool:used) never fails {
+    for (int64:k in b.sections...f.sections.count) {
+        Block:x = f.sections[k].unpacked;
+        if (x.len == 0i64) { continue; }
+        if (used) { drop list_push(@g.lent, Lent{ about: about, map: 0i64, bytes: x }); } else { drop block_free(@x); }
+    }
+    for (int64:k in b.maps...f.maps.count) {
+        if (used) { drop list_push(@g.lent, Lent{ about: about, map: k, bytes: NO_BLOCK }); } else { FileBytes:m = f.maps[k]; drop file_free(@m); f.maps[k] = m; }
+    }
+    drop list_truncate(@s.images, b.images);
+    drop list_truncate(@f.sections, b.sections);
+    drop list_truncate(@s.symbols, b.symbols);
+    pass NIL;
+};
+
+// Signatures of types that were seen already: a table with at least half of its rows free.
+struct:Seen = { List<uint64>:rows; int64:count; };
+func:is_new = bool(Seen->:t, uint64:signature) never fails {
+    if (t.count * 2i64 >= t.rows.count) {
+        List<uint64>:old_ = raw list_init::<uint64>(t.rows.count + 1i64);
+        for (int64:i in 0i64...t.rows.count) { if (t.rows[i] != 0u64) { drop list_push(@old_, t.rows[i]); } }
+        int64:n = is (t.rows.count == 0i64) : 64i64 : t.rows.count * 2i64;
+        drop list_clear(@t.rows);
+        for (int64:i in 0i64...n) { drop list_push(@t.rows, 0u64); }
+        for (int64:i in 0i64...old_.count) { t.rows[raw place_in(t, old_[i])] = old_[i]; }
+    }
+    int64:at = raw place_in(t, signature);
+    if (t.rows[at] == signature) { pass false; }
+    t.rows[at] = signature;
+    t.count = t.count + 1i64;
+    pass true;
+};
+func:place_in = int64(Seen->:t, uint64:signature) never fails {
+    int64:at = (signature & ((t.rows.count - 1i64) =>! uint64)) =>! int64;
+    while (t.rows[at] != 0u64 && t.rows[at] != signature) unbounded { at = (at + 1i64) & (t.rows.count - 1i64); }          // half of them are free
+    pass at;
+};
+
+// What `dwz` has taken out of several programs stands in a file of its own, and .gnu_debugaltlink names it, with its build number. It's read
+// before the one that it belongs to, for that has its very names there. The answer is the file's name if it isn't there, or nothing.
+pub func:open_shared = string(Session->:s, NameTable->:t, Files->:f, DebugInfo->:g, ImageId:i, ImageId:about, string:folders) never fails {
+    g.shared_next = 0i64;
+    int64:c = raw section_named(s, f, i, ".gnu_debugaltlink");
+    // A program without debug information often still says where its shared part was
+    if (c == 0i64 || (raw section_named(s, f, i, ".debug_info")) == 0i64) { pass ""; }
+    uint8[]:link = raw section_bytes(s, f, c);
+    TextAt:at = raw text_of(link, 0i64, link.len);
+    string:name = raw copy_of(raw view(link, at));
+    if (name.len == 0i64) { pass ""; }
+    Buf:n = raw buf_new();
+    for (int64:k in (at.len + 1i64)...link.len) { drop put_base(@n, link[k] => uint64, 16u64, 2i64); }
+    string:number = raw buf_take(@n);
+    string:own = raw real_path(raw copy_of(raw name_text(s, s.images[i.i].path)));
+    // As it's named, and then by its number
+    List<string>:places = raw list_init::<string>(3i64);
+    drop list_push(@places, is (raw is_absolute(name)) : raw copy_of(name) : raw joined(raw folder_of(own), name));
+    int64:from_ = 0i64;
+    while (from_ < folders.len && number.len > 2i64) decreases folders.len - from_ {
+        int64:ends = raw find_byte(folders, 58u8, from_);
+        if (ends < 0i64) { ends = folders.len; }
+        drop list_push(@places, string_concat(string_concat(string_concat(string_concat(raw part(folders, from_, ends), "/.build-id/"), raw part(number, 0i64, 2i64)), "/"), string_concat(raw from(number, 2i64), ".debug")));
+        from_ = ends + 1i64;
+    }
+    for (int64:k in 0i64...places.count) {
+        Before:b = raw before_loading(s, f);
+        Loaded:l = raw load_image(s, t, f, raw copy_of(places[k]), ImageKind.Debug, s.images[about.i].bias);
+        if (l.image.i == 0i64) { continue; }
+        int64:row = raw open_debug(s, f, g, l.image, about);
+        drop keep_bytes_only(s, f, g, b, about, row != 0i64);
+        if (row == 0i64) { continue; }
+        g.files[row].image = i;
+        g.files[row].is_shared = true;
+        for (int64:u in g.files[row].first_unit...(g.files[row].first_unit + g.files[row].unit_count)) { s.units[u].image = i; }
+        g.shared_next = row;
+        pass "";
+    }
+    pass name;
+};
+
+// Finds the split files of a file's units: in the package, by their own names, below the folder of the compiler, and beside the program.
+pub func:open_split = NIL(Session->:s, NameTable->:t, Files->:f, DebugInfo->:g, int64:file, string:program, List<Missing>->:missing) never fails {
+    Dwarf:own = g.files[file];
+    Package:p = NO_PACKAGE;
+    Package:alone = NO_PACKAGE;
+    Dwarf:packed = own;
+    bool:looked = false;
+    Seen:seen = Seen{ rows: raw list_init::<uint64>(64i64), count: 0i64 };
+    uint64:bias = s.images[own.about.i].bias;
+    for (int64:i in own.first_unit...(own.first_unit + own.unit_count)) {
+        Unit:x = s.units[i];
+        if (x.split_id == 0u64 || g.names[i].split.what != Said.Text || x.other.i != 0i64) { continue; }
+        string:name = raw copy_of(raw said_text(g.names[i].split));
+        if (!looked) {
+            looked = true;
+            string:path = string_concat(raw copy_of(program), ".dwp");
+            Before:b = raw before_loading(s, f);
+            Loaded:l = raw load_image(s, t, f, path, ImageKind.Debug, bias);
+            p = raw list_of_package(s, f, l.image, ".debug_cu_index");
+            alone = raw list_of_package(s, f, l.image, ".debug_tu_index");
+            if (p.image.i != 0i64) { packed = raw sections_of(s, f, p.image, own.about, true); }
+            drop keep_bytes_only(s, f, g, b, own.about, p.image.i != 0i64);
+        }
+        if (p.image.i != 0i64) {
+            int64:row = raw row_in_package(@p, x.split_id);
+            if (row >= 0i64) { if (raw join(s, g, file, UnitId{ i: i }, raw cut_out(@p, row, packed), @seen)) { continue; } }
+        }
+        string:folder = raw copy_of(raw said_text(g.names[i].folder));
+        bool:found = false;
+        for (int64:turn in 0i64...3i64) {
+            if (found) { break; }
+            string:path = is (turn == 0i64) : (is (raw is_absolute(name)) : raw copy_of(name) : raw joined(folder, name))
+                : is (turn == 1i64) : raw joined(raw folder_of(program), name) : raw joined(raw folder_of(program), raw last_part(name));
+            if (turn == 1i64 && (raw is_absolute(name))) { continue; }
+            Before:b = raw before_loading(s, f);
+            Loaded:l = raw load_image(s, t, f, path, ImageKind.Debug, bias);
+            if (l.image.i == 0i64) { continue; }
+            drop put_together(s, f, l.image, ".debug_info.dwo");
+            drop put_together(s, f, l.image, ".debug_types.dwo");
+            found = raw join(s, g, file, UnitId{ i: i }, raw sections_of(s, f, l.image, own.about, true), @seen);
+            drop keep_bytes_only(s, f, g, b, own.about, found);
+        }
+        if (!found) { drop list_push(missing, Missing{ name: move(name), id: x.split_id, at: x.at }); }
+    }
+    if (alone.image.i != 0i64) { drop join_types(s, g, file, @alone, packed, @seen); }
+    pass NIL;
+};

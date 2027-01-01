@@ -32,6 +32,7 @@ use "../expr/scene.npk".*;
 use "../lang/npk.npk".*;
 use "../cmd/plain.npk".*;
 use "../front/colours.npk".*;
+use "../dwarf/macros.npk".*;
 
 // --- list ----------------------------------------------------------------------------------------------------------------------------------
 
@@ -80,6 +81,7 @@ func:show_each = NIL(Desk->:d, List<Spot>->:l, string:name) never fails {
         if (x.file == 0i64) { continue; }
         drop say_spot(d, x, name);
         drop around(d, x.file, x.line);
+        if (d.failed) { break; }
     }
     pass NIL;
 };
@@ -124,10 +126,10 @@ func:list_ = NIL(Desk->:d, string:words) never fails {
         at = w.next;
         int64:comma = raw find_byte(words, 44u8, at);
         if (!(raw ends_well(d, words, at, comma))) { pass NIL; }
-        drop one_of_each(@w.spots);
+        drop one_of_each(d, @w.spots);
         if (w.spots.count > 1i64 && comma < 0i64) { string:name = raw copy_of(w.name); drop show_each(d, @w.spots, name); pass NIL; }
         if (w.spots.count == 0i64) { drop wrong(d, Code.NamePlace, "No line number known for "); drop put(@d.said, words); drop put_byte(@d.said, 46u8); pass NIL; }
-        if (w.spots.count > 1i64) { string:name = raw copy_of(w.name); drop say_spots(d, @w.spots, "first", name); pass NIL; }
+        if (w.spots.count > 1i64) { drop say_spots(d, @w, "first"); pass NIL; }
         first = w.spots[0i64];
         if (first.by_address && first.file != 0i64) {
             // An address is told first
@@ -166,8 +168,8 @@ func:list_ = NIL(Desk->:d, string:words) never fails {
     if (!w.good || w.spots.count == 0i64) { pass NIL; }
     if ((raw find_byte(words, 44u8, w.next)) >= 0i64) { drop wrong(d, Code.CliWords, "Junk at end of line specification."); pass NIL; }
     if (!(raw ends_well(d, words, w.next, 0i64 - 1i64))) { pass NIL; }
-    drop one_of_each(@w.spots);
-    if (w.spots.count > 1i64) { string:name = raw copy_of(w.name); drop say_spots(d, @w.spots, "last", name); pass NIL; }
+    drop one_of_each(d, @w.spots);
+    if (w.spots.count > 1i64) { drop say_spots(d, @w, "last"); pass NIL; }
     Spot:last = w.spots[0i64];
     if (from_nothing) { drop show_lines(d, last.file, (last.line - n) + 1i64, last.line); pass NIL; }
     if (!(raw same_file(d, last.file, first.file))) { drop wrong(d, Code.NamePlace, "Specified first and last lines are in different files."); pass NIL; }
@@ -176,13 +178,14 @@ func:list_ = NIL(Desk->:d, string:words) never fails {
 };
 
 // Says that several lines are meant, where only one can be.
-pub func:say_spots = NIL(Desk->:d, List<Spot>->:l, string:which, string:name) never fails {
+pub func:say_spots = NIL(Desk->:d, Where->:w, string:which) never fails {
     drop say(d, "Specified ");
-    drop say(d, which);
-    drop say(d, " line '");
-    drop say(d, name);
-    drop say(d, "' is ambiguous:\n");
-    for (int64:i in 0i64...(<-l).count) { drop say_spot(d, (<-l)[i], name); }
+    if (which.len > 0i64) { drop say(d, which); drop say(d, " "); }
+    drop say(d, "line ");
+    if (which.len > 0i64) { drop say(d, "'"); drop say(d, raw copy_of(w.said)); drop say(d, "' "); }
+    drop say(d, "is ambiguous:\n");
+    string:name = raw copy_of(w.name);
+    for (int64:i in 0i64...w.spots.count) { drop say_spot(d, w.spots[i], name); }
     pass NIL;
 };
 func:say_spot = NIL(Desk->:d, Spot:x, string:name) never fails {
@@ -197,21 +200,27 @@ func:say_spot = NIL(Desk->:d, Spot:x, string:name) never fails {
     pass NIL;
 };
 
-// Each line once, however many places have its code.
-func:one_of_each = NIL(List<Spot>->:l) never fails {
+func:stands_before = bool(Desk->:d, Spot:x, Spot:y) never fails {
+    if (x.file == y.file || x.file == 0i64 || y.file == 0i64) { pass x.file == y.file && x.line < y.line; }
+    string:one = raw shown_name(d, x.file);
+    string:other = raw shown_name(d, y.file);
+    pass (raw less(one, other)) || (!(raw less(other, one)) && x.line < y.line);
+};
+// Each line once, however many places have its code, and however many names units have for its file.
+pub func:one_of_each = NIL(Desk->:d, List<Spot>->:l) never fails {
     int64:n = 0i64;
     for (int64:i in 0i64...(<-l).count) {
         Spot:x = (<-l)[i];
         bool:there = false;
-        for (int64:k in 0i64...n) { if ((<-l)[k].file == x.file && (<-l)[k].line == x.line && x.file != 0i64) { there = true; } }
+        for (int64:k in 0i64...n) { if ((<-l)[k].line == x.line && x.file != 0i64 && (raw same_file(d, (<-l)[k].file, x.file))) { there = true; } }
         if (!there) { (<-l)[n] = x; n = n + 1i64; }
     }
     drop list_truncate(l, n);
-    // The lines of one file by their numbers
+    // By the names of their files, and by their numbers
     for (int64:k in 1i64...n) {
         Spot:x = (<-l)[k];
         int64:i = k;
-        while (i > 0i64) decreases i { if ((<-l)[i - 1i64].file != x.file || (<-l)[i - 1i64].line <= x.line) { break; } (<-l)[i] = (<-l)[i - 1i64]; i = i - 1i64; }
+        while (i > 0i64) decreases i { if (!(raw stands_before(d, x, (<-l)[i - 1i64]))) { break; } (<-l)[i] = (<-l)[i - 1i64]; i = i - 1i64; }
         (<-l)[i] = x;
     }
     pass NIL;
@@ -336,14 +345,18 @@ func:info_line = NIL(Desk->:d, string:words) never fails {
     if (!(raw ends_well(d, words, w.next, 0i64 - 1i64))) { pass NIL; }
     Number:asked = raw digits(raw from(words, (raw find_byte(words, 58u8, 0i64)) + 1i64), 0i64, 10u64);
     int64:known = raw described(@w);
+    List<int64>:told = raw list_init::<int64>(2i64);
     for (int64:i in 0i64...w.spots.count) {
         // Of several functions with debug information the last one comes first
         Spot:x = w.spots[is (i < known && !w.spots[0i64].folded) : (known - 1i64) - i : i];
+        // Of a line that has code in several places, only the first one of each file is told
+        bool:again = false;
+        for (int64:k in 0i64...told.count) { if (x.by_line && told[k] == d.src.files[x.file].first) { again = true; } }
+        if (again) { continue; }
+        drop list_push(@told, d.src.files[x.file].first);
         // The line that was asked for, and not the next one with code
         if (x.by_line && asked.good && (raw byte_at(words, 0i64)) != 43u8 && (raw byte_at(words, 0i64)) != 45u8) { x.line = asked.value =>! int64; }
         drop line_told(d, x);
-        // Of a line that has code in several places, only the first one is told
-        if (x.by_line) { break; }
     }
     pass NIL;
 };
@@ -385,12 +398,12 @@ func:info_source = NIL(Desk->:d) never fails {
     drop say(d, ".\nCompiled with DWARF ");
     drop say_number(d, u.version => int64);
     drop say(d, " debugging format.\n");
-    Dwarf:x = d.dw.files[raw file_of(@d.s, @d.dw, f.unit_)];
-    drop say(d, is (x.macros.len > 0i64 || x.old_macros.len > 0i64) : "Includes preprocessor macro info.\n" : "Does not include preprocessor macro info.\n");
+    drop say(d, is (raw has_macros(@d.s, @d.dw, f.unit_)) : "Includes preprocessor macro info.\n" : "Does not include preprocessor macro info.\n");
     pass NIL;
 };
 
 // `info sources [-dirname|-basename] [PATTERN]`
+func:is_about = bool(Desk->:d, int64:unit_, ImageId:i) never fails { int64:k = raw file_of(@d.s, @d.dw, UnitId{ i: unit_ }); pass k != 0i64 && d.dw.files[k].about.i == i.i; };
 func:info_sources = NIL(Desk->:d, string:words) never fails {
     if (!(raw has_lines(d))) { drop wrong(d, Code.NameUnknown, "No symbol table is loaded.  Use the \"file\" command."); pass NIL; }
     int64:at = 0i64;
@@ -408,11 +421,16 @@ func:info_sources = NIL(Desk->:d, string:words) never fails {
     for (int64:k in 1i64...d.dw.files.count) {
         Dwarf:x = d.dw.files[k];
         if (x.unit_count == 0i64) { continue; }
+        // A program whose debug information is split has a row for each of those files
+        bool:again_ = false;
+        for (int64:j in 1i64...k) { if (d.dw.files[j].about.i == x.about.i && d.dw.files[j].unit_count > 0i64) { again_ = true; } }
+        if (again_) { continue; }
         drop say(d, raw name_text(@d.s, d.s.images[x.about.i].path));
         drop say(d, ":\n\n");
         bool:some = false;
         List<bool>:told = raw list_init::<bool>(d.src.files.count + 1i64);
-        for (int64:u in x.first_unit...(x.first_unit + x.unit_count)) {
+        for (int64:u in 1i64...d.s.units.count) {
+            if (!(raw is_about(d, u, x.about))) { continue; }
             UnitLines:l = raw files_of(@d.s, @d.names, @d.dw, @d.src, UnitId{ i: u });
             while (told.count < d.src.files.count) decreases d.src.files.count - told.count { drop list_push(@told, false); }
             for (int64:i in 0i64...l.file_count) {

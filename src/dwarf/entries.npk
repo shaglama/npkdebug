@@ -139,6 +139,52 @@ pub func:unit_with = UnitId(Session->:s, Dwarf->:d, int64:at) never fails {
     pass UnitId{ i: lo - 1i64 };
 };
 
+// A table of all types that stand alone, with at least half of its rows free. Units say in their heads which one they have.
+func:make_signed = NIL(Session->:s, DebugInfo->:g) never fails {
+    int64:count = 0i64;
+    for (int64:k in 1i64...g.files.count) { for (int64:i in g.files[k].first_unit...(g.files[k].first_unit + g.files[k].unit_count)) { if (raw has_type(s.units[i])) { count = count + 1i64; } } }
+    int64:rows = 16i64;
+    while (rows < count * 2i64) decreases (count * 2i64) - rows { rows = rows * 2i64; }
+    Block:old_ = g.signed_types;
+    if (old_.len > 0i64) { drop block_free(@old_); }
+    Block:b = raw block_new(rows * 24i64);
+    for (int64:k in 1i64...g.files.count) {
+        Dwarf:x = g.files[k];
+        for (int64:i in x.first_unit...(x.first_unit + x.unit_count)) {
+            Unit:u = s.units[i];
+            if (!(raw has_type(u))) { continue; }
+            Head:h = raw read_head(is (u.in_types) : x.types : x.info, u.at, u.in_types);
+            int64:at = (h.signature & ((rows - 1i64) =>! uint64)) =>! int64;
+            // Half of the rows are free, so one comes
+            while ((raw get64(b, (at * 24i64) + 8i64)) != 0u64) unbounded { if ((raw get64(b, at * 24i64)) == h.signature) { break; } at = (at + 1i64) & (rows - 1i64); }
+            if ((raw get64(b, (at * 24i64) + 8i64)) != 0u64) { continue; }          // the same type in another file
+            drop put64(b, at * 24i64, h.signature);
+            drop put64(b, (at * 24i64) + 8i64, i =>! uint64);
+            drop put64(b, (at * 24i64) + 16i64, h.type_at =>! uint64);
+        }
+    }
+    b.len = rows * 24i64;                // and not the whole pages that it got
+    g.signed_types = b;
+    g.signed_for = s.units.count;
+    pass NIL;
+};
+func:has_type = bool(Unit:u) pure never fails { pass u.kind == (UT_TYPE =>! uint8) || u.kind == (UT_SPLIT_TYPE =>! uint8); };
+func:signed_type = DieRef(Session->:s, DebugInfo->:g, uint64:signature) never fails {
+    if (g.signed_for != s.units.count) { drop make_signed(s, g); }
+    Block:b = g.signed_types;
+    int64:rows = b.len / 24i64;
+    if (rows == 0i64) { pass NOWHERE; }
+    int64:at = (signature & ((rows - 1i64) =>! uint64)) =>! int64;
+    // ends at a free row, and there are some
+    while (true) unbounded {
+        uint64:unit_ = raw get64(b, (at * 24i64) + 8i64);
+        if (unit_ == 0u64) { pass NOWHERE; }
+        if ((raw get64(b, at * 24i64)) == signature) { pass DieRef{ of: UnitId{ i: unit_ =>! int64 }, at: (raw get64(b, (at * 24i64) + 16i64)) =>! int64 }; }
+        at = (at + 1i64) & (rows - 1i64);
+    }
+    pass NOWHERE;
+};
+
 // The entry that an attribute points to.
 pub func:led_to = DieRef(Session->:s, DebugInfo->:g, Walk->:w, Saying:v) never fails {
     if (v.what == Said.Entry) {
@@ -156,13 +202,7 @@ pub func:led_to = DieRef(Session->:s, DebugInfo->:g, Walk->:w, Saying:v) never f
         pass is (u.i == 0i64) : NOWHERE : DieRef{ of: u, at: at };
     }
     if (v.what == Said.Signature) {
-        // Type units say in their heads which one they are
-        for (int64:i in w.dwarf.first_unit...(w.dwarf.first_unit + w.dwarf.unit_count)) {
-            Unit:u = s.units[i];
-            if (u.kind != (UT_TYPE =>! uint8) && u.kind != (UT_SPLIT_TYPE =>! uint8)) { continue; }
-            Head:h = raw read_head(is (u.in_types) : w.dwarf.types : w.dwarf.info, u.at, u.in_types);
-            if (h.signature == v.number) { pass DieRef{ of: UnitId{ i: i }, at: h.type_at }; }
-        }
+        pass raw signed_type(s, g, v.number);
     }
     pass NOWHERE;
 };

@@ -1,0 +1,281 @@
+// The commands about macros: `info macro`, `info macros` and `macro …` (plan doc 01 §9 and doc 02 §2, WP-13).
+
+mod:macro_commands;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../dwarf/macros.npk".*;
+use "../dwarf/lines.npk".*;
+use "../source/spots.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/macro_expand.npk".*;
+use "../front/colours.npk".*;
+use "./gdb_names.npk".*;
+use "./table.npk".*;
+use "./settings.npk".*;
+use "../run/stops.npk".*;
+
+// --- how a definition is told -----------------------------------------------------------------------------------------------------------------
+
+// Where the parameters of a definition end, or 0 if it has none: behind the closing bracket.
+func:head_len = int64(string:t, int64:name_len) never fails {
+    if ((raw byte_at(t, name_len)) != 40u8) { pass name_len; }
+    int64:closed = raw find_byte(t, 41u8, name_len);
+    pass is (closed < 0i64) : t.len : closed + 1i64;
+};
+// NAME(A, B), or only the name.
+func:put_head = NIL(Buf->:o, string:t, int64:name_len) never fails {
+    int64:n = raw head_len(t, name_len);
+    for (int64:i in 0i64...n) { uint8:c = raw byte_at(t, i); if (raw is_blank(c)) { continue; } drop put_byte(o, c); if (c == 44u8) { drop put_byte(o, 32u8); } }
+    pass NIL;
+};
+func:body_of = string(string:t, int64:name_len) never fails { pass raw copy_of(raw trim(raw from(t, raw head_len(t, name_len)))); };
+
+func:put_line_of = NIL(Desk->:d, string:front, string:file, int64:line) never fails {
+    drop say(d, front);
+    drop say_styled(d, STYLE_FILE, file);
+    drop say(d, ":");
+    drop put_signed(@d.out, line);
+    drop say(d, "\n");
+    pass NIL;
+};
+// A line of a file, and the lines that include this file.
+func:say_macro_line = NIL(Desk->:d, string:front, int64:file, int64:line) never fails {
+    if (file < 0i64) { drop put_line_of(d, front, "<user-defined>", 0i64 - 1i64); pass NIL; }
+    int64:f = file;
+    int64:n = line;
+    bool:first = true;
+    while (f >= 0i64) unbounded {                              // each is within another one
+        MacroFile:x = d.macros.files[f];
+        drop put_line_of(d, raw either(first, front, "  included at "), raw copy_of(raw name_text(@d.s, d.src.files[x.file].full)), n);
+        first = false;
+        n = x.line;
+        f = x.within;
+    }
+    pass NIL;
+};
+func:say_definition = NIL(Desk->:d, string:text, int64:name_len, int64:file, int64:line) never fails {
+    drop say_macro_line(d, "Defined at ", file, line);
+    Buf:b = raw buf_new();
+    // What the compiler defines, or its command line
+    bool:given = line == 0i64 && file >= 0i64;
+    drop put(@b, is (given) : "-D" : "#define ");
+    drop put_head(@b, text, name_len);
+    drop put_byte(@b, is (given) : 61u8 : 32u8);
+    drop put(@b, raw body_of(text, name_len));
+    drop say_line(d, raw buf_take(@b));
+    pass NIL;
+};
+func:say_event = NIL(Desk->:d, int64:i) never fails { MacroEvent:e = d.macros.events[i]; drop say_definition(d, raw copy_of(raw macro_text(e)), e.name_len, e.of, e.line); pass NIL; };
+
+// --- info macro -------------------------------------------------------------------------------------------------------------------------------
+
+func:info_macro = NIL(Desk->:d, string:words) never fails {
+    bool:all = false;
+    int64:at = 0i64;
+    while (at < words.len) decreases words.len - at {
+        if ((raw byte_at(words, at)) != 45u8) { break; }
+        int64:ends = at;
+        while (ends < words.len) decreases words.len - ends { if (raw is_blank(raw byte_at(words, ends))) { break; } ends = ends + 1i64; }
+        string:w = raw copy_of(raw part(words, at, ends));
+        while (ends < words.len) decreases words.len - ends { if (!(raw is_blank(raw byte_at(words, ends)))) { break; } ends = ends + 1i64; }
+        if (raw same(w, "--")) { at = ends; break; }
+        if (w.len > 1i64 && !(raw begins("-all", w))) { drop wrong_name(d, Code.CliWords, "Unrecognized option '", w, "' to info macro command.  Try \"help info macro\"."); pass NIL; }
+        if (w.len > 1i64) { all = true; }
+        at = ends;
+    }
+    string:name = raw copy_of(raw trim(raw from(words, at)));
+    if (name.len == 0i64) { drop wrong(d, Code.CliWords, "You must follow the `info macro' command with the name of the macro\nwhose definition you want to see."); pass NIL; }
+    MacroPlace:p = raw macro_place_here(d);
+    if (all) {
+        List<int64>:l = raw list_init::<int64>(2i64);
+        drop macros_named(@d.macros, p, name, @l);
+        for (int64:i in 0i64...l.count) { drop say_event(d, l[i]); }
+    }
+    // One of `macro define` counts before that of the program
+    int64:own = raw own_macro(@d.macros, name);
+    if (own >= 0i64) { drop say_definition(d, raw copy_of(d.macros.own[own]), name.len, 0i64 - 1i64, 0i64 - 1i64); }
+    if (all || own >= 0i64) { pass NIL; }
+    int64:i = raw macro_at(@d.macros, p, name);
+    if (i >= 0i64) { drop say_event(d, i); pass NIL; }
+    bool:line = raw same(name, "__LINE__");
+    if (p.file >= 0i64 && (line || (raw same(name, "__FILE__")))) { drop say_itself(d, p, line); pass NIL; }
+    drop say(d, "The symbol `");
+    drop say(d, name);
+    drop say(d, "' has no definition as a C/C++ preprocessor macro\n");
+    drop say_macro_line(d, "at ", p.file, p.line);
+    pass NIL;
+};
+// The line and the file itself are macros too.
+func:say_itself = NIL(Desk->:d, MacroPlace:p, bool:line) never fails {
+    int64:outer = p.file;
+    while (d.macros.files[outer].within >= 0i64) unbounded { outer = d.macros.files[outer].within; }          // each is within another one
+    string:name = raw copy_of(is (line) : "__LINE__" : "__FILE__");
+    drop say_definition(d, string_concat(string_concat(name, " "), raw worth_of_itself(d, p, line)), 8i64, outer, 0i64 - 1i64);
+    pass NIL;
+};
+
+func:info_macros = NIL(Desk->:d, string:words) never fails {
+    MacroPlace:p = NO_MACRO_PLACE;
+    if (words.len == 0i64) { p = raw macro_place_here(d); }
+    else {
+        Where:w = raw read_where(d, words, 0i64, false);
+        if (!w.good || w.spots.count == 0i64) { pass NIL; }
+        List<Spot>:places = raw stop_places(d, @w.spots, w.line);
+        if (places.count == 0i64) { drop no_code(d, words, w.line); pass NIL; }
+        // A function is where it begins, and not where a breakpoint would be
+        Spot:x = is (w.spots[0i64].by_line) : places[0i64] : w.spots[0i64];
+        if (x.in_unit.i != 0i64) { p = raw macro_place_at(@d.s, @d.names, @d.dw, @d.src, @d.macros, x.in_unit, x.file, x.line); }
+    }
+    if (p.file < 0i64) { if (words.len > 0i64) { drop wrong(d, Code.NameUnknown, "npkdebug has no preprocessor macro information for that code."); } pass NIL; }
+    List<int64>:l = raw list_init::<int64>(64i64);
+    drop macros_here(@d.macros, p, @l);
+    drop by_name(@d.macros, @l);
+    // __FILE__ and __LINE__ stand among them
+    int64:own = 0i64;
+    for (int64:i in 0i64...l.count) {
+        string:name = raw copy_of(raw macro_name(d.macros.events[l[i]]));
+        while (own < 2i64) decreases 2i64 - own { if (!(raw less(is (own == 0i64) : "__FILE__" : "__LINE__", name))) { break; } drop say_itself(d, p, own == 1i64); own = own + 1i64; }
+        drop say_event(d, l[i]);
+    }
+    while (own < 2i64) decreases 2i64 - own { drop say_itself(d, p, own == 1i64); own = own + 1i64; }
+    pass NIL;
+};
+// There are thousands of them: halves are sorted, and then put together.
+func:by_name = NIL(Macros->:m, List<int64>->:l) never fails {
+    int64:n = (<-l).count;
+    List<int64>:other = raw list_init::<int64>(n + 1i64);
+    for (int64:i in 0i64...n) { drop list_push(@other, 0i64); }
+    int64:width = 1i64;
+    while (width < n) decreases n - width {
+        for (int64:k in 0i64...n) { other[k] = (<-l)[k]; }
+        int64:at = 0i64;
+        while (at < n) decreases n - at {
+            int64:a = at;
+            int64:a_ends = is (at + width < n) : at + width : n;
+            int64:b = a_ends;
+            int64:b_ends = is (b + width < n) : b + width : n;
+            for (int64:k in at...b_ends) {
+                bool:first = b >= b_ends;
+                if (!first && a < a_ends) {
+                    string:one = raw macro_name(m.events[other[a]]);
+                    string:two = raw macro_name(m.events[other[b]]);
+                    first = (raw less(one, two)) || (!(raw less(two, one)) && other[a] < other[b]);
+                }
+                if (first) { (<-l)[k] = other[a]; a = a + 1i64; } else { (<-l)[k] = other[b]; b = b + 1i64; }
+            }
+            at = b_ends;
+        }
+        width = width * 2i64;
+    }
+    pass NIL;
+};
+
+// --- macro … ----------------------------------------------------------------------------------------------------------------------------------
+
+func:forget_macro = NIL(Desk->:d, string:name) never fails {
+    int64:i = raw own_macro(@d.macros, name);
+    if (i < 0i64) { pass NIL; }
+    int64:last = d.macros.own.count - 1i64;
+    if (i != last) { d.macros.own[i] = raw copy_of(d.macros.own[last]); }
+    drop list_truncate(@d.macros.own, last);
+    pass NIL;
+};
+func:name_end = int64(string:t, int64:at) never fails {
+    if (!(raw starts_name(raw byte_at(t, at)))) { pass at; }
+    int64:i = at;
+    while (i < t.len) decreases t.len - i { if (!(raw is_word(raw byte_at(t, i)))) { break; } i = i + 1i64; }
+    pass i;
+};
+func:blanks_over = int64(string:t, int64:at) never fails { int64:i = at; while (i < t.len) decreases t.len - i { if (!(raw is_blank(raw byte_at(t, i)))) { break; } i = i + 1i64; } pass i; };
+
+// `macro define NAME[(PARAMETERS)] [TEXT]`
+func:define = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "usage: macro define NAME[(ARGUMENT-LIST)] [REPLACEMENT-LIST]"); pass NIL; }
+    int64:n = raw name_end(words, 0i64);
+    if (n == 0i64) { drop wrong(d, Code.CliWords, "Invalid macro name."); pass NIL; }
+    string:name = raw copy_of(raw part(words, 0i64, n));
+    Buf:b = raw buf_new();
+    defer { drop buf_free(@b); }
+    drop put(@b, name);
+    if ((raw byte_at(words, n)) == 40u8) {
+        List<string>:all = raw list_init::<string>(2i64);
+        n = raw blanks_over(words, n + 1i64);
+        drop put_byte(@b, 40u8);
+        bool:closed = (raw byte_at(words, n)) == 41u8;
+        while (!closed) unbounded {                            // each round takes a parameter, or ends
+            int64:to = raw name_end(words, n);
+            string:p = raw copy_of(raw part(words, n, to));
+            bool:rest = raw begins(raw from(words, to), "...");
+            if (to == n && !rest) { drop wrong(d, Code.CliWords, "Macro is missing an argument."); pass NIL; }
+            for (int64:i in 0i64...all.count) { if (raw same(all[i], p)) { drop wrong(d, Code.CliWords, "Two macro arguments with identical names."); pass NIL; } }
+            if (all.count > 0i64) { drop put_byte(@b, 44u8); }
+            drop put(@b, p);
+            if (rest) { drop put(@b, "..."); to = to + 3i64; }
+            drop list_push(@all, move(p));
+            n = raw blanks_over(words, to);
+            uint8:c = raw byte_at(words, n);
+            if (c == 41u8) { closed = true; break; }
+            if (c != 44u8) { drop wrong(d, Code.CliWords, "',' or ')' expected at end of macro arguments."); pass NIL; }
+            n = raw blanks_over(words, n + 1i64);
+        }
+        drop put_byte(@b, 41u8);
+        n = n + 1i64;
+    }
+    drop put_byte(@b, 32u8);
+    drop put(@b, raw trim(raw from(words, n)));
+    drop forget_macro(d, name);
+    drop list_push(@d.macros.own, raw buf_take(@b));
+    pass NIL;
+};
+
+func:list_own = NIL(Desk->:d) never fails {
+    List<int64>:l = raw list_init::<int64>(d.macros.own.count + 1i64);
+    for (int64:i in 0i64...d.macros.own.count) {
+        int64:k = l.count;
+        drop list_push(@l, i);
+        while (k > 0i64) decreases k { if (!(raw less(d.macros.own[i], d.macros.own[l[k - 1i64]]))) { break; } l[k] = l[k - 1i64]; k = k - 1i64; }
+        l[k] = i;
+    }
+    for (int64:i in 0i64...l.count) {
+        string:t = raw copy_of(d.macros.own[l[i]]);
+        int64:n = raw name_end(t, 0i64);
+        Buf:b = raw buf_new();
+        drop put(@b, "macro define ");
+        drop put_head(@b, t, n);
+        drop put_byte(@b, 32u8);
+        drop put(@b, raw body_of(t, n));
+        drop say_line(d, raw buf_take(@b));
+    }
+    pass NIL;
+};
+
+func:expand = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "You must follow the `macro expand' command with the expression you\nwant to expand."); pass NIL; }
+    Expanded:x = raw expanded(d, words, raw macro_place_here(d), true);
+    if (!x.good) { pass NIL; }
+    drop say(d, "expands to: ");
+    drop say_line(d, x.text);
+    pass NIL;
+};
+
+pub func:macro_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_INFO_MACRO) { drop info_macro(d, words); },
+        (C_INFO_MACROS) { drop info_macros(d, words); },
+        (C_MACRO_DEFINE) { drop define(d, words); },
+        (C_MACRO_EXPAND) { drop expand(d, words); },
+        (C_MACRO_EXPAND_ONCE) { drop wrong(d, Code.CliWords, "Expand-once not implemented yet."); },
+        (C_MACRO_LIST) { drop list_own(d); },
+        (C_MACRO_UNDEF) {
+            if (words.len == 0i64) { drop wrong(d, Code.CliWords, "usage: macro undef NAME"); pass true; }
+            drop forget_macro(d, raw copy_of(raw part(words, 0i64, raw name_end(words, 0i64))));
+        },
+        (*) { pass false; }
+    }
+    pass true;
+};

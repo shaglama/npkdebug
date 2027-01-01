@@ -33,6 +33,9 @@ use "../value/value_store.npk".*;
 use "../value/value.npk".*;
 use "../lang/signatures.npk".*;
 use "../lang/demangle.npk".*;
+use "../source/files.npk".*;
+use "../dwarf/lines.npk".*;
+use "../lang/language.npk".*;
 
 // Where names are looked up from.
 #[derive(Copy)]
@@ -42,20 +45,26 @@ pub struct:Scene = {
     int64:debug;                 // the row of DebugInfo.files that it's in
     DieRef:function;             // the frame's, also a folded one
     uint64:address;              // in the file
+    bool:listed;                 // `in_unit` is only that of the file that `list` shows, so its language doesn't count
 };
-pub fixed Scene:NO_SCENE = Scene{ frame: FrameId{ i: 0i64 }, in_unit: UnitId{ i: 0i64 }, debug: 0i64, function: DieRef{ of: UnitId{ i: 0i64 }, at: 0i64 }, address: 0u64 };
+pub fixed Scene:NO_SCENE = Scene{ frame: FrameId{ i: 0i64 }, in_unit: UnitId{ i: 0i64 }, debug: 0i64, function: DieRef{ of: UnitId{ i: 0i64 }, at: 0i64 }, address: 0u64, listed: false };
 
 pub func:scene_of = Scene(Desk->:d, FrameId:f) never fails {
     if (f.i == 0i64) { pass NO_SCENE; }
     Here:h = raw here_at(d, raw look_at(d, f));
-    pass Scene{ frame: f, in_unit: h.in_unit, debug: h.debug, function: d.s.frames[f.i].entry, address: h.address };
+    pass Scene{ frame: f, in_unit: h.in_unit, debug: h.debug, function: d.s.frames[f.i].entry, address: h.address, listed: false };
 };
-// That of the chosen frame. Without one, the file that `list` shows is where names come from.
+// That of the chosen frame. Without one, or if nothing is known of it, the file that `list` shows is where names come from.
 pub func:scene_here = Scene(Desk->:d) never fails {
     FrameId:f = is (raw runs(d)) : raw chosen_frame(d) : NO_FRAME;
-    if (f.i != 0i64) { pass raw scene_of(d, f); }
-    pass NO_SCENE;
+    Scene:s = raw scene_of(d, f);
+    if (s.in_unit.i != 0i64 || d.shown.file == 0i64) { pass s; }
+    s.in_unit = d.src.files[d.shown.file].unit_;
+    s.listed = s.in_unit.i != 0i64;
+    pass s;
 };
+// The unit whose language counts, or none for that of `main`.
+pub func:spoken_in = UnitId(Scene:s) pure never fails { pass is (s.listed) : UnitId{ i: 0i64 } : s.in_unit; };
 
 // --- blocks -------------------------------------------------------------------------------------------------------------------------------------
 
@@ -287,8 +296,9 @@ pub func:look_up_local = Meaning(Desk->:d, Scene->:s, string:name) never fails {
 // A name that isn't local: the unit's own before one that everybody sees, and that before one of another file.
 // `tags`: only what stands behind `struct` and the like in C.
 pub func:look_up_global = Meaning(Desk->:d, Scene->:s, string:name) never fails {
-    bool:plain = s.in_unit.i == 0i64;
-    if (!plain) { plain = raw is_c(d.s.units[s.in_unit.i].language); }
+    UnitId:of = is (s.listed) : raw main_unit(d) : s.in_unit;
+    bool:plain = of.i == 0i64;
+    if (!plain) { plain = raw is_c(d.s.units[of.i].language); }
     if (plain) { pass raw look_up_exactly(d, s, name); }
     Meaning:m = raw look_up_scoped(d, s, name);
     if (m.kind != MeaningKind.Nothing || (raw find_byte(name, 60u8, 0i64)) < 0i64) { pass m; }
