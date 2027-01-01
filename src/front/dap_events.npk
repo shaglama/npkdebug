@@ -1,0 +1,420 @@
+// Messages to an editor that speaks DAP, and what it's told without having asked (plan doc 04 §8, WP-39).
+//
+// As over MI, nobody in the core has to think of it: what's there is compared with what was told last (events.npk).
+
+mod:dap_events;
+
+use "../io/text.npk".*;
+use "../io/calls.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/settings.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../run/run_store.npk".*;
+use "../run/spaces.npk".*;
+use "../run/going.npk".*;
+use "../run/stops.npk".*;
+use "../live/signal_names.npk".*;
+use "../live/signals.npk".*;
+use "../io/names.npk".*;
+use "./front_store.npk".*;
+use "./adapter_store.npk".*;
+use "./json.npk".*;
+use "./events.npk".*;
+use "./dap_breaks.npk".*;
+use "./dap_data.npk".*;
+use "./dap_values.npk".*;
+use "../run/watched.npk".*;
+use "../lang/exceptions.npk".*;
+use "../cmd/breaks.npk".*;
+use "../cmd/running.npk".*;
+
+// --- messages ---------------------------------------------------------------------------------------------------------------------------------
+
+// `{"type":"event",…` gets its number and its end, and goes out at once.
+func:send = NIL(Desk->:d, Buf->:o) never fails {
+    d.dap.sent = d.dap.sent + 1i64;
+    drop json_number(o, "seq", d.dap.sent);
+    drop json_close(o);
+    Buf:h = raw buf_new();
+    drop put(@h, "Content-Length: ");
+    drop put_signed(@h, o.len);
+    for (int64:i in 0i64...2i64) { drop put_byte(@h, 13u8); drop put_byte(@h, 10u8); }
+    drop put(@h, raw buf_view(o));
+    if (!(raw flush_to(@h, 1i64))) { d.quit = true; }
+    drop buf_free(@h);
+    drop buf_clear(o);
+    pass NIL;
+};
+// The members of its body are written into `o` behind this.
+pub func:begin_event = NIL(Buf->:o, string:name) never fails {
+    drop json_open(o, "");
+    drop json_text(o, "type", "event");
+    drop json_text(o, "event", name);
+    drop json_open(o, "body");
+    pass NIL;
+};
+pub func:end_event = NIL(Desk->:d, Buf->:o) never fails { drop json_close(o); drop send(d, o); pass NIL; };
+func:bare_event = NIL(Desk->:d, string:name) never fails {
+    Buf:o = raw buf_new();
+    drop json_open(@o, "");
+    drop json_text(@o, "type", "event");
+    drop json_text(@o, "event", name);
+    drop send(d, @o);
+    drop buf_free(@o);
+    pass NIL;
+};
+pub func:tell_initialized = NIL(Desk->:d) never fails { drop bare_event(d, "initialized"); pass NIL; };
+
+// The answer to the request that's done now. `body` has its members, or nothing.
+pub func:respond = NIL(Desk->:d, Buf->:body) never fails {
+    if (d.dap.answered) { pass NIL; }
+    d.dap.answered = true;
+    Buf:o = raw buf_new();
+    drop json_open(@o, "");
+    drop json_number(@o, "request_seq", d.dap.request);
+    drop json_text(@o, "type", "response");
+    drop json_text(@o, "command", raw copy_of(string_from_bytes(d.dap.command.ptr, d.dap.command.len)));
+    drop json_yes(@o, "success", true);
+    if (body.len > 0i64) { drop json_open(@o, "body"); drop put(@o, raw buf_view(body)); drop json_close(@o); }
+    drop send(d, @o);
+    drop buf_free(@o);
+    pass NIL;
+};
+// It can't be done. `short` is a word for programs, or nothing.
+pub func:refuse = NIL(Desk->:d, string:why) never fails {
+    if (d.dap.answered) { pass NIL; }
+    d.dap.answered = true;
+    Buf:o = raw buf_new();
+    drop json_open(@o, "");
+    drop json_number(@o, "request_seq", d.dap.request);
+    drop json_text(@o, "type", "response");
+    drop json_text(@o, "command", raw copy_of(string_from_bytes(d.dap.command.ptr, d.dap.command.len)));
+    drop json_yes(@o, "success", false);
+    drop json_text(@o, "message", why);
+    drop send(d, @o);
+    drop buf_free(@o);
+    pass NIL;
+};
+
+// Text that somebody should read. `stdout`: the program's own. `console`: ours.
+pub func:tell_output = NIL(Desk->:d, string:category, string:text) never fails {
+    if (text.len == 0i64) { pass NIL; }
+    Buf:o = raw buf_new();
+    drop begin_event(@o, "output");
+    drop json_text(@o, "category", category);
+    drop json_text(@o, "output", text);
+    drop end_event(d, @o);
+    drop buf_free(@o);
+    pass NIL;
+};
+// What was said while nobody collects it.
+pub func:adapter_writes = NIL(Desk->:d, Buf->:w, bool:wrong_) never fails {
+    if (d.log >= 0i64) { discard(raw k_write_text(d.log, raw buf_view(w))); }
+    string:text = raw buf_copy(w);
+    drop buf_clear(w);
+    if (wrong_ && d.dap.collects) { drop put(@d.out, text); pass NIL; }
+    drop tell_output(d, is (wrong_) : "stderr" : "console", text);
+    pass NIL;
+};
+
+// --- comparing --------------------------------------------------------------------------------------------------------------------------------
+
+func:tell_module = NIL(Desk->:d, string:reason, string:path, uint64:low, uint64:high) never fails {
+    Buf:o = raw buf_new();
+    drop begin_event(@o, "module");
+    drop json_text(@o, "reason", reason);
+    drop json_open(@o, "module");
+    drop put_module(d, @o, path, low, high);
+    drop json_close(@o);
+    drop end_event(d, @o);
+    drop buf_free(@o);
+    pass NIL;
+};
+func:tell_thread = NIL(Desk->:d, string:reason, int64:number) never fails {
+    Buf:o = raw buf_new();
+    drop begin_event(@o, "thread");
+    drop json_text(@o, "reason", reason);
+    drop json_number(@o, "threadId", number);
+    drop end_event(d, @o);
+    drop buf_free(@o);
+    pass NIL;
+};
+func:tell_breakpoint = NIL(Desk->:d, string:reason, string:row) never fails {
+    Buf:o = raw buf_new();
+    drop begin_event(@o, "breakpoint");
+    drop json_text(@o, "reason", reason);
+    drop json_name(@o, "breakpoint");
+    drop put(@o, row);
+    drop end_event(d, @o);
+    drop buf_free(@o);
+    pass NIL;
+};
+func:tell_process = NIL(Desk->:d, int64:i, int64:id) never fails {
+    ProcId:p = d.run.inferiors[i].process;
+    Buf:o = raw buf_new();
+    drop begin_event(@o, "process");
+    drop json_yes(@o, "isLocalProcess", true);
+    drop json_text(@o, "startMethod", is (d.s.processes[p.i].ours) : "launch" : "attach");
+    string:path = raw copy_of(string_from_bytes(d.program_path.ptr, d.program_path.len));
+    drop json_text(@o, "name", path);
+    drop json_number(@o, "systemProcessId", id);
+    drop end_event(d, @o);
+    drop buf_free(@o);
+    pass NIL;
+};
+// The program itself counts as a module too.
+func:tell_image = NIL(Desk->:d, int64:image) never fails {
+    if (image == 0i64) { pass NIL; }
+    for (int64:i in 0i64...d.dap.told_modules.count) { if (d.dap.told_modules[i] == image) { pass NIL; } }
+    drop list_push(@d.dap.told_modules, image);
+    drop tell_module(d, "new", raw copy_of(raw name_text(@d.s, d.s.images[image].path)), 0u64, 0u64);
+    pass NIL;
+};
+
+// Breakpoints that were changed by a request are no news.
+pub func:note_stops_told = NIL(Desk->:d) never fails {
+    drop list_clear(@d.front.stops);
+    drop list_clear(@d.front.shown_stops);
+    for (int64:i in 1i64...d.s.stops.count) {
+        if (d.s.stops[i].number <= 0i64) { continue; }
+        Buf:now = raw buf_new();
+        drop put_breakpoint(d, @now, i);
+        drop list_push(@d.front.stops, d.s.stops[i].number);
+        drop list_push(@d.front.shown_stops, raw buf_take(@now));
+    }
+    pass NIL;
+};
+pub func:adapter_tells_begun = NIL(Desk->:d) never fails {
+    if (!d.dap.begun) { pass NIL; }
+    drop tell_image(d, d.program.i);
+    if (raw is_present(d)) { drop tell_image(d, raw kernel_image(d)); }
+    for (int64:i in 1i64...d.s.stops.count) {
+        int64:number = d.s.stops[i].number;
+        if (number <= 0i64) { continue; }
+        int64:k = 0i64 - 1i64;
+        for (int64:n in 0i64...d.front.stops.count) { if (d.front.stops[n] == number) { k = n; } }
+        Buf:now = raw buf_new();
+        drop put_breakpoint(d, @now, i);
+        string:row = raw buf_take(@now);
+        if (k >= 0i64) { if (raw same(string_from_bytes(d.front.shown_stops[k].ptr, d.front.shown_stops[k].len), row)) { continue; } }
+        if (!d.front.quiet) { drop tell_breakpoint(d, is (k < 0i64) : "new" : "changed", row); }
+        if (k < 0i64) { drop list_push(@d.front.stops, number); drop list_push(@d.front.shown_stops, move(row)); } else { d.front.shown_stops[k] = move(row); }
+    }
+    for (int64:i in 0i64...d.run.inferiors.count) {
+        int64:number = d.run.inferiors[i].number;
+        int64:process_id = raw pid_of(d, i);
+        int64:k = raw told_inferior(d, number);
+        if (k < 0i64) { k = d.front.inferiors.count; drop list_push(@d.front.inferiors, ToldInferior{ number: number, process_id: 0i64, exit_code: 0i64 - 1i64 }); }
+        if (process_id == 0i64 || d.front.inferiors[k].process_id != 0i64) { continue; }
+        drop tell_process(d, i, process_id);
+        d.dap.told_over = false;
+        d.front.inferiors[k] = ToldInferior{ number: number, process_id: process_id, exit_code: 0i64 - 1i64 };
+    }
+    for (int64:i in 1i64...d.s.threads.count) {
+        if (!(raw lives_on(d, i)) || (raw told_thread(d, i))) { continue; }
+        drop list_push(@d.front.threads, ToldThread{ row: i, overall: d.s.threads[i].overall, inferior: d.s.processes[d.s.threads[i].process.i].number });
+        drop tell_thread(d, "started", d.s.threads[i].overall);
+    }
+    if (d.front.let_go && (raw pid_of(d, raw inferior_here(d))) != 0i64) { d.front.let_go = false; }
+    for (int64:i in 0i64...d.run.libraries.count) {
+        if (d.front.let_go) { break; }
+        bool:known = false;
+        for (int64:k in 0i64...d.front.libraries.count) { if (raw is_library(d, i, @d.front.libraries[k])) { known = true; } }
+        if (known) { continue; }
+        SharedLibrary:l = d.run.libraries[i];
+        ToldLibrary:x = ToldLibrary{ path: raw copy_of(raw name_text(@d.s, l.path)), low: l.low, high: l.high, inferior: raw inferior_number(d), process_id: raw pid_of(d, raw inferior_here(d)), age: d.front.age };
+        drop tell_module(d, "new", raw copy_of(x.path), x.low, x.high);
+        drop list_push(@d.front.libraries, move(x));
+    }
+    // Memory that a command has changed is read again by whoever shows it
+    for (int64:i in 0i64...d.front.written.count) {
+        if (!d.dap.hears_memory) { break; }
+        Written:w = d.front.written[i];
+        Buf:o = raw buf_new();
+        drop begin_event(@o, "memory");
+        drop json_hex(@o, "memoryReference", w.at);
+        drop json_number(@o, "offset", 0i64);
+        drop json_number(@o, "count", w.len);
+        drop end_event(d, @o);
+        drop buf_free(@o);
+    }
+    drop list_clear(@d.front.written);
+    pass NIL;
+};
+// And what's gone.
+pub func:adapter_tells_over = NIL(Desk->:d) never fails {
+    if (!d.dap.begun) { pass NIL; }
+    int64:i = 0i64;
+    while (i < d.front.threads.count) decreases d.front.threads.count - i {
+        ToldThread:t = d.front.threads[i];
+        if (raw lives_on(d, t.row)) { i = i + 1i64; continue; }
+        drop tell_thread(d, "exited", t.overall);
+        discard(raw list_remove(@d.front.threads, i));
+    }
+    i = 0i64;
+    while (i < d.front.libraries.count) decreases d.front.libraries.count - i {
+        bool:there = false;
+        for (int64:k in 0i64...d.run.libraries.count) { if (!d.front.let_go && (raw is_library(d, k, @d.front.libraries[i]))) { there = true; } }
+        if (there || (d.front.libraries[i].inferior != (raw inferior_number(d)) && (raw inferior_row(d, d.front.libraries[i].inferior)) >= 0i64)) { i = i + 1i64; continue; }
+        // When the whole program ends, that says it all
+        if ((raw pid_of(d, raw inferior_here(d))) != 0i64) { drop tell_module(d, "removed", raw copy_of(d.front.libraries[i].path), d.front.libraries[i].low, d.front.libraries[i].high); }
+        discard(raw list_remove(@d.front.libraries, i));
+    }
+    i = 0i64;
+    while (i < d.front.stops.count) decreases d.front.stops.count - i {
+        if ((raw stop_with(d, d.front.stops[i])) != 0i64) { i = i + 1i64; continue; }
+        if (!d.front.quiet) { drop tell_breakpoint(d, "removed", raw copy_of(d.front.shown_stops[i])); }
+        discard(raw list_remove(@d.front.stops, i));
+        discard(raw list_remove(@d.front.shown_stops, i));
+    }
+    i = 0i64;
+    while (i < d.front.inferiors.count) decreases d.front.inferiors.count - i {
+        ToldInferior:x = d.front.inferiors[i];
+        int64:row = raw inferior_row(d, x.number);
+        if (x.process_id != 0i64 && (row < 0i64 || (raw pid_of(d, row)) != x.process_id)) {
+            drop take_output(d, true);
+            if (!d.front.let_go) {
+                Buf:o = raw buf_new();
+                drop begin_event(@o, "exited");
+                // As a shell has it: 128 and the signal
+                drop json_number(@o, "exitCode", is (d.front.exit_code >= 0i64) : d.front.exit_code : 128i64 + (is (d.front.exit_signal > 0i64) : d.front.exit_signal : 9i64));
+                drop end_event(d, @o);
+                drop buf_free(@o);
+            }
+            x.process_id = 0i64;
+            d.front.inferiors[i] = x;
+        }
+        if (row >= 0i64) { i = i + 1i64; continue; }
+        discard(raw list_remove(@d.front.inferiors, i));
+    }
+    // The last of them
+    if (!(raw has_live(d)) && !d.dap.told_over && d.dap.sent > 0i64 && d.front.inferiors.count > 0i64) { d.dap.told_over = true; drop bare_event(d, "terminated"); }
+    pass NIL;
+};
+
+// --- going and stopping -----------------------------------------------------------------------------------------------------------------------
+
+// The program goes on. For the request that wanted it, this is the answer. If nobody asked for that, it's news.
+pub func:adapter_tells_running = NIL(Desk->:d) never fails {
+    if (d.run.in_call > 0i64) { pass NIL; }
+    d.dap.ran = true;
+    bool:asked = !d.dap.answered && !(raw same(string_from_bytes(d.dap.command.ptr, d.dap.command.len), "evaluate"));
+    bool:all = !(raw same(raw text_value(d, S_SCHEDULER_LOCKING), "on"));
+    Buf:o = raw buf_new();
+    if (asked) {
+        if (raw same(string_from_bytes(d.dap.command.ptr, d.dap.command.len), "continue")) { drop json_yes(@o, "allThreadsContinued", all); }
+        drop respond(d, @o);
+        drop buf_clear(@o);
+        drop adapter_tells_begun(d);
+    }
+    else if (!d.front.running && d.front.threads.count > 0i64) {
+        drop begin_event(@o, "continued");
+        drop json_number(@o, "threadId", d.s.threads[d.s.here_thread.i].overall);
+        drop json_yes(@o, "allThreadsContinued", all);
+        drop end_event(d, @o);
+    }
+    drop buf_free(@o);
+    d.dap.returned = 0i64 - 1i64;
+    d.front.running = true;
+    d.front.exit_code = 0i64 - 1i64;
+    d.front.exit_signal = 0i64;
+    // What was opened shows values that are old now
+    drop forget_opened(d);
+    pass NIL;
+};
+
+// The reason in one word of the protocol.
+func:reason_now = string(Desk->:d) never fails {
+    if (d.dap.why.len > 0i64) { pass raw copy_of(string_from_bytes(d.dap.why.ptr, d.dap.why.len)); }
+    if (d.run.why == Why.Signal) { pass "exception"; }
+    if (d.run.why == Why.Place) {
+        for (int64:i in 0i64...d.run.hits.count) {
+            StopKind:k = d.s.stops[d.run.hits[i]].kind;
+            if (raw is_watch(k)) { pass "data breakpoint"; }
+            if (raw is_thrown(k)) { pass "exception"; }
+            if (k == StopKind.CatchTrap || k == StopKind.CatchFailsafe || k == StopKind.CatchSignal) { pass "exception"; }
+            if (raw is_catch(k)) { pass raw copy_of(raw catch_word(k)); }
+            pass "breakpoint";
+        }
+        // The function has ended whose variable was watched
+        pass "data breakpoint";
+    }
+    pass "step";
+};
+// The desk knows why it has stopped. This is asked before breakpoints go that were hit.
+pub func:adapter_notes_stopped = NIL(Desk->:d) never fails {
+    drop adapter_tells_begun(d);
+    d.front.stopped = true;
+    if (d.run.why == Why.Ended) { pass NIL; }
+    Buf:o = raw buf_new();
+    drop json_text(@o, "reason", raw reason_now(d));
+    string:more = raw exception_words(d);
+    if (more.len > 0i64) { drop json_text(@o, "description", more); drop json_text(@o, "text", more); }
+    if (d.run.why == Why.Place && d.run.hits.count > 0i64) {
+        drop json_list(@o, "hitBreakpointIds");
+        for (int64:i in 0i64...d.run.hits.count) { drop put_comma_json(@o); drop put_signed(@o, d.s.stops[d.run.hits[i]].number); }
+        drop json_list_over(@o);
+    }
+    d.front.reason = raw buf_take(@o);
+    pass NIL;
+};
+pub func:put_comma_json = NIL(Buf->:o) never fails { drop json_name(o, ""); pass NIL; };
+pub func:adapter_tells_stopped = NIL(Desk->:d) never fails {
+    drop take_output(d, false);
+    drop adapter_tells_begun(d);
+    bool:over = d.run.why == Why.Ended || !(raw runs(d));
+    string:reason = raw copy_of(string_from_bytes(d.front.reason.ptr, d.front.reason.len));
+    d.front.running = false;
+    d.front.stopped = false;
+    d.front.silent_stop = false;
+    d.front.reason = "";
+    drop adapter_tells_over(d);
+    // Without a reason nobody has to know: the editor has gone while the program went on
+    if (!over && reason.len > 0i64) { drop tell_stop(d, reason); }
+    d.dap.why = "";
+    pass NIL;
+};
+// `reason` has the members that say why.
+pub func:tell_stop = NIL(Desk->:d, string:reason) never fails {
+    drop forget_opened(d);
+    Buf:o = raw buf_new();
+    drop begin_event(@o, "stopped");
+    drop json_number(@o, "threadId", d.s.threads[d.s.here_thread.i].overall);
+    drop json_yes(@o, "allThreadsStopped", true);
+    drop put_comma_json(@o);
+    drop put(@o, reason);
+    drop end_event(d, @o);
+    drop buf_free(@o);
+    pass NIL;
+};
+
+// --- what the program writes ------------------------------------------------------------------------------------------------------------------
+
+// The program's output that's there to be read. With `all`, up to where there's nothing left.
+pub func:take_output = NIL(Desk->:d, bool:all) never fails {
+    if (d.dap.terminal < 0i64) { pass NIL; }
+    while (true) unbounded {                                   // ends when nothing is there
+        string:got = raw read_there(d.dap.terminal);
+        if (got.len == 0i64) { break; }
+        string:text = string_concat(string_from_bytes(d.dap.tail.ptr, d.dap.tail.len), got);
+        // A character may have come in two pieces
+        int64:whole = raw whole_characters(text);
+        d.dap.tail = raw copy_of(raw from(text, whole));
+        drop tell_output(d, "stdout", raw part(text, 0i64, whole));
+    }
+    if (all && d.dap.tail.len > 0i64) { string:rest = raw copy_of(string_from_bytes(d.dap.tail.ptr, d.dap.tail.len)); d.dap.tail = ""; drop tell_output(d, "stdout", rest); }
+    pass NIL;
+};
+// Up to where a text has whole characters of UTF-8, if what's missing may still come.
+func:whole_characters = int64(string:t) never fails {
+    int64:k = 1i64;
+    while (k <= 3i64 && k <= t.len) decreases 4i64 - k {
+        uint8:c = raw byte_at(t, t.len - k);
+        if (c < 128u8) { pass t.len; }
+        if (c >= 192u8) { int64:wants = is (c >= 240u8) : 4i64 : is (c >= 224u8) : 3i64 : 2i64; pass is (wants > k) : t.len - k : t.len; }
+        k = k + 1i64;
+    }
+    pass t.len;
+};

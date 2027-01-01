@@ -1129,7 +1129,7 @@ func:begins_operand = bool(Reading->:r) never fails {
 func:prefix = int64(Desk->:d, Reading->:r) never fails {
     r.depth = r.depth + 1i64;
     defer { r.depth = r.depth - 1i64; }
-    if (r.depth > 400i64) { drop wrong(d, Code.ExprSyntax, "This expression is too deep"); pass 0i64; }
+    if (r.depth > 600i64) { drop wrong(d, Code.ExprSyntax, "This expression is too deep"); pass 0i64; }
     if (r.token == Token.Sign) {
         if (raw is_sign(r, "(")) {
             int64:open = r.from_;
@@ -1231,6 +1231,8 @@ func:infix = int64(Desk->:d, Reading->:r, int64:least) never fails {
 
 pub func:assignment = int64(Desk->:d, Reading->:r) never fails {
     if (r.rust) { pass raw rust_assignment(d, r); }
+    r.depth = r.depth + 1i64;
+    defer { r.depth = r.depth - 1i64; }
     int64:x = raw infix(d, r, 1i64);
     if (d.failed) { pass 0i64; }
     if (raw is_sign(r, "?")) {
@@ -1271,6 +1273,23 @@ func:comma = int64(Desk->:d, Reading->:r) never fails {
     pass is (d.failed) : 0i64 : x;
 };
 
+// Whoever works it out goes into each part of a part. A long sum, and what stands between commas, isn't deep.
+func:is_too_deep = bool(Reading->:r) never fails {
+    if (r.tree.nodes.count < 1000i64) { pass false; }
+    List<int64>:deep = raw list_init::<int64>(r.tree.nodes.count);
+    for (int64:i in 0i64...r.tree.nodes.count) {
+        Node:x = r.tree.nodes[i];
+        int64:n = 0i64;
+        // What belongs to a node was read before it
+        if (x.a > 0i64 && x.a < i) { n = deep[x.a] - (is (!r.rust && x.kind == NodeKind.Binary && r.tree.nodes[x.a].kind == NodeKind.Binary || !r.rust && x.kind == NodeKind.Comma && r.tree.nodes[x.a].kind == NodeKind.Comma) : 1i64 : 0i64); }
+        if (x.b > 0i64 && x.b < i) { if (deep[x.b] > n) { n = deep[x.b]; } }
+        if (x.c > 0i64 && x.c < i) { if (deep[x.c] > n) { n = deep[x.c]; } }
+        if (n >= 800i64) { pass true; }
+        drop list_push(@deep, n + 1i64);
+    }
+    pass false;
+};
+
 // Reads an expression from `at` on, with names as they're meant at `scene`. Without `commas` it ends at one, and `taken` says
 // where. An error is said by itself.
 pub func:read_expression = Tree(Desk->:d, string:t, int64:at, Scene:scene, bool:commas) never fails {
@@ -1284,6 +1303,7 @@ pub func:read_expression = Tree(Desk->:d, string:t, int64:at, Scene:scene, bool:
     drop step(@r);
     if (rust) {
         int64:own = raw rust_assignment(d, @r);
+        if (!d.failed && (raw is_too_deep(@r))) { drop wrong(d, Code.ExprSyntax, "This expression is too deep"); }
         if (!d.failed && r.token != Token.Done && (commas || !(raw is_sign(@r, ",")))) { drop rust_syntax(d, @r); }
         r.tree.root = own;
         r.tree.good = !d.failed;
@@ -1297,6 +1317,7 @@ pub func:read_expression = Tree(Desk->:d, string:t, int64:at, Scene:scene, bool:
     if (!d.failed && r.token != Token.Done && (commas || !(raw is_sign(@r, ",")))) {
         if ((raw is_sign(@r, ")")) || (raw is_sign(@r, "]"))) { drop wrong(d, Code.ExprSyntax, "Junk after end of expression."); } else { discard(raw syntax(d, @r)); }
     }
+    if (!d.failed && (raw is_too_deep(@r))) { drop wrong(d, Code.ExprSyntax, "This expression is too deep"); }
     r.tree.root = x;
     r.tree.good = !d.failed;
     r.tree.scoped = cpp;

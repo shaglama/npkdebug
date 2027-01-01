@@ -1,0 +1,130 @@
+# Going on: steps, threads, and what's asked meanwhile
+
+== steps
+program: calls
+stopped: leaf
+next {"threadId":1}
+...stopped
+stackTrace {"threadId":1}
+stepOut {"threadId":1}
+...stopped
+stackTrace {"threadId":1}
+next {"threadId":1,"granularity":"statement"}
+...stopped
+stackTrace {"threadId":1}
+stepIn {"threadId":1}
+...stopped
+stackTrace {"threadId":1}
+stepIn {"threadId":1,"granularity":"instruction"}
+...stopped
+stackTrace {"threadId":1,"levels":1}
+next {"threadId":1,"granularity":"instruction"}
+...stopped
+stackTrace {"threadId":1,"levels":1}
+!next {"threadId":17}
+!next {"threadId":"1"}
+!next {}
+
+== frames_in_words
+program: calls
+stopped: leaf
+stackTrace {"threadId":1,"format":{"parameters":true,"parameterTypes":true,"parameterNames":true,"parameterValues":true}}
+stackTrace {"threadId":1,"startFrame":1,"format":{"parameters":true,"parameterTypes":true}}
+stackTrace {"threadId":1,"format":{"parameters":true,"parameterNames":true}}
+stackTrace {"threadId":1,"format":{"parameters":true,"parameterNames":true,"parameterValues":true,"hex":true,"line":true,"module":true}}
+stackTrace {"threadId":1,"format":{"parameterNames":true}}
+stackTrace {"threadId":1,"startFrame":1,"levels":1}
+stackTrace {"threadId":1,"startFrame":5}
+stackTrace {"threadId":1,"levels":0}
+!scopes {"frameId":77}
+!scopes {}
+
+== threads_come_and_stop
+program: threads
+setFunctionBreakpoints {"breakpoints":[{"name":"meet"}]}
+configurationDone
+...stopped
+threads
+stackTrace {"threadId":1,"levels":1}
+setFunctionBreakpoints {"breakpoints":[]}
+continue {"threadId":1}
+...terminated
+threads
+
+== meanwhile
+program: going
+configurationDone
+rest 0.4
+threads
+!stackTrace {"threadId":1}
+!continue {"threadId":1}
+!scopes {"frameId":0}
+!evaluate {"expression":"count > 3"}
+!evaluate {"expression":"print count > 3","context":"repl"}
+!evaluate {"expression":"nosuch","context":"watch"}
+!evaluate {"expression":"info threads","context":"repl"}
+setBreakpoints {"source":{"path":"going.c"},"breakpoints":[{"line":4,"condition":"enough == 7"}]}
+!modules
+!loadedSources
+pause {"threadId":1}
+...stopped
+!stackTrace {"threadId":1,"startFrame":4,"levels":1}
+setBreakpoints {"source":{"path":"going.c"},"breakpoints":[{"line":4,"condition":"count > 5"}]}
+continue {"threadId":1}
+...stopped
+stackTrace {"threadId":1}
+evaluate {"expression":"count > 5","frameId":{frame 0}}
+setBreakpoints {"source":{"path":"going.c"},"breakpoints":[]}
+evaluate {"expression":"set var enough = 1","context":"repl"}
+continue {"threadId":1}
+...terminated
+
+== signals_stop_it
+program: signals
+launch {"program":"{program}","args":["x"]}
+configurationDone
+...stopped
+!exceptionInfo {"threadId":1}
+continue {"threadId":1}
+...stopped
+continue {"threadId":1}
+...stopped
+!exceptionInfo {"threadId":1}
+stackTrace {"threadId":1}
+continue {"threadId":1}
+!...terminated
+
+== it_goes_on_somewhere_else
+program: calls
+stopped: main
+!gotoTargets {"source":{"path":"calls.c"},"line":38}
+!gotoTargets {"source":{"path":"calls.c"},"line":5000}
+!goto {"threadId":1,"targetId":0}
+!...stopped
+!stackTrace {"threadId":1}
+!goto {"threadId":1,"targetId":9}
+next {"threadId":1}
+!...stopped
+!stackTrace {"threadId":1}
+
+== commands_of_a_person
+program: calls
+stopped: main
+evaluate {"expression":"info line main","context":"repl"}
+evaluate {"expression":"print 1\nprint 2","context":"repl"}
+evaluate {"expression":"nosuch","context":"repl"}
+evaluate {"expression":"print nosuch","context":"repl"}
+evaluate {"expression":"next","context":"repl"}
+...stopped
+evaluate {"expression":"step 2","context":"repl"}
+...stopped
+evaluate {"expression":"bt","context":"repl"}
+stackTrace {"threadId":1}
+evaluate {"expression":"info frame","context":"repl","frameId":{frame 0}}
+evaluate {"expression":"print $_","context":"repl"}
+evaluate {"expression":"define twice\nprint $arg0 * 2\nend\ntwice 21","context":"repl"}
+evaluate {"expression":"finish","context":"repl"}
+...stopped
+!evaluate {"expression":"1 + 1","context":"clipboard"}
+evaluate {"expression":"delete","context":"repl"}
+!evaluate {"expression":"echo caf\u00e9 \\n","context":"repl"}

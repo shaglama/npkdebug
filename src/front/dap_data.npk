@@ -1,0 +1,329 @@
+// Files, modules, memory and instructions for an editor that speaks DAP, and the exception that it has stopped for (plan doc 04 §8, WP-39).
+
+mod:dap_data;
+
+use "../io/text.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/names.npk".*;
+use "../io/paths.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/framing.npk".*;
+use "../cmd/disassemble.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../run/run_store.npk".*;
+use "../run/going.npk".*;
+use "../live/signals.npk".*;
+use "../live/signal_names.npk".*;
+use "../lang/exceptions.npk".*;
+use "../source/files.npk".*;
+use "../dwarf/lines.npk".*;
+use "../source/spots.npk".*;
+use "../image/symbols.npk".*;
+use "../image/image.npk".*;
+use "../insn/decode.npk".*;
+use "../value/value.npk".*;
+use "./json.npk".*;
+use "./mi_rows.npk".*;
+use "./adapter_store.npk".*;
+use "./dap_breaks.npk".*;
+use "../io/region.npk".*;
+use "../io/errors.npk".*;
+use "../cmd/running.npk".*;
+use "../run/forks.npk".*;
+use "../lang/npk.npk".*;
+
+// --- files and modules ------------------------------------------------------------------------------------------------------------------------
+
+func:last_part_of = string(string:path) never fails { int64:i = raw find_last_byte(path, 47u8); pass raw copy_of(raw from(path, i + 1i64)); };
+// `"source":{"name":"calls.c","path":"/…/calls.c"}`
+pub func:put_source = NIL(Desk->:d, Buf->:o, int64:file) never fails {
+    if (file == 0i64) { pass NIL; }
+    drop json_open(o, "source");
+    drop put_source_parts(d, o, file);
+    drop json_close(o);
+    pass NIL;
+};
+pub func:put_source_parts = NIL(Desk->:d, Buf->:o, int64:file) never fails {
+    string:path = raw whole_name(d, file);
+    drop json_text(o, "name", raw last_part_of(path));
+    drop json_text(o, "path", path);
+    pass NIL;
+};
+// The file that a request is about.
+pub func:path_given = string(Desk->:d, Json->:j, int64:a) never fails {
+    int64:s = raw in_json(j, a, "source");
+    string:path = raw text_in(j, s, "path");
+    if (path.len == 0i64) { path = raw text_in(j, s, "name"); }
+    if (path.len == 0i64) { drop wrong(d, Code.CliWords, "A source needs a 'path'."); }
+    pass path;
+};
+pub func:put_module = NIL(Desk->:d, Buf->:o, string:path, uint64:low, uint64:high) never fails {
+    drop json_text(o, "id", path);
+    drop json_text(o, "name", path);
+    if (!(raw begins(path, "system-supplied"))) { drop json_text(o, "path", path); }
+    if (high != 0u64) {
+        Buf:r = raw buf_new();
+        drop put_hex(@r, low);
+        drop put_byte(@r, 45u8);
+        drop put_hex(@r, high);
+        drop json_text(o, "addressRange", raw buf_take(@r));
+    }
+    pass NIL;
+};
+// The library that the kernel puts into each program, or 0.
+pub func:kernel_image = int64(Desk->:d) never fails {
+    for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].kind == ImageKind.Kernel && d.s.images[i].file >= 0i64) { pass i; } }
+    pass 0i64;
+};
+// The program and its libraries, from number `first` on and at most `most`, or all of them for 0.
+pub func:put_modules = NIL(Desk->:d, Buf->:o, int64:first, int64:most) never fails {
+    int64:n = 0i64;
+    drop json_list(o, "modules");
+    if (d.program.i != 0i64) {
+        if (first <= 0i64) { drop json_open(o, ""); drop put_module(d, o, raw copy_of(raw name_text(@d.s, d.s.images[d.program.i].path)), 0u64, 0u64); drop json_close(o); }
+        n = 1i64;
+    }
+    // The kernel's own comes behind the linker, as in gdb
+    int64:kernels = raw kernel_image(d);
+    for (int64:i in 0i64...(d.run.libraries.count + 1i64)) {
+        bool:own = i == 1i64 || (i == 0i64 && d.run.libraries.count == 0i64);
+        if (own && kernels > 0i64) {
+            if (n >= first && (most <= 0i64 || n - first < most)) { drop json_open(o, ""); drop put_module(d, o, raw copy_of(raw name_text(@d.s, d.s.images[kernels].path)), 0u64, 0u64); drop json_close(o); }
+            n = n + 1i64;
+        }
+        if (i >= d.run.libraries.count) { break; }
+        SharedLibrary:l = d.run.libraries[i];
+        if (n >= first && (most <= 0i64 || n - first < most)) { drop json_open(o, ""); drop put_module(d, o, raw copy_of(raw name_text(@d.s, l.path)), l.low, l.high); drop json_close(o); }
+        n = n + 1i64;
+    }
+    drop json_list_over(o);
+    drop json_number(o, "totalModules", n);
+    pass NIL;
+};
+// All source files that the debug information names, each once.
+pub func:put_sources = NIL(Desk->:d, Buf->:o) never fails {
+    drop json_list(o, "sources");
+    List<bool>:told = raw list_init::<bool>(d.src.files.count + 1i64);
+    for (int64:u in 1i64...d.s.units.count) {
+        UnitLines:l = raw files_of(@d.s, @d.names, @d.dw, @d.src, UnitId{ i: u });
+        while (told.count < d.src.files.count) decreases d.src.files.count - told.count { drop list_push(@told, false); }
+        for (int64:i in 0i64...l.file_count) {
+            int64:f = raw file_number(@d.src, l, i);
+            if (f == 0i64) { continue; }
+            if (told[d.src.files[f].first]) { continue; }
+            told[d.src.files[f].first] = true;
+            drop json_open(o, "");
+            drop put_source_parts(d, o, f);
+            drop json_close(o);
+        }
+    }
+    drop json_list_over(o);
+    pass NIL;
+};
+// What's in a source file, for an editor on another machine.
+pub func:put_content = NIL(Desk->:d, Buf->:o, string:path) never fails {
+    List<int64>:files = raw files_named(d, path);
+    string:where_ = is (files.count > 0i64) : raw whole_name(d, files[0i64]) : "";
+    if (where_.len == 0i64) { drop wrong_name(d, Code.NamePlace, "No source file named ", path, "."); pass NIL; }
+    FileBytes:m = raw file_bytes(where_);
+    if (m.fault != 0i64) { drop wrong_name(d, Code.NamePlace, "", where_, ": "); drop put(@d.said, raw errno_words(0i64 - m.fault)); drop put_byte(@d.said, 46u8); pass NIL; }
+    drop json_text(o, "content", raw text_at(m.held, 0i64, m.len));
+    drop file_free(@m);
+    pass NIL;
+};
+// The lines between two that have code, in order.
+pub func:lines_with_code = List<int64>(Desk->:d, string:path, int64:low, int64:high) never fails {
+    List<int64>:out = raw list_init::<int64>(16i64);
+    List<int64>:files = raw files_named(d, path);
+    if (files.count == 0i64) { drop wrong_name(d, Code.NamePlace, "No source file named ", path, "."); pass out; }
+    if (high < low || low < 0i64 || high - low > 10000000i64) { pass out; }
+    List<bool>:some = raw list_init::<bool>((high - low) + 1i64);
+    for (int64:i in low...(high + 1i64)) { drop list_push(@some, false); }
+    for (int64:u in 1i64...d.s.units.count) {
+        if (d.s.units[u].lines_at < 0i64) { continue; }
+        UnitLines:l = raw lines_of(@d.s, @d.names, @d.dw, @d.src, UnitId{ i: u });
+        for (int64:k in l.first...(l.first + l.count)) {
+            LineRow:x = d.src.rows[k];
+            int64:line = x.line => int64;
+            if (line < low || line > high || x.ends || x.joined) { continue; }
+            for (int64:i in 0i64...files.count) { if (raw same_file(d, x.file => int64, files[i])) { some[line - low] = true; break; } }
+        }
+    }
+    for (int64:i in 0i64...some.count) { if (some[i]) { drop list_push(@out, low + i); } }
+    pass out;
+};
+
+// --- memory -----------------------------------------------------------------------------------------------------------------------------------
+
+// `0x401136`, or a number without that in front.
+pub func:address_of_text = Number(string:t) never fails {
+    bool:hex = (raw begins(t, "0x")) || (raw begins(t, "0X"));
+    Number:n = raw digits(t, is (hex) : 2i64 : 0i64, is (hex) : 16u64 : 10u64);
+    if (n.len == 0i64 || n.len + (is (hex) : 2i64 : 0i64) != t.len) { n.good = false; }
+    pass n;
+};
+func:address_given = uint64(Desk->:d, Json->:j, int64:a) never fails {
+    string:words = raw text_in(j, a, "memoryReference");
+    Number:n = raw address_of_text(words);
+    if (!n.good) { drop wrong_name(d, Code.CliWords, "Not an address: '", words, "'."); pass 0u64; }
+    pass n.value +% ((raw number_in_json(j, a, "offset", 0i64)) =>! uint64);
+};
+fixed int64:MOST_BYTES = 16777216i64;        // at once. An editor asks for a screenful
+// As much as there is. What's behind the first byte that can't be read is counted only.
+pub func:read_memory_for = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    uint64:at = raw address_given(d, j, a);
+    if (d.failed) { pass NIL; }
+    int64:count = raw number_in_json(j, a, "count", 0i64);
+    if (count < 0i64 || count > MOST_BYTES) { drop wrong(d, Code.CliWords, "So many bytes can't be read at once."); pass NIL; }
+    Block:b = raw block_new(count + 8i64);
+    defer { drop block_free(@b); }
+    int64:got = is (count > 0i64) : raw memory(d, at, b, 0i64, count) : 0i64;
+    if (got <= 0i64 && count > 0i64) { Buf:w = raw buf_new(); drop put_hex(@w, at); drop wrong_name(d, Code.RunMemory, "Cannot access memory at address ", raw buf_take(@w), ""); pass NIL; }
+    drop json_hex(o, "address", at);
+    drop json_name(o, "data");
+    drop put_byte(o, 34u8);
+    drop put_base64(o, raw text_at(b, 0i64, got));
+    drop put_byte(o, 34u8);
+    if (got < count) { drop json_number(o, "unreadableBytes", count - got); }
+    pass NIL;
+};
+pub func:write_memory_for = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    uint64:at = raw address_given(d, j, a);
+    if (d.failed) { pass NIL; }
+    Buf:w = raw buf_new();
+    defer { drop buf_free(@w); }
+    if (!(raw bytes_of_base64(raw text_in(j, a, "data"), @w))) { drop wrong(d, Code.CliWords, "The data isn't in base64."); pass NIL; }
+    Block:b = raw block_new(w.len + 8i64);
+    defer { drop block_free(@b); }
+    for (int64:i in 0i64...w.len) { drop put8(b, i, raw byte_at(raw buf_view(@w), i)); }
+    if (w.len > 0i64) { discard(raw change_memory(d, at, b, 0i64, w.len)); }
+    if (d.failed) { pass NIL; }
+    drop changed_program(d);
+    drop json_number(o, "bytesWritten", w.len);
+    pass NIL;
+};
+
+// --- instructions -----------------------------------------------------------------------------------------------------------------------------
+
+func:put_no_insn = NIL(Buf->:o, uint64:at) never fails {
+    drop json_open(o, "");
+    drop json_hex(o, "address", at);
+    drop json_text(o, "instruction", "(nothing can be read here)");
+    drop json_text(o, "presentationHint", "invalid");
+    drop json_close(o);
+    pass NIL;
+};
+// Exactly as many as were asked for. Before the first that's known and behind the last, there are some without a meaning.
+pub func:disassemble_for = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    uint64:at = raw address_given(d, j, a);
+    if (d.failed) { pass NIL; }
+    int64:count = raw number_in_json(j, a, "instructionCount", 0i64);
+    int64:skip = raw number_in_json(j, a, "instructionOffset", 0i64);
+    bool:names = !((raw kind_in(j, raw in_json(j, a, "resolveSymbols"))) == JsonKind.No);
+    if (count < 0i64 || count > 1000000i64 || skip > 1000000i64 || skip < 0i64 - 1000000i64) { drop wrong(d, Code.CliWords, "So many instructions can't be read at once."); pass NIL; }
+    int64:missing = 0i64;
+    if (skip < 0i64) {
+        // The code in front is read from where a name begins
+        uint64:from_ = raw insns_before(d, at, 0i64 - skip);
+        d.failed = false;
+        int64:n = 0i64;
+        uint64:k = from_;
+        while (k < at) unbounded { Insn:x = raw insn_at(d, k); if (d.failed || x.len == 0i64) { d.failed = false; break; } k = k +% (x.len =>! uint64); n = n + 1i64; }       // each round goes on to a higher address
+        missing = (0i64 - skip) - n;
+        at = from_;
+        skip = 0i64;
+    }
+    while (skip > 0i64) decreases skip { Insn:x = raw insn_at(d, at); if (d.failed || x.len == 0i64) { break; } at = at +% (x.len =>! uint64); skip = skip - 1i64; }
+    d.failed = false;
+    drop json_list(o, "instructions");
+    int64:last_file = 0i64;
+    int64:last_line = 0i64;
+    bool:over = false;
+    for (int64:i in 0i64...count) {
+        if (i < missing) { drop put_no_insn(o, at -% ((missing - i) =>! uint64)); continue; }
+        if (!over) {
+            Insn:x = raw insn_at(d, at);
+            if (!d.failed && x.len > 0i64) {
+                drop json_open(o, "");
+                drop json_hex(o, "address", at);
+                Buf:t = raw buf_new();
+                drop put_bytes(d, @t, at, x.len);
+                // gdb's own way: all digits without a blank
+                Buf:plain = raw buf_new();
+                for (int64:k in 0i64...t.len) { uint8:c = raw byte_at(raw buf_view(@t), k); if (!(raw is_blank(c))) { drop put_byte(@plain, c); } }
+                drop json_text(o, "instructionBytes", raw buf_take(@plain));
+                drop buf_clear(@t);
+                drop put_insn(d, @t, @x, at);
+                drop json_text(o, "instruction", raw buf_take(@t));
+                if (names) {
+                    Named:n = raw symbol_at(@d.s, @d.f, at, true);
+                    if (n.symbol.i != 0i64) { if (n.offset == 0u64) { drop json_text(o, "symbol", raw symbol_name(@d.s, @d.f, n.image, n.symbol)); } }
+                }
+                Here:h = raw here_at(d, at);
+                if (h.line.line != 0i64 && h.line.file != 0i64) {
+                    drop json_number(o, "line", raw line_told(d, h.line.line));
+                    // The file is the same as before, unless it's given again
+                    if (h.line.file != last_file) { drop json_open(o, "location"); drop put_source_parts(d, o, h.line.file); drop json_close(o); last_file = h.line.file; }
+                }
+                drop json_close(o);
+                at = at +% (x.len =>! uint64);
+                continue;
+            }
+            d.failed = false;
+            over = true;
+        }
+        drop put_no_insn(o, at);
+        at = at +% 1u64;
+    }
+    drop json_list_over(o);
+    pass NIL;
+};
+
+// --- exceptions -------------------------------------------------------------------------------------------------------------------------------
+
+// What it has stopped for, in words: a signal, an exception of C++, a trap of Nitpick. Nothing if it's for something else.
+pub func:exception_words = string(Desk->:d) never fails {
+    if (d.run.why == Why.Signal) {
+        int64:row = raw signal_row(d.run.signal);
+        pass is (row < 0i64) : raw numbered("Signal ", d.run.signal) : string_concat(string_concat(raw signal_name(row), ": "), raw signal_words(row));
+    }
+    if (d.run.why != Why.Place || d.run.hits.count == 0i64) { pass ""; }
+    StopKind:k = d.s.stops[d.run.hits[0i64]].kind;
+    if (raw is_npk_catch(k)) { string:what = raw error_words(d, raw trapped(d)); d.failed = false; pass string_concat(is (k == StopKind.CatchTrap) : "trap " : "failsafe for ", what); }
+    if (raw is_thrown(k)) {
+        string:type = raw thrown_type(d);
+        d.failed = false;
+        pass string_concat(is (k == StopKind.CatchThrow) : "Thrown: " : is (k == StopKind.CatchCatch) : "Caught: " : "Thrown again: ", raw either(type.len > 0i64, type, "an exception"));
+    }
+    pass "";
+};
+pub func:put_exception = NIL(Desk->:d, Buf->:o) never fails {
+    string:words = raw exception_words(d);
+    if (words.len == 0i64) { drop wrong(d, Code.RunNoProgram, "It hasn't stopped for an exception."); pass NIL; }
+    string:id = "";
+    bool:dies = false;
+    if (d.run.why == Why.Signal) { int64:row = raw signal_row(d.run.signal); id = is (row < 0i64) : "?" : raw signal_name(row); dies = true; }
+    else if (raw is_npk_catch(d.s.stops[d.run.hits[0i64]].kind)) { id = raw error_words(d, raw trapped(d)); d.failed = false; }
+    else { string:type = raw thrown_type(d); d.failed = false; id = raw either(type.len > 0i64, type, words); }
+    drop json_text(o, "exceptionId", id);
+    drop json_text(o, "description", words);
+    drop json_text(o, "breakMode", is (dies) : "unhandled" : "always");
+    pass NIL;
+};
+
+// --- reading what's there ---------------------------------------------------------------------------------------------------------------------
+
+// What can be read from a file without waiting, or nothing.
+pub func:read_there = string(int64:file) never fails {
+    Block:b = raw block_new(16400i64);
+    defer { drop block_free(@b); }
+    drop poll_row(b, 0i64, file, 1u16);
+    if ((raw k_poll(b, 1i64, 0i64)) <= 0i64) { pass ""; }
+    if (((raw poll_news(b, 0i64)) & 1u16) == 0u16) { pass ""; }
+    int64:n = raw k_read(file, b.at, 16384i64);
+    pass is (n <= 0i64) : "" : raw copy_of(raw text_at(b, 0i64, n));
+};

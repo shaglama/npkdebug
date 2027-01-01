@@ -1,0 +1,274 @@
+// JSON, read and written (plan doc 04 §8, WP-39). An editor speaks DAP in it.
+//
+// What's read stays one text. Each value is a row with where it lies in there, so nothing is copied that nobody asks for.
+
+mod:json;
+
+use "../io/text.npk".*;
+use "./records.npk".*;
+
+// --- reading ----------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:JsonKind = { Null; Yes; No; Number; Text; List; Object; };
+#[derive(Copy)]
+pub struct:JsonValue = {
+    JsonKind:kind;
+    int64:low;                   // its text: of one in quotes, what's between them
+    int64:high;
+    int64:key_low;               // what it's called in the object around it, between the quotes
+    int64:key_high;
+    int64:first;                 // the first value in it, or -1
+    int64:next;                  // the one behind it, or -1
+};
+pub struct:Json = { string:text; List<JsonValue>:values; int64:at; bool:bad; };
+fixed int64:DEEPEST = 100i64;    // gdb's own messages are 6 deep. More would only fill our stack
+
+func:skip_blanks = NIL(Json->:j) never fails {
+    while (j.at < j.text.len) decreases j.text.len - j.at { uint8:c = raw here(j); if (c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8) { break; } j.at = j.at + 1i64; }
+    pass NIL;
+};
+func:here = uint8(Json->:j) never fails { pass raw byte_at(string_from_bytes(j.text.ptr, j.text.len), j.at); };
+func:wrong_here = NIL(Json->:j) never fails { j.bad = true; j.at = j.text.len; pass NIL; };
+
+// Goes over a text in quotes, whose first one is next. Where it ends is `at - 1` then.
+func:skip_text = NIL(Json->:j) never fails {
+    j.at = j.at + 1i64;
+    while (j.at < j.text.len) decreases j.text.len - j.at {
+        uint8:c = raw here(j);
+        if (c == 34u8) { j.at = j.at + 1i64; pass NIL; }
+        if (c < 32u8) { break; }
+        j.at = j.at + (is (c == 92u8 && j.at + 1i64 < j.text.len) : 2i64 : 1i64);
+    }
+    drop wrong_here(j);
+    pass NIL;
+};
+func:is_plain = bool(uint8:c) pure never fails { pass (raw is_letter(c)) || (raw is_digit(c)) || c == 43u8 || c == 45u8 || c == 46u8; };
+// One value with all that's in it: its row, or -1.
+func:read_value = int64(Json->:j, int64:depth) never fails {
+    drop skip_blanks(j);
+    if (j.at >= j.text.len || depth > DEEPEST) { drop wrong_here(j); pass 0i64 - 1i64; }
+    uint8:c = raw here(j);
+    JsonValue:v = JsonValue{ kind: JsonKind.Null, low: j.at, high: j.at, key_low: 0i64, key_high: 0i64, first: 0i64 - 1i64, next: 0i64 - 1i64 };
+    int64:row = j.values.count;
+    drop list_push(@j.values, v);
+    if (c == 34u8) {
+        drop skip_text(j);
+        if (j.bad) { pass row; }
+        v.kind = JsonKind.Text;
+        v.low = v.low + 1i64;
+        v.high = j.at - 1i64;
+    }
+    else if (c == 123u8 || c == 91u8) {
+        bool:named = c == 123u8;
+        uint8:end_ = is (named) : 125u8 : 93u8;
+        v.kind = is (named) : JsonKind.Object : JsonKind.List;
+        j.at = j.at + 1i64;
+        drop skip_blanks(j);
+        int64:last = 0i64 - 1i64;
+        bool:over = (raw here(j)) == end_;
+        if (over) { j.at = j.at + 1i64; }
+        while (!over && !j.bad) unbounded {                    // each round takes a value, or all that's left
+            int64:key_low = 0i64;
+            int64:key_high = 0i64;
+            if (named) {
+                drop skip_blanks(j);
+                if ((raw here(j)) != 34u8) { drop wrong_here(j); break; }
+                key_low = j.at + 1i64;
+                drop skip_text(j);
+                key_high = j.at - 1i64;
+                drop skip_blanks(j);
+                if ((raw here(j)) != 58u8) { drop wrong_here(j); break; }
+                j.at = j.at + 1i64;
+            }
+            int64:one = raw read_value(j, depth + 1i64);
+            if (j.bad) { break; }
+            j.values[one].key_low = key_low;
+            j.values[one].key_high = key_high;
+            if (last < 0i64) { v.first = one; } else { j.values[last].next = one; }
+            last = one;
+            drop skip_blanks(j);
+            uint8:behind = raw here(j);
+            if (behind != 44u8 && behind != end_) { drop wrong_here(j); break; }
+            j.at = j.at + 1i64;
+            over = behind == end_;
+        }
+        v.high = j.at;
+    }
+    else {
+        while (j.at < j.text.len) decreases j.text.len - j.at { if (!(raw is_plain(raw here(j)))) { break; } j.at = j.at + 1i64; }
+        string:w = raw copy_of(raw part(string_from_bytes(j.text.ptr, j.text.len), v.low, j.at));
+        v.high = j.at;
+        if (raw same(w, "true")) { v.kind = JsonKind.Yes; }
+        else if (raw same(w, "false")) { v.kind = JsonKind.No; }
+        else if (raw same(w, "null")) { v.kind = JsonKind.Null; }
+        else if (w.len > 0i64 && ((raw is_digit(c)) || c == 45u8)) { v.kind = JsonKind.Number; }
+        else { drop wrong_here(j); }
+    }
+    j.values[row] = v;
+    pass row;
+};
+// Row 0 is the whole. With `bad` it isn't JSON.
+pub func:read_json = Json(string:text) never fails {
+    Json:j = Json{ text: raw copy_of(text), values: raw list_init::<JsonValue>(32i64), at: 0i64, bad: false };
+    discard(raw read_value(@j, 0i64));
+    drop skip_blanks(@j);
+    if (j.at < j.text.len) { j.bad = true; }
+    if (j.bad) { drop list_clear(@j.values); drop list_push(@j.values, JsonValue{ kind: JsonKind.Null, low: 0i64, high: 0i64, key_low: 0i64, key_high: 0i64, first: 0i64 - 1i64, next: 0i64 - 1i64 }); }
+    pass j;
+};
+
+// What an object has under a name, or -1. Also -1 if it isn't an object, or there's only `null`.
+pub func:in_json = int64(Json->:j, int64:of, string:key) never fails {
+    if (of < 0i64 || of >= j.values.count) { pass 0i64 - 1i64; }
+    if (j.values[of].kind != JsonKind.Object) { pass 0i64 - 1i64; }
+    int64:i = j.values[of].first;
+    while (i >= 0i64) unbounded {                              // rows only go on to later ones
+        if (raw same(raw part(string_from_bytes(j.text.ptr, j.text.len), j.values[i].key_low, j.values[i].key_high), key)) { pass is (j.values[i].kind == JsonKind.Null) : 0i64 - 1i64 : i; }
+        i = j.values[i].next;
+    }
+    pass 0i64 - 1i64;
+};
+pub func:kind_in = JsonKind(Json->:j, int64:row) never fails { pass is (row < 0i64 || row >= j.values.count) : JsonKind.Null : j.values[row].kind; };
+pub func:first_in = int64(Json->:j, int64:row) never fails { pass is (row < 0i64 || row >= j.values.count) : 0i64 - 1i64 : j.values[row].first; };
+pub func:next_in = int64(Json->:j, int64:row) never fails { pass is (row < 0i64 || row >= j.values.count) : 0i64 - 1i64 : j.values[row].next; };
+pub func:is_yes = bool(Json->:j, int64:of, string:key) never fails { pass (raw kind_in(j, raw in_json(j, of, key))) == JsonKind.Yes; };
+
+// Four digits of a `\uXXXX`, or -1.
+func:unit_at = int64(string:t, int64:at) never fails {
+    if (at + 4i64 > t.len) { pass 0i64 - 1i64; }
+    Number:n = raw digits(raw part(t, at, at + 4i64), 0i64, 16u64);
+    pass is (n.good && n.len == 4i64) : n.value =>! int64 : 0i64 - 1i64;
+};
+pub func:put_utf8 = NIL(Buf->:o, int64:c) never fails {
+    if (c < 128i64) { drop put_byte(o, c =>! uint8); pass NIL; }
+    if (c < 2048i64) { drop put_byte(o, (192i64 | (c >> 6i64)) =>! uint8); drop put_byte(o, (128i64 | (c & 63i64)) =>! uint8); pass NIL; }
+    if (c < 65536i64) { drop put_byte(o, (224i64 | (c >> 12i64)) =>! uint8); }
+    else { drop put_byte(o, (240i64 | (c >> 18i64)) =>! uint8); drop put_byte(o, (128i64 | ((c >> 12i64) & 63i64)) =>! uint8); }
+    drop put_byte(o, (128i64 | ((c >> 6i64) & 63i64)) =>! uint8);
+    drop put_byte(o, (128i64 | (c & 63i64)) =>! uint8);
+    pass NIL;
+};
+func:without_escapes = string(string:t) never fails {
+    Buf:o = raw buf_new();
+    int64:i = 0i64;
+    while (i < t.len) decreases t.len - i {
+        uint8:c = raw byte_at(t, i);
+        i = i + 1i64;
+        if (c != 92u8 || i >= t.len) { drop put_byte(@o, c); continue; }
+        c = raw byte_at(t, i);
+        i = i + 1i64;
+        if (c != 117u8) { drop put_byte(@o, is (c == 110u8) : 10u8 : is (c == 116u8) : 9u8 : is (c == 114u8) : 13u8 : is (c == 98u8) : 8u8 : is (c == 102u8) : 12u8 : c); continue; }
+        int64:u = raw unit_at(t, i);
+        if (u < 0i64) { continue; }
+        i = i + 4i64;
+        if (u >= 55296i64 && u < 56320i64) {
+            // The first half of one that needs two
+            int64:second = is ((raw byte_at(t, i)) == 92u8 && (raw byte_at(t, i + 1i64)) == 117u8) : raw unit_at(t, i + 2i64) : 0i64 - 1i64;
+            if (second >= 56320i64 && second < 57344i64) { u = 65536i64 + ((u - 55296i64) * 1024i64) + (second - 56320i64); i = i + 6i64; } else { u = 65533i64; }
+        }
+        else if (u >= 56320i64 && u < 57344i64) { u = 65533i64; }
+        drop put_utf8(@o, u);
+    }
+    pass raw buf_take(@o);
+};
+// A text or a number as it's written, or "" if there's neither.
+pub func:text_of_json = string(Json->:j, int64:row) never fails {
+    JsonKind:k = raw kind_in(j, row);
+    if (k != JsonKind.Text && k != JsonKind.Number) { pass ""; }
+    string:t = raw copy_of(raw part(string_from_bytes(j.text.ptr, j.text.len), j.values[row].low, j.values[row].high));
+    pass is (k == JsonKind.Text) : raw without_escapes(t) : raw copy_of(t);
+};
+pub func:text_in = string(Json->:j, int64:of, string:key) never fails { pass raw text_of_json(j, raw in_json(j, of, key)); };
+// A whole number. What's behind its point doesn't count, and one that's too large is the largest.
+pub func:number_of_json = int64(Json->:j, int64:row, int64:otherwise) never fails {
+    if ((raw kind_in(j, row)) != JsonKind.Number) { pass otherwise; }
+    string:t = raw copy_of(raw part(string_from_bytes(j.text.ptr, j.text.len), j.values[row].low, j.values[row].high));
+    bool:minus = (raw byte_at(t, 0i64)) == 45u8;
+    Number:n = raw digits(t, is (minus) : 1i64 : 0i64, 10u64);
+    int64:v = is (!n.good || n.value > 9223372036854775807u64) : 9223372036854775807i64 : n.value =>! int64;
+    pass is (minus) : 0i64 - v : v;
+};
+pub func:number_in_json = int64(Json->:j, int64:of, string:key, int64:otherwise) never fails { pass raw number_of_json(j, raw in_json(j, of, key), otherwise); };
+
+// --- writing ----------------------------------------------------------------------------------------------------------------------------------
+
+// How long the character of UTF-8 is that begins here, or 0 if it's none.
+func:utf8_len = int64(string:t, int64:at) never fails {
+    uint8:c = raw byte_at(t, at);
+    if (c < 128u8) { pass 1i64; }
+    int64:n = is (c >= 194u8 && c < 224u8) : 2i64 : is (c >= 224u8 && c < 240u8) : 3i64 : is (c >= 240u8 && c < 245u8) : 4i64 : 0i64;
+    if (n == 0i64 || at + n > t.len) { pass 0i64; }
+    for (int64:k in 1i64...n) { if (((raw byte_at(t, at + k)) & 192u8) != 128u8) { pass 0i64; } }
+    uint8:second = raw byte_at(t, at + 1i64);
+    if ((c == 224u8 && second < 160u8) || (c == 237u8 && second >= 160u8) || (c == 240u8 && second < 144u8) || (c == 244u8 && second >= 144u8)) { pass 0i64; }
+    pass n;
+};
+// A text in quotes. Bytes that aren't UTF-8 become the sign for that.
+pub func:put_json_text = NIL(Buf->:o, string:t) never fails {
+    drop put_byte(o, 34u8);
+    int64:i = 0i64;
+    while (i < t.len) decreases t.len - i {
+        uint8:c = raw byte_at(t, i);
+        int64:n = raw utf8_len(t, i);
+        if (c == 34u8 || c == 92u8) { drop put_byte(o, 92u8); drop put_byte(o, c); }
+        else if (c == 10u8) { drop put(o, "\\n"); }
+        else if (c == 9u8) { drop put(o, "\\t"); }
+        else if (c < 32u8 || c == 127u8) { drop put(o, "\\u"); drop put_base(o, c => uint64, 16u64, 4i64); }
+        else if (n == 0i64) { drop put(o, "\\ufffd"); }
+        else { drop put(o, raw part(t, i, i + n)); }
+        i = i + (is (n == 0i64) : 1i64 : n);
+    }
+    drop put_byte(o, 34u8);
+    pass NIL;
+};
+// `"name":`, behind a comma if it isn't the first. In a list there's no name.
+pub func:json_name = NIL(Buf->:o, string:name) never fails {
+    drop put_comma(o);
+    if (name.len > 0i64) { drop put_byte(o, 34u8); drop put(o, name); drop put(o, "\":"); }
+    pass NIL;
+};
+pub func:json_text = NIL(Buf->:o, string:name, string:value) never fails { drop json_name(o, name); drop put_json_text(o, value); pass NIL; };
+pub func:json_number = NIL(Buf->:o, string:name, int64:n) never fails { drop json_name(o, name); drop put_signed(o, n); pass NIL; };
+pub func:json_yes = NIL(Buf->:o, string:name, bool:yes) never fails { drop json_name(o, name); drop put(o, is (yes) : "true" : "false"); pass NIL; };
+// An address, which is a text there.
+pub func:json_hex = NIL(Buf->:o, string:name, uint64:n) never fails { drop json_name(o, name); drop put_byte(o, 34u8); drop put_hex(o, n); drop put_byte(o, 34u8); pass NIL; };
+pub func:json_open = NIL(Buf->:o, string:name) never fails { drop json_name(o, name); drop put_byte(o, 123u8); pass NIL; };
+pub func:json_close = NIL(Buf->:o) never fails { drop put_byte(o, 125u8); pass NIL; };
+pub func:json_list = NIL(Buf->:o, string:name) never fails { drop json_name(o, name); drop put_byte(o, 91u8); pass NIL; };
+pub func:json_list_over = NIL(Buf->:o) never fails { drop put_byte(o, 93u8); pass NIL; };
+
+// --- bytes as text ----------------------------------------------------------------------------------------------------------------------------
+
+fixed string:SIXTY_FOUR = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+pub func:put_base64 = NIL(Buf->:o, string:bytes) never fails {
+    int64:i = 0i64;
+    while (i < bytes.len) decreases bytes.len - i {
+        int64:left = bytes.len - i;
+        int64:n = ((raw byte_at(bytes, i)) => int64) * 65536i64;
+        if (left > 1i64) { n = n + (((raw byte_at(bytes, i + 1i64)) => int64) * 256i64); }
+        if (left > 2i64) { n = n + ((raw byte_at(bytes, i + 2i64)) => int64); }
+        drop put_byte(o, raw byte_at(SIXTY_FOUR, n >> 18i64));
+        drop put_byte(o, raw byte_at(SIXTY_FOUR, (n >> 12i64) & 63i64));
+        drop put_byte(o, is (left > 1i64) : raw byte_at(SIXTY_FOUR, (n >> 6i64) & 63i64) : 61u8);
+        drop put_byte(o, is (left > 2i64) : raw byte_at(SIXTY_FOUR, n & 63i64) : 61u8);
+        i = i + (is (left < 3i64) : left : 3i64);
+    }
+    pass NIL;
+};
+// The bytes of such a text. False if it's none.
+pub func:bytes_of_base64 = bool(string:t, Buf->:out) never fails {
+    int64:len = t.len;
+    while (len > 0i64) decreases len { if ((raw byte_at(t, len - 1i64)) != 61u8) { break; } len = len - 1i64; }
+    if (t.len - len > 2i64 || len % 4i64 == 1i64) { pass false; }
+    int64:held = 0i64;
+    int64:bits = 0i64;
+    for (int64:i in 0i64...len) {
+        int64:n = raw find_byte(SIXTY_FOUR, raw byte_at(t, i), 0i64);
+        if (n < 0i64) { pass false; }
+        held = ((held & 255i64) * 64i64) + n;
+        bits = bits + 6i64;
+        if (bits >= 8i64) { bits = bits - 8i64; drop put_byte(out, ((held >> bits) & 255i64) =>! uint8); }
+    }
+    pass true;
+};

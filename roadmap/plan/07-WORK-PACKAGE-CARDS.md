@@ -551,6 +551,10 @@ Many settings were taken and shown, and nothing came of them. Each has been trie
 
 **Done when** VS Code's own test client gets through a session.
 
+**As built.** The program always goes on in the background, so `adapter_waits()` listens to it, to the editor and to what the program writes at the same time. A request uses the same functions as a person's command. `dap_events.npk` compares what's there with what was told, as for MI. Whatever can be opened gets a number in `holders`: a value in memory is read again when it's opened, any other is kept in `ValueStore.held`, and all numbers go when the program goes on. The program writes to a pair of pseudo-terminal files that npkdebug holds, for through a pipe its lines would come late, and reads from `/dev/null`. `pause` stops all threads with `PTRACE_INTERRUPT`, so no signal is needed.
+
+`tests/dap.py` has 36 talks with both debuggers and compares 497 answers. Each message is checked against the protocol's schema, which gdb's own messages don't always fit. Messages that make no sense found that `1 + 1 + …` with 5,000 parts ended npkdebug, and the talks that an `enum class` with a sign was shown without it. VS Code's test client wasn't tried: it needs Node.
+
 ### WP-40 — The full screen
 
 **Read.** Doc 04 §8. `../nitpick-tui` for terminals.

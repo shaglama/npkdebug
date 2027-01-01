@@ -28,6 +28,7 @@ use "./cmd/beginning.npk".*;
 use "./source/list.npk".*;
 use "./front/colours.npk".*;
 use "./front/mi.npk".*;
+use "./front/dap.npk".*;
 use "./front/front_store.npk".*;
 
 // Writes one text to standard output or standard error, and ends.
@@ -93,6 +94,7 @@ async func:main = int32(cstring[]:argv) {
     drop settings_begin(@d);
     drop look_at_terminal(@d);
     if (d.s.options.interface == Interface.Mi) { drop machine_begin(@d); }
+    if (d.s.options.interface == Interface.Dap) { drop adapter_begin(@d); d.s.options.quiet = true; }
     if (d.s.options.batch) { drop set_value(@d, S_HEIGHT, "unlimited"); drop set_value(@d, S_WIDTH, "unlimited"); } else { drop note_size(@d); }
     d.front.settled = d.front.kind != Front.Person;
     drop variables_begin(@d);
@@ -140,6 +142,7 @@ async func:main = int32(cstring[]:argv) {
     if (!d.quit) { drop read_settings_here(@d); }
     drop do_work(@d, false);
     if (d.front.kind == Front.Machine && !d.quit) { drop serve_machine(@d); }
+    else if (d.front.kind == Front.Adapter) { if (!d.quit) { drop serve_adapter(@d); } }
     else if (!d.s.options.batch && !d.quit) { drop listen(@d); }
     drop leave_all(@d);
     drop write_out(@d);

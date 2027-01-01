@@ -47,11 +47,14 @@ pub func:news_from = News(Live->:l, int64:task) never fails {
 // Waits for a child's news or for something to read from `other`, at most `ms`, or for ever with -1. The answer is 1 for
 // a child, 2 for the other, 3 for both and 0 for neither. Several children tell once, so all have to be asked; and what
 // was told may be known already, so there may be no news after all.
-pub func:wait_for_any = int64(Live->:l, int64:other, int64:ms) never fails {
+pub func:wait_for_any = int64(Live->:l, int64:other, int64:ms) never fails { pass raw wait_for_these(l, other, 0i64 - 1i64, ms); };
+// The same with a third one, which counts as 4. Nobody is waited for where there's -1.
+pub func:wait_for_these = int64(Live->:l, int64:other, int64:third, int64:ms) never fails {
     drop poll_row(l.words, (W_POLL / 8i64), l.news, 1u16);
-    int64:rows = 1i64;
-    if (other >= 0i64) { drop poll_row(l.words, (W_POLL / 8i64) + 1i64, other, 1u16); rows = 2i64; }
-    Block:from_there = Block{ at: l.words.at + W_POLL, len: 16i64 };
+    drop poll_row(l.words, (W_POLL / 8i64) + 1i64, other, 1u16);
+    drop poll_row(l.words, (W_POLL / 8i64) + 2i64, third, 1u16);
+    int64:rows = 3i64;
+    Block:from_there = Block{ at: l.words.at + W_POLL, len: 24i64 };
     int64:n = raw k_poll(from_there, rows, ms);
     if (n <= 0i64) { pass 0i64; }
     int64:r = 0i64;
@@ -60,6 +63,7 @@ pub func:wait_for_any = int64(Live->:l, int64:other, int64:ms) never fails {
         int64:taken = raw k_read(l.news, l.words.at + W_NEWS, 128i64);
         if (taken < 0i64) { }                                                     // somebody was quicker: they're asked all the same
     }
-    if (rows == 2i64 && (raw poll_news(from_there, 1i64)) != 0u16) { r = r + 2i64; }
+    if (other >= 0i64 && (raw poll_news(from_there, 1i64)) != 0u16) { r = r + 2i64; }
+    if (third >= 0i64 && (raw poll_news(from_there, 2i64)) != 0u16) { r = r + 4i64; }
     pass r;
 };

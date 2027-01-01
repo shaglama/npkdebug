@@ -1,0 +1,350 @@
+// Breakpoints as an editor that speaks DAP asks for them (plan doc 04 §8, WP-39): for each source file, and for functions, instructions,
+// exceptions and data, it gives the whole list again whenever one of them changes. What was there already stays what it is.
+
+mod:dap_breaks;
+
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../io/paths.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/breaks.npk".*;
+use "../cmd/running.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../run/run_store.npk".*;
+use "../run/spaces.npk".*;
+use "../run/stops.npk".*;
+use "../run/watched.npk".*;
+use "../lang/exceptions.npk".*;
+use "../source/files.npk".*;
+use "../source/spots.npk".*;
+use "../value/value.npk".*;
+use "../value/print_type.npk".*;
+use "../dwarf/types.npk".*;
+use "./front_store.npk".*;
+use "./adapter_store.npk".*;
+use "./json.npk".*;
+use "./mi.npk".*;
+use "./mi_rows.npk".*;
+use "./dap_values.npk".*;
+use "./dap_data.npk".*;
+use "./dap_events.npk".*;
+use "../run/forks.npk".*;
+use "../expr/eval.npk".*;
+
+// --- how one looks ----------------------------------------------------------------------------------------------------------------------------
+
+// `{"id":1,"verified":true,"source":{…},"line":8,"instructionReference":"0x401181"}`
+pub func:put_breakpoint = NIL(Desk->:d, Buf->:o, int64:row) never fails {
+    Stop:t = d.s.stops[row];
+    drop json_open(o, "");
+    drop json_number(o, "id", t.number);
+    bool:found = t.location_count > 0i64 || (raw is_watch(t.kind)) || ((raw is_catch(t.kind)) && !(raw is_thrown(t.kind))) || ((raw is_thrown(t.kind)) && (raw is_thrown_somewhere(d, t.kind)));
+    drop json_yes(o, "verified", found);
+    if (!found) { drop json_text(o, "reason", "pending"); drop json_close(o); pass NIL; }
+    if (t.location_count > 0i64) { drop put_location(d, o, d.s.locations[t.first_location.i]); }
+    drop json_close(o);
+    pass NIL;
+};
+func:put_location = NIL(Desk->:d, Buf->:o, Location:l) never fails {
+    int64:here_ = d.run.here_space;
+    int64:i = raw inferior_numbered(d, l.inferior);
+    if (i >= 0i64) { drop enter_space(d, d.run.inferiors[i].space); }
+    if (l.line > 0i64 && l.file.i != 0i64 && !l.resolver) { drop put_source(d, o, raw file_of_place(d, l)); drop json_number(o, "line", raw line_told(d, l.line)); }
+    drop json_hex(o, "instructionReference", l.address);
+    drop enter_space(d, here_);
+    pass NIL;
+};
+// The editor may count lines from 0.
+pub func:line_told = int64(Desk->:d, int64:line) never fails { pass line - (1i64 - d.dap.first_line); };
+pub func:line_meant = int64(Desk->:d, int64:line) never fails { pass line + (1i64 - d.dap.first_line); };
+
+// --- making them ------------------------------------------------------------------------------------------------------------------------------
+
+func:same_words = bool(Desk->:d, int64:i, AskedBy:by, string:file, string:words) never fails {
+    AdapterStop->:x = @d.dap.stops[i];
+    pass x.by == by && (raw same(string_from_bytes(x.file.ptr, x.file.len), file)) && (raw same(string_from_bytes(x.words.ptr, x.words.len), words));
+};
+// One of a list: it stays, or it's made. `command` makes it, or nothing does if `place` has the words for a breakpoint.
+func:make_one = NIL(Desk->:d, Buf->:o, Json->:j, int64:given, AskedBy:by, string:file, string:place, string:command, string:words) never fails {
+    string:condition = raw text_in(j, given, "condition");
+    string:hits = raw text_in(j, given, "hitCondition");
+    string:message = raw text_in(j, given, "logMessage");
+    int64:k = 0i64 - 1i64;
+    for (int64:i in 0i64...d.dap.stops.count) { if (k < 0i64 && !d.dap.stops[i].named && (raw same_words(d, i, by, file, words)) && (raw stop_with(d, d.dap.stops[i].number)) != 0i64) { k = i; } }
+    int64:row = 0i64;
+    d.failed = false;
+    if (k < 0i64) {
+        int64:last = d.s.last_stop_number;
+        int64:from_ = d.out.len;
+        string:was = raw copy_of(raw text_value(d, S_BREAKPOINT_PENDING));
+        drop set_value(d, S_BREAKPOINT_PENDING, "on");
+        d.held = d.held + 1i64;
+        if (command.len > 0i64) { drop have_done(d, command, false); if (!d.failed && d.s.last_stop_number > last) { row = raw stop_with(d, d.s.last_stop_number); } }
+        else { row = raw make_break(d, place, StopKind.Break, false, true); }
+        d.held = d.held - 1i64;
+        drop buf_truncate(@d.out, from_);
+        drop set_value(d, S_BREAKPOINT_PENDING, was);
+        if (d.failed || row == 0i64) { drop say_why_not(d, o, "It can't be made."); pass NIL; }
+        drop list_push(@d.dap.stops, AdapterStop{ number: d.s.stops[row].number, by: by, file: raw copy_of(file), words: raw copy_of(words), message: "", named: true });
+        k = d.dap.stops.count - 1i64;
+    }
+    else { row = raw stop_with(d, d.dap.stops[k].number); d.dap.stops[k].named = true; }
+    d.dap.stops[k].message = raw copy_of(message);
+    // A condition that means nothing is the fault of this one alone
+    string:had = raw stop_text(d, d.s.stops[row].condition);
+    if (!(raw same(had, condition))) {
+        drop have_done(d, string_concat(string_concat(raw numbered("condition ", d.s.stops[row].number), " "), condition), false);
+        if (d.failed) { drop say_why_not(d, o, ""); drop delete_stop(d, raw stop_with(d, d.dap.stops[k].number)); discard(raw list_remove(@d.dap.stops, k)); pass NIL; }
+    }
+    if (hits.len > 0i64) {
+        Mark:m = raw values_mark(d);
+        ValueId:v = raw value_of_words(d, hits);
+        int64:n = 0i64;
+        if (!d.failed) { int128:x = raw number_in(d, v); if (x > 0i128 && x < 1000000000i128) { n = x =>! int64; } }
+        drop values_drop(d, m);
+        if (d.failed) { drop say_why_not(d, o, ""); drop delete_stop(d, raw stop_with(d, d.dap.stops[k].number)); discard(raw list_remove(@d.dap.stops, k)); pass NIL; }
+        d.s.stops[row].ignore = n;
+    }
+    else { d.s.stops[row].ignore = 0i64; }
+    drop put_breakpoint(d, o, row);
+    pass NIL;
+};
+func:say_why_not = NIL(Desk->:d, Buf->:o, string:otherwise) never fails {
+    string:why = is (d.failed && d.said.len > 0i64) : raw buf_copy(@d.said) : raw copy_of(otherwise);
+    d.failed = false;
+    drop json_open(o, "");
+    drop json_yes(o, "verified", false);
+    drop json_text(o, "reason", "failed");
+    drop json_text(o, "message", why);
+    drop json_close(o);
+    pass NIL;
+};
+// Before a list is gone through, and after: whatever wasn't named goes.
+func:begin_list = NIL(Desk->:d, AskedBy:by, string:file) never fails {
+    d.front.quiet = true;
+    for (int64:i in 0i64...d.dap.stops.count) { d.dap.stops[i].named = !(d.dap.stops[i].by == by && (raw same(string_from_bytes(d.dap.stops[i].file.ptr, d.dap.stops[i].file.len), file))); }
+    pass NIL;
+};
+func:end_list = NIL(Desk->:d) never fails {
+    int64:i = 0i64;
+    while (i < d.dap.stops.count) decreases d.dap.stops.count - i {
+        if (d.dap.stops[i].named) { i = i + 1i64; continue; }
+        int64:row = raw stop_with(d, d.dap.stops[i].number);
+        if (row != 0i64) { drop delete_stop(d, row); }
+        discard(raw list_remove(@d.dap.stops, i));
+    }
+    drop note_stops_told(d);
+    d.front.quiet = false;
+    pass NIL;
+};
+
+// A name of a file in an explicit place. With a blank in it, it needs quotes.
+func:file_word = string(string:path) never fails {
+    if ((raw find_byte(path, 32u8, 0i64)) < 0i64 && (raw find_byte(path, 34u8, 0i64)) < 0i64) { pass raw copy_of(path); }
+    Buf:b = raw buf_new();
+    drop put_byte(@b, 34u8);
+    for (int64:i in 0i64...path.len) { uint8:c = raw byte_at(path, i); if (c == 34u8 || c == 92u8) { drop put_byte(@b, 92u8); } drop put_byte(@b, c); }
+    drop put_byte(@b, 34u8);
+    pass raw buf_take(@b);
+};
+pub func:set_breakpoints = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    string:path = raw path_given(d, j, a);
+    if (d.failed) { pass NIL; }
+    drop begin_list(d, AskedBy.Source, path);
+    drop json_list(o, "breakpoints");
+    int64:i = raw first_in(j, raw in_json(j, a, "breakpoints"));
+    while (i >= 0i64) unbounded {                              // rows only go on to later ones
+        int64:line = raw line_meant(d, raw number_in_json(j, i, "line", 0i64));
+        string:words = raw numbered("-line ", line);
+        drop make_one(d, o, j, i, AskedBy.Source, path, string_concat(string_concat(string_concat("-source ", raw file_word(path)), " "), words), "", words);
+        i = raw next_in(j, i);
+    }
+    drop json_list_over(o);
+    drop end_list(d);
+    pass NIL;
+};
+pub func:set_function_breakpoints = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    drop begin_list(d, AskedBy.Function, "");
+    drop json_list(o, "breakpoints");
+    int64:i = raw first_in(j, raw in_json(j, a, "breakpoints"));
+    while (i >= 0i64) unbounded {                              // rows only go on to later ones
+        string:name = raw text_in(j, i, "name");
+        // `file.c:name` and `file.c:12` are understood too
+        bool:plain = (raw find(name, ":", 0i64)) < 0i64 || (raw find(name, "::", 0i64)) >= 0i64;
+        drop make_one(d, o, j, i, AskedBy.Function, "", is (plain && (raw byte_at(name, 0i64)) != 42u8) : string_concat("-function ", name) : raw copy_of(name), "", name);
+        i = raw next_in(j, i);
+    }
+    drop json_list_over(o);
+    drop end_list(d);
+    pass NIL;
+};
+pub func:set_instruction_breakpoints = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    drop begin_list(d, AskedBy.Instruction, "");
+    drop json_list(o, "breakpoints");
+    int64:i = raw first_in(j, raw in_json(j, a, "breakpoints"));
+    while (i >= 0i64) unbounded {                              // rows only go on to later ones
+        Number:n = raw address_of_text(raw text_in(j, i, "instructionReference"));
+        Buf:w = raw buf_new();
+        drop put_byte(@w, 42u8);
+        drop put_hex(@w, n.value +% ((raw number_in_json(j, i, "offset", 0i64)) =>! uint64));
+        string:words = raw buf_take(@w);
+        drop make_one(d, o, j, i, AskedBy.Instruction, "", words, "", words);
+        i = raw next_in(j, i);
+    }
+    drop json_list_over(o);
+    drop end_list(d);
+    pass NIL;
+};
+
+// The exceptions that an editor has a switch for, and what makes a catchpoint of each.
+fixed string[5]:FILTERS = ["throw", "rethrow", "catch", "trap", "failsafe"];
+fixed string[5]:FILTER_WORDS = ["C++ exceptions, when thrown", "C++ exceptions, when re-thrown", "C++ exceptions, when caught", "Nitpick's traps", "Nitpick's errors that reach failsafe"];
+pub func:put_filters = NIL(Buf->:o) never fails {
+    drop json_list(o, "exceptionBreakpointFilters");
+    for (int64:i in 0i64...5i64) {
+        drop json_open(o, "");
+        drop json_text(o, "filter", FILTERS[i]);
+        drop json_text(o, "label", FILTER_WORDS[i]);
+        drop json_yes(o, "supportsCondition", true);
+        drop json_close(o);
+    }
+    drop json_list_over(o);
+    pass NIL;
+};
+func:one_filter = NIL(Desk->:d, Buf->:o, Json->:j, int64:given, string:name) never fails {
+    for (int64:i in 0i64...5i64) { if (raw same(FILTERS[i], name)) { drop make_one(d, o, j, given, AskedBy.Exception, "", "", string_concat("catch ", name), name); pass NIL; } }
+    drop wrong_name(d, Code.CliWords, "Invalid exception filter name: ", name, "");
+    drop say_why_not(d, o, "");
+    pass NIL;
+};
+pub func:set_exception_breakpoints = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    drop begin_list(d, AskedBy.Exception, "");
+    drop json_list(o, "breakpoints");
+    int64:i = raw first_in(j, raw in_json(j, a, "filters"));
+    while (i >= 0i64) unbounded { drop one_filter(d, o, j, 0i64 - 1i64, raw text_of_json(j, i)); i = raw next_in(j, i); }           // rows only go on to later ones
+    i = raw first_in(j, raw in_json(j, a, "filterOptions"));
+    while (i >= 0i64) unbounded { drop one_filter(d, o, j, i, raw text_in(j, i, "filterId")); i = raw next_in(j, i); }              // the same
+    drop json_list_over(o);
+    drop end_list(d);
+    pass NIL;
+};
+
+// --- data -------------------------------------------------------------------------------------------------------------------------------------
+
+// Whether something can be watched, and by what words. It's watched where it lies now, also when its function has ended.
+pub func:data_breakpoint_info = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    string:name = raw text_in(j, a, "name");
+    Mark:m = raw values_mark(d);
+    ValueId:v = raw value_meant(d, j, a, name);
+    string:why = "";
+    if (d.failed) { why = raw buf_copy(@d.said); d.failed = false; }
+    else {
+        uint64:at = raw address_to_watch(d, v);
+        if (d.failed) { why = "It isn't in memory, so nobody can watch it."; d.failed = false; }
+        else {
+            TypeId:t = raw value_type(d, v);
+            Buf:w = raw buf_new();
+            drop put(@w, "*(");
+            drop put(@w, raw type_text_of(d, t, "*"));
+            drop put(@w, ") ");
+            drop put_hex(@w, at);
+            string:words = raw buf_take(@w);
+            drop json_text(o, "dataId", words);
+            Buf:says = raw buf_new();
+            drop put(@says, name);
+            drop put(@says, " (");
+            drop put_signed(@says, raw type_size(d, t));
+            drop put(@says, " bytes at ");
+            drop put_hex(@says, at);
+            drop put(@says, ")");
+            drop json_text(o, "description", raw buf_take(@says));
+            drop json_list(o, "accessTypes");
+            drop json_text(o, "", "read");
+            drop json_text(o, "", "write");
+            drop json_text(o, "", "readWrite");
+            drop json_list_over(o);
+            drop json_yes(o, "canPersist", false);
+        }
+    }
+    drop values_drop(d, m);
+    if (why.len > 0i64) { drop json_name(o, "dataId"); drop put(o, "null"); drop json_text(o, "description", why); }
+    pass NIL;
+};
+func:address_to_watch = uint64(Desk->:d, ValueId:given) never fails {
+    ValueId:v = given;
+    if (raw is_reference_kind(raw value_kind(d, v))) { v = raw followed_reference(d, v); if (d.failed) { pass 0u64; } }
+    if (d.s.values[v.i].whereabouts != Whereabouts.Memory || d.s.values[v.i].bit_len != 0i32) { drop wrong(d, Code.ExprNoPlace, "Attempt to take address of value not located in memory."); pass 0u64; }
+    pass d.s.values[v.i].address;
+};
+pub func:set_data_breakpoints = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    drop begin_list(d, AskedBy.Data, "");
+    drop json_list(o, "breakpoints");
+    int64:i = raw first_in(j, raw in_json(j, a, "breakpoints"));
+    while (i >= 0i64) unbounded {                              // rows only go on to later ones
+        string:how = raw text_in(j, i, "accessType");
+        string:command = string_concat(string_concat(is (raw same(how, "read")) : "rwatch" : is (raw same(how, "readWrite")) : "awatch" : "watch", " "), raw text_in(j, i, "dataId"));
+        drop make_one(d, o, j, i, AskedBy.Data, "", "", command, command);
+        i = raw next_in(j, i);
+    }
+    drop json_list_over(o);
+    drop end_list(d);
+    pass NIL;
+};
+
+// --- where they can be ------------------------------------------------------------------------------------------------------------------------
+
+// The lines of a stretch of source text that have code.
+pub func:breakpoint_locations = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    string:path = raw path_given(d, j, a);
+    if (d.failed) { pass NIL; }
+    int64:low = raw line_meant(d, raw number_in_json(j, a, "line", 1i64));
+    int64:high = raw line_meant(d, raw number_in_json(j, a, "endLine", raw line_told(d, low)));
+    List<int64>:lines = raw lines_with_code(d, path, low, high);
+    if (d.failed) { pass NIL; }
+    drop json_list(o, "breakpoints");
+    for (int64:i in 0i64...lines.count) { drop json_open(o, ""); drop json_number(o, "line", raw line_told(d, lines[i])); drop json_close(o); }
+    drop json_list_over(o);
+    pass NIL;
+};
+
+// --- log points -------------------------------------------------------------------------------------------------------------------------------
+
+// Whether a breakpoint only says something. If so, what it says is in `text`: what stands in braces is worked out.
+pub func:says_message = bool(Desk->:d, int64:number, string->:text) never fails {
+    int64:k = 0i64 - 1i64;
+    for (int64:i in 0i64...d.dap.stops.count) { if (d.dap.stops[i].number == number && d.dap.stops[i].message.len > 0i64) { k = i; } }
+    if (k < 0i64) { pass false; }
+    string:message = raw copy_of(d.dap.stops[k].message);
+    Buf:o = raw buf_new();
+    int64:at = 0i64;
+    while (at < message.len) decreases message.len - at {
+        uint8:c = raw byte_at(message, at);
+        uint8:next = raw byte_at(message, at + 1i64);
+        if ((c == 123u8 || c == 125u8) && next == c) { drop put_byte(@o, c); at = at + 2i64; continue; }
+        int64:ends = is (c == 123u8) : raw end_of_braces(message, at) : 0i64 - 1i64;
+        if (ends < 0i64) { drop put_byte(@o, c); at = at + 1i64; continue; }
+        Mark:m = raw values_mark(d);
+        ValueId:v = raw value_of_words(d, raw copy_of(raw part(message, at + 1i64, ends)));
+        if (!d.failed) { drop put_text_of_value(d, @o, v); }
+        if (d.failed) { drop put_byte(@o, 60u8); drop put(@o, raw buf_view(@d.said)); drop put_byte(@o, 62u8); d.failed = false; }
+        drop values_drop(d, m);
+        at = ends + 1i64;
+    }
+    drop put_byte(@o, 10u8);
+    <-text = raw buf_take(@o);
+    pass true;
+};
+// Where the brace is closed that's opened at `at`, or -1.
+func:end_of_braces = int64(string:t, int64:at) never fails {
+    int64:deep = 0i64;
+    for (int64:i in at...t.len) {
+        uint8:c = raw byte_at(t, i);
+        if (c == 123u8) { deep = deep + 1i64; }
+        if (c == 125u8) { deep = deep - 1i64; if (deep == 0i64) { pass i; } }
+    }
+    pass 0i64 - 1i64;
+};

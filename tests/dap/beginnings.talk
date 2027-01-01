@@ -1,0 +1,97 @@
+# How a program begins, and how it ends
+
+== it_says_what_it_can_do
+!initialize {"clientID":"tests","adapterID":"npkdebug"}
+launch {"program":"{program}"}
+configurationDone
+...terminated
+
+== a_program_runs_to_its_end
+program: talking
+!cancel {"requestId":1}
+launch {"program":"{program}","args":["one","two words","\ud83d\ude00 caf\u00e9","$HOME 'x' \"y\" *"],"env":{"WORD":"g\u00fcltig"},"cwd":"/"}
+configurationDone
+...terminated
+threads
+!stackTrace {"threadId":1}
+!continue {"threadId":1}
+
+== it_stops_at_once
+program: values
+launch {"program":"{program}","stopOnEntry":true}
+configurationDone
+...stopped
+threads
+!stackTrace {"threadId":1,"levels":1}
+setFunctionBreakpoints {"breakpoints":[{"name":"main"}]}
+continue {"threadId":1}
+...stopped
+stackTrace {"threadId":1}
+terminate
+!...terminated
+
+== it_stops_in_main
+program: calls
+launch {"program":"{program}","stopAtBeginningOfMainSubprogram":true,"args":["x"]}
+configurationDone
+...stopped
+stackTrace {"threadId":1}
+evaluate {"expression":"argc","frameId":{frame 0}}
+evaluate {"expression":"argv[1]","frameId":{frame 0}}
+continue {"threadId":1}
+...terminated
+
+== a_program_that_is_not_there
+!launch {"program":"/nosuch/program"}
+
+== a_program_that_nobody_names
+!launch {}
+
+== it_is_attached_to
+program: going
+attach {"pid":{pid}}
+configurationDone
+...stopped
+threads
+setFunctionBreakpoints {"breakpoints":[{"name":"tick"}]}
+continue {"threadId":1}
+...stopped
+stackTrace {"threadId":1,"levels":1}
+disconnect
+
+== the_editor_goes_while_it_runs
+program: going
+configurationDone
+rest 0.3
+threads
+
+== nobody_to_attach_to
+!attach {"pid":999999999}
+!configurationDone
+!begun
+!threads
+!attach {"nothing":1}
+!begun
+
+== a_core_file_is_looked_at
+program: calls
+!attach {"program":"{program}","coreFile":"{core}"}
+!configurationDone
+!...stopped
+!begun
+!threads
+!stackTrace {"threadId":1,"levels":2}
+!evaluate {"expression":"n * 2","frameId":{frame 0}}
+!next {"threadId":1}
+!disconnect
+
+== it_begins_again
+program: calls
+launch {"program":"{program}"}
+setFunctionBreakpoints {"breakpoints":[{"name":"leaf","condition":"n == 3"}]}
+configurationDone
+...stopped
+!restart {"arguments":{"args":["another"]}}
+!...stopped
+stackTrace {"threadId":1}
+!evaluate {"expression":"argv[1]","frameId":{frame 1}}

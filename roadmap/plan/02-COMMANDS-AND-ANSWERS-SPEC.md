@@ -207,6 +207,15 @@ The number, the address unless the frame is at the start of a line, the function
 
 **Over MI** (`DIFFERS` in `tests/mi.py`): `-interpreter-exec mi2` ends gdb itself, if it was begun with `-i=mi` (B). `-stack-select-frame 9` makes up a frame at address 9, and `-list-thread-groups i1 i2` finds neither (A). A structure in a container has no value, where npkdebug says `{...}` as anywhere else (A). Python's part of MI isn't there (`-var-set-visualizer`, `-enable-frame-filters` does nothing). On a processor with a shadow stack gdb has the register `pl3_ssp`, and npkdebug doesn't yet.
 
+**Over DAP** (the lines with `!` in `tests/dap/*.talk`, and `WORDS` in `tests/dap.py`), where gdb:
+
+- gives no list of variables at all if one of them can't be read, and none of a `std::map` or `std::set`. Of a `std::unordered_map` it shows the first key only. A union without a name is left out (A, C);
+- calls every breakpoint pending up to the start, and begins a program that isn't there without a word (A, C);
+- can't do `exceptionInfo`, `goto`, `restart`, data breakpoints and core files. A stop for a signal is called `signal` there, where the protocol has the word `exception` (C);
+- refuses `evaluate`, `modules` and `variables` while the program goes on (C);
+- leaves the folder out of a file's path in `disassemble`, gives fewer instructions than were asked for, and begins in the middle of one if `instructionOffset` is below 0 (A);
+- puts the length of the whole word into `completions`, so the editor replaces too much. It wants 0 as the exit code of a program that was killed, and sends `process` with a word that the protocol doesn't have (A).
+
 **At a terminal**, where a case can't go: gdb takes a comment behind `#` in assembly for instructions, and finds no numbers with their type in Rust, no comments inside of others, and hardly anything in Nitpick. There, source text has colours of its own (`tests/questions/own-colours.txt`, C and D). In `tests/terminal.py`: Ctrl-C that stops the program also ends a loop that would let it go on at once (D). gdb goes on in the loop, and there's no way out of it. When a program in the background stops while somebody types, the half typed line comes again below what's said, and gdb leaves the prompt empty until the next key (C).
 
 **While a program goes on** (`tests/commands.py background`): if the debugger writes into a variable that it watches, gdb forgets what was there, and says `Old value = <unreadable>` at the next change (A).

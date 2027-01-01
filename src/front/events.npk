@@ -18,6 +18,7 @@ use "../run/going.npk".*;
 use "./front_store.npk".*;
 use "./records.npk".*;
 use "./mi_rows.npk".*;
+use "./dap_events.npk".*;
 use "../io/names.npk".*;
 use "../run/stops.npk".*;
 
@@ -32,6 +33,7 @@ pub func:write_record = NIL(Desk->:d, Buf->:o) never fails {
 };
 // Text in one of MI's streams, a record for each line: ~ for what's said, & for what's wrong.
 pub func:stream = NIL(Desk->:d, uint8:sign, Buf->:w) never fails {
+    if (d.front.kind == Front.Adapter) { drop adapter_writes(d, w, sign == 38u8); pass NIL; }
     if (w.len == 0i64) { pass NIL; }
     Buf:o = raw buf_new();
     int64:at = 0i64;
@@ -51,6 +53,7 @@ pub func:stream = NIL(Desk->:d, uint8:sign, Buf->:w) never fails {
 };
 // What was said, between what has begun and what's over.
 pub func:write_for_program = NIL(Desk->:d) never fails {
+    if (d.front.kind == Front.Adapter) { drop adapter_tells_begun(d); if (d.held == 0i64) { drop adapter_writes(d, @d.out, false); } drop adapter_tells_over(d); pass NIL; }
     drop tell_begun(d);
     drop stream(d, 126u8, @d.out);
     drop tell_over(d);
@@ -59,12 +62,12 @@ pub func:write_for_program = NIL(Desk->:d) never fails {
 
 // --- comparing --------------------------------------------------------------------------------------------------------------------------------
 
-func:lives_on = bool(Desk->:d, int64:row) never fails { pass d.s.threads[row].state != RunState.Gone && d.s.processes[d.s.threads[row].process.i].id != 0i64 && !d.s.processes[d.s.threads[row].process.i].resting; };
-func:pid_of = int64(Desk->:d, int64:i) never fails { ProcId:p = d.run.inferiors[i].process; pass is (p.i == 0i64) : 0i64 : d.s.processes[p.i].id; };
-func:inferior_row = int64(Desk->:d, int64:number) never fails { for (int64:i in 0i64...d.run.inferiors.count) { if (d.run.inferiors[i].number == number) { pass i; } } pass 0i64 - 1i64; };
+pub func:lives_on = bool(Desk->:d, int64:row) never fails { pass d.s.threads[row].state != RunState.Gone && d.s.processes[d.s.threads[row].process.i].id != 0i64 && !d.s.processes[d.s.threads[row].process.i].resting; };
+pub func:pid_of = int64(Desk->:d, int64:i) never fails { ProcId:p = d.run.inferiors[i].process; pass is (p.i == 0i64) : 0i64 : d.s.processes[p.i].id; };
+pub func:inferior_row = int64(Desk->:d, int64:number) never fails { for (int64:i in 0i64...d.run.inferiors.count) { if (d.run.inferiors[i].number == number) { pass i; } } pass 0i64 - 1i64; };
 
-func:told_thread = bool(Desk->:d, int64:row) never fails { for (int64:i in 0i64...d.front.threads.count) { if (d.front.threads[i].row == row) { pass true; } } pass false; };
-func:told_inferior = int64(Desk->:d, int64:number) never fails { for (int64:i in 0i64...d.front.inferiors.count) { if (d.front.inferiors[i].number == number) { pass i; } } pass 0i64 - 1i64; };
+pub func:told_thread = bool(Desk->:d, int64:row) never fails { for (int64:i in 0i64...d.front.threads.count) { if (d.front.threads[i].row == row) { pass true; } } pass false; };
+pub func:told_inferior = int64(Desk->:d, int64:number) never fails { for (int64:i in 0i64...d.front.inferiors.count) { if (d.front.inferiors[i].number == number) { pass i; } } pass 0i64 - 1i64; };
 func:put_group = NIL(Buf->:o, string:name, int64:number) never fails { drop put_comma(o); drop put(o, name); drop put(o, "=\"i"); drop put_signed(o, number); drop put_byte(o, 34u8); pass NIL; };
 
 pub func:put_library = NIL(Buf->:o, string:path, uint64:low, uint64:high, int64:inferior, bool:loaded) never fails {
@@ -90,7 +93,7 @@ func:library_record = NIL(Desk->:d, ToldLibrary->:x, bool:came) never fails {
     drop buf_free(@o);
     pass NIL;
 };
-func:is_library = bool(Desk->:d, int64:i, ToldLibrary->:x) never fails {
+pub func:is_library = bool(Desk->:d, int64:i, ToldLibrary->:x) never fails {
     SharedLibrary:l = d.run.libraries[i];
     int64:now = raw pid_of(d, raw inferior_here(d));
     // What another run had is another library, even at the same place
@@ -99,6 +102,7 @@ func:is_library = bool(Desk->:d, int64:i, ToldLibrary->:x) never fails {
 
 // Programs, threads, libraries and breakpoints that nobody has been told about yet, and breakpoints that aren't as they were.
 pub func:tell_begun = NIL(Desk->:d) never fails {
+    if (d.front.kind == Front.Adapter) { drop adapter_tells_begun(d); pass NIL; }
     if (d.front.kind == Front.Person || d.front.passing) { pass NIL; }
     Buf:o = raw buf_new();
     for (int64:i in 0i64...d.run.inferiors.count) {
@@ -180,6 +184,7 @@ pub func:tell_begun = NIL(Desk->:d) never fails {
 };
 // And those that are gone.
 pub func:tell_over = NIL(Desk->:d) never fails {
+    if (d.front.kind == Front.Adapter) { drop adapter_tells_over(d); pass NIL; }
     if (d.front.kind == Front.Person || d.front.passing) { pass NIL; }
     Buf:o = raw buf_new();
     int64:i = 0i64;
@@ -248,6 +253,7 @@ pub func:note_written = NIL(Desk->:d, uint64:at, int64:n) never fails {
 
 // A setting gets another value. `value` is still the new one alone.
 pub func:note_setting = NIL(Desk->:d, int64:id, string:value) never fails {
+    if (d.front.kind == Front.Adapter) { pass NIL; }
     if (!d.front.settled || d.front.quiet || d.held > 0i64) { pass NIL; }
     if (raw same(string_from_bytes(d.values[id].ptr, d.values[id].len), value)) { pass NIL; }
     Buf:o = raw buf_new();
@@ -264,6 +270,7 @@ pub func:note_setting = NIL(Desk->:d, int64:id, string:value) never fails {
 
 // The program goes on now. For the command that did it this is the answer.
 pub func:tell_running = NIL(Desk->:d) never fails {
+    if (d.front.kind == Front.Adapter) { drop adapter_tells_running(d); pass NIL; }
     if (d.front.kind == Front.Person || d.run.in_call > 0i64) { pass NIL; }
     drop write_for_program(d);
     Buf:o = raw buf_new();
@@ -286,6 +293,7 @@ pub func:tell_running = NIL(Desk->:d) never fails {
 };
 // It has stopped. Why, is written down now, and told when the command is done.
 pub func:note_stopped = NIL(Desk->:d) never fails {
+    if (d.front.kind == Front.Adapter) { drop adapter_notes_stopped(d); pass NIL; }
     if (d.front.kind == Front.Person) { pass NIL; }
     drop tell_begun(d);
     Buf:o = raw buf_new();
@@ -296,6 +304,7 @@ pub func:note_stopped = NIL(Desk->:d) never fails {
 };
 // The desk knows why it has stopped.
 pub func:tell_stopped = NIL(Desk->:d) never fails {
+    if (d.front.kind == Front.Adapter) { drop adapter_tells_stopped(d); pass NIL; }
     if (d.front.kind == Front.Person) { pass NIL; }
     if (d.front.brief && (d.run.why == Why.Trap || d.run.why == Why.Step || d.run.why == Why.Back)) { drop buf_clear(@d.out); }
     drop tell_begun(d);

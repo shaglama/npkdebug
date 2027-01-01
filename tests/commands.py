@@ -599,6 +599,32 @@ def refused(ours):
     return asked, wrong
 
 
+def deep(ours):
+    """Expressions with many thousand parts. One beside the other they count as in gdb, and too many inside each other are an error."""
+    long = ["1" + " + 1" * 50000, "1" + ", 1" * 50000, "7" + " * 1 - 0" * 20000, "1" + " && 1" * 20000, "$a = 1" + ", $a = $a + 1" * 9000]
+    nested = [f(n) for n in (3000, 60000) for f in (lambda n: "(" * n + "1" + ")" * n, lambda n: "- " * n + "1", lambda n: "!" * n + "1", lambda n: "*" * n + "1", lambda n: "1 ? " * n + "1" + " : 0" * n, lambda n: "$a = " * n + "1",
+                                                    lambda n: "(int)" * n + "1", lambda n: "$a" + "[0]" * n, lambda n: "$a" + ".b" * n, lambda n: "sizeof " * n + "1", lambda n: "1" + " + (1" * n + ")" * n, lambda n: "(" * n, lambda n: "{" * n)]
+    wrong = []
+    with tempfile.TemporaryDirectory(prefix="npkdebug-deep-") as folder:
+        def said(tool, program, e):
+            path = pathlib.Path(folder, f"{abs(hash((e, program, tool[0])))}.gdb")
+            path.write_text(f"print {e}\necho @@@\n")
+            words = [*tool, "-q", "-nx", "-batch", "-ex", f"source {path}", "-ex", "echo @@still here", str(harness.build(program))]
+            r = subprocess.run(words, capture_output=True, text=True, env=ENV, errors="replace", timeout=120)
+            return (r.stdout.split("@@")[0].strip(), "@@still here" in r.stdout, r.stderr.replace(str(path), "FILE")[:300])
+
+        for e in long:
+            theirs, mine = said(["gdb"], "calls", e), said(ours, "calls", e)
+            if theirs != mine:
+                wrong.append((f"deep: print {e[:30]}…", str(theirs)[:200], str(mine)[:200]))
+        for program in ("calls", "rusty"):
+            for e in nested:
+                there, goes_on, _ = said(ours, program, e)
+                if not goes_on:
+                    wrong.append((f"deep: in {program}: print {e[:30]}…", "(it goes on)", there or "it has ended"))
+    return len(long) + 2 * len(nested), wrong
+
+
 OWN_RECORDED = harness.ROOT / "tests/questions/own-colours.txt"
 
 
@@ -986,7 +1012,7 @@ def main():
     if a.only:
         talks_.TALKS = {k: v for k, v in talks_.TALKS.items() if any(w in k for w in a.only.split(","))}
         assert talks_.TALKS, f"no talk has {a.only} in its name"
-    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "typed": typed, "ways": ways, "narrow": narrow, "libraries": libraries, "beginnings": beginnings, "options": options, "refused": refused, "headers": headers, "own": own_colours, "terminals": terminals, "background": background, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
+    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "typed": typed, "ways": ways, "narrow": narrow, "libraries": libraries, "beginnings": beginnings, "options": options, "refused": refused, "deep": deep, "headers": headers, "own": own_colours, "terminals": terminals, "background": background, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
     bad = 0
     chosen = a.parts or list(parts)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:

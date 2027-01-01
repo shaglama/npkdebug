@@ -59,6 +59,7 @@ use "./prompts.npk".*;
 use "../front/events.npk".*;
 use "../front/front_store.npk".*;
 use "../front/mi.npk".*;
+use "../front/dap.npk".*;
 use "../live/wait.npk".*;
 use "../run/spaces.npk".*;
 
@@ -320,6 +321,8 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
     // `continue &`: others are done while the program goes on
     bool:behind_all = (raw ends_in(words, "&")) && (raw lets_go(m.id));
     if (behind_all) { words = raw copy_of(raw trim(raw part(words, 0i64, words.len - 1i64))); d.run.background = true; }
+    // An editor is heard all the time
+    if (d.front.kind == Front.Adapter && !d.run.meanwhile && (raw lets_go(m.id)) && m.id != C_ATTACH) { behind_all = true; d.run.background = true; }
     defer { if (behind_all) { d.run.background = false; } }
     if (d.run.meanwhile && !(raw can_look_on(m.id))) { drop rest_meanwhile(d); }
     // A prompt has a blank at its end, as a rule
@@ -624,6 +627,7 @@ pub func:listen = NIL(Desk->:d) never fails {
 // answer is whether it's news of the program.
 pub func:wait_meanwhile = bool(Desk->:d) never fails {
     if (d.quit) { pass false; }
+    if (d.front.kind == Front.Adapter) { pass raw adapter_waits(d); }
     // Lines of a script come first, and then what stands on the command line
     if ((raw lines_wait(d)) || d.work_at < d.s.options.work.count) { pass (raw wait_for_any(@d.g.live, 0i64 - 1i64, 1i64)) == 1i64; }
     if (d.s.options.batch) { d.quit = true; pass false; }
@@ -655,7 +659,8 @@ pub func:do_meanwhile = NIL(Desk->:d) never fails {
     if (d.run.picked_inferior >= 0i64 && d.run.picked_inferior < d.run.inferiors.count) { drop rest_meanwhile(d); drop enter_inferior(d, d.run.picked_inferior); }
     if (d.run.picked.i != 0i64 && d.run.picked.i != by.i) { if (raw lives(d, d.run.picked.i)) { drop come_to(d, d.run.picked); } }
     bool:answered = d.front.answered;
-    if (raw lines_wait(d)) {
+    if (d.front.kind == Front.Adapter) { drop adapter_does(d); }
+    else if (raw lines_wait(d)) {
         // The line of the command that lets the program go stands in front of them
         Line:last = raw list_pop(@d.lines);
         bool:bad = false;

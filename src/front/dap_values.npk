@@ -1,0 +1,643 @@
+// Frames, lists of variables and values for an editor that speaks DAP (plan doc 04 §8, WP-39).
+//
+// Whatever can be opened gets a number. A value that lies in memory is read again when it's opened, and any other is kept. All numbers go
+// when the program goes on.
+
+mod:dap_values;
+
+use "../io/text.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/framing.npk".*;
+use "../cmd/running.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../run/run_store.npk".*;
+use "../run/going.npk".*;
+use "../run/spaces.npk".*;
+use "../run/forks.npk".*;
+use "../stack/frames.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/eval.npk".*;
+use "../expr/parser.npk".*;
+use "../dwarf/types.npk".*;
+use "../lang/cpp.npk".*;
+use "../lang/cpp_names.npk".*;
+use "../value/value.npk".*;
+use "../value/value_store.npk".*;
+use "../value/register_value.npk".*;
+use "../value/print_value.npk".*;
+use "../value/print_type.npk".*;
+use "../view/show.npk".*;
+use "../view/view_store.npk".*;
+use "./json.npk".*;
+use "./mi_data.npk".*;
+use "./mi_rows.npk".*;
+use "./adapter_store.npk".*;
+use "./dap_breaks.npk".*;
+use "./dap_data.npk".*;
+use "../image/image.npk".*;
+use "../source/spots.npk".*;
+use "../dwarf/entries.npk".*;
+
+pub func:forget_opened = NIL(Desk->:d) never fails {
+    drop list_clear(@d.dap.frames);
+    drop list_clear(@d.dap.holders);
+    drop list_clear(@d.dap.targets);
+    for (int64:i in 0i64...d.vals.held.count) { Block:b = d.vals.held[i].bytes; if (b.len > 0i64) { drop block_free(@b); } }
+    drop list_clear(@d.vals.held);
+    pass NIL;
+};
+
+// --- frames -----------------------------------------------------------------------------------------------------------------------------------
+
+func:frame_number = int64(Desk->:d, ThreadId:by, int64:level) never fails {
+    for (int64:i in 0i64...d.dap.frames.count) { AdapterFrame:x = d.dap.frames[i]; if (x.by.i == by.i && x.level == level) { pass i; } }
+    drop list_push(@d.dap.frames, AdapterFrame{ by: by, level: level });
+    pass d.dap.frames.count - 1i64;
+};
+// Makes the frame of a number the chosen one. False with an error if there's none.
+func:choose_frame = bool(Desk->:d, int64:n) never fails {
+    if (n < 0i64 || n >= d.dap.frames.count) { drop wrong(d, Code.RunNoProgram, "There's no such frame any more."); pass false; }
+    AdapterFrame:x = d.dap.frames[n];
+    if (!(raw lives(d, x.by.i))) { drop wrong(d, Code.RunNoProgram, "Its thread has ended."); pass false; }
+    if (x.by.i != d.s.here_thread.i) { drop come_to(d, x.by); }
+    if (!(raw has_frame(d, x.level))) { drop wrong(d, Code.RunNoProgram, "There's no such frame any more."); pass false; }
+    d.s.here_frame = FrameId{ i: x.level + 1i64 };
+    pass true;
+};
+// The frame that a request names, if it names one. Without one, `named` is false.
+pub func:choose_given_frame = bool(Desk->:d, Json->:j, int64:a, bool->:named) never fails {
+    int64:row = raw in_json(j, a, "frameId");
+    <-named = row >= 0i64;
+    if (row < 0i64) { pass true; }
+    pass raw choose_frame(d, raw number_of_json(j, row, 0i64 - 1i64));
+};
+
+struct:FrameFormat = { bool:parameters; bool:types; bool:names; bool:values; bool:line; bool:module; bool:hex; };
+// `leaf([int] n = 2), line 8, module /…/calls`
+func:frame_words = string(Desk->:d, FrameId:f, FrameFormat->:w, int64:line, string:module_) never fails {
+    Frame:x = d.s.frames[f.i];
+    string:name = is (x.kind == FrameKind.Called) : "<function called from gdb>" : is (x.kind == FrameKind.Handler) : "<signal handler called>" : raw frame_function(d, f);
+    Buf:o = raw buf_new();
+    drop put(@o, raw either(name.len > 0i64, name, "???"));
+    if (w.parameters && x.kind != FrameKind.Called && x.kind != FrameKind.Handler) {
+        drop put_byte(@o, 40u8);
+        List<DieRef>:all = raw entries_of(d, f, true);
+        for (int64:i in 0i64...all.count) {
+            if (i > 0i64) { drop put(@o, ", "); }
+            bool:some = false;
+            if (w.types) { drop put_byte(@o, 91u8); drop put(@o, raw shown_type(d, raw type_of_entry(d, all[i]))); drop put_byte(@o, 93u8); some = true; }
+            if (w.names) { if (some) { drop put_byte(@o, 32u8); } drop put(@o, raw name_at(d, all[i])); some = true; }
+            if (w.values) {
+                if (w.names) { drop put(@o, " = "); } else if (some) { drop put_byte(@o, 32u8); }
+                Mark:m = raw values_mark(d);
+                d.failed = false;
+                ValueId:v = raw value_of_entry(d, all[i], f);
+                drop put(@o, raw text_of_value(d, v, w.hex));
+                d.failed = false;
+                drop values_drop(d, m);
+            }
+        }
+        drop put_byte(@o, 41u8);
+    }
+    if (w.line && line > 0i64) { drop put(@o, raw numbered(", line ", line)); }
+    if (w.module && module_.len > 0i64) { drop put(@o, ", module "); drop put(@o, module_); }
+    pass raw buf_take(@o);
+};
+func:module_of = string(Desk->:d, FrameId:f) never fails {
+    uint64:at = raw look_at(d, f);
+    for (int64:i in 0i64...d.run.libraries.count) { SharedLibrary:l = d.run.libraries[i]; if (at >= l.low && at < l.high) { pass raw copy_of(raw name_text(@d.s, l.path)); } }
+    ImageId:i = raw image_at(@d.s, at);
+    pass is (i.i == 0i64) : "" : raw copy_of(raw name_text(@d.s, d.s.images[i.i].path));
+};
+pub func:put_stack = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    int64:first = raw number_in_json(j, a, "startFrame", 0i64);
+    int64:most = raw number_in_json(j, a, "levels", 0i64);
+    int64:how = raw in_json(j, a, "format");
+    FrameFormat:w = FrameFormat{ parameters: raw is_yes(j, how, "parameters"), types: raw is_yes(j, how, "parameterTypes"), names: raw is_yes(j, how, "parameterNames"), values: raw is_yes(j, how, "parameterValues"),
+                                 line: raw is_yes(j, how, "line"), module: raw is_yes(j, how, "module"), hex: raw is_yes(j, how, "hex") };
+    if (first < 0i64) { first = 0i64; }
+    drop json_list(o, "stackFrames");
+    int64:n = 0i64;
+    while ((most <= 0i64 || n - first < most) && (raw has_frame(d, n))) unbounded {                // the stack has an end
+        int64:id = raw frame_number(d, d.s.here_thread, n);
+        FrameId:f = FrameId{ i: n + 1i64 };
+        n = n + 1i64;
+        if (n <= first) { continue; }
+        FrameLine:at = raw frame_line(d, f);
+        string:module_ = raw module_of(d, f);
+        drop json_open(o, "");
+        drop json_number(o, "id", id);
+        drop json_text(o, "name", raw frame_words(d, f, @w, at.line, module_));
+        drop json_number(o, "line", is (at.line > 0i64) : raw line_told(d, at.line) : 0i64);
+        drop json_number(o, "column", 0i64);
+        drop json_hex(o, "instructionPointerReference", d.s.frames[f.i].pc);
+        if (module_.len > 0i64) { drop json_text(o, "moduleId", module_); }
+        if (at.line > 0i64) { drop put_source(d, o, at.file); }
+        FrameKind:k = d.s.frames[f.i].kind;
+        if (k == FrameKind.Called || k == FrameKind.Handler) { drop json_text(o, "presentationHint", "label"); }
+        // An editor goes to the first one that it can show
+        else if (at.line == 0i64) { drop json_text(o, "presentationHint", "subtle"); }
+        drop json_close(o);
+    }
+    drop json_list_over(o);
+    // How many there are is only known if that was the last of them
+    if (!(raw has_frame(d, n))) { drop json_number(o, "totalFrames", n); }
+    d.failed = false;
+    pass NIL;
+};
+
+// --- lists ------------------------------------------------------------------------------------------------------------------------------------
+
+// The parameters of a frame's function, or its other variables: those of the innermost block come first.
+func:entries_of = List<DieRef>(Desk->:d, FrameId:f, bool:parameters) never fails {
+    List<DieRef>:out = raw list_init::<DieRef>(8i64);
+    Scene:s = raw scene_of(d, f);
+    List<DieRef>:blocks = raw blocks_of(d, @s);
+    int64:i = blocks.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        List<DieRef>:names = raw list_init::<DieRef>(8i64);
+        drop names_of_block(d, blocks[i], @names);
+        for (int64:k in 0i64...names.count) {
+            if ((raw is_parameter(d, names[k])) != parameters || (raw is_elsewhere(d, names[k]))) { continue; }
+            if ((raw name_at(d, names[k])).len == 0i64) { continue; }
+            drop list_push(@out, names[k]);
+        }
+    }
+    pass out;
+};
+// The variables of the source file that belong to no function.
+func:globals_of = List<DieRef>(Desk->:d, FrameId:f) never fails {
+    List<DieRef>:out = raw list_init::<DieRef>(8i64);
+    UnitId:u = (raw here_at(d, raw look_at(d, f))).in_unit;
+    if (u.i == 0i64) { pass out; }
+    pass raw variables_of_unit(d, u);
+};
+// What a unit has of its own, without what it only speaks of.
+func:variables_of_unit = List<DieRef>(Desk->:d, UnitId:u) never fails {
+    List<DieRef>:out = raw list_init::<DieRef>(8i64);
+    List<DieRef>:seen = raw list_init::<DieRef>(8i64);
+    Walk:w = raw walk_of(@d.s, @d.dw, u);
+    Entry:c = raw first_child(@d.dw.abbrevs, @w, raw first_entry(@d.dw.abbrevs, @w));
+    while (c.tag != 0u64) unbounded {                          // entries only go on to higher places
+        DieRef:e = DieRef{ of: u, at: c.at };
+        if (c.tag == TAG_VARIABLE && ((raw says(@d.dw.abbrevs, @w, c, AT_LOCATION)) || (raw says(@d.dw.abbrevs, @w, c, AT_CONST_VALUE)))) { if ((raw name_at(d, e)).len > 0i64) { drop list_push(is (raw is_so(@d.dw.abbrevs, @w, c, AT_EXTERNAL)) : @seen : @out, e); } }
+        c = raw next_sibling(@d.dw.abbrevs, @w, c);
+    }
+    // Those that only this file knows come first
+    for (int64:i in 0i64...seen.count) { drop list_push(@out, seen[i]); }
+    pass out;
+};
+// The names of the registers that a person would want to see: of the wide ones only the widest.
+func:registers_shown = List<string>(Desk->:d) never fails {
+    List<string>:out = raw list_init::<string>(96i64);
+    bool:wide = raw has_wide(d, 256i64);
+    bool:widest = raw has_wide(d, 512i64);
+    for (int64:i in 0i64...40i64) { drop list_push(@out, raw register_named(d, i)); }
+    drop list_push(@out, "mxcsr");
+    if (widest) { for (int64:i in 0i64...8i64) { drop list_push(@out, raw numbered("k", i)); } }
+    if (raw register_is_there(d, raw face_of("pkru"))) { drop list_push(@out, "pkru"); }
+    drop list_push(@out, "fs_base");
+    drop list_push(@out, "gs_base");
+    int64:n = is (widest) : 32i64 : 16i64;
+    for (int64:i in 0i64...n) { drop list_push(@out, raw numbered(is (widest) : "zmm" : is (wide) : "ymm" : "xmm", i)); }
+    pass out;
+};
+
+func:put_scope = NIL(Desk->:d, Buf->:o, HolderKind:kind, int64:frame, string:name, string:hint, int64:count, FrameLine:at) never fails {
+    if (count == 0i64) { pass NIL; }
+    drop list_push(@d.dap.holders, Holder{ kind: kind, frame: frame, type: NO_TYPE, in_memory: false, address: 0u64, kept: 0i64 - 1i64, path: "" });
+    drop json_open(o, "");
+    drop json_text(o, "name", name);
+    drop json_text(o, "presentationHint", hint);
+    drop json_number(o, "variablesReference", d.dap.holders.count);
+    drop json_number(o, "namedVariables", count);
+    drop json_yes(o, "expensive", false);
+    if (at.line > 0i64) { drop put_source(d, o, at.file); if (kind != HolderKind.Globals) { drop json_number(o, "line", raw line_told(d, at.line)); } }
+    drop json_close(o);
+    pass NIL;
+};
+pub func:put_scopes = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    bool:named = false;
+    if (!(raw choose_given_frame(d, j, a, @named))) { pass NIL; }
+    FrameId:f = raw chosen_frame(d);
+    if (f.i == 0i64) { drop wrong(d, Code.RunNoProgram, "No stack."); pass NIL; }
+    int64:level = d.s.frames[f.i].level;
+    int64:frame = raw frame_number(d, d.s.here_thread, level);
+    FrameLine:at = raw frame_line(d, f);
+    List<DieRef>:arguments = raw entries_of(d, f, true);
+    List<DieRef>:locals = raw entries_of(d, f, false);
+    List<DieRef>:globals = raw globals_of(d, f);
+    List<string>:registers = raw registers_shown(d);
+    drop json_list(o, "scopes");
+    drop put_scope(d, o, HolderKind.Arguments, frame, "Arguments", "arguments", arguments.count, at);
+    drop put_scope(d, o, HolderKind.Locals, frame, "Locals", "locals", locals.count, at);
+    drop put_scope(d, o, HolderKind.Registers, frame, "Registers", "registers", registers.count, at);
+    drop put_scope(d, o, HolderKind.Returned, frame, "Return", "returnValue", is (d.dap.returned >= 0i64 && level == 0i64) : 1i64 : 0i64, at);
+    drop put_scope(d, o, HolderKind.Globals, frame, "Globals", "globals", globals.count, at);
+    drop json_list_over(o);
+    d.failed = false;
+    pass NIL;
+};
+
+// --- values -----------------------------------------------------------------------------------------------------------------------------------
+
+// Gives a value a number by which it can be opened.
+func:hold = int64(Desk->:d, ValueId:v, string:path) never fails {
+    Value:x = d.s.values[v.i];
+    Holder:h = Holder{ kind: HolderKind.Inside, frame: 0i64 - 1i64, type: x.type, in_memory: x.whereabouts == Whereabouts.Memory && x.bit_len == 0i32, address: x.address, kept: 0i64 - 1i64, path: raw copy_of(path) };
+    if (!h.in_memory) {
+        if (!(raw fetched(d, v))) { d.failed = false; pass 0i64; }
+        KeptValue:k = raw keep_value_of(d, v);
+        drop list_push(@d.vals.held, k);
+        h.kept = d.vals.held.count - 1i64;
+    }
+    drop list_push(@d.dap.holders, move(h));
+    pass d.dap.holders.count;
+};
+func:value_held = ValueId(Desk->:d, int64:row) never fails {
+    if (d.dap.holders[row].in_memory) { pass raw value_at(d, d.dap.holders[row].type, d.dap.holders[row].address); }
+    KeptValue:k = d.vals.held[d.dap.holders[row].kept];
+    pass raw kept_again(d, k);
+};
+
+func:look_as = Look(Desk->:d, bool:hex) never fails { Look:l = raw look_now(d); if (hex) { l.format = 120u8; } pass l; };
+// A value as one line shows it, all of it.
+pub func:text_of_value = string(Desk->:d, ValueId:v, bool:hex) never fails {
+    if (d.failed) { pass ""; }
+    Look:l = raw look_as(d, hex);
+    // Of a pointer to text, the text
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    if (d.s.types[p.i].kind == TypeKind.Pointer && !hex) { if (raw is_text_type(d, d.s.types[p.i].target, 0u8)) { l.address = (raw number_in(d, v)) == 0i128; d.failed = false; } }
+    Buf:o = raw buf_new();
+    drop put_inner(d, @o, v, @l, 0i64);
+    pass raw buf_take(@o);
+};
+pub func:put_text_of_value = NIL(Desk->:d, Buf->:o, ValueId:v) never fails { drop put(o, raw text_of_value(d, v, false)); pass NIL; };
+
+// What's in a value: nothing, members with names, elements with numbers, what it points to, or what a view says.
+#[derive(Copy)]
+enum:Contents = { Nothing; Members; Elements; Target; Viewed; Pairs; };
+func:contents_of = Contents(Desk->:d, ValueId:v, int64->:count, string->:label, bool->:labelled) never fails {
+    <-count = 0i64;
+    <-labelled = false;
+    bool:known = false;
+    string:says = raw parts_by_view(d, v, 9223372036854775807i64, 0i64 - 1i64, @known);
+    d.failed = false;
+    if (known) {
+        <-labelled = true;
+        <-label = move(says);
+        int64:n = d.views.seen;
+        if (d.views.sort == ViewKind.Text || n == 0i64) { pass Contents.Nothing; }
+        bool:pairs = d.views.sort == ViewKind.Map;
+        <-count = is (pairs) : (n + 1i64) / 2i64 : n;
+        pass is (pairs) : Contents.Pairs : Contents.Viewed;
+    }
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    TypeKind:k = d.s.types[p.i].kind;
+    if (raw is_reference_kind(k)) { <-count = 1i64; pass Contents.Target; }
+    if (raw is_struct_kind(k)) {
+        int64:n = 0i64;
+        int64:all = raw part_count(d, p);
+        for (int64:i in 0i64...all) { if (!(raw type_part(d, p, i)).shared) { n = n + 1i64; } }
+        <-count = n;
+        pass is (n == 0i64) : Contents.Nothing : Contents.Members;
+    }
+    if (k == TypeKind.Array) {
+        if (raw is_text_type(d, d.s.types[p.i].target, 0u8)) { pass Contents.Nothing; }
+        int64:n = raw array_len(d, p);
+        <-count = is (n < 0i64) : 0i64 : n;
+        pass is (n <= 0i64) : Contents.Nothing : Contents.Elements;
+    }
+    if (k == TypeKind.Pointer) {
+        TypeId:to = raw plain_type(d, d.s.types[p.i].target);
+        if (d.s.types[to.i].kind == TypeKind.Void || (raw is_text_type(d, d.s.types[p.i].target, 0u8))) { pass Contents.Nothing; }
+        <-count = 1i64;
+        pass Contents.Target;
+    }
+    pass Contents.Nothing;
+};
+
+// The members that tell of a value: what it looks like, its type, and by what number it's opened. `name` is what it's called in its list. The
+// answer to `evaluate` has no name.
+pub func:put_value_parts = NIL(Desk->:d, Buf->:o, string:name, ValueId:v, string:path, bool:hex, bool:result_) never fails {
+    if (name.len > 0i64) { drop json_text(o, "name", name); }
+    string:key = is (result_) : "result" : "value";
+    if (d.failed) {
+        // One that can't be read doesn't spoil the others
+        drop json_text(o, key, string_concat(string_concat("<error: ", raw buf_view(@d.said)), ">"));
+        drop json_number(o, "variablesReference", 0i64);
+        d.failed = false;
+        pass NIL;
+    }
+    int64:count = 0i64;
+    string:label = "";
+    bool:labelled = false;
+    Contents:c = raw contents_of(d, v, @count, @label, @labelled);
+    bool:numbered_ = c == Contents.Elements || (c == Contents.Viewed && (d.views.sort == ViewKind.Array || d.views.sort == ViewKind.Listed));
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    TypeKind:k = d.s.types[p.i].kind;
+    string:text = "";
+    if (labelled) { text = move(label); }
+    else if (c == Contents.Members || c == Contents.Elements || (raw is_struct_kind(k))) { }
+    else if (raw is_reference_kind(k)) {
+        TypeId:to = raw plain_type(d, d.s.types[p.i].target);
+        if ((raw is_struct_kind(d.s.types[to.i].kind)) || d.s.types[to.i].kind == TypeKind.Array) {
+            ValueId:there = raw followed_reference(d, v);
+            if (!d.failed) { Buf:b = raw buf_new(); drop put_byte(@b, 64u8); drop put_hex(@b, d.s.values[there.i].address); text = raw buf_take(@b); }
+        }
+        else { text = raw text_of_value(d, v, hex); }
+    }
+    else { text = raw text_of_value(d, v, hex); }
+    if (d.failed) { text = string_concat(string_concat("<error: ", raw buf_view(@d.said)), ">"); d.failed = false; c = Contents.Nothing; }
+    drop json_text(o, key, text);
+    if (d.dap.tells_types) { drop json_text(o, "type", raw shown_type(d, raw value_type(d, v))); }
+    int64:number = is (c == Contents.Nothing) : 0i64 : raw hold(d, v, path);
+    drop json_number(o, "variablesReference", number);
+    if (number > 0i64) { drop json_number(o, is (numbered_) : "indexedVariables" : "namedVariables", count); }
+    if (d.dap.tells_memory && k == TypeKind.Pointer) { int128:at = raw number_in(d, v); if (!d.failed) { drop json_hex(o, "memoryReference", (at =>! uint128) =>! uint64); } d.failed = false; }
+    if (path.len > 0i64 && !result_) { drop json_text(o, "evaluateName", path); }
+    pass NIL;
+};
+func:put_one = NIL(Desk->:d, Buf->:o, string:name, ValueId:v, string:path, bool:hex) never fails {
+    drop json_open(o, "");
+    drop put_value_parts(d, o, name, v, path, hex, false);
+    drop json_close(o);
+    pass NIL;
+};
+
+// --- paths ------------------------------------------------------------------------------------------------------------------------------------
+
+func:is_simple_path = bool(string:p) never fails {
+    for (int64:i in 0i64...p.len) { uint8:c = raw byte_at(p, i); if (!(raw is_word(c)) && c != 46u8 && c != 91u8 && c != 93u8 && c != 36u8 && c != 58u8 && c != 62u8 && c != 45u8) { pass false; } }
+    pass p.len > 0i64;
+};
+func:in_brackets = string(string:p) never fails { pass is (raw is_simple_path(p)) : raw copy_of(p) : string_concat(string_concat("(", p), ")"); };
+func:path_to_member = string(string:around, string:name) never fails {
+    if (around.len == 0i64) { pass ""; }
+    if (raw begins(around, "*")) { pass string_concat(string_concat(raw in_brackets(raw from(around, 1i64)), "->"), name); }
+    pass string_concat(string_concat(raw in_brackets(around), "."), name);
+};
+
+// --- what's in a list -------------------------------------------------------------------------------------------------------------------------
+
+func:name_of_part = string(Desk->:d, TypePart:x) never fails {
+    if (x.base) { pass raw type_name(d, raw plain_type(d, x.type)); }
+    string:name = raw copy_of(raw name_text(@d.s, x.name));
+    if (name.len > 0i64) { pass name; }
+    TypeKind:k = d.s.types[(raw plain_type(d, x.type)).i].kind;
+    pass is (k == TypeKind.Union) : "<anonymous union>" : is (k == TypeKind.Class) : "<anonymous class>" : is (k == TypeKind.Structure) : "<anonymous struct>" : "<unnamed>";
+};
+// One after the other, by their places: the parts of a value from `first` on, at most `most`.
+func:put_inside = NIL(Desk->:d, Buf->:o, int64:row, int64:first, int64:most, bool:hex) never fails {
+    string:path = raw copy_of(string_from_bytes(d.dap.holders[row].path.ptr, d.dap.holders[row].path.len));
+    ValueId:v = raw value_held(d, row);
+    int64:count = 0i64;
+    string:label = "";
+    bool:labelled = false;
+    Contents:c = raw contents_of(d, v, @count, @label, @labelled);
+    TypeId:p = raw plain_type(d, raw value_type(d, v));
+    int64:last = is (most <= 0i64 || most > count - first) : count : first + most;
+    if (c == Contents.Target) {
+        if (first > 0i64) { pass NIL; }
+        bool:pointer = d.s.types[p.i].kind == TypeKind.Pointer;
+        ValueId:to = is (pointer) : raw pointed_to(d, v) : raw followed_reference(d, v);
+        if (!d.failed) { if (d.s.types[(raw plain_type(d, raw value_type(d, to))).i].kind != TypeKind.Function) { discard(raw can_be_read(d, to)); } }
+        // gdb gives no answer at all for a pointer that leads nowhere
+        drop put_one(d, o, "value", to, is (!pointer || path.len == 0i64) : string_concat(path, "") : string_concat("*", raw in_brackets(path)), hex);
+        pass NIL;
+    }
+    if (c == Contents.Viewed || c == Contents.Pairs) { drop put_viewed(d, o, v, c == Contents.Pairs, first, last, path, hex); pass NIL; }
+    if (c == Contents.Elements) {
+        int64:at = (raw type_part(d, p, 0i64)).at;
+        for (int64:i in first...last) {
+            Mark:m = raw values_mark(d);
+            ValueId:x = raw element_value(d, v, (i + at) => int128);
+            string:own = is (path.len == 0i64) : "" : string_concat(raw numbered(string_concat(raw in_brackets(path), "["), i + at), "]");
+            drop put_one(d, o, raw numbered("", i + at), x, own, hex);
+            drop values_drop(d, m);
+        }
+        pass NIL;
+    }
+    if (c != Contents.Members) { pass NIL; }
+    int64:all = raw part_count(d, p);
+    int64:n = 0i64;
+    for (int64:i in 0i64...all) {
+        TypePart:x = raw type_part(d, p, i);
+        if (x.shared) { continue; }
+        n = n + 1i64;
+        if (n <= first || n > last) { continue; }
+        Mark:m = raw values_mark(d);
+        ValueId:f = is (x.base) : raw base_value(d, v, p, x) : raw field_value(d, v, x);
+        string:name = raw name_of_part(d, x);
+        bool:no_name = x.base || (raw begins(name, "<"));
+        drop put_one(d, o, name, f, is (no_name) : string_concat(path, "") : raw path_to_member(path, name), hex);
+        drop values_drop(d, m);
+    }
+    pass NIL;
+};
+// A byte of it, so that a pointer to nowhere is told now and not for each of its members.
+func:can_be_read = bool(Desk->:d, ValueId:v) never fails {
+    Value:x = d.s.values[v.i];
+    if (x.whereabouts != Whereabouts.Memory || x.len == 0i64) { pass true; }
+    Block:b = Block{ at: d.b.at + 64640i64, len: 16i64 };
+    if ((raw memory(d, x.address, b, 0i64, 1i64)) == 1i64) { pass true; }
+    Buf:w = raw buf_new();
+    drop put_hex(@w, x.address);
+    drop wrong_name(d, Code.RunMemory, "Cannot access memory at address ", raw buf_take(@w), "");
+    pass false;
+};
+// The parts that a view gives. A map's are its keys and values by turns: the key becomes the name.
+func:put_viewed = NIL(Desk->:d, Buf->:o, ValueId:v, bool:pairs, int64:first, int64:last, string:path, bool:hex) never fails {
+    bool:known = false;
+    int64:each = is (pairs) : 2i64 : 1i64;
+    discard(raw parts_by_view(d, v, first * each, last * each, @known));
+    d.failed = false;
+    bool:by_number = d.views.sort == ViewKind.Array;
+    // Whoever opens one of them asks the view again, so they're taken out first
+    List<KeptValue>:values = raw list_init::<KeptValue>(d.views.parts.count + 1i64);
+    List<string>:names = raw list_init::<string>(d.views.parts.count + 1i64);
+    List<bool>:good = raw list_init::<bool>(d.views.parts.count + 1i64);
+    int64:n = d.views.parts.count;
+    for (int64:i in 0i64...n) {
+        int64:k = d.views.parts[i].kept;
+        drop list_push(@good, k >= 0i64);
+        drop list_push(@names, is (k >= 0i64) : raw copy_of(d.views.parts[i].name) : raw copy_of(d.views.parts[i].fault));
+        if (k >= 0i64) { KeptValue:x = d.vals.parts[k]; x.bytes = raw copied_block(x.bytes); drop list_push(@values, x); } else { drop list_push(@values, KeptValue{ row: d.s.values[0i64], more: d.vals.more[0i64], bytes: NO_BLOCK }); }
+    }
+    int64:i = 0i64;
+    while (i < n) decreases n - i {
+        string:name = raw copy_of(names[i]);
+        int64:at = i;
+        Mark:m = raw values_mark(d);
+        if (pairs && i + 1i64 < n) {
+            at = i + 1i64;
+            if (good[i]) { KeptValue:k = values[i]; ValueId:key = raw kept_again(d, k); name = string_concat(string_concat("[", raw text_of_value(d, key, hex)), "]"); d.failed = false; }
+        }
+        ValueId:x = NO_VALUE;
+        if (good[at]) { KeptValue:k = values[at]; x = raw kept_again(d, k); } else { drop wrong(d, Code.RunMemory, raw copy_of(names[at])); }
+        drop put_one(d, o, name, x, is (by_number && path.len > 0i64) : string_concat(raw in_brackets(path), name) : "", hex);
+        drop values_drop(d, m);
+        i = at + 1i64;
+    }
+    for (int64:k in 0i64...values.count) { Block:b = values[k].bytes; if (b.len > 0i64) { drop block_free(@b); } }
+    pass NIL;
+};
+func:copied_block = Block(Block:from_) never fails {
+    if (from_.len == 0i64) { pass NO_BLOCK; }
+    Block:b = raw block_new(from_.len);
+    drop block_copy(b, 0i64, from_, 0i64, from_.len);
+    b.len = from_.len;
+    pass b;
+};
+
+// Row `n` of a list of variables: what it's called, and its value.
+func:name_in_list = string(Desk->:d, List<DieRef>->:all, int64:i, HolderKind:kind) never fails {
+    if (kind == HolderKind.Globals) { string:whole = raw scoped_name(d, (<-all)[i]); if (whole.len > 0i64) { pass whole; } }
+    string:name = raw name_at(d, (<-all)[i]);
+    int64:n = 1i64;
+    for (int64:k in 0i64...i) { if (raw same(raw name_at(d, (<-all)[k]), name)) { n = n + 1i64; } }
+    pass is (n == 1i64) : string_concat(name, "") : raw numbered(string_concat(name, " #"), n);
+};
+func:entry_in = ValueId(Desk->:d, DieRef:e) never fails { pass raw value_of_entry(d, e, raw chosen_frame(d)); };
+pub func:put_variables = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    int64:row = (raw number_in_json(j, a, "variablesReference", 0i64)) - 1i64;
+    if (row < 0i64 || row >= d.dap.holders.count) { drop wrong(d, Code.CliWords, "invalid variablesReference"); pass NIL; }
+    int64:first = raw number_in_json(j, a, "start", 0i64);
+    int64:most = raw number_in_json(j, a, "count", 0i64);
+    if (first < 0i64) { first = 0i64; }
+    bool:hex = raw is_yes(j, raw in_json(j, a, "format"), "hex");
+    HolderKind:kind = d.dap.holders[row].kind;
+    if (kind == HolderKind.Inside) { drop json_list(o, "variables"); drop put_inside(d, o, row, first, most, hex); drop json_list_over(o); d.failed = false; pass NIL; }
+    if (!(raw choose_frame(d, d.dap.holders[row].frame))) { pass NIL; }
+    FrameId:f = raw chosen_frame(d);
+    drop json_list(o, "variables");
+    if (kind == HolderKind.Registers) {
+        List<string>:all = raw registers_shown(d);
+        for (int64:i in first...all.count) {
+            if (most > 0i64 && i - first >= most) { break; }
+            Mark:m = raw values_mark(d);
+            ValueId:v = raw register_value(d, raw face_of(all[i]), f, false);
+            if (v.i == 0i64 && !d.failed) { drop wrong(d, Code.RunRegister, "It isn't known."); }
+            drop put_one(d, o, all[i], v, string_concat("$", all[i]), hex);
+            drop values_drop(d, m);
+        }
+    }
+    else if (kind == HolderKind.Returned) {
+        Mark:m = raw values_mark(d);
+        ValueId:v = raw history_value(d, d.dap.returned, false);
+        drop put_one(d, o, "(return)", v, raw numbered("$", d.dap.returned), hex);
+        drop values_drop(d, m);
+    }
+    else {
+        List<DieRef>:all = is (kind == HolderKind.Globals) : raw globals_of(d, f) : raw entries_of(d, f, kind == HolderKind.Arguments);
+        for (int64:i in first...all.count) {
+            if (most > 0i64 && i - first >= most) { break; }
+            Mark:m = raw values_mark(d);
+            d.failed = false;
+            string:name = raw name_in_list(d, @all, i, kind);
+            // One that's hidden by another has no words that mean it
+            drop put_one(d, o, name, raw entry_in(d, all[i]), is ((raw find(name, " #", 0i64)) >= 0i64) : "" : string_concat(name, ""), hex);
+            drop values_drop(d, m);
+        }
+    }
+    drop json_list_over(o);
+    d.failed = false;
+    pass NIL;
+};
+
+// --- changing ---------------------------------------------------------------------------------------------------------------------------------
+
+// The value with a name in a list that was opened.
+func:value_in_list = ValueId(Desk->:d, int64:row, string:name) never fails {
+    if (row < 0i64 || row >= d.dap.holders.count) { drop wrong(d, Code.CliWords, "invalid variablesReference"); pass NO_VALUE; }
+    HolderKind:kind = d.dap.holders[row].kind;
+    if (kind == HolderKind.Inside) {
+        ValueId:v = raw value_held(d, row);
+        int64:count = 0i64;
+        string:label = "";
+        bool:labelled = false;
+        Contents:c = raw contents_of(d, v, @count, @label, @labelled);
+        TypeId:p = raw plain_type(d, raw value_type(d, v));
+        if (c == Contents.Target && (raw same(name, "value"))) { pass is (d.s.types[p.i].kind == TypeKind.Pointer) : raw pointed_to(d, v) : raw followed_reference(d, v); }
+        if (c == Contents.Elements) { Number:n = raw digits(name, 0i64, 10u64); if (n.good && n.len == name.len && n.value < (count =>! uint64)) { pass raw element_value(d, v, n.value => int128); } }
+        if (c == Contents.Members) {
+            int64:all = raw part_count(d, p);
+            for (int64:i in 0i64...all) { TypePart:x = raw type_part(d, p, i); if (!x.shared && (raw same(raw name_of_part(d, x), name))) { pass is (x.base) : raw base_value(d, v, p, x) : raw field_value(d, v, x); } }
+        }
+        if (c == Contents.Viewed || c == Contents.Pairs) {
+            bool:known = false;
+            discard(raw parts_by_view(d, v, 0i64, 0i64 - 1i64, @known));
+            int64:step = is (c == Contents.Pairs) : 2i64 : 1i64;
+            int64:i = 0i64;
+            while (i + step <= d.views.parts.count) decreases d.views.parts.count - i {
+                int64:k = d.views.parts[i].kept;
+                int64:last = d.views.parts[i + step - 1i64].kept;
+                if (k >= 0i64 && last >= 0i64) {
+                    KeptValue:key = d.vals.parts[k];
+                    string:own = is (step == 1i64) : raw copy_of(d.views.parts[i].name) : string_concat(string_concat("[", raw text_of_value(d, raw kept_again(d, key), false)), "]");
+                    if (raw same(own, name)) { KeptValue:x = d.vals.parts[last]; pass raw kept_again(d, x); }
+                }
+                i = i + step;
+            }
+        }
+        drop wrong_name(d, Code.NameUnknown, "no variable named '", name, "'");
+        pass NO_VALUE;
+    }
+    if (!(raw choose_frame(d, d.dap.holders[row].frame))) { pass NO_VALUE; }
+    FrameId:f = raw chosen_frame(d);
+    if (kind == HolderKind.Registers) { Face:r = raw face_of(name); if (r.good) { pass raw register_value(d, r, f, false); } }
+    else if (kind != HolderKind.Returned) {
+        List<DieRef>:all = is (kind == HolderKind.Globals) : raw globals_of(d, f) : raw entries_of(d, f, kind == HolderKind.Arguments);
+        for (int64:i in 0i64...all.count) { if (raw same(raw name_in_list(d, @all, i, kind), name)) { pass raw entry_in(d, all[i]); } }
+    }
+    drop wrong_name(d, Code.NameUnknown, "no variable named '", name, "'");
+    pass NO_VALUE;
+};
+// What a request means by a name: something in a list, or an expression.
+pub func:value_meant = ValueId(Desk->:d, Json->:j, int64:a, string:name) never fails {
+    int64:list = raw in_json(j, a, "variablesReference");
+    if (list >= 0i64) { int64:n = raw number_of_json(j, list, 0i64); if (n > 0i64) { pass raw value_in_list(d, n - 1i64, name); } }
+    bool:named = false;
+    if (!(raw choose_given_frame(d, j, a, @named))) { pass NO_VALUE; }
+    pass raw value_of_words(d, name);
+};
+// A new value, as it's shown from now on.
+func:put_new = NIL(Desk->:d, Buf->:o, ValueId:to, string:words, bool:hex) never fails {
+    if (d.failed) { pass NIL; }
+    ValueId:from_ = raw value_of_words(d, words);
+    if (d.failed) { pass NIL; }
+    ValueId:now = raw assigned(d, to, from_);
+    if (d.failed) { pass NIL; }
+    drop put_value_parts(d, o, "", now, "", hex, false);
+    pass NIL;
+};
+pub func:change_variable = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    ValueId:to = raw value_in_list(d, (raw number_in_json(j, a, "variablesReference", 0i64)) - 1i64, raw text_in(j, a, "name"));
+    drop put_new(d, o, to, raw text_in(j, a, "value"), raw is_yes(j, raw in_json(j, a, "format"), "hex"));
+    pass NIL;
+};
+pub func:change_expression = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    bool:named = false;
+    if (!(raw choose_given_frame(d, j, a, @named))) { pass NIL; }
+    ValueId:to = raw value_of_words(d, raw text_in(j, a, "expression"));
+    drop put_new(d, o, to, raw text_in(j, a, "value"), raw is_yes(j, raw in_json(j, a, "format"), "hex"));
+    pass NIL;
+};
+// An expression: in a frame, or without one only what any function could say.
+pub func:put_evaluated = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    bool:named = false;
+    if (!(raw choose_given_frame(d, j, a, @named))) { pass NIL; }
+    string:words = raw text_in(j, a, "expression");
+    Scene:s = raw scene_here(d);
+    if (!named) { s.function = NO_DIE; s.frame = NO_FRAME; }
+    ValueId:v = raw value_in_scene(d, words, s);
+    if (d.failed) { pass NIL; }
+    drop put_value_parts(d, o, "", v, is (raw is_simple_path(words)) : string_concat(words, "") : "", raw is_yes(j, raw in_json(j, a, "format"), "hex"), true);
+    pass NIL;
+};
