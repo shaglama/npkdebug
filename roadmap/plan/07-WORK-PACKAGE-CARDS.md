@@ -625,6 +625,8 @@ Many settings were taken and shown, and nothing came of them. Each has been trie
 
 **Done when** the 60 programs of doc 05 §9 are recorded, or refused by name.
 
+**So far.** Programs with one thread are recorded. What was learned: Where the processor can't trap `cpuid`, the program asks it itself, and a tape is for one machine then; `userfaultfd` isn't needed. The program's own `vdso` is changed so that the time comes by a system call. A signal's place is an address, its registers and some memory, so no counter of the processor is needed. What can't be recorded is refused when it's asked for, and the program never notices. Programs with several threads are what's missing.
+
 ### WP-47 — Playing
 
 **Read.** Doc 04 §3.
@@ -633,6 +635,8 @@ Many settings were taken and shown, and nothing came of them. Each has been trie
 
 **Done when** each of the 60 is played five times with the same checksums.
 
+**So far.** Each of the 63 programs is played five times. Copies are `fork`s, made by a call that's put into the program, and a player is a copy of one, so the tape needs no image of the memory. That a player goes another way is noticed at the next system call at the latest. `record save` and `--tape` are missing: for these the memory has to go into a file after all.
+
 ### WP-48 — Going back
 
 **Read.** Doc 04 §3. `reverse.talk`.
@@ -640,6 +644,8 @@ Many settings were taken and shown, and nothing came of them. Each has been trie
 **Do.** `back.npk`: every `reverse-` command as forward play with a memory of the last hit; `exec-direction`; bookmarks.
 
 **Done when** `reverse.talk` passes, and 200 random positions of each program go back and forth.
+
+**So far.** Every command that goes back is there, for people and for editors. The trail of single instructions stays from one command to the next, which makes a step take milliseconds. gdb was asked at every turn where it stops: some fifty talks about lines with several statements, recursion, folded functions, libraries and signals. Its rules are on top of `src/run/back.npk`. What comes back later are programs with threads.
 
 ### WP-49 — Questions to the tape
 

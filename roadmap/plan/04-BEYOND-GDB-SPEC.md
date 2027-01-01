@@ -33,28 +33,34 @@ A fault inside made code, for instance through a null pointer in the condition, 
 
 ## 3. The tape
 
-`record` makes a tape from here on: `set record full` and its settings are taken and do nothing, for the commands are the same as gdb's. `record save FILE` keeps it, and `npkdebug --tape FILE` opens it later, or on another machine with a processor that has the same instructions.
+`record` makes a tape from here on. The commands are gdb's, also `record goto`, `bookmark` and `set exec-direction`; the settings of `set record full` are taken and do nothing, for nothing is thrown away. `record save FILE` keeps the tape, and `npkdebug --tape FILE` opens it later, or on another machine with a processor that has the same instructions.
 
-**What's on it.** A program with the same memory, the same registers and the same input does the same. So the tape has the start and everything that comes from outside:
+**What's on it.** A program with the same memory, the same registers and the same input does the same. So the tape has the start and everything that comes from outside. The program runs at its own speed in between:
 
 | Source | How it's caught |
 | :--- | :--- |
-| system calls | what they return, and the memory that they wrote. Which memory that is comes from a table with a row for each call |
-| signals | which, and where exactly (below) |
-| `rdtsc`, `cpuid` | trapped by the kernel (research, "Recording"), their answers recorded |
+| system calls | it stops at each one. The tape has what the call returned and the memory that it wrote. Which memory that is comes from a table with a row for each call |
+| signals | which one, the registers where it came, and some memory there |
+| `rdtsc`, `cpuid` | trapped by the kernel (research, "Recording"), and their answers are on the tape. `cpuid` only where the processor can trap it |
 | `rdrand`, `rdseed` | `cpuid` says that they aren't there |
-| time without a system call (`vdso`) | the program isn't told of the `vdso`, so its C library makes system calls |
-| other threads | only one runs at a time, and the tape says when another one's turn comes |
-| files that are mapped | a copy, once for each content |
-| memory shared with other processes, `io_uring` | refused by name (`NPKDEBUG-TAPE-002`); `io_uring_setup` answers that there's no such call, and programs do without |
+| time without a system call (`vdso`) | its functions make system calls for as long as there's a tape |
+| which processor it's on | the program and all its copies stay on one |
+| files that are mapped | the copies have them too |
+| memory that a copy wouldn't have (`MAP_DROPPABLE`, `MADV_DONTFORK`, `MADV_WIPEONFORK`) | the call is done in a way that leaves the memory to the copies |
+| `io_uring` | it's said that there's no such call, and programs do without |
+| several threads, memory shared with others | not yet: refused by name (`NPKDEBUG-TAPE-002`), and the program goes on without a tape |
 
-**A position** is a pair: the number of the last event, and what has run since then. gdb counts instructions, rr counts branches with the processor's counter. That counter isn't there in most virtual machines, this one and GitHub's among them. So `npkdebug` keeps to positions that need none: a thread's turn ends, and a signal reaches it, **only at an event**, or at a trap that made code counts. If a program computes for long without any system call and a signal waits, a trap is set at a backward jump of the loop it's in, and the count of passes is written down. Where the counter is there, it may make this quicker, never different.
+**Copies.** When the recording begins, the program makes a copy of itself (`fork`, by a call that's put in), which stands still. So the tape needs no image of its memory. Copies share memory with each other.
 
-**Playing.** The program starts again from the first memory. System calls aren't made: their results are put in. Every half second of playing time the program makes a copy of itself (`fork`, by a call that's put in), stopped at once. Copies share memory, and old ones are thinned out so that there are at most 32, dense near the end.
+**Playing** is letting a copy of such a copy run. Its system calls aren't made (`PTRACE_SYSEMU`): their results are put in. Only those that change what memory there is are made, at the places that the tape knows. After every 0.3 seconds of playing another copy is kept. There are at most 48, dense near the end.
 
-**Going back** is going forward from an earlier copy. `reverse-continue` plays from the copy before with all breakpoints and watchpoints, notes each hit without telling, and at the present position knows the last one. Then it plays to that one. If there was none, it does so from the copy before that. `reverse-step`, `-next`, `-finish` and `-stepi` do the same with other stops (`case:back_by_lines_and_functions`, `case:back_to_where_a_value_was_written`). At the end `continue` goes on with the live program, which is still there (`case:the_beginning_and_the_end`).
+**A place** is the number of the event that comes next, and a process that stands there. gdb counts instructions, rr counts branches with the processor's counter. That counter isn't there in most virtual machines, this one and GitHub's among them. So a place is known by its registers: where the player comes by the same address with the same registers and the same memory in the places that count, there it is. A signal's place is known in the same way. Programs that come by an address very often in between, without any system call, take long that way; a counted trap in made code (§1) is to make that quick.
 
-**Changing the past.** A program that's played can be changed or made to call a function in a copy of it, which is thrown away. What comes after isn't true any more, and the answer says so.
+**Going back** is going forward from an earlier copy. `reverse-continue` plays from the copy before with all breakpoints and watchpoints, notes each hit without telling, and at the present place knows the last one. Then it plays to that one. If there was none, it does so from the copy before that. `reverse-step`, `-next`, `-finish` and `-stepi` need the instructions on the way: the last thousand or so are done one by one, and their addresses are the *trail* that leads to the present place. To get near it, the player's own alarm stops it after shorter and shorter times, and a copy is kept each time. The trail and the copies near it stay for the next command, which then takes a few milliseconds (`case:back_by_lines_and_functions`, `case:back_to_where_a_value_was_written`). At the end `continue` goes on with the live program, which is still there (`case:the_beginning_and_the_end`).
+
+**Signals** are on the tape where they reached the program, also those without a handler if somebody was told of them. Whatever leads back past one that `handle` has `stop` for ends there (`case:each_signal_stops_the_way_back_too`). Without `stop`, steps go over its handler in both directions (`case:a_signal_comes_amid_a_line`).
+
+**Changing the program.** What's changed by hand, a variable or a register, or done by a function that was called, doesn't come from the program itself. So that part of the tape ends there and another one begins, and going back takes the change back too (`case:a_change_is_undone_too`). A change in the past makes another past: what came behind it is given up, and the program itself goes on from there (`case:another_past`).
 
 **If playing goes another way**, a system call comes that isn't the next one on the tape. That's `NPKDEBUG-TAPE-003`, with both, and it's a fault of `npkdebug`.
 
