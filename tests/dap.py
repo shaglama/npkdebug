@@ -324,6 +324,9 @@ class Talk:
     def told(self, answer):
         # Which of both lists a part belongs to is a matter of taste
         body = without(answer.get("body") or {}, ["variablesReference", "id", "frameId"])
+        for s in body.get("scopes", []):
+            if s["name"] == "Registers":
+                s["namedVariables"] = 0             # how many there are depends on the processor
         if answer.get("command") == "setVariable":
             body.pop("name", None)                  # gdb says it again, and the protocol knows nothing of it
         return self.counted(body) if answer["success"] else "error: " + answer.get("message", "")
