@@ -54,7 +54,7 @@ while $n < STEPS
 end
 """
 # With -g or without, from -O0 to -O2, by three compilers, and the library's own code behind them
-WITH_RULES = ["calls", "values", "fast", "parts", "pieces", "pieces-clang", "calls-static", "classes", "overloads", "thrown", "library-fast", "rusty", "rusty-fast", "folded-2", "tails", "crowd", "large", "left-out", "kinds", "wide", "typed", "boxes"]
+WITH_RULES = ["calls", "values", "fast", "aligned", "parts", "pieces", "pieces-clang", "calls-static", "classes", "overloads", "thrown", "library-fast", "rusty", "rusty-fast", "folded-2", "tails", "crowd", "large", "left-out", "kinds", "wide", "typed", "boxes"]
 # Nobody says anything of their stack. gdb is wrong near the ends of their functions
 WITHOUT_RULES = ["calls-ruleless", "values-ruleless", "fast-ruleless", "beginnings"]
 
@@ -71,8 +71,8 @@ def states(tool, program, steps):
 
 def shown(tool, program, step):
     """What's there at a step: the instructions around it, the stack, and what npkdebug makes of it. Another machine's C library is hard to come by."""
-    words = ["set width 0", "set height 0", "set startup-with-shell off", "set backtrace past-main on", "break *main", "run", f"stepi {step}", "info symbol $pc", "x/12i $pc-20", "x/5i $pc",
-             "backtrace 5", "info frame", "info registers", "x/24gx $sp-64"]
+    words = ["set width 0", "set height 0", "set startup-with-shell off", "set backtrace past-main on", "break *main", "run", f"stepi {step}", "x/12gx $sp-64",
+             "printf \"rbp %lx r10 %lx\\n\", $rbp, $r10", "backtrace 3", "info frame", "info symbol $pc", "x/20xb $pc-20", "x/3i $pc"]
     r = subprocess.run([tool, "-q", "-nx", "-batch", *(w for c in words for w in ("-ex", c)), str(program)], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=300)
     return "    " + r.stdout[r.stdout.find("Breakpoint 1,"):].strip().replace("\n", "\n    ")
 

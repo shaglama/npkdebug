@@ -552,6 +552,7 @@ PLANTED = [
     # The stack, and functions by other names
     ("src/stack/frames.npk", "            x.back = x.back +% 8u64;\n", "            x.back = x.back +% 16u64;\n", "unwind values-ruleless"),
     ("src/stack/rules.npk", "if (kept.count == 0i64) { break; } <-x = raw list_pop(@kept);", "if (kept.count == 0i64) { break; } discard(raw list_pop(@kept));", "unwind rusty thrown boxes classes", 1),
+    ("src/stack/frames.npk", "(at >= cfa || at +% 128u64 < sp.value)", "at +% 128u64 < sp.value", "unwind aligned", 1),
     ("src/dwarf/index.npk", "            if (for_linker.what == Said.Text && for_linker.len > 0i64) { name = for_linker; }\n", "", "talks renamed"),
     ("src/run/prologue.npk", "if ((raw begins(raw maker_of(d, h), \"GNU \")) && (raw has_place_lists(@d.s, @d.dw, h.in_unit))) { pass start; }", "", "talks framed"),
     ("src/dwarf/split.npk", "        if (at > whole.len || len > whole.len - at) { pass NO_BLOCK; }\n", "", "malformed split", 1),
@@ -596,6 +597,9 @@ def plant(fault):
 
 
 def main():
+    if [w for w in sys.argv[1:] if w.startswith("-") and w != "--few"]:
+        print(__doc__)
+        return 2
     few, words = "--few" in sys.argv, [w for w in sys.argv[1:] if not w.startswith("--")]
     faults = [f for f in PLANTED if (not few or f[4:]) and (not words or any(w in f[0] or w == f[3].split(" ")[0] for w in words))]
     part, parts = (int(n) for n in (os.environ.get("PLANTED_PART") or "1/1").split("/"))

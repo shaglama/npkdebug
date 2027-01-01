@@ -63,6 +63,7 @@ PROGRAMS = {
     "values-types": ("values.c", CC + " -g -fdebug-types-section -O0 -no-pie {src} -o {out}"),
     "values-clang": ("values.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O0 -no-pie -w {src} -o {out}"),
     "fast": ("fast.c", CC + " -g -O2 -no-pie {src} -o {out}"),
+    "aligned": ("aligned.c", CC + " -g -O2 -fno-stack-protector -no-pie {src} -o {out}"),
     "parts": ("parts.c", CC + " -g -O0 -no-pie {src} parts_one.c parts_two.c -o {out}"),
     "pieces": ("pieces.c", CC + " -g -O2 -no-pie {src} -o {out}"),
     "casts": ("casts.c", C), "placeless": ("placeless.c", CC + " -g -O2 -no-pie {src} -o {out}"), "twice": ("twice.c", CC + " -g -O2 -no-pie {src} -o {out}"),

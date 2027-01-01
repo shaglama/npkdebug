@@ -85,6 +85,7 @@ func:by_rules = bool(Desk->:d, int64:row, RuleSet->:x, FrameMore->:up, ImageId:i
             Placed:p = raw follow_from(d, @a, r.expression, cfa);
             d.failed = was;
             if (p.site != Site.Memory) { u.regs[k] = LOST; }
+            else if (r.how == Rule.AtExpression && !x.by_expression && !x.of_signal && (raw is_from_rbp(r.expression)) && (raw is_outside(d, @f, p.number, cfa))) { u.regs[k] = f.regs[k]; }
             else { u.regs[k] = KeptReg{ how: is (r.how == Rule.AtExpression) : Kept.InMemory : Kept.Known, value: p.number }; if (r.how == Rule.AtExpression) { u.pushed = u.pushed | (1u64 << (k =>! uint64)); } }
         }
     }
@@ -95,6 +96,14 @@ func:by_rules = bool(Desk->:d, int64:row, RuleSet->:x, FrameMore->:up, ImageId:i
     pass true;
 };
 
+// Whether a function can't have kept a register at a place, for it's no place of its frame. GCC says of one that has aligned its stack
+// that its caller's registers are at %rbp minus something, and goes on saying so behind the instruction that gives %rbp back to the
+// caller. But by then each of them is what it was.
+func:is_outside = bool(Desk->:d, FrameMore->:f, uint64:at, uint64:cfa) never fails {
+    RegSaid:sp = raw kept_value(d, f, RSP);
+    pass sp.good && sp.value <= cfa && (at >= cfa || at +% 128u64 < sp.value);
+};
+func:is_from_rbp = bool(Block:e) never fails { pass e.len > 1i64 && (raw get8(e, 0i64)) == ((OP_BREG0 + 6u64) =>! uint8); };
 func:follow_from = Placed(Desk->:d, Asking->:a, Block:e, uint64:first) never fails {
     Block:b = raw block_new(e.len + 16i64);
     drop put8(b, 0i64, OP_CONST8U =>! uint8);
