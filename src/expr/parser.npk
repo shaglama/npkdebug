@@ -38,6 +38,8 @@ use "../value/register_value.npk".*;
 use "../value/arith.npk".*;
 use "./scene.npk".*;
 use "./tree.npk".*;
+use "./macro_expand.npk".*;
+use "../dwarf/macros.npk".*;
 use "../lang/language.npk".*;
 use "../lang/rust_expr.npk".*;
 use "../lang/npk.npk".*;
@@ -62,6 +64,25 @@ pub struct:Reading = {
     TypeId:seen_type;            // what `type_here` has found, up to in front of `seen_to`
     int64:seen_to;
     string:trouble;              // why the token is broken
+    string:given;                // the text before its macros were replaced, and the pieces of `t` that come from these
+    List<MadePiece>:made;
+};
+
+// Where in the given text a place of the new one comes from.
+func:given_at = int64(Reading->:r, int64:at) never fails {
+    int64:more = 0i64;
+    for (int64:i in 0i64...r.made.count) {
+        MadePiece:s = r.made[i];
+        if (at < s.from_) { break; }
+        if (at < s.to) { pass s.given; }
+        more = s.given_to - s.to;
+    }
+    pass at + more;
+};
+// The end of the macro's text that a place is in, or -1.
+func:made_until = int64(Reading->:r, int64:at) never fails {
+    for (int64:i in 0i64...r.made.count) { if (at >= r.made[i].from_ && at < r.made[i].to) { pass r.made[i].to; } }
+    pass 0i64 - 1i64;
 };
 
 pub func:letter = uint8(Reading->:r, int64:at) never fails { if (at >= r.ends) { pass 0u8; } pass raw byte_at(r.t, at); };
@@ -144,7 +165,15 @@ func:strange_sign = NIL(Desk->:d, Reading->:r) never fails { drop wrong_name(d, 
 func:syntax = int64(Desk->:d, Reading->:r) never fails {
     if (d.failed) { pass 0i64; }
     if (raw is_strange(r)) { drop strange_sign(d, r); pass 0i64; }
-    if (r.from_ >= r.ends) { drop wrong(d, Code.ExprSyntax, "A syntax error in expression, near the end of `"); drop put(@d.said, raw part(r.t, 0i64, r.ends)); }
+    if (r.made.count > 0i64) {
+        // What a macro made is told as far as it goes, and all else as it was given
+        int64:until_ = raw made_until(r, r.from_);
+        int64:at = raw given_at(r, r.from_);
+        bool:over = until_ < 0i64 && at >= r.given.len;
+        drop wrong(d, Code.ExprSyntax, is (over) : "A syntax error in expression, near the end of `" : "A syntax error in expression, near `");
+        drop put(@d.said, is (until_ >= 0i64) : raw part(r.t, r.from_, until_) : raw part(r.given, is (over) : 0i64 : at, r.given.len));
+    }
+    else if (r.from_ >= r.ends) { drop wrong(d, Code.ExprSyntax, "A syntax error in expression, near the end of `"); drop put(@d.said, raw part(r.t, 0i64, r.ends)); }
     else { drop wrong(d, Code.ExprSyntax, "A syntax error in expression, near `"); drop put(@d.said, raw part(r.t, r.from_, r.ends)); }
     drop put(@d.said, "'.");
     pass 0i64;
@@ -544,6 +573,12 @@ func:base_type = TypeId(Desk->:d, Reading->:r) never fails {
             drop step(r);
             if (r.token != Token.Name) { discard(raw syntax(d, r)); pass NO_TYPE; }
             string:name = raw word_here(r);
+            // The file that `list` shows may be one in C, which has tags of its own
+            if (r.cpp && r.scene.listed && (raw is_c(d.s.units[r.scene.in_unit.i].language))) {
+                t = raw tag_named(d, name, k, r.scene.in_unit);
+                if (t.i != 0i64) { if (d.s.types[t.i].entry.of.i == r.scene.in_unit.i) { drop step(r); continue; } }
+                t = NO_TYPE;
+            }
             if (r.cpp) { if (raw scoped_type_here(d, r)) { t = r.seen_type; drop go_behind(r, r.seen_to); continue; } }
             t = raw look_up_tag(d, @r.scene, name, k);
             if (t.i == 0i64) {
@@ -1264,7 +1299,7 @@ func:comma = int64(Desk->:d, Reading->:r) never fails {
     r.depth = r.depth + 1i64;
     defer { r.depth = r.depth - 1i64; }
     int64:x = raw assignment(d, r);
-    while (!d.failed && (raw is_sign(r, ",")) && (r.commas || r.depth > 1i64)) unbounded {         // each round takes a comma
+    while (!d.failed && (raw is_sign(r, ",")) && (r.commas || r.depth > 1i64 || (raw made_until(r, r.from_)) >= 0i64)) unbounded {         // each round takes a comma
         drop step(r);
         int64:y = raw assignment(d, r);
         if (d.failed) { pass 0i64; }
@@ -1290,15 +1325,30 @@ func:is_too_deep = bool(Reading->:r) never fails {
     pass false;
 };
 
+// Macros are those of C and its kin, whatever the program is in.
+func:speaks_c = bool(Desk->:d) never fails {
+    string:l = raw language_at(d, NO_UNIT);
+    pass !(raw same(l, "rust")) && !(raw same(l, "ada")) && !(raw same(l, "pascal")) && !(raw same(l, "fortran")) && !(raw same(l, "modula-2")) && !(raw same(l, "go")) && !(raw same(l, "d")) && !(raw same(l, "nitpick"));
+};
+
 // Reads an expression from `at` on, with names as they're meant at `scene`. Without `commas` it ends at one, and `taken` says
 // where. An error is said by itself.
 pub func:read_expression = Tree(Desk->:d, string:t, int64:at, Scene:scene, bool:commas) never fails {
     // Views are written in the ways of C++, wherever the program stands
-    bool:cpp = d.views.reading || !(raw is_c_at(d, scene.in_unit));
+    bool:cpp = d.views.reading || !(raw is_c_at(d, raw spoken_in(scene)));
     // Without a program that runs, names are meant as in the file of `main`
     if (cpp && scene.in_unit.i == 0i64) { scene.in_unit = raw main_unit(d); }
-    bool:rust = cpp && !d.views.reading && (raw same(raw language_at(d, scene.in_unit), "rust"));
-    Reading:r = Reading{ t: raw copy_of(raw from(t, at)), ends: t.len - at, scene: scene, cpp: cpp && !rust, rust: rust, commas: commas, depth: 0i64, token: Token.Done, from_: 0i64, to: 0i64, tree: raw tree_new(), seen_type: NO_TYPE, seen_to: 0i64, trouble: "" };
+    bool:rust = cpp && !d.views.reading && (raw same(raw language_at(d, raw spoken_in(scene)), "rust"));
+    string:given = raw copy_of(raw from(t, at));
+    Expanded:new_ = Expanded{ text: "", made: raw list_init::<MadePiece>(1i64), good: true };
+    if (!rust && !d.views.reading) {
+        MacroPlace:place = raw macro_place(d, scene);
+        if (place.file >= 0i64 || d.macros.own.count > 0i64) { if (raw speaks_c(d)) { new_ = raw expanded(d, given, place, false); } }
+    }
+    bool:plain = new_.made.count == 0i64;
+    Reading:r = Reading{ t: raw either(plain, given, new_.text), ends: is (plain) : given.len : new_.text.len, given: move(given), made: raw list_init::<MadePiece>(1i64), scene: scene, cpp: cpp && !rust, rust: rust, commas: commas, depth: 0i64, token: Token.Done, from_: 0i64, to: 0i64, tree: raw tree_new(), seen_type: NO_TYPE, seen_to: 0i64, trouble: "" };
+    for (int64:i in 0i64...new_.made.count) { drop list_push(@r.made, new_.made[i]); }
+    if (!new_.good) { r.tree.taken = t.len; pass move(r.tree); }
     drop list_push(@r.tree.nodes, Node{ kind: NodeKind.Constant, op: Op.Add, a: 0i64, b: 0i64, c: 0i64, next: 0i64, type: NO_TYPE, value: NO_VALUE, meaning: NO_MEANING, frame: NO_FRAME, name: NO_NAME, rust: RustNode.Nothing, face: NO_FACE, number: 0i64, flag: false });
     drop step(@r);
     if (rust) {
@@ -1308,7 +1358,7 @@ pub func:read_expression = Tree(Desk->:d, string:t, int64:at, Scene:scene, bool:
         r.tree.root = own;
         r.tree.good = !d.failed;
         r.tree.rust = true;
-        r.tree.taken = at + r.from_;
+        r.tree.taken = at + (raw given_at(@r, r.from_));
         pass move(r.tree);
     }
     int64:x = raw comma(d, @r);
@@ -1321,6 +1371,6 @@ pub func:read_expression = Tree(Desk->:d, string:t, int64:at, Scene:scene, bool:
     r.tree.root = x;
     r.tree.good = !d.failed;
     r.tree.scoped = cpp;
-    r.tree.taken = at + r.from_;
+    r.tree.taken = at + (raw given_at(@r, r.from_));
     pass move(r.tree);
 };

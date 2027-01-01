@@ -44,6 +44,10 @@ pub struct:NameIndex = {
 
 pub fixed NameIndex:NO_INDEX = NameIndex{ ready: false, rows: Block{ at: 0i64, len: 0i64 }, count: 0i64, starts: Block{ at: 0i64, len: 0i64 }, shift: 0u64 };
 
+// The bytes of a split file, or of a section that was unpacked: they go with the image that they're about.
+#[derive(Copy)]
+pub struct:Lent = { ImageId:about; int64:map; Block:bytes; };      // a row of Files.maps, or 0
+
 // What's known of the debug information of all files.
 pub struct:DebugInfo = {
     List<Dwarf>:files;           // row 0 is nobody's
@@ -53,6 +57,11 @@ pub struct:DebugInfo = {
     List<UnitName>:names;        // and what each is called
     List<NameIndex>:indexes;     // a row for each file
     List<Cover>:covers;          // which addresses belong to which unit: for each file sorted, and named there
+    int64:last_file;             // the row that `file_of` found last
+    int64:shared_next;           // the row with what the file shares that's opened next, or 0
+    List<Lent>:lent;             // what split files take up in our memory
+    Block:signed_types;          // types that stand alone, by their signatures: that, the unit and the place, 24 bytes each (entries.npk)
+    int64:signed_for;            // and how many units there were when that was made, or -1
 };
 #[derive(Copy)]
 pub struct:UnitName = { Saying:name; Saying:folder; Saying:maker; Saying:split; };
@@ -60,7 +69,7 @@ pub struct:UnitName = { Saying:name; Saying:folder; Saying:maker; Saying:split; 
 pub struct:Cover = { uint64:low; uint64:high; UnitId:of; };
 pub func:debug_new = DebugInfo() never fails {
     DebugInfo:g = DebugInfo{ files: raw list_init::<Dwarf>(8i64), abbrevs: raw abbrevs_new(), tables: raw list_init::<AbbrevTable>(64i64), table_of: raw list_init::<int64>(64i64),
-                            names: raw list_init::<UnitName>(64i64), covers: raw list_init::<Cover>(64i64), indexes: raw list_init::<NameIndex>(8i64) };
+                            names: raw list_init::<UnitName>(64i64), covers: raw list_init::<Cover>(64i64), indexes: raw list_init::<NameIndex>(8i64), last_file: 0i64, shared_next: 0i64, lent: raw list_init::<Lent>(4i64), signed_types: NO_BLOCK, signed_for: 0i64 - 1i64 };
     drop list_push(@g.files, raw no_dwarf());
     drop list_push(@g.indexes, NO_INDEX);
     drop list_push(@g.table_of, 0i64 - 1i64);
@@ -70,7 +79,7 @@ pub func:debug_new = DebugInfo() never fails {
 func:no_dwarf = Dwarf() pure never fails {
     Block:n = NO_BLOCK;
     pass Dwarf{ image: NO_IMAGE, about: NO_IMAGE, info: n, types: n, abbrevs: n, texts: n, lines: n, line_texts: n, text_offsets: n, addresses: n, ranges: n,
-                range_lists: n, places: n, place_lists: n, macros: n, old_macros: n, names: n, unit_index: n, shared: 0i64, first_unit: 0i64, unit_count: 0i64, first_cover: 0i64, cover_count: 0i64 - 1i64 };
+                range_lists: n, places: n, place_lists: n, macros: n, old_macros: n, names: n, unit_index: n, shared: 0i64, shared_texts: n, is_shared: false, first_unit: 0i64, unit_count: 0i64, first_cover: 0i64, cover_count: 0i64 - 1i64 };
 };
 
 // --- abbreviations ----------------------------------------------------------------------------------------------------------------
@@ -126,11 +135,10 @@ pub func:table_of = AbbrevTable(Session->:s, DebugInfo->:g, UnitId:u) never fail
     if (k >= 0i64) { pass g.tables[k]; }
     Unit:x = s.units[u.i];
     Dwarf:d = g.files[raw file_of(s, g, u)];
-    for (int64:i in 0i64...g.tables.count) {
-        // Units that share a table are neighbours
-        if (g.tables[i].at == x.abbrevs_at && i >= g.tables.count - 4i64 && u.i > 1i64) {
-            if (g.table_of[u.i - 1i64] == i && s.units[u.i - 1i64].image.i == x.image.i) { g.table_of[u.i] = i; pass g.tables[i]; }
-        }
+    // Units that share a table are neighbours, in one file
+    if (u.i > d.first_unit) {
+        int64:before = g.table_of[u.i - 1i64];
+        if (before >= 0i64) { if (g.tables[before].at == x.abbrevs_at) { g.table_of[u.i] = before; pass g.tables[before]; } }
     }
     AbbrevTable:t = raw read_abbrevs(@g.abbrevs, d.abbrevs, x.abbrevs_at, x.offset_len => int64, x.version => int64, 0u64);
     drop list_push(@g.tables, t);
@@ -140,14 +148,18 @@ pub func:table_of = AbbrevTable(Session->:s, DebugInfo->:g, UnitId:u) never fail
 
 // The row in `files` that a unit belongs to.
 pub func:file_of = int64(Session->:s, DebugInfo->:g, UnitId:u) never fails {
+    // It's the same as last time, as a rule, and of split files there may be thousands
+    int64:k = g.last_file;
+    if (u.i >= g.files[k].first_unit && u.i < g.files[k].first_unit + g.files[k].unit_count) { pass k; }
     for (int64:i in 1i64...g.files.count) {
-        if (u.i >= g.files[i].first_unit && u.i < g.files[i].first_unit + g.files[i].unit_count) { pass i; }
+        if (u.i >= g.files[i].first_unit && u.i < g.files[i].first_unit + g.files[i].unit_count) { g.last_file = i; pass i; }
     }
     pass 0i64;
 };
 
 // Nobody finds the debug information about an image any more.
 pub func:forget_units = NIL(DebugInfo->:g, ImageId:i) never fails {
+    g.signed_for = 0i64 - 1i64;
     for (int64:k in 1i64...g.files.count) {
         if (g.files[k].about.i != i.i && g.files[k].image.i != i.i) { continue; }
         Dwarf:d = raw no_dwarf();
@@ -163,7 +175,7 @@ pub func:forget_units = NIL(DebugInfo->:g, ImageId:i) never fails {
 
 // The row in `files` with the debug information about an image, or 0.
 pub func:file_about = int64(DebugInfo->:g, ImageId:i) never fails {
-    for (int64:k in 1i64...g.files.count) { if (g.files[k].about.i == i.i && g.files[k].unit_count > 0i64) { pass k; } }
+    for (int64:k in 1i64...g.files.count) { if (g.files[k].about.i == i.i && g.files[k].unit_count > 0i64 && !g.files[k].is_shared) { pass k; } }
     pass 0i64;
 };
 
@@ -295,6 +307,7 @@ pub func:sections_of = Dwarf(Session->:s, Files->:f, ImageId:i, ImageId:about, b
 pub func:open_debug = int64(Session->:s, Files->:f, DebugInfo->:g, ImageId:i, ImageId:about) never fails {
     Dwarf:d = raw sections_of(s, f, i, about, false);
     if (d.info.len == 0i64 || d.abbrevs.len == 0i64) { pass 0i64; }
+    if (g.shared_next != 0i64) { d.shared = g.shared_next; d.shared_texts = g.files[g.shared_next].texts; g.shared_next = 0i64; }
     d.first_unit = s.units.count;
     Abbrevs:one = raw abbrevs_new();
     for (int64:part in 0i64...2i64) {

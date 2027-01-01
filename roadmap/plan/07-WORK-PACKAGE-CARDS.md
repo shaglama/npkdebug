@@ -189,6 +189,10 @@ One card for each package of [doc 06 §3](./06-MASTER-PARALLEL-EXECUTION-PLAN.md
 
 **Done when** `case:split_debug_information_is_found` passes as far as there's `print`, and a `.dwo` that's missing costs one warning.
 
+**As built.** `split.npk` gives each split unit a row of its own among the files of debug information, whose sections are those of the `.dwo` file but for addresses, lines and the old lists of ranges. So nothing else has to know of it: an address leads to the split unit, and names are found there. The file itself leaves no image behind, only its bytes; a program with 1,500 `.dwo` files is loaded in 0.14 s with 27 MB, and by gdb in 0.46 s with 137 MB. A unit in a package is found by the hash in its table. Test programs are split by GCC and Clang, in versions 4 and 5, with types in units of their own, and packed by `llvm-dwp` and GNU's `dwp`; `dwz` shares information between two of them. `llvm-dwp` of LLVM 20 never ends on GCC's files of version 5, so nobody's answers are known for these. On the way, a line that's compiled into many units became as many places as it has in gdb, and the file that `list` shows now says which of several names is meant.
+
+`src/dwarf/macros.npk` keeps a unit's macros as events with a table of their names, and `src/expr/macro_expand.npk` was written anew instead of taken from npkcee: here a text goes in and a text comes out, blanks included, and each piece of it knows which part of the given text it stands for. `src/cmd/macro_commands.npk` has the commands. In SQLite with `-g3`, all 38,000 lines of `info macros` and the like are those of gdb, and `print SQLITE_OK` takes 0.07 s and 24 MB from start to end (gdb 0.26 s and 74 MB). `macro expand-once` says, as gdb does, that there's no such thing yet.
+
 ### WP-14 — Second opinion and damaged files
 
 **Read.** Doc 05 §3, §5. `../npkld/tests/` for its random and damaged inputs.

@@ -464,6 +464,8 @@ func:describe = Told(Desk->:d, Buf->:o, DieRef:e, DieRef:function, bool:in_scope
     pass Told.All;
 };
 
+// A label that the compiler has left out has none.
+func:has_place = bool(Desk->:d, DieRef:e) never fails { Place:p = raw place_of(@d.s, @d.dw, e); Walk:w = p.walk; pass raw says(@d.dw.abbrevs, @w, p.entry, AT_LOW_PC); };
 func:info_scope = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "requires an argument (function, line or *addr) to define a scope"); pass NIL; }
     Where:w = raw read_where(d, words, 0i64, false);
@@ -496,6 +498,8 @@ func:info_scope = NIL(Desk->:d, string:words) never fails {
             for (int64:q in 0i64...names.count) {
                 string:name = raw name_at(d, names[q]);
                 if (name.len == 0i64) { continue; }
+                uint64:tag = raw tag_at(d, names[q]);
+                if (tag == TAG_LABEL) { if (!(raw has_place(d, names[q]))) { continue; } }
                 if (n == 0i64) { drop say(d, "Scope for "); drop say(d, words); drop say(d, ":\nSymbol "); } else { drop say(d, "Symbol "); }
                 n = n + 1i64;
                 drop say(d, name);
@@ -504,13 +508,12 @@ func:info_scope = NIL(Desk->:d, string:words) never fails {
                 Told:told = raw describe(d, @o, names[q], f.entry, true);
                 d.uncoloured = false;
                 string:text = raw buf_take(@o);
-                uint64:tag = raw tag_at(d, names[q]);
                 bool:local_thread = raw begins(text, "a thread-local");
                 drop say(d, " is ");
                 drop say(d, text);
                 if (told == Told.Short) { drop say_line(d, "."); continue; }
                 drop say(d, ", length ");
-                int64:size = is (tag == TAG_INLINED_SUBROUTINE) : 1i64 : is (tag == TAG_ENUMERATOR) : raw type_size(d, raw type_of(d, raw parent_of(d, names[q]))) : raw type_size(d, raw type_of_entry(d, names[q]));
+                int64:size = is (tag == TAG_INLINED_SUBROUTINE) : 1i64 : is (tag == TAG_LABEL) : 8i64 : is (tag == TAG_ENUMERATOR) : raw type_size(d, raw type_of(d, raw parent_of(d, names[q]))) : raw type_size(d, raw type_of_entry(d, names[q]));
                 drop say_number(d, size);
                 drop say_line(d, ".");
             }
@@ -533,6 +536,7 @@ func:info_address = NIL(Desk->:d, string:given) never fails {
     if (given.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required."); pass NIL; }
     string:words = raw as_written(d, given);
     Scene:s = raw scene_here(d);
+    if (s.listed) { s = NO_SCENE; }                            // a file that was listed doesn't matter here
     Meaning:m = raw look_up(d, @s, words);
     if (m.kind == MeaningKind.Nothing) {
         List<Named>:l = raw list_init::<Named>(2i64);

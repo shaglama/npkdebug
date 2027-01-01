@@ -50,6 +50,7 @@ GATES = {
     "steps": OURS + "tests/cases/run.py a_step_ends a_function_may",
     "rust": OURS + "tests/cases/run.py rust.talk",
     "nitpick": OURS + "tests/cases/run.py nitpick.talk",
+    "files": OURS + "tests/cases/run.py files.talk",
     "suite": OURS + "tests/suite.py",
     "views": OURS + "tests/cases/run.py views.talk",
     "libraries": OURS + "tests/commands.py libraries",
@@ -512,6 +513,29 @@ PLANTED = [
     ("src/source/files.npk", "    drop show_controls(d, from_);\n", "", "talks coloured"),
     ("src/expr/helpers.npk", "        d.uncoloured = true;\n", "", "hand placeless"),
     ("src/io/text.npk", "width - (raw shown_len(b, from))", "width - (b.len - from)", "hand styles"),
+    # Split debug information, and files with two names
+    ("src/dwarf/units.npk", "    if (u.i > d.first_unit) {\n", "    if (u.i > 1i64) {\n", "talks parted"),
+    ("src/dwarf/split.npk", "    d.addresses = own.addresses;\n    d.lines = own.lines;\n", "    d.lines = own.lines;\n", "talks parted"),
+    ("src/dwarf/split.npk", "            drop put_together(s, f, l.image, \".debug_types.dwo\");\n", "", "talks parted"),
+    ("src/dwarf/split.npk", "        at = (at + step) % slots;\n", "        at = at + 1u64;\n", "talks many"),
+    ("src/dwarf/split.npk", "    d.text_offsets = raw share_of(p, row, whole.text_offsets, S_TEXT_OFFSETS);\n", "", "talks parted"),
+    ("src/dwarf/split.npk", "        g.files[row].is_shared = true;\n", "", "talks parted", 1),
+    ("src/stack/jumped.npk", "    string:name = raw linkage_name(d, to);\n", "    string:name = \"\";\n", "talks parted"),
+    ("src/run/prologue.npk", "    if (f.entry.of.i == 0i64) { within = ", "    if (f.entry.of.i < 0i64) { within = ", "files"),
+    ("src/source/list.npk", "(raw same_file(d, (<-l)[k].file, x.file))) { there", "(<-l)[k].file == x.file) { there", "talks parted"),
+    ("src/source/list.npk", "    pass (raw less(one, other)) || ", "    pass ", "talks rooms"),
+    ("src/source/list.npk", "if (x.by_line && told[k] == d.src.files[x.file].first) { again", "if (x.by_line) { again", "talks rooms"),
+    ("src/expr/scene.npk", "    s.listed = s.in_unit.i != 0i64;\n", "", "talks tongues"),
+    ("src/run/stops.npk", " && blocks[k].of.i == block.of.i", "", "talks many"),
+    # Macros
+    ("src/dwarf/macros.npk", "        if (m.files[inner].line >= line || ", "        if (m.files[inner].line > line || ", "talks definitions"),
+    ("src/dwarf/macros.npk", "better = m.files[i].depth < m.files[p.file].depth;", "better = false;", "talks definitions"),
+    ("src/dwarf/macros.npk", "    if (!x.named) { x.named = true; m.files[x.of].file = file; pass NIL; }\n", "", "talks definitions"),
+    ("src/dwarf/macros.npk", "{ pass is (e.defines) : i : 0i64 - 1i64; }", "{ if (e.defines) { pass i; } }", "talks definitions", 1),
+    ("src/expr/macro_expand.npk", "        if (raw hides(e, t.hide, name)) { drop list_push(out, t); continue; }\n", "", "talks definitions"),
+    ("src/expr/macro_expand.npk", "        if (at_comma && a.count == 0i64) { drop list_truncate(out, (<-out).count - 1i64); continue; }\n", "", "talks definitions"),
+    ("src/expr/macro_expand.npk", "{ drop put_byte(@b, 32u8); }\n        }\n        int64:from_", "{ }\n        }\n        int64:from_", "talks definitions"),
+    ("src/expr/parser.npk", "        more = s.given_to - s.to;\n", "        more = 0i64;\n", "talks definitions"),
 ]
 
 

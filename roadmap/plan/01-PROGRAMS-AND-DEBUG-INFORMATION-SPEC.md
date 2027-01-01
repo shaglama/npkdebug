@@ -26,8 +26,8 @@ Versions 2 to 5, in 32 and 64 bits, from GCC, Clang, npkcee, npkasm, NASM and ru
 
 - **Units** (`.debug_info`, `.debug_types`): head, abbreviations, then entries. Abbreviations are read once for each table and kept as rows: tag, children, and a list of attribute and form. An entry is walked by its forms; the length of a fixed run of forms is worked out once, so that entries that don't matter are skipped by adding.
 - **All forms** of the five versions, and `DW_FORM_GNU_*` of split and shared information. An unknown form ends its unit, with its number in the warning.
-- **Split units** (`-gsplit-dwarf`): the skeleton names a `.dwo` file, looked for by its name, then below the compiler's folder, then in a `.dwp` package beside the program. Without it the unit has lines and no variables, and the message says which file is missing (`case:split_debug_information_is_found`).
-- **Shared information** (`.gnu_debugaltlink`, made by `dwz`) is read from the file that's named there.
+- **Split units** (`-gsplit-dwarf`): the skeleton names a `.dwo` file. It's looked for in the `.dwp` package beside the program, then by its name below the compiler's folder, then beside the program (`case:split_debug_information_is_found`). What's in it becomes a unit of its own, with the addresses and the lines of the program, and an address leads to this unit and no longer to the skeleton. Packages are GNU's (version 2) and DWARF 5's; types may stand in units of their own in both. Without the file the unit has lines and no variables, and one warning says which files are missing (`case:lines_are_known_without_the_split_files`).
+- **Shared information** (`.gnu_debugaltlink`, made by `dwz`) is read from the file that's named there, or from the one below `debug-file-directory` with that build number.
 - **Ranges** come from `DW_AT_ranges` in `.debug_ranges` or `.debug_rnglists`, or from `low_pc` and `high_pc`.
 - **Linked with `--gc-sections`**: what was dropped has the address 0 or -1. Such functions are as if they weren't there.
 
@@ -96,7 +96,9 @@ One decoder gives for an address: length, prefixes, operands, whether it's a cal
 
 ## 9. Macros
 
-`.debug_macro` (5, and GNU's for 4) and `.debug_macinfo`: which definition holds at a line, from the file and its includes in order. `print` expands them, `macro expand` shows how, `info macro` says where from (`case:macros_are_expanded`). The expansion is that of C, with `#` and `##`, from `../npkcee/src/pp/`.
+`.debug_macro` (5, and GNU's for 4) and `.debug_macinfo` tell of definitions in the order in which the preprocessor met them, with marks where a file begins and ends. They're read when somebody asks for a macro at a place of the unit. What counts at a line of a file is the last event about a name in front of it: a definition counts in its own line already, and what an included file defines in the line behind the `#include`. Nothing says which of several inclusions of a file a place belongs to; as in gdb it's the one with the fewest files around it.
+
+`print` and every other expression in C and C++ expands them, `macro expand` shows how, `info macro` says where from (`case:macros_are_expanded`). Those of `macro define` come before the program's. The expansion is that of C (`src/expr/macro_expand.npk`), with `#`, `##`, `__VA_OPT__` and GNU's `, ## args`. An error names what was typed, or what a macro made of it.
 
 ## 10. The way back up the stack
 

@@ -1,0 +1,271 @@
+// Macros of C, as a compiler notes them with -g3: which definition counts at which line (plan doc 01 §9, WP-13). The sections are
+// .debug_macro of DWARF 5, GNU's of the same name for version 4, and the older .debug_macinfo.
+//
+// They tell of definitions in the order in which the preprocessor met them, with marks where a file begins and ends. So a place is a
+// point in that row of events, and what counts for a name there is the last event about it in front of the point.
+
+mod:macros;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "./forms.npk".*;
+use "./units.npk".*;
+use "./entries.npk".*;
+use "./lines.npk".*;
+
+// A file, as often as it was read. `within` is the one that includes it, in its line `line`, or -1.
+#[derive(Copy)]
+pub struct:MacroFile = { int64:within; int64:line; int64:file; int64:depth; int64:first; int64:past; };      // `first` and `past`: its events
+// `text` is NAME, NAME TEXT or NAME(A,B) TEXT. `before` is the event in front of it whose name has the same place in the table, or -1.
+#[derive(Copy)]
+pub struct:MacroEvent = { bool:defines; int64:of; int64:line; Block:text; int64:name_len; int64:before; };
+#[derive(Copy)]
+struct:UnitMacros = { bool:ready; int64:first; int64:count; int64:first_file; int64:file_count; int64:heads; int64:head_count; };
+pub struct:Macros = {
+    List<MacroEvent>:events;
+    List<MacroFile>:files;
+    List<int64>:heads;           // the last event of each place in a unit's table
+    List<UnitMacros>:units;      // by the number of the unit; read when somebody asks
+    List<string>:own;            // those of `macro define`, as the texts of events are
+};
+pub func:macros_new = Macros() never fails {
+    pass Macros{ events: raw list_init::<MacroEvent>(64i64), files: raw list_init::<MacroFile>(8i64), heads: raw list_init::<int64>(64i64), units: raw list_init::<UnitMacros>(8i64), own: raw list_init::<string>(2i64) };
+};
+
+pub func:macro_text = string(MacroEvent:e) never fails { pass string_from_bytes(#wild_ptr<uint8>(e.text.at), e.text.len); };
+pub func:macro_name = string(MacroEvent:e) never fails { pass string_from_bytes(#wild_ptr<uint8>(e.text.at), e.name_len); };
+
+// --- reading ----------------------------------------------------------------------------------------------------------------------------------
+
+struct:MacroReading = { Dwarf:d; Unit:u; UnitLines:lines; int64:of; bool:named; int64:left; };      // `of`: the file that it's in. `left`: no more steps than that
+
+func:note = NIL(Macros->:m, MacroReading->:x, bool:defines, uint64:line, Saying:text) never fails {
+    if (text.what != Said.Text || text.len <= 0i64) { pass NIL; }
+    Block:b = raw said_bytes(text);
+    int64:n = 0i64;
+    while (n < b.len) decreases b.len - n { uint8:c = raw get8(b, n); if (!(raw is_word(c)) && c != 36u8) { break; } n = n + 1i64; }
+    if (n == 0i64) { pass NIL; }
+    drop list_push(@m.events, MacroEvent{ defines: defines, of: x.of, line: (line & 2147483647u64) =>! int64, text: b, name_len: n, before: 0i64 - 1i64 });
+    pass NIL;
+};
+func:enter = NIL(Sources->:src, Macros->:m, MacroReading->:x, uint64:line, uint64:number) never fails {
+    int64:file = is (number > 2147483647u64) : 0i64 : raw file_number(src, x.lines, number =>! int64);
+    // The first one is the unit's own file, and what was defined in front of it belongs to that too
+    if (!x.named) { x.named = true; m.files[x.of].file = file; pass NIL; }
+    drop list_push(@m.files, MacroFile{ within: x.of, line: (line & 2147483647u64) =>! int64, file: file, depth: m.files[x.of].depth + 1i64, first: m.events.count, past: 0i64 });
+    x.of = m.files.count - 1i64;
+    pass NIL;
+};
+func:leave = NIL(Macros->:m, MacroReading->:x) never fails {
+    if (m.files[x.of].within < 0i64) { pass NIL; }
+    m.files[x.of].past = m.events.count;
+    x.of = m.files[x.of].within;
+    pass NIL;
+};
+
+func:read_part = NIL(DebugInfo->:g, Sources->:src, Macros->:m, MacroReading->:x, int64:at, int64:depth) never fails {
+    Block:section = x.d.macros;
+    if (depth > 64i64 || at < 0i64 || at >= section.len) { pass NIL; }
+    uint8[]:b = raw bytes_in(section);
+    Cur:r = raw cur_of(b, at, section.len);
+    discard(raw r16(b, @r));                                   // the version: GNU's 4 and DWARF's 5 are the same here
+    uint8:flags = raw r8(b, @r);
+    int64:o = is ((flags & 1u8) != 0u8) : 8i64 : 4i64;
+    x.u.offset_len = is (o == 8i64) : 8u8 : 4u8;
+    if ((flags & 2u8) != 0u8) { discard(raw r_sized(b, @r, o)); }
+    // Steps that only their maker knows: the number, where their forms are listed, and how many there are
+    List<int64>:others = raw list_init::<int64>(3i64);
+    if ((flags & 4u8) != 0u8) {
+        int64:n = (raw r8(b, @r)) => int64;
+        for (int64:i in 0i64...n) {
+            if (r.bad) { break; }
+            int64:op = (raw r8(b, @r)) => int64;
+            int64:count = ((raw r_uleb(b, @r)) & 1023u64) =>! int64;
+            drop list_push(@others, op);
+            drop list_push(@others, r.at);
+            drop list_push(@others, count);
+            drop skip(@r, count);
+        }
+    }
+    while (!r.bad && x.left > 0i64) decreases x.left {
+        x.left = x.left - 1i64;
+        uint64:op = (raw r8(b, @r)) => uint64;
+        if (r.bad || op == 0u64) { break; }
+        if (op == MACRO_END_FILE) { drop leave(m, x); continue; }
+        if (op == MACRO_START_FILE) { uint64:line = raw r_uleb(b, @r); uint64:number = raw r_uleb(b, @r); if (!r.bad) { drop enter(src, m, x, line, number); } continue; }
+        if (op == MACRO_IMPORT) { uint64:to = raw r_sized(b, @r, o); if (!r.bad && to < 9223372036854775807u64) { drop read_part(g, src, m, x, to =>! int64, depth + 1i64); } continue; }
+        if (op == MACRO_IMPORT_SUP) {
+            uint64:to = raw r_sized(b, @r, o);
+            if (r.bad || x.d.shared == 0i64 || to >= 9223372036854775807u64) { continue; }
+            Dwarf:own = x.d;
+            x.d = g.files[own.shared];
+            drop read_part(g, src, m, x, to =>! int64, depth + 1i64);
+            x.d = own;
+            continue;
+        }
+        uint64:form = is (op == MACRO_DEFINE || op == MACRO_UNDEF) : FORM_STRING : is (op == MACRO_DEFINE_STRP || op == MACRO_UNDEF_STRP) : FORM_STRP
+            : is (op == MACRO_DEFINE_SUP || op == MACRO_UNDEF_SUP) : FORM_STRP_SUP : is (op == MACRO_DEFINE_STRX || op == MACRO_UNDEF_STRX) : FORM_STRX : 0u64;
+        if (form != 0u64) {
+            uint64:line = raw r_uleb(b, @r);
+            Saying:text = raw read_said(@x.d, @x.u, b, section, @r, form, 0i64);
+            if (!r.bad) { drop note(m, x, op == MACRO_DEFINE || op == MACRO_DEFINE_STRP || op == MACRO_DEFINE_SUP || op == MACRO_DEFINE_STRX, line, text); }
+            continue;
+        }
+        bool:known = false;
+        for (int64:i in 0i64...(others.count / 3i64)) {
+            if (others[i * 3i64] != (op =>! int64) || known) { continue; }
+            known = true;
+            for (int64:k in 0i64...others[(i * 3i64) + 2i64]) { drop skip_form(b, @r, (raw get8(section, others[(i * 3i64) + 1i64] + k)) => uint64, o, 5i64); }
+        }
+        if (!known) { break; }                                 // nobody knows how long it is
+    }
+    pass NIL;
+};
+func:read_old = NIL(Sources->:src, Macros->:m, MacroReading->:x, int64:at) never fails {
+    Block:section = x.d.old_macros;
+    if (at < 0i64 || at >= section.len) { pass NIL; }
+    uint8[]:b = raw bytes_in(section);
+    Cur:r = raw cur_of(b, at, section.len);
+    while (!r.bad && x.left > 0i64) decreases x.left {
+        x.left = x.left - 1i64;
+        uint8:op = raw r8(b, @r);
+        if (r.bad || op == 0u8) { break; }
+        if (op == 4u8) { drop leave(m, x); continue; }
+        uint64:line = raw r_uleb(b, @r);
+        if (op == 3u8) { uint64:number = raw r_uleb(b, @r); if (!r.bad) { drop enter(src, m, x, line, number); } continue; }
+        Saying:text = raw read_said(@x.d, @x.u, b, section, @r, FORM_STRING, 0i64);
+        if (!r.bad && (op == 1u8 || op == 2u8)) { drop note(m, x, op == 1u8, line, text); }
+    }
+    pass NIL;
+};
+
+// Where a unit's macros begin: `at` is -1 if it has none, and `older` says which section it is.
+#[derive(Copy)]
+struct:MacrosAt = { UnitId:of; int64:at; bool:older; };
+func:macros_at = MacrosAt(Session->:s, DebugInfo->:g, UnitId:u) never fails {
+    UnitId:of = u;
+    // A split unit says it itself, or else the one in the program does
+    for (int64:turn in 0i64...2i64) {
+        if (of.i == 0i64 || (raw file_of(s, g, of)) == 0i64) { break; }
+        Walk:w = raw walk_of(s, g, of);
+        Entry:e = raw first_entry(@g.abbrevs, @w);
+        Saying:v = raw said_by(@g.abbrevs, @w, e, AT_MACROS);
+        if (v.what == Said.Nothing) { v = raw said_by(@g.abbrevs, @w, e, AT_GNU_MACROS); }
+        bool:older = v.what == Said.Nothing;
+        if (older) { v = raw said_by(@g.abbrevs, @w, e, AT_MACRO_INFO); }
+        if (v.what != Said.Nothing && v.number < 9223372036854775807u64) { pass MacrosAt{ of: of, at: v.number =>! int64, older: older }; }
+        of = s.units[of.i].other;
+    }
+    pass MacrosAt{ of: u, at: 0i64 - 1i64, older: false };
+};
+pub func:has_macros = bool(Session->:s, DebugInfo->:g, UnitId:u) never fails { pass (raw macros_at(s, g, u)).at >= 0i64; };
+
+func:macros_of = UnitMacros(Session->:s, NameTable->:t, DebugInfo->:g, Sources->:src, Macros->:m, UnitId:u) never fails {
+    while (m.units.count <= u.i) decreases (u.i - m.units.count) + 1i64 { drop list_push(@m.units, UnitMacros{ ready: false, first: 0i64, count: 0i64, first_file: 0i64, file_count: 0i64, heads: 0i64, head_count: 0i64 }); }
+    if (m.units[u.i].ready) { pass m.units[u.i]; }
+    UnitMacros:x = UnitMacros{ ready: true, first: m.events.count, count: 0i64, first_file: m.files.count, file_count: 0i64, heads: m.heads.count, head_count: 0i64 };
+    MacrosAt:at = raw macros_at(s, g, u);
+    if (at.at < 0i64) { m.units[u.i] = x; pass x; }
+    drop list_push(@m.files, MacroFile{ within: 0i64 - 1i64, line: 0i64, file: 0i64, depth: 0i64, first: m.events.count, past: 0i64 });
+    MacroReading:r = MacroReading{ d: g.files[raw file_of(s, g, at.of)], u: s.units[at.of.i], lines: raw files_of(s, t, g, src, u), of: m.files.count - 1i64, named: false, left: 20000000i64 };
+    if (at.older) { drop read_old(src, m, @r, at.at); } else { drop read_part(g, src, m, @r, at.at, 0i64); }
+    x.count = m.events.count - x.first;
+    x.file_count = m.files.count - x.first_file;
+    // A file whose end isn't there ends with all
+    for (int64:i in x.first_file...m.files.count) { if (m.files[i].past == 0i64) { m.files[i].past = m.events.count; } }
+    x.head_count = 16i64;
+    while (x.head_count < x.count) decreases x.count - x.head_count { x.head_count = x.head_count * 2i64; }
+    for (int64:i in 0i64...x.head_count) { drop list_push(@m.heads, 0i64 - 1i64); }
+    for (int64:i in x.first...m.events.count) {
+        int64:k = x.heads + (raw head_of(raw macro_name(m.events[i]), x.head_count));
+        m.events[i].before = m.heads[k];
+        m.heads[k] = i;
+    }
+    m.units[u.i] = x;
+    pass x;
+};
+func:head_of = int64(string:name, int64:count) never fails { pass ((raw hash_of(name)) & ((count - 1i64) =>! uint64)) =>! int64; };
+
+// --- places -----------------------------------------------------------------------------------------------------------------------------------
+
+// A line of a file, as a unit's macros have it. `file` is a row of Macros.files, or -1 if the unit has no macros or doesn't know the file.
+#[derive(Copy)]
+pub struct:MacroPlace = { UnitId:of; int64:file; int64:line; int64:point; };
+pub fixed MacroPlace:NO_MACRO_PLACE = MacroPlace{ of: UnitId{ i: 0i64 }, file: 0i64 - 1i64, line: 0i64, point: 0i64 };
+
+pub func:macro_place_at = MacroPlace(Session->:s, NameTable->:t, DebugInfo->:g, Sources->:src, Macros->:m, UnitId:u, int64:file, int64:line) never fails {
+    MacroPlace:p = NO_MACRO_PLACE;
+    if (u.i == 0i64 || file == 0i64) { pass p; }
+    UnitMacros:x = raw macros_of(s, t, g, src, m, u);
+    // The file may have been included several times, and nothing says which of these it is. gdb takes the one with the fewest files around it
+    for (int64:i in x.first_file...(x.first_file + x.file_count)) {
+        int64:f = m.files[i].file;
+        if (f == 0i64 || (f != file && (src.files[f].first == 0i64 || src.files[f].first != src.files[file].first))) { continue; }
+        bool:better = p.file < 0i64;
+        if (!better) { better = m.files[i].depth < m.files[p.file].depth; }
+        if (better) { p.file = i; }
+    }
+    if (p.file < 0i64) { pass p; }
+    p.of = u;
+    p.line = line;
+    // A definition counts in its own line already, and what an included file defines in the line behind it
+    MacroFile:own = m.files[p.file];
+    p.point = own.first;
+    while (p.point < own.past) decreases own.past - p.point {
+        MacroEvent:e = m.events[p.point];
+        if (e.of == p.file) { if (e.line > line) { break; } p.point = p.point + 1i64; continue; }
+        int64:inner = e.of;
+        while (inner >= 0i64) unbounded { if (m.files[inner].within == p.file) { break; } inner = m.files[inner].within; }      // each is within another one
+        if (inner < 0i64) { break; }
+        if (m.files[inner].line >= line || m.files[inner].past <= p.point) { break; }
+        p.point = m.files[inner].past;
+    }
+    pass p;
+};
+
+// The event that defines a name at a place, or -1.
+pub func:macro_at = int64(Macros->:m, MacroPlace:p, string:name) never fails {
+    if (p.file < 0i64) { pass 0i64 - 1i64; }
+    UnitMacros:x = m.units[p.of.i];
+    int64:i = m.heads[x.heads + (raw head_of(name, x.head_count))];
+    while (i >= 0i64) decreases i + 1i64 {
+        MacroEvent:e = m.events[i];
+        if (i < p.point && e.name_len == name.len) { if (raw same(raw macro_name(e), name)) { pass is (e.defines) : i : 0i64 - 1i64; } }
+        i = e.before;
+    }
+    pass 0i64 - 1i64;
+};
+// All definitions of a name in a unit, from the first one on.
+pub func:macros_named = NIL(Macros->:m, MacroPlace:p, string:name, List<int64>->:out) never fails {
+    if (p.file < 0i64) { pass NIL; }
+    UnitMacros:x = m.units[p.of.i];
+    for (int64:i in x.first...(x.first + x.count)) { if (m.events[i].defines && m.events[i].name_len == name.len) { if (raw same(raw macro_name(m.events[i]), name)) { drop list_push(out, i); } } }
+    pass NIL;
+};
+// All that count at a place, those of one name in their order. What was defined again without an #undef in between is there twice.
+pub func:macros_here = NIL(Macros->:m, MacroPlace:p, List<int64>->:out) never fails {
+    if (p.file < 0i64) { pass NIL; }
+    UnitMacros:x = m.units[p.of.i];
+    List<int64>:gone = raw list_init::<int64>(4i64);
+    for (int64:k in 0i64...x.head_count) {
+        drop list_clear(@gone);                                // the names with this place in the table that were undefined since
+        int64:i = m.heads[x.heads + k];
+        while (i >= 0i64) decreases i + 1i64 {
+            MacroEvent:e = m.events[i];
+            int64:here_ = i;
+            i = e.before;
+            if (here_ >= p.point) { continue; }
+            bool:later = false;
+            for (int64:n in 0i64...gone.count) { if (raw same(raw macro_name(m.events[gone[n]]), raw macro_name(e))) { later = true; } }
+            if (later) { continue; }
+            drop list_push(is (e.defines) : out : @gone, here_);
+        }
+    }
+    pass NIL;
+};

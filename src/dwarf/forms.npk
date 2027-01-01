@@ -16,6 +16,8 @@ pub struct:Dwarf = {
     Block:info; Block:types; Block:abbrevs; Block:texts; Block:lines; Block:line_texts; Block:text_offsets; Block:addresses;
     Block:ranges; Block:range_lists; Block:places; Block:place_lists; Block:macros; Block:old_macros; Block:names; Block:unit_index;
     int64:shared;                // the row of the file with shared information (dwz), or 0
+    Block:shared_texts;          // and its texts
+    bool:is_shared;              // it's such a file itself
     int64:first_unit;
     int64:unit_count;
     int64:first_cover;           // rows of DebugInfo.covers, once somebody has asked for an address
@@ -169,7 +171,7 @@ pub func:read_said = Saying(Dwarf->:d, Unit->:u, uint8[]:b, Block:from_, Cur->:r
     if (f == FORM_GNU_REF_ALT) { pass Saying{ what: Said.SharedEntry, number: raw r_sized(b, r, o), at: 0i64, len: 0i64 }; }
     if (f == FORM_REF_SUP4) { pass Saying{ what: Said.SharedEntry, number: (raw r32(b, r)) => uint64, at: 0i64, len: 0i64 }; }
     if (f == FORM_REF_SUP8) { pass Saying{ what: Said.SharedEntry, number: raw r64(b, r), at: 0i64, len: 0i64 }; }
-    if (f == FORM_GNU_STRP_ALT || f == FORM_STRP_SUP) { uint64:at = raw r_sized(b, r, o); pass Saying{ what: Said.Offset, number: at, at: 0i64 - 1i64, len: 0i64 }; }      // the caller has that file
+    if (f == FORM_GNU_STRP_ALT || f == FORM_STRP_SUP) { uint64:at = raw r_sized(b, r, o); pass raw text_said(d.shared_texts, at); }
     r.bad = true;
     pass NOT_SAID;
 };

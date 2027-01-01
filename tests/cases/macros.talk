@@ -27,3 +27,50 @@ $4 = 29
 macro define EXTRA 5
 > macro expand-once TWICE(SIZE)
 ! Expand-once not implemented yet.
+
+== macros_count_from_the_line_that_is_listed
+program: macros
+differs: C without a program that runs, gdb's `print` takes the macros of the first line of the file that has code, though `info macro` takes those of the line that is listed
+> list 9,9
+9	    return n - TWICE(SIZE) + 2;
+> info macro SIZE
+Defined at {dir}/macros.c:8
+#define SIZE 13
+> macro expand SIZE
+expands to: 13
+> print SIZE
+$1 = 13
+
+== a_macro_may_name_another_one
+program: macros
+differs: A a macro that stands for the name of another one: gdb doesn't see the arguments behind it
+>> break 6
+>> run
+> macro define SAME TWICE
+> macro expand SAME(4)
+expands to: ((4) * 2)
+> print SAME(4)
+$1 = 8
+> macro define JOINED n ## 1
+> macro expand JOINED
+expands to: n1
+
+== what_macro_define_made_is_known
+program: macros
+differs: A `info macro` says that there's no such macro, or tells of the one that doesn't count
+>> break 6
+>> run
+> macro define EXTRA(x, y) x + y
+> info macro EXTRA
+Defined at <user-defined>:-1
+#define EXTRA(x, y) x + y
+> macro define SIZE 20
+> print SIZE
+$1 = 20
+> info macro SIZE
+Defined at <user-defined>:-1
+#define SIZE 20
+> macro undef SIZE
+> info macro SIZE
+Defined at {dir}/macros.c:2
+#define SIZE 12

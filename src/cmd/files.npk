@@ -32,6 +32,8 @@ use "../target/core.npk".*;
 use "../source/spots.npk".*;
 use "./dump.npk".*;
 use "../front/colours.npk".*;
+use "../dwarf/split.npk".*;
+use "../dwarf/forms.npk".*;
 
 pub func:has_symbols = bool(Desk->:d) never fails {
     for (int64:i in 1i64...d.s.images.count) { if (d.s.images[i].file >= 0i64 && d.s.images[i].symbol_count > 0i64) { pass true; } }
@@ -41,6 +43,14 @@ pub func:has_symbols = bool(Desk->:d) never fails {
 // Nobody finds anything in this image any more. Its row stays, for a row's number is never used twice.
 pub func:forget_image = NIL(Desk->:d, ImageId:i) never fails {
     if (i.i == 0i64) { pass NIL; }
+    // Split files go with it
+    for (int64:k in 0i64...d.dw.lent.count) {
+        Lent:x = d.dw.lent[k];
+        if (x.about.i != i.i) { continue; }
+        if (x.map > 0i64) { FileBytes:b = d.f.maps[x.map]; drop file_free(@b); d.f.maps[x.map] = b; }
+        if (x.bytes.len > 0i64) { Block:b = x.bytes; drop block_free(@b); }
+        d.dw.lent[k] = Lent{ about: NO_IMAGE, map: 0i64, bytes: NO_BLOCK };
+    }
     drop forget_units(@d.dw, i);
     Image:m = d.s.images[i.i];
     if (m.file >= 0i64) {
@@ -117,11 +127,25 @@ func:say_fault = NIL(Desk->:d, string:given, string:path, string:fault) never fa
     pass NIL;
 };
 
+func:read_shared = NIL(Desk->:d, ImageId:i, ImageId:about) never fails {
+    string:missing = raw open_shared(@d.s, @d.names, @d.f, @d.dw, i, about, raw copy_of(raw text_value(d, S_DEBUG_FILE_DIRECTORY)));
+    if (missing.len > 0i64) { drop warn(d, string_concat(string_concat("Could not find the shared debug information ", missing), string_concat(string_concat(" of \"", raw name_text(@d.s, d.s.images[about.i].path)), "\". Some of its names and types are missing."))); }
+    pass NIL;
+};
 // Reads the heads of the units, of the file itself or of the one with its debug information.
 pub func:read_units = NIL(Desk->:d, ImageId:i) never fails {
+    if (!d.s.images[i.i].bare) { drop read_shared(d, i, i); }
     int64:file = is (d.s.images[i.i].bare) : 0i64 : raw open_debug(@d.s, @d.f, @d.dw, i, i);
     ImageId:other = d.s.images[i.i].debug;
-    if (file == 0i64 && other.i != 0i64) { file = raw open_debug(@d.s, @d.f, @d.dw, other, i); }
+    if (file == 0i64 && other.i != 0i64) { drop read_shared(d, other, i); file = raw open_debug(@d.s, @d.f, @d.dw, other, i); }
+    if (file == 0i64) { pass NIL; }
+    List<Missing>:missing = raw list_init::<Missing>(2i64);
+    string:path = raw copy_of(raw name_text(@d.s, d.s.images[i.i].path));
+    drop open_split(@d.s, @d.names, @d.f, @d.dw, file, path, @missing);
+    for (int64:k in 0i64...missing.count) {
+        if (k >= 1i64) { Buf:n = raw buf_new(); drop put_signed(@n, missing.count - 1i64); drop put(@n, is (missing.count == 2i64) : " more such file wasn't found" : " more such files weren't found"); drop warn(d, raw buf_take(@n)); break; }
+        drop warn(d, string_concat(string_concat("Could not find the split debug information ", missing[k].name), string_concat(string_concat(" of \"", path), "\". Its part of the program has lines, but no variables and types.")));
+    }
     pass NIL;
 };
 

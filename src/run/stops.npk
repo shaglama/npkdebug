@@ -193,7 +193,7 @@ func:add_place = NIL(Desk->:d, List<Spot>->:out, Spot:given, uint64:address, Die
 // The addresses that a breakpoint at these spots means: behind what functions begin with, and one for each block.
 pub func:stop_places = List<Spot>(Desk->:d, List<Spot>->:spots, int64:line) never fails {
     List<Spot>:out = raw list_init::<Spot>(2i64);
-    List<int64>:blocks = raw list_init::<int64>(4i64);
+    List<DieRef>:blocks = raw list_init::<DieRef>(4i64);
     for (int64:i in 0i64...(<-spots).count) {
         Spot:x = (<-spots)[i];
         if (x.by_address) { drop add_place(d, @out, x, x.address, NO_DIE); continue; }
@@ -205,9 +205,11 @@ pub func:stop_places = List<Spot>(Desk->:d, List<Spot>->:spots, int64:line) neve
         if (x.address == 0u64) { continue; }                    // only its text is known
         Here:h = raw here_at(d, x.address);
         FunctionRow:f = raw function_here(d, h);
-        int64:block = raw block_with(d, h, f);
+        DieRef:block = DieRef{ of: f.entry.of, at: raw block_with(d, h, f) };
+        // Without debug information, all that belongs to one symbol
+        if (block.at == 0i64 && f.entry.of.i == 0i64) { block.at = 0i64 - (raw symbol_at(@d.s, @d.f, x.address, true)).symbol.i; }
         bool:seen = false;
-        for (int64:k in 0i64...blocks.count) { if (blocks[k] == block && block != 0i64) { seen = true; } }
+        for (int64:k in 0i64...blocks.count) { if (blocks[k].at == block.at && blocks[k].of.i == block.of.i && block.at != 0i64) { seen = true; } }
         if (seen) { continue; }
         drop list_push(@blocks, block);
         // The next line that has code doesn't count where a folded function begins: nobody meant that by a line above its call

@@ -21,6 +21,8 @@ use "../value/value.npk".*;
 use "../value/print_type.npk".*;
 use "../expr/scene.npk".*;
 use "../expr/tree.npk".*;
+use "../expr/macro_expand.npk".*;
+use "../dwarf/macros.npk".*;
 use "../expr/parser.npk".*;
 use "../expr/eval.npk".*;
 use "../expr/helpers.npk".*;
@@ -47,7 +49,7 @@ func:add_locals = NIL(Desk->:d, Fits->:f, string:word) never fails {
         drop all_of_block(d, blocks[i], @names);
         for (int64:k in 0i64...names.count) { string:n = raw name_at(d, names[k]); if (n.len > 0i64 && !(raw same(n, "this"))) { drop add_if(f, n, word); } }
     }
-    if (raw is_c_at(d, s.in_unit)) { pass NIL; }
+    if (raw is_c_at(d, raw spoken_in(s))) { pass NIL; }
     Meaning:m = raw look_up_local(d, @s, "this");
     if (m.kind != MeaningKind.Data) { pass NIL; }
     TypeId:p = raw plain_type(d, raw type_of_entry(d, m.entry));
@@ -174,6 +176,23 @@ pub func:add_debug_names = NIL(Desk->:d, Fits->:f, string:word, NamesWanted:want
     }
     pass NIL;
 };
+// The macros that count here, and those of `macro define`.
+pub func:add_macros = NIL(Desk->:d, Fits->:f, string:word) never fails {
+    for (int64:i in 0i64...d.macros.own.count) {
+        string:t = raw copy_of(d.macros.own[i]);
+        int64:n = 0i64;
+        while (n < t.len) decreases t.len - n { if (!(raw is_word(raw byte_at(t, n)))) { break; } n = n + 1i64; }
+        drop add_if(f, raw copy_of(raw part(t, 0i64, n)), word);
+    }
+    MacroPlace:p = raw macro_place_here(d);
+    if (p.file < 0i64) { pass NIL; }
+    List<int64>:all = raw list_init::<int64>(64i64);
+    drop macros_here(@d.macros, p, @all);
+    for (int64:i in 0i64...all.count) { drop add_if(f, raw copy_of(raw macro_name(d.macros.events[all[i]])), word); }
+    drop add_if(f, "__FILE__", word);
+    drop add_if(f, "__LINE__", word);
+    pass NIL;
+};
 // All that an expression may go on with.
 pub func:add_value_names = NIL(Desk->:d, Fits->:f, string:words, int64:cut, string:word) never fails {
     List<int64>:none = raw list_init::<int64>(1i64);
@@ -187,6 +206,7 @@ pub func:add_value_names = NIL(Desk->:d, Fits->:f, string:words, int64:cut, stri
         pass NIL;
     }
     drop add_locals(d, f, word);
+    drop add_macros(d, f, word);
     drop add_debug_names(d, f, word, NamesWanted.All, @none, false);
     pass NIL;
 };
@@ -224,5 +244,6 @@ pub func:add_functions_of_file = NIL(Desk->:d, Fits->:f, string:file, string:wor
 pub func:add_functions = NIL(Desk->:d, Fits->:f, string:word) never fails {
     List<int64>:none = raw list_init::<int64>(1i64);
     drop add_debug_names(d, f, word, NamesWanted.Functions, @none, false);
+    drop add_macros(d, f, word);
     pass NIL;
 };
