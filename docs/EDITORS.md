@@ -31,6 +31,7 @@ They're the names that gdb has.
 | `env` | all of its environment: `{"PATH": "/usr/bin"}` |
 | `stopAtBeginningOfMainSubprogram` | `true` stops in `main` |
 | `stopOnEntry` | `true` stops at the first instruction |
+| `record` | `true` records from the first instruction, so that the program can go back: [below](#back) |
 
 | For `attach` | |
 | :--- | :--- |
@@ -38,6 +39,10 @@ They're the names that gdb has.
 | `coreFile` | or what one has left behind, with its `program` |
 
 What the program writes is shown at once, line by line. It reads nothing: its input is empty.
+
+## Back
+
+A program that's recorded can also go backwards: `stepBack` and `reverseContinue`, which editors show as two more buttons. With `"record": true` in `launch` it's recorded from its first instruction; the command `record` in the console begins at any other place, and `record stop` ends it. The adapter tells each change in an event `capabilities`, with `supportsStepBack`. In gdb's own adapter there's no way back.
 
 ## What gdb doesn't do there
 

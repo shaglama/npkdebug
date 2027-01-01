@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 324 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 345 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -86,9 +86,9 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-43` | 8 | `open` | `src/made/page.npk`, `src/made/bytes.npk`, `src/made/moved.npk`, `tests/made.py` | `PORT-04, PORT-10 -> NONE` | `WP-31` | `AT-09`, `AT-20` |
 | `WP-44` | 8 | `open` | `src/made/condition.npk`, `src/made/places.npk` | `PORT-09, PORT-12 -> NONE` | `WP-43` | `AT-08`, `AT-20` |
 | `WP-45` | 8 | `open` | `src/made/ring.npk`, `src/cmd/trace.npk` | `PORT-12, PORT-13 -> NONE` | `WP-44` | `AT-20` |
-| `WP-46` | 8 | `open` | `src/tape/format.npk`, `src/tape/recorder.npk`, `src/tape/call_table.npk`, `src/tape/inputs.npk`, `tests/tape.py` | `PORT-04, PORT-12 -> NONE` | `WP-43` | `AT-21` |
-| `WP-47` | 8 | `open` | `src/tape/player.npk`, `src/tape/copies.npk` | `PORT-04, PORT-12 -> PORT-14` | `WP-46` | `AT-21` |
-| `WP-48` | 8 | `open` | `src/tape/back.npk` | `PORT-11, PORT-14 -> NONE` | `WP-47` | `AT-08`, `AT-21` |
+| `WP-46` | 8 | `open` | `src/tape/tape_store.npk`, `src/tape/recorder.npk`, `src/tape/call_table.npk`, `src/tape/inputs.npk`, `src/tape/handling.npk`, `src/tape/changes.npk`, `src/tape/task.npk`, `tests/tape.py` | `PORT-04, PORT-12 -> NONE` | `WP-43` | `AT-21` |
+| `WP-47` | 8 | `open` | `src/tape/player.npk`, `src/tape/format.npk`, `src/cmd/tape_commands.npk` | `PORT-04, PORT-12 -> PORT-14` | `WP-46` | `AT-21` |
+| `WP-48` | 8 | `open` | `src/tape/trail.npk`, `src/run/back.npk` | `PORT-11, PORT-14 -> NONE` | `WP-47` | `AT-08`, `AT-21` |
 | `WP-49` | 8 | `open` | `src/tape/questions.npk` | `PORT-09, PORT-14 -> NONE` | `WP-48` | `AT-21` |
 | `WP-50` | 8 | `open` | `src/explain/fault.npk`, `src/explain/words.npk`, `src/explain/locks.npk`, `src/explain/report.npk`, `docs/report.schema.json`, `tests/explain.py` | `PORT-10, PORT-11, PORT-14 -> NONE` | `WP-34`, `WP-39`, `WP-49` | `AT-23` |
 | `WP-51` | 8 | `open` | `src/live/wide_watch.npk` | `PORT-12 -> NONE` | `WP-36`, `WP-38`, `WP-40`, `WP-42`, `WP-45`, `WP-50` | `AT-08`, `AT-20` |
@@ -205,8 +205,7 @@ What nobody has tried or decided yet. Whoever settles one moves it to the specif
 | :---: | :--- | :---: | :--- |
 | 1 | Programs of 32 bits (`i386`, `x32`): are they worth a second set of registers and rules? | the owner, after 0.1.0 | refused by name |
 | 2 | Other processors, AArch64 above all. Nitpick itself makes x86-64 only | the owner, after 0.1.0 | refused by name |
-| 3 | A signal that waits while a program computes without a system call: is a counted trap at a backward jump quick and safe enough? | `WP-46` | doc 04 §3 |
-| 4 | Do `cpuid` traps and `userfaultfd` work on GitHub's machines? Debug registers do | `WP-46` | |
+| 3 | A signal that comes while a program computes without a system call is found again by its address and registers (doc 04 §3). Is a counted trap in made code quick and safe enough, for an address that's passed very often? | `WP-43` | it's found, and may take long |
 | 5 | Should `sudo` and the like work below `npkdebug`? The runtime's `NO_NEW_PRIVS` rules it out | §8 | it doesn't, and the manual says so |
 
 ## 8. For the sisters

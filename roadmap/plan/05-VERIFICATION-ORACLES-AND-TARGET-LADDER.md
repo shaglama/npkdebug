@@ -83,10 +83,12 @@ If a limit can't be kept, `docs/PERFORMANCE.md` says by how much and why, and th
 
 ## 9. The tape (`tests/tape.py`, `AT-21`)
 
-- 60 programs, among them threads, signals, pipes, `mmap`, `epoll`, timers, random numbers and the time: recorded and played 5 times, with the same output, the same system calls, and the same checksum of all memory at 20 positions.
-- At 200 random positions of each: `reverse-stepi`, then `stepi`, gives the same registers and memory.
+- 63 programs, 37 of the system's and 26 about one thing each that comes from outside, such as signals, pipes, `mmap`, `epoll`, timers, random numbers and the time. Each is recorded and played 5 times, with the same system calls and registers at each stop, and the same bytes in all memory at 20 places. What it writes, it writes once. Programs with threads come with the recorder for them.
+- From stop to stop back to the beginning: the same registers, and the same memory at the 20 places.
+- At 200 random positions of each: `reverse-stepi`, then `stepi`, gives the same registers. From 5 places, 90 single instructions forward and back again give the same registers at each.
 - `last-write` is compared with a log that the program keeps itself.
-- What can't be recorded is refused by name, and the program goes on without a tape.
+- What can't be recorded is refused by name, and the program goes on without a tape and does what it does.
+- Steps back by lines and functions stop where gdb's do (`tests/questions/back.txt`, `tape.txt`), but for the differences of doc 02 §9.
 
 ## 10. The ladder (`AT-24`)
 

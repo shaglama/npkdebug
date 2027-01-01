@@ -57,6 +57,8 @@ GATES = {
     "unwind": OURS + "tests/unwind.py --steps 1500",
     "suite": OURS + "tests/suite.py",
     "views": OURS + "tests/cases/run.py views.talk",
+    "reverse": OURS + "tests/cases/run.py reverse.talk",
+    "tape": OURS + "tests/tape.py",
     "libraries": OURS + "tests/commands.py libraries",
     "beginnings": OURS + "tests/commands.py beginnings",
     "hand": OURS + "tests/commands.py typed",
@@ -324,7 +326,7 @@ PLANTED = [
     ("src/run/stops.npk", "if (l.inferior == own && (l.inserted || l.fits)) { l.inserted = false; l.fits = false;", "if (l.inferior == own && l.inserted) { l.inserted = false;", "talks no memory"),
     ("src/run/stops.npk", "if (how == Again.Stays) { pass NIL; }", "pass NIL;", "talks moved"),
     ("src/source/spots.npk", "x.kind != NodeKind.Constant && x.kind != NodeKind.Unary", "x.kind != NodeKind.Constant && x.kind != NodeKind.Register && x.kind != NodeKind.Unary", "cases"),
-    ("src/image/symbols.npk", "if (s.symbols[y.i].rank < 2u8) { pass n; }", "pass n;", "talks doubles"),
+    ("src/image/symbols.npk", "if (s.symbols[n.symbol.i].rank < 2u8) { pass n; }", "pass n;", "talks doubles"),
     ("src/expr/parser.npk", "if (fits) { fits = (raw tag_at(d, m.entry)) == TAG_FORMAL_PARAMETER; }", "", "talks tails"),
     ("src/run/prologue.npk", "pass n == LANG_MIPS_ASSEMBLER || n == LANG_ASSEMBLY;", "pass false;", "talks disassembled beginnings"),
     # WP-30
@@ -334,7 +336,7 @@ PLANTED = [
     ("src/run/forks.npk", "if (l.inserted && l.inferior == own) { drop clean_child(d, id, l.address, l.covered); }", "", "stress forks"),
     ("src/run/forks.npk", "if (l.inserted && l.inferior == own) { discard(raw t_untrap(@d.s, @d.g, p, l.address, l.covered));", "if (l.inserted && l.inferior == own) {", "stress forks"),
     ("src/run/forks.npk", "{ discard(raw t_set_debug(@d.s, @d.g, t, 7i64, 0u64)); d.run.armed[i] = 0u64; }", "{ d.run.armed[i] = 0u64; }", "stress forks"),
-    ("src/run/going.npk", "if (raw is_behind_trap(d, i)) {", "if (false) {", "stress attach", FEW),
+    ("src/run/going.npk", "if (!(raw is_taped(@d.g, t.task)) && (raw is_behind_trap(d, i))) {", "if (false) {", "stress attach", FEW),
     ("src/run/going.npk", "            if (raw has_come_again(d, t, at)) { pass Verdict.GoOn; }\n", "", "stress signals"),
     ("src/run/going.npk", "    drop rest_easily(d);\n", "", "stress killed"),
     ("src/cmd/plain.npk", "    drop settle_all(d);\n", "", "stress killed"),
@@ -556,6 +558,43 @@ PLANTED = [
     ("src/dwarf/index.npk", "            if (for_linker.what == Said.Text && for_linker.len > 0i64) { name = for_linker; }\n", "", "talks renamed"),
     ("src/run/prologue.npk", "if ((raw begins(raw maker_of(d, h), \"GNU \")) && (raw has_place_lists(@d.s, @d.dw, h.in_unit))) { pass start; }", "", "talks framed"),
     ("src/dwarf/split.npk", "        if (at > whole.len || len > whole.len - at) { pass NO_BLOCK; }\n", "", "malformed split", 1),
+    # WP-46
+    ("src/tape/call_table.npk", '"0 1r"', '"0 -"', "tape files", FEW),
+    ("src/tape/call_table.npk", '"318 0r"', '"318 -"', "tape chance"),
+    ("src/tape/recorder.npk", "        if (gave > 0i64 && (raw lends(l, x, number, was))) { drop note_lent_pages(l, x); }\n", "", "tape children"),
+    ("src/tape/recorder.npk", "e.wide = raw keep_wide(l, x, x.task, @len); e.wide_len = len;", "e.wide_len = len;", "tape wide"),
+    ("src/tape/handling.npk", "    drop copies_have_all(l, x, task);\n", "", "tape memory"),
+    # WP-47
+    ("src/tape/player.npk", "        if (x.next == x.stop_at) { pass raw tell(x, raw event_status(TAPE_EVENT)); }\n", "", "tape alarms"),
+    ("src/tape/player.npk", "(e.e & 16896u64) | 50u64", "(e.e & 16896u64) | 34u64", "tape memory"),
+    ("src/tape/player.npk", "    if (!(raw same_regs(b, raw regs_in(e.before)))) { pass false; }\n", "", "reverse"),
+    ("src/tape/player.npk", "        if (e.kind == EventKind.Asked && s.code == 11i64) { drop comes_about(l, x); pass raw is_done(l, x, n); }\n", "", "tape ticking"),
+    ("src/tape/task.npk", "if (i * 8i64 == U_FLAGS) { u = u & ~65792u64; v = v & ~65792u64; }", "", "tape sorting"),
+    # WP-48
+    ("src/run/going.npk", "drop give_signal(d, t, d.g.tape.live_signal); d.g.tape.live_waits = false;", "d.g.tape.live_waits = false;", "reverse"),
+    ("src/run/going.npk", "            drop give_signal(d, t, 0i64);\n", "", "reverse"),
+    ("src/run/back.npk", "a = raw with_what_is_in_front(d, b);", "a = b;", "talks tape back", FEW),
+    ("src/run/back.npk", "{ w.moved = raw has_past(d, w); pass false; }\n            to = raw end_of_part(@d.g.tape, to.section - 1i64);\n        }\n        home", "{ pass false; }\n            to = raw end_of_part(@d.g.tape, to.section - 1i64);\n        }\n        home", "talks tape back"),
+    ("src/run/back.npk", "left_ = true; w.elsewhere = true;", "left_ = true;", "talks tape back"),
+    ("src/run/back.npk", "if (!links && (raw is_linking(d, now))) {", "if (false) {", "talks tape library"),
+    ("src/run/back.npk", "if (!w.by_hand && now +% 2u64 != pc && (raw ends_handler(d, now))) {", "if (false) {", "reverse"),
+    ("src/run/back.npk", "    if ((raw pc_here(d, w)) == function && (raw sp_here(d, w)) == sp) { home", "    if (false) { home", "talks tape library"),
+    ("src/run/back.npk", "if (raw is_signal_first(d, signal_)) { drop counts_back(d, @c, false); found = false; }", "if (raw is_signal_first(d, signal_)) { found = false; }", "talks tape signals"),
+    ("src/run/back.npk", " || (event == d.g.tape.next && !d.g.tape.at_signal)", " || event == d.g.tape.next", "talks tape signals"),
+    ("src/run/back.npk", "!e.handled && (raw stands_behind(x, e))) : x.next - 1i64", "!e.handled && (raw stands_behind(x, e))) : x.next", "talks tape signals"),
+    ("src/run/back.npk", "if (s.said && !s.stops) { d.run.signal", "if (false) { d.run.signal", "talks tape signals"),
+    ("src/tape/player.npk", "raw tell(x, raw tell_step(l, x, true))", "raw tell(x, raw tell_step(l, x, false))", "reverse"),
+    ("src/tape/recorder.npk", "    if (!handled && !told) {", "    if (!handled) {", "talks tape signals"),
+    ("src/tape/recorder.npk", "            drop put64(anew, U_RIP, (raw get64(anew, U_RIP)) -% 2u64);\n", "", "talks tape sudden"),
+    ("src/run/back.npk", "begins, first_part && !ends_, to,", "begins, false, to,", "talks tape stops", FEW),
+    ("src/run/back.npk", "{ found = raw stops_behind_change(d, @w, to.section); }", "{ }", "talks tape stops"),
+    ("src/run/back.npk", "if (!same_line || amid) {", "if (!same_line) {", "suite tape"),
+    ("src/run/back.npk", " || (raw pc_of(d, w)) < low) { pass true; }", ") { pass true; }", "reverse"),
+    ("src/run/back.npk", "{ w.moved = true; pass false; } }\n    drop settle_all(d);", "{ } }\n    drop settle_all(d);", "talks tape stops"),
+    ("src/run/back.npk", "is_alone = i > 0i64 && w.taken < 2i64;", "is_alone = i > 0i64;", "talks tape stops"),
+    ("src/run/going.npk", "                if (!one && (raw is_hit_here(d, t))) { pass Verdict.Stay; }\n", "", "talks tape stops"),
+    ("src/cmd/tape_commands.npk", "    pass (raw same_entry(within, d.run.from_within)) && ", "    pass ", "reverse"),
+    ("src/front/dap_events.npk", "supportsStepBack", "supportsStepBac", "dap"),
 ]
 
 
@@ -585,7 +624,7 @@ def plant(fault):
         (folder / path).write_text(text.replace(there, instead, 1))
         # "talks folded,step" has only the talks with these words, for all of them take a minute, and "insns forms" only that part
         name, _, only = gate.partition(" ")
-        r = subprocess.run(["bash", "-c", GATES[name] + (f" {'' if name in ('insns', 'stress', 'dwarf', 'malformed', 'unwind') else '--only '}'{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ},
+        r = subprocess.run(["bash", "-c", GATES[name] + (f" {'' if name in ('insns', 'stress', 'dwarf', 'malformed', 'unwind', 'tape') else '--only '}'{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ},
                            start_new_session=True)            # a signal that goes astray hits nobody else
     said = r.stdout + r.stderr
     took = time.monotonic() - began
