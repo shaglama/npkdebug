@@ -107,7 +107,7 @@ PROGRAMS = {
     "family": ("family.c", C),
     "lends": ("lends.c", C),
     "reads": ("reads.c", C),
-    "busy": ("busy.c", C), "going": ("going.c", C), "crowd": ("crowd.c", C.replace("-O0", "-O1")), "sizes": ("sizes.c", C), "large": ("large.c", CC + " -g -O0 -no-pie -w {src} -o {out}"), "left-out": ("left_out.c", CC + " -g -O0 -no-pie -ffunction-sections -fdata-sections -Wl,--gc-sections {src} -o {out}"),
+    "busy": ("busy.c", C), "going": ("going.c", C), "talking": ("talking.c", C), "crowd": ("crowd.c", C.replace("-O0", "-O1")), "sizes": ("sizes.c", C), "large": ("large.c", CC + " -g -O0 -no-pie -w {src} -o {out}"), "left-out": ("left_out.c", CC + " -g -O0 -no-pie -ffunction-sections -fdata-sections -Wl,--gc-sections {src} -o {out}"),
    
     "named": ("named.c", CC + " -g -O0 -no-pie -w {src} -o {out}"), "explored": ("explored.c", CC + " -g -O0 -no-pie -w {src} -o {out}"), "explored-too": ("explored_too.cc", CXX + " -g -O0 -no-pie -w {src} -o {out}"),
     "holds": ("holds.rs", "../../scripts/rustc.sh --edition 2021 -g -o {out} {src}"),

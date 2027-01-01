@@ -1,0 +1,103 @@
+# Breakpoints of all kinds
+
+== by_lines
+program: calls
+stopped: main
+setBreakpoints {"source":{"path":"calls.c"},"breakpoints":[{"line":12},{"line":8,"condition":"n == 2"},{"line":5000}]}
+setBreakpoints {"source":{"path":"calls.c"},"breakpoints":[{"line":8,"condition":"n == 3"},{"line":9,"hitCondition":"3+1"}]}
+continue {"threadId":1}
+...stopped
+evaluate {"expression":"info breakpoints","context":"repl"}
+setBreakpoints {"source":{"path":"calls.c"},"breakpoints":[]}
+!setBreakpoints {"source":{"path":"calls.c"},"breakpoints":[{"line":8,"condition":"nosuch"},{"line":9,"hitCondition":"nosuch"},{"line":10}]}
+!setBreakpoints {"source":{"path":"calls.c"},"breakpoints":[]}
+setBreakpoints {"source":{"path":"nosuch.c"},"breakpoints":[{"line":8}]}
+setBreakpoints {"source":{"path":"{sources}/calls.c","name":"calls.c"},"breakpoints":[{"line":36}]}
+continue {"threadId":1}
+...stopped
+setBreakpoints {"source":{"path":"{sources}/calls.c"},"breakpoints":[]}
+!setBreakpoints {"breakpoints":[{"line":8}]}
+continue {"threadId":1}
+...terminated
+
+== by_functions_and_addresses
+program: calls
+stopped: main
+setFunctionBreakpoints {"breakpoints":[{"name":"leaf","condition":"n == 1"},{"name":"nosuch"},{"name":"calls.c:down"}]}
+continue {"threadId":1}
+...stopped
+setFunctionBreakpoints {"breakpoints":[]}
+setInstructionBreakpoints {"breakpoints":[{"instructionReference":"0x401181"},{"instructionReference":"0x401181","offset":8}]}
+continue {"threadId":1}
+...stopped
+continue {"threadId":1}
+...stopped
+setInstructionBreakpoints {"breakpoints":[]}
+evaluate {"expression":"tbreak many","context":"repl"}
+evaluate {"expression":"break nosuch","context":"repl"}
+continue {"threadId":1}
+...stopped
+evaluate {"expression":"info breakpoints","context":"repl"}
+
+== what_is_said_on_the_way
+program: calls
+stopped: main
+output: more
+!setBreakpoints {"source":{"path":"calls.c"},"breakpoints":[{"line":8,"logMessage":"n is {n}, next {n + 1}, {{braces}}, {nosuch}"},{"line":9,"logMessage":"half","condition":"n == 1"}]}
+continue {"threadId":1}
+!...terminated
+
+== values_that_change
+program: watched
+stopped: main
+evaluate {"expression":"watch plain","context":"repl"}
+continue {"threadId":1}
+!...stopped
+evaluate {"expression":"delete","context":"repl"}
+!dataBreakpointInfo {"name":"plain"}
+stackTrace {"threadId":1}
+scopes {"frameId":{frame 0}}
+open Globals
+!open Globals/two
+!dataBreakpointInfo {"variablesReference":{ref Globals/two},"name":"second"}
+!dataBreakpointInfo {"variablesReference":{ref Locals},"name":"sum"}
+!dataBreakpointInfo {"name":"1 + 1"}
+!dataBreakpointInfo {"name":"nosuch"}
+!setDataBreakpoints {"breakpoints":[{"dataId":"two.second","accessType":"write"},{"dataId":"nosuch"},{"dataId":"plain","accessType":"readWrite","condition":"plain == 2","hitCondition":"1"}]}
+continue {"threadId":1}
+!...stopped
+!continue {"threadId":1}
+!...stopped
+!setDataBreakpoints {"breakpoints":[]}
+!continue {"threadId":1}
+!...terminated
+
+== exceptions_of_cpp
+program: thrown
+stopped: main
+!setExceptionBreakpoints {"filters":["throw"],"filterOptions":[{"filterId":"catch","condition":"1 == 1"}]}
+continue {"threadId":1}
+!...stopped
+!exceptionInfo {"threadId":1}
+stackTrace {"threadId":1,"levels":2}
+continue {"threadId":1}
+!...stopped
+!setExceptionBreakpoints {"filters":["nosuch"]}
+setExceptionBreakpoints {"filters":[]}
+!exceptionInfo {"threadId":1}
+
+== traps_of_nitpick
+program: traps
+!setExceptionBreakpoints {"filters":["trap"]}
+configurationDone
+!...stopped
+!exceptionInfo {"threadId":1}
+!stackTrace {"threadId":1,"levels":2}
+
+== where_they_can_be
+program: calls
+stopped: main
+breakpointLocations {"source":{"path":"calls.c"},"line":1,"endLine":20}
+breakpointLocations {"source":{"path":"calls.c"},"line":9}
+breakpointLocations {"source":{"path":"calls.c"},"line":5000}
+!breakpointLocations {"source":{"path":"nosuch.c"},"line":1}

@@ -126,7 +126,7 @@ Nitpick's `List` and `string` wait for the compiler's debug information (§6).
 ## 8. Interfaces for programs
 
 - **MI** (`-i=mi`, versions 2 to 4): all commands of gdb's manual but those for Python, tracepoints on remotes, and Ada, with the same result records and the same asynchronous ones.
-- **DAP** (`-i=dap`): what gdb 17.1 offers, and besides `stepBack`, `reverseContinue`, `dataBreakpoints`, `restart`, `gotoTargets`, `exceptionInfo` (from `explain`) and `writeMemory`.
+- **DAP** (`-i=dap`): what gdb 17.1 offers, and besides `dataBreakpoints`, `restart`, `gotoTargets` and `exceptionInfo`. `stepBack` and `reverseContinue` come with the tape, and `exceptionInfo` gets its details from `explain`. [docs/EDITORS.md](../../docs/EDITORS.md) says how an editor begins it.
 - **Full screen** (`-tui`, Ctrl-X A): windows for source, instructions, registers and commands, with gdb's layouts and keys, and one for the stack and one for threads.
 
 Rows and events come from `PORT-13` for all of them. So an answer in one is the same in the others.

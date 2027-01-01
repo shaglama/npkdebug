@@ -83,7 +83,7 @@ pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails 
     drop note_stopped(d);
     int64:from_ = raw quiet_from(d);
     ThreadId:was = before;
-    if (from_ >= 0i64 && !d.failed && d.run.why != Why.Ended && (raw runs(d))) {
+    if (from_ >= 0i64 && d.front.kind != Front.Adapter && !d.failed && d.run.why != Why.Ended && (raw runs(d))) {
         // That it's another thread or that a signal came is said all the same
         if (d.s.here_thread.i != was.i && was.i != 0i64) { drop say_switch(d); was = d.s.here_thread; }
         if (d.run.why == Why.Signal) { drop say_signal(d, d.s.here_thread); }
@@ -272,7 +272,7 @@ func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
     string:folder = raw copy_of(raw text_value(d, S_CWD));
     StartOrder:o = StartOrder{ terminal: raw copy_of(raw text_value(d, S_INFERIOR_TTY)), program: raw copy_of(d.program_path), words: raw copy_of(raw text_value(d, S_ARGS)), environment: move(env),
                                folder: move(folder), shell: is (raw is_on(d, S_STARTUP_WITH_SHELL)) : raw shell_path(d) : "",
-                               wrapper: raw copy_of(raw text_value(d, S_EXEC_WRAPPER)), random_places: !(raw is_on(d, S_DISABLE_RANDOMIZATION)) };
+                               wrapper: raw copy_of(raw text_value(d, S_EXEC_WRAPPER)), no_input: d.run.no_input, random_places: !(raw is_on(d, S_DISABLE_RANDOMIZATION)) };
     if (!(raw has_live(d))) { d.s.last_thread_number = 0i64; d.run.most_threads = 1i64; }
     Begun:r = raw t_start(@d.s, @d.g, @o, d.program);
     if (r.process.i == 0i64) { drop wrong(d, Code.RunStart, r.fault); pass NIL; }

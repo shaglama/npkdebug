@@ -1,0 +1,512 @@
+// The Debug Adapter Protocol: an editor sends requests in JSON on standard input, and gets answers and events (plan doc 04 §8, WP-39).
+// `-i=dap` begins it. https://microsoft.github.io/debug-adapter-protocol describes it, and gdb's manual what `launch` and `attach` take.
+//
+// The program always goes on in the background here, so requests are heard at any time. What a request does is the business of the same
+// functions that a person's commands use.
+
+mod:dap;
+
+use "../io/text.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/errors.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/complete.npk".*;
+use "../cmd/files.npk".*;
+use "../cmd/interp.npk".*;
+use "../cmd/running.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../live/interrupts.npk".*;
+use "../live/start.npk".*;
+use "../live/wait.npk".*;
+use "../run/run_store.npk".*;
+use "../run/going.npk".*;
+use "../run/forks.npk".*;
+use "../run/spaces.npk".*;
+use "../run/stops.npk".*;
+use "../source/spots.npk".*;
+use "../stack/frames.npk".*;
+use "../value/value.npk".*;
+use "./json.npk".*;
+use "./events.npk".*;
+use "./front_store.npk".*;
+use "./adapter_store.npk".*;
+use "./mi.npk".*;
+use "./dap_events.npk".*;
+use "./dap_breaks.npk".*;
+use "./dap_data.npk".*;
+use "./dap_values.npk".*;
+
+// --- what comes in ----------------------------------------------------------------------------------------------------------------------------
+
+// Where the first message begins and ends, or -1 if it isn't whole yet. What no message can begin with is thrown away.
+func:message_there = int64(Desk->:d, int64->:begins_) never fails {
+    string:all = raw buf_view(@d.dap.came);
+    int64:head = raw find(all, "\r\n\r\n", 0i64);
+    if (head < 0i64) { pass 0i64 - 1i64; }
+    int64:at = raw find(all, "Content-Length:", 0i64);
+    Number:n = Number{ good: false, value: 0u64, len: 0i64 };
+    if (at >= 0i64 && at < head) { at = at + 15i64; while ((raw byte_at(all, at)) == 32u8) decreases all.len - at { at = at + 1i64; } n = raw digits(all, at, 10u64); }
+    <-begins_ = head + 4i64;
+    if (!n.good || n.value > 1073741824u64) { pass head + 4i64; }
+    int64:ends = head + 4i64 + (n.value =>! int64);
+    pass is (ends > all.len) : 0i64 - 1i64 : ends;
+};
+func:has_message = bool(Desk->:d) never fails { int64:b = 0i64; pass (raw message_there(d, @b)) >= 0i64; };
+// Reads what's there, without waiting.
+func:read_input = NIL(Desk->:d) never fails {
+    Block:b = raw block_new(65536i64);
+    defer { drop block_free(@b); }
+    int64:n = raw k_read(0i64, b.at, 65536i64);
+    if (n <= 0i64) { d.dap.over = true; pass NIL; }
+    drop put(@d.dap.came, raw text_at(b, 0i64, n));
+    pass NIL;
+};
+// Takes the first message, or nothing if it isn't there.
+func:take_message = string(Desk->:d) never fails {
+    int64:from_ = 0i64;
+    int64:ends = raw message_there(d, @from_);
+    if (ends < 0i64) { pass ""; }
+    string:all = raw buf_copy(@d.dap.came);
+    string:text = raw copy_of(raw part(all, from_, ends));
+    string:rest = raw copy_of(raw from(all, ends));
+    drop buf_clear(@d.dap.came);
+    drop put(@d.dap.came, rest);
+    pass text;
+};
+
+// Waits for a request, for what the program writes, or for its news. True for news. Otherwise there's a request, or nobody asks any more.
+pub func:adapter_waits = bool(Desk->:d) never fails {
+    while (true) unbounded {                                   // ends with a request, or with news
+        if ((raw has_message(d)) || d.dap.over) { pass false; }
+        int64:n = raw wait_for_these(@d.g.live, 0i64, d.dap.terminal, 0i64 - 1i64);
+        if (raw wants_out(d)) { discard(raw was_left(d)); d.failed = false; if (d.quit) { pass false; } }
+        if ((n & 4i64) != 0i64) { drop take_output(d, false); }
+        if ((n & 2i64) != 0i64) { drop read_input(d); }
+        if ((n & 1i64) != 0i64) { pass true; }
+    }
+    pass false;
+};
+// Does one request while the program goes on.
+pub func:adapter_does = NIL(Desk->:d) never fails {
+    if (raw has_message(d)) { drop next_request(d); }
+    else if (d.dap.over) { d.quit = true; }
+    pass NIL;
+};
+pub func:serve_adapter = NIL(Desk->:d) never fails {
+    while (!d.quit) unbounded {                                 // ends with `disconnect`, or with the input
+        drop settle_all(d);
+        drop write_out(d);
+        if (raw has_message(d)) { drop next_request(d); continue; }
+        if (d.dap.over) { break; }
+        discard(raw adapter_waits(d));
+    }
+    pass NIL;
+};
+pub func:adapter_begin = NIL(Desk->:d) never fails {
+    d.front.kind = Front.Adapter;
+    d.colours = false;
+    d.input.terminal = false;
+    d.input.over = true;                 // what comes there is for nobody else
+    // Nobody can be asked
+    drop set_value(d, S_BREAKPOINT_PENDING, "on");
+    discard(raw inferior_here(d));
+    pass NIL;
+};
+
+// --- requests ---------------------------------------------------------------------------------------------------------------------------------
+
+func:next_request = NIL(Desk->:d) never fails {
+    string:text = raw take_message(d);
+    Json:j = raw read_json(text);
+    string:type = raw text_in(@j, 0i64, "type");
+    // Answers to what we'd have asked, and what isn't JSON, are passed over
+    if (j.bad || !(raw same(type, "request"))) { pass NIL; }
+    int64:was = d.dap.request;
+    string:command_was = raw copy_of(string_from_bytes(d.dap.command.ptr, d.dap.command.len));
+    bool:answered_was = d.dap.answered;
+    d.dap.request = raw number_in_json(@j, 0i64, "seq", 0i64);
+    d.dap.command = raw text_in(@j, 0i64, "command");
+    d.dap.answered = false;
+    d.dap.ran = false;
+    d.failed = false;
+    Buf:o = raw buf_new();
+    Mark:m = raw values_mark(d);
+    d.held = d.held + 1i64;
+    int64:from_ = d.out.len;
+    drop do_request(d, @j, raw in_json(@j, 0i64, "arguments"), @o);
+    d.held = d.held - 1i64;
+    drop buf_truncate(@d.out, from_);
+    if (d.failed) { d.failed = false; drop refuse(d, raw buf_copy(@d.said)); } else { drop respond(d, @o); }
+    drop buf_free(@o);
+    drop values_drop(d, m);
+    // A function of the program that was called may have stopped, or the program has come somewhere
+    if (d.front.stopped) { drop adapter_tells_stopped(d); }
+    drop after_request(d, @j);
+    drop adapter_tells_begun(d);
+    drop adapter_tells_over(d);
+    d.dap.request = was;
+    d.dap.command = move(command_was);
+    d.dap.answered = answered_was;
+    pass NIL;
+};
+func:is_now = bool(Desk->:d, string:name) never fails { pass raw same(string_from_bytes(d.dap.command.ptr, d.dap.command.len), name); };
+
+// What can't be done while the program goes on. gdb says it in this word, which the protocol has for it.
+func:needs_rest = bool(Desk->:d) never fails {
+    if (!d.run.meanwhile) { pass true; }
+    drop wrong(d, Code.RunNoProgram, "notStopped");
+    pass false;
+};
+func:choose_thread = bool(Desk->:d, Json->:j, int64:a) never fails {
+    int64:row = raw in_json(j, a, "threadId");
+    if (row < 0i64) { drop wrong(d, Code.CliWords, "The request lacks a 'threadId'."); pass false; }
+    int64:i = raw thread_with(d, raw number_of_json(j, row, 0i64));
+    if (i == 0i64) { drop wrong(d, Code.CliWords, "There's no such thread."); pass false; }
+    if (i != d.s.here_thread.i) { drop come_to(d, ThreadId{ i: i }); }
+    pass true;
+};
+// A command for people, whose words nobody reads. The program goes on in the background, if it does.
+func:go = NIL(Desk->:d, Json->:j, int64:a, string:command) never fails {
+    if (!(raw needs_rest(d))) { pass NIL; }
+    if (!(raw choose_thread(d, j, a))) { pass NIL; }
+    string:was = raw copy_of(raw text_value(d, S_SCHEDULER_LOCKING));
+    bool:alone = raw is_yes(j, a, "singleThread");
+    if (alone) { drop set_value(d, S_SCHEDULER_LOCKING, "on"); }
+    drop have_done(d, command, false);
+    if (alone) { drop set_value(d, S_SCHEDULER_LOCKING, was); }
+    pass NIL;
+};
+
+func:do_request = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    bool:instruction = raw same(raw text_in(j, a, "granularity"), "instruction");
+    if (raw is_now(d, "initialize")) { drop initialize(d, j, a, o); pass NIL; }
+    if ((raw is_now(d, "launch")) || (raw is_now(d, "attach"))) { drop take_program(d, j, a); pass NIL; }
+    if (raw is_now(d, "configurationDone")) { d.dap.configured = true; pass NIL; }
+    if (raw is_now(d, "continue")) { drop go(d, j, a, "continue"); pass NIL; }
+    if (raw is_now(d, "next")) { drop go(d, j, a, is (instruction) : "nexti" : "next"); pass NIL; }
+    if (raw is_now(d, "stepIn")) { drop go(d, j, a, is (instruction) : "stepi" : "step"); pass NIL; }
+    if (raw is_now(d, "stepOut")) { d.dap.why = "step"; drop go(d, j, a, "finish"); if (d.failed) { d.dap.why = ""; } pass NIL; }
+    if (raw is_now(d, "pause")) { drop pause(d); pass NIL; }
+    if (raw is_now(d, "threads")) { drop put_threads_told(d, o); pass NIL; }
+    if (raw is_now(d, "stackTrace")) { if ((raw needs_rest(d)) && (raw choose_thread(d, j, a))) { drop put_stack(d, j, a, o); } pass NIL; }
+    if (raw is_now(d, "scopes")) { if (raw needs_rest(d)) { drop put_scopes(d, j, a, o); } pass NIL; }
+    if (raw is_now(d, "variables")) { drop put_variables(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "setVariable")) { drop change_variable(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "setExpression")) { drop change_expression(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "evaluate")) { drop evaluate(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "setBreakpoints")) { drop rest_meanwhile(d); drop set_breakpoints(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "setFunctionBreakpoints")) { drop rest_meanwhile(d); drop set_function_breakpoints(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "setInstructionBreakpoints")) { drop rest_meanwhile(d); drop set_instruction_breakpoints(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "setExceptionBreakpoints")) { drop rest_meanwhile(d); drop set_exception_breakpoints(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "setDataBreakpoints")) { drop rest_meanwhile(d); drop set_data_breakpoints(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "dataBreakpointInfo")) { drop data_breakpoint_info(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "breakpointLocations")) { drop breakpoint_locations(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "modules")) { drop put_modules(d, o, raw number_in_json(j, a, "startModule", 0i64), raw number_in_json(j, a, "moduleCount", 0i64)); pass NIL; }
+    if (raw is_now(d, "loadedSources")) { drop put_sources(d, o); pass NIL; }
+    if (raw is_now(d, "source")) { string:path = raw path_given(d, j, a); if (!d.failed) { drop put_content(d, o, path); } pass NIL; }
+    if (raw is_now(d, "readMemory")) { drop read_memory_for(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "writeMemory")) { drop rest_meanwhile(d); drop write_memory_for(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "disassemble")) { drop disassemble_for(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "completions")) { drop completions(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "exceptionInfo")) { if ((raw needs_rest(d)) && (raw choose_thread(d, j, a))) { drop put_exception(d, o); } pass NIL; }
+    if (raw is_now(d, "gotoTargets")) { drop goto_targets(d, j, a, o); pass NIL; }
+    if (raw is_now(d, "goto")) { if ((raw needs_rest(d)) && (raw choose_thread(d, j, a))) { drop goto_target(d, raw number_in_json(j, a, "targetId", 0i64 - 1i64)); } pass NIL; }
+    if (raw is_now(d, "restart")) { drop rest_meanwhile(d); drop restart(d, j, a); pass NIL; }
+    if (raw is_now(d, "terminate")) { drop rest_meanwhile(d); if (raw is_present(d)) { drop have_done(d, "kill", false); } pass NIL; }
+    if (raw is_now(d, "disconnect")) { drop rest_meanwhile(d); drop disconnect(d, j, a); pass NIL; }
+    // Requests are done one after the other, so there's nothing left to cancel
+    if (raw is_now(d, "cancel")) { pass NIL; }
+    drop wrong_name(d, Code.CliNotYet, "npkdebug doesn't know the request '", raw copy_of(string_from_bytes(d.dap.command.ptr, d.dap.command.len)), "'.");
+    pass NIL;
+};
+// What a request leads to, when its answer is out.
+func:after_request = NIL(Desk->:d, Json->:j) never fails {
+    if ((raw is_now(d, "goto")) && !d.run.meanwhile && (raw runs(d)) && d.dap.why.len > 0i64) { d.dap.why = ""; Buf:o = raw buf_new(); drop json_text(@o, "reason", "goto"); drop tell_stop(d, raw buf_take(@o)); }
+    if (d.dap.configured && d.dap.begin.len > 0i64) { drop begin_program(d); }
+    pass NIL;
+};
+
+// --- the beginning ----------------------------------------------------------------------------------------------------------------------------
+
+fixed string[24]:ABILITIES = ["supportsConfigurationDoneRequest", "supportsFunctionBreakpoints", "supportsConditionalBreakpoints", "supportsHitConditionalBreakpoints", "supportsLogPoints", "supportsInstructionBreakpoints", "supportsDataBreakpoints",
+    "supportsBreakpointLocationsRequest", "supportsExceptionFilterOptions", "supportsExceptionInfoRequest", "supportsEvaluateForHovers", "supportsSetVariable", "supportsSetExpression", "supportsValueFormattingOptions", "supportsCompletionsRequest",
+    "supportsModulesRequest", "supportsLoadedSourcesRequest", "supportsReadMemoryRequest", "supportsWriteMemoryRequest", "supportsDisassembleRequest", "supportsGotoTargetsRequest", "supportsRestartRequest", "supportsTerminateRequest", "supportsClipboardContext"];
+func:initialize = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    d.dap.tells_types = raw is_yes(j, a, "supportsVariableType");
+    d.dap.tells_memory = raw is_yes(j, a, "supportsMemoryReferences");
+    d.dap.hears_memory = raw is_yes(j, a, "supportsMemoryEvent");
+    d.dap.first_line = is ((raw kind_in(j, raw in_json(j, a, "linesStartAt1"))) == JsonKind.No) : 0i64 : 1i64;
+    d.dap.first_column = is ((raw kind_in(j, raw in_json(j, a, "columnsStartAt1"))) == JsonKind.No) : 0i64 : 1i64;
+    for (int64:i in 0i64...24i64) { drop json_yes(o, ABILITIES[i], true); }
+    drop json_yes(o, "supportTerminateDebuggee", true);
+    drop json_yes(o, "supportsSteppingGranularity", true);
+    drop json_yes(o, "supportsSingleThreadExecutionRequests", true);
+    drop json_yes(o, "supportsDelayedStackTraceLoading", true);
+    drop json_yes(o, "supportsCancelRequest", true);
+    drop put_filters(o);
+    drop json_list(o, "completionTriggerCharacters");
+    drop json_text(o, "", " ");
+    drop json_text(o, "", ".");
+    drop json_list_over(o);
+    pass NIL;
+};
+
+// A pair of files that are a terminal. The program writes to one, and we read it from the other: so its lines come at once, which they
+// wouldn't through a pipe. We hold both ends, or the first one that it closes would end it.
+func:make_terminal = bool(Desk->:d) never fails {
+    if (d.dap.terminal >= 0i64) { pass true; }
+    int64:ours = raw k_open("/dev/ptmx", OPEN_READ_WRITE | 256i64);
+    if (ours < 0i64) { pass false; }
+    Block:b = raw block_new(128i64);
+    defer { drop block_free(@b); }
+    drop put32(b, 0i64, 0u32);
+    int64:r = raw k_ioctl(ours, 1074025521i64, b.at);                                       // TIOCSPTLCK: it may be opened
+    if (r >= 0i64) { r = raw k_ioctl(ours, 2147767344i64, b.at); }                          // TIOCGPTN: its number
+    if (r < 0i64) { drop k_close(ours); pass false; }
+    string:path = raw numbered("/dev/pts/", (raw get32(b, 0i64)) => int64);
+    int64:theirs = raw k_open(path, OPEN_READ_WRITE | 256i64);
+    if (theirs < 0i64) { drop k_close(ours); pass false; }
+    // TCGETS, TCSETS: an end of a line stays what it is, and nothing is written twice
+    r = raw k_ioctl(theirs, 21505i64, b.at);
+    drop put32(b, 4i64, (raw get32(b, 4i64)) & 4294967294u32);
+    drop put32(b, 12i64, (raw get32(b, 12i64)) & 4294967287u32);
+    r = raw k_ioctl(theirs, 21506i64, b.at);
+    drop put16(b, 0i64, 24u16);
+    drop put16(b, 2i64, 80u16);
+    drop put32(b, 4i64, 0u32);
+    if (r >= 0i64) { r = raw k_ioctl(theirs, 21524i64, b.at); }                             // TIOCSWINSZ
+    d.dap.terminal = ours;
+    drop set_value(d, S_INFERIOR_TTY, path);
+    d.run.no_input = true;
+    pass true;
+};
+
+// `launch` and `attach` are told what to begin, and it begins when the editor has said where to stop.
+func:take_program = NIL(Desk->:d, Json->:j, int64:a) never fails {
+    if (d.dap.begin.len > 0i64 || (raw is_present(d))) { drop wrong(d, Code.CliWords, "There's a program already."); pass NIL; }
+    bool:attaches = raw is_now(d, "attach");
+    string:program = raw text_in(j, a, "program");
+    if (!attaches) { drop prepare_launch(d, j, a); if (d.failed) { pass NIL; } }
+    d.dap.begun = true;
+    d.front.quiet = false;
+    if (program.len > 0i64) { drop load_program(d, program); drop note_symbols_wrong(d); if (d.failed) { d.dap.begun = false; pass NIL; } }
+    else if (!attaches && d.program.i == 0i64) { drop wrong(d, Code.RunNoProgram, "The request lacks a 'program'."); d.dap.begun = false; pass NIL; }
+    d.dap.begin = raw copy_of(string_from_bytes(j.text.ptr, j.text.len));
+    d.dap.attaches = attaches;
+    d.dap.begin_request = d.dap.request;
+    // Its answer comes when the program has begun
+    d.dap.answered = true;
+    drop tell_initialized(d);
+    pass NIL;
+};
+// A program without symbols can be debugged all the same.
+func:note_symbols_wrong = NIL(Desk->:d) never fails { pass NIL; };
+func:prepare_launch = NIL(Desk->:d, Json->:j, int64:a) never fails {
+    string:folder = raw text_in(j, a, "cwd");
+    if (folder.len > 0i64) { drop have_done(d, string_concat("cd ", folder), false); if (d.failed) { pass NIL; } }
+    int64:words = raw in_json(j, a, "args");
+    if (words >= 0i64) {
+        Buf:w = raw buf_new();
+        int64:i = raw first_in(j, words);
+        while (i >= 0i64) unbounded {                          // rows only go on to later ones
+            if (w.len > 0i64) { drop put_byte(@w, 32u8); }
+            drop put(@w, raw quoted(raw text_of_json(j, i)));
+            i = raw next_in(j, i);
+        }
+        if ((raw kind_in(j, words)) == JsonKind.Text) { drop put(@w, raw text_of_json(j, words)); }          // as they'd stand in a shell
+        drop set_value(d, S_ARGS, raw buf_take(@w));
+    }
+    int64:env = raw in_json(j, a, "env");
+    if (env >= 0i64) {
+        drop list_clear(@d.environment);
+        int64:i = raw first_in(j, env);
+        while (i >= 0i64) unbounded {                          // the same
+            string:name = raw copy_of(raw part(string_from_bytes(j.text.ptr, j.text.len), j.values[i].key_low, j.values[i].key_high));
+            drop list_push(@d.environment, string_concat(string_concat(name, "="), raw text_of_json(j, i)));
+            i = raw next_in(j, i);
+        }
+    }
+    pass NIL;
+};
+func:begin_program = NIL(Desk->:d) never fails {
+    Json:j = raw read_json(string_from_bytes(d.dap.begin.ptr, d.dap.begin.len));
+    int64:a = raw in_json(@j, 0i64, "arguments");
+    d.dap.began_with = raw copy_of(string_from_bytes(d.dap.begin.ptr, d.dap.begin.len));
+    d.dap.begin = "";
+    d.dap.request = d.dap.begin_request;
+    d.dap.command = is (d.dap.attaches) : "attach" : "launch";
+    d.dap.answered = false;
+    d.failed = false;
+    d.held = d.held + 1i64;
+    int64:from_ = d.out.len;
+    string:reason = "";
+    if (d.dap.attaches) { reason = raw attach_to_it(d, @j, a); } else { reason = raw launch_it(d, @j, a); }
+    d.held = d.held - 1i64;
+    drop buf_truncate(@d.out, from_);
+    Buf:none = raw buf_new();
+    if (d.failed) { d.failed = false; drop refuse(d, raw buf_copy(@d.said)); reason = ""; } else { drop respond(d, @none); }
+    drop buf_free(@none);
+    if (d.front.stopped) { drop adapter_tells_stopped(d); }
+    else if (reason.len > 0i64 && (raw is_present(d))) {
+        drop adapter_tells_begun(d);
+        Buf:o = raw buf_new();
+        drop json_text(@o, "reason", reason);
+        drop tell_stop(d, raw buf_take(@o));
+    }
+    drop adapter_tells_begun(d);
+    drop adapter_tells_over(d);
+    pass NIL;
+};
+// Where it stands at once, in a word, or nothing if it has gone on.
+func:launch_it = string(Desk->:d, Json->:j, int64:a) never fails {
+    if (!(raw make_terminal(d))) { drop wrong(d, Code.RunStart, "There's no terminal for the program."); pass ""; }
+    if (raw is_yes(j, a, "stopOnEntry")) { drop have_done(d, "starti", false); pass "entry"; }
+    drop have_done(d, is (raw is_yes(j, a, "stopAtBeginningOfMainSubprogram")) : "start" : "run", false);
+    pass "";
+};
+func:attach_to_it = string(Desk->:d, Json->:j, int64:a) never fails {
+    int64:row = raw in_json(j, a, "pid");
+    if (row >= 0i64) { drop have_done(d, string_concat("attach ", raw text_of_json(j, row)), false); pass "attach"; }
+    string:target = raw text_in(j, a, "target");
+    if (target.len > 0i64) { drop have_done(d, string_concat("target remote ", target), false); pass "attach"; }
+    string:core = raw text_in(j, a, "coreFile");
+    if (core.len > 0i64) { drop have_done(d, string_concat("core-file ", core), false); pass "exception"; }
+    drop wrong(d, Code.CliWords, "attach requires one of 'pid', 'target' and 'coreFile'.");
+    pass "";
+};
+// The program once more, with the arguments of now if the editor has any.
+func:restart = NIL(Desk->:d, Json->:j, int64:a) never fails {
+    if (d.dap.began_with.len == 0i64) { drop wrong(d, Code.RunNoProgram, "The program is not being run."); pass NIL; }
+    if (d.dap.attaches) { drop wrong(d, Code.RunNoProgram, "A program that somebody else has begun can't be begun again."); pass NIL; }
+    int64:words = raw in_json(j, a, "arguments");
+    if (words >= 0i64) {
+        string:given = raw copy_of(raw part(string_from_bytes(j.text.ptr, j.text.len), j.values[words].low, j.values[words].high));
+        d.dap.began_with = string_concat(string_concat("{\"arguments\":", given), "}");
+    }
+    // Nobody is told that it has ended, for it begins again
+    d.dap.told_over = true;
+    if (raw is_present(d)) { d.front.let_go = true; drop have_done(d, "kill", false); d.failed = false; drop adapter_tells_over(d); }
+    d.front.let_go = false;
+    if (words >= 0i64) { Json:n = raw read_json(string_from_bytes(d.dap.began_with.ptr, d.dap.began_with.len)); drop prepare_launch(d, @n, raw in_json(@n, 0i64, "arguments")); if (d.failed) { pass NIL; } }
+    d.dap.begin = raw copy_of(string_from_bytes(d.dap.began_with.ptr, d.dap.began_with.len));
+    d.dap.begin_request = 0i64 - 1i64;
+    pass NIL;
+};
+func:disconnect = NIL(Desk->:d, Json->:j, int64:a) never fails {
+    if (raw is_alive(d)) {
+        int64:row = raw in_json(j, a, "terminateDebuggee");
+        bool:ends = is (row < 0i64) : d.s.processes[d.s.here_process.i].ours : raw is_yes(j, a, "terminateDebuggee");
+        drop have_done(d, is (ends) : "kill" : "detach", false);
+        d.failed = false;
+        if (!ends) { d.front.let_go = true; }
+    }
+    d.quit = true;
+    pass NIL;
+};
+
+// --- while it runs ----------------------------------------------------------------------------------------------------------------------------
+
+// It stops where it is, whatever it does with signals.
+func:pause = NIL(Desk->:d) never fails {
+    if (!d.run.meanwhile) { pass NIL; }
+    d.dap.why = "pause";
+    d.run.pauses = true;
+    drop rest_meanwhile(d);
+    pass NIL;
+};
+func:put_threads_told = NIL(Desk->:d, Buf->:o) never fails {
+    drop json_list(o, "threads");
+    for (int64:i in 1i64...d.s.threads.count) {
+        if (!(raw lives_on(d, i))) { continue; }
+        drop json_open(o, "");
+        drop json_number(o, "id", d.s.threads[i].overall);
+        string:name = raw thread_name(d, ThreadId{ i: i });
+        drop json_text(o, "name", raw either(name.len > 0i64, name, raw numbered("Thread ", d.s.threads[i].task)));
+        drop json_close(o);
+    }
+    drop json_list_over(o);
+    pass NIL;
+};
+
+// --- words ------------------------------------------------------------------------------------------------------------------------------------
+
+func:evaluate = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    string:context = raw text_in(j, a, "context");
+    if (!(raw same(context, "repl"))) { drop put_evaluated(d, j, a, o); pass NIL; }
+    bool:named = false;
+    if (!d.run.meanwhile) { if (!(raw choose_given_frame(d, j, a, @named))) { pass NIL; } }
+    // A command as a person would type it, or several. What they say is the answer
+    int64:from_ = d.out.len;
+    int64:base = d.lines.count;
+    d.dap.collects = true;
+    drop do_text(d, LineKind.Command, raw text_in(j, a, "expression"), 0i64);
+    drop do_lines(d, base);
+    d.dap.collects = false;
+    string:said = raw copy_of(raw from(raw buf_view(@d.out), is (from_ > d.out.len) : d.out.len : from_));
+    if (d.failed && said.len > 0i64) { drop tell_output(d, "console", said); }
+    if (d.failed) { pass NIL; }
+    drop json_text(o, "result", said);
+    drop json_number(o, "variablesReference", 0i64);
+    pass NIL;
+};
+
+// The words of a line that could stand there. Each target is the whole line, and takes the place of what was typed.
+func:completions = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    string:text = raw text_in(j, a, "text");
+    int64:line = raw line_meant(d, raw number_in_json(j, a, "line", d.dap.first_line));
+    int64:at = 0i64;
+    while (line > 1i64 && at < text.len) decreases text.len - at { int64:ends = raw find_byte(text, 10u8, at); if (ends < 0i64) { break; } at = ends + 1i64; line = line - 1i64; }
+    int64:ends = raw find_byte(text, 10u8, at);
+    int64:column = (raw number_in_json(j, a, "column", d.dap.first_column)) - d.dap.first_column;
+    string:own = raw copy_of(raw part(text, at, is (ends < 0i64) : text.len : ends));
+    if (column < own.len && column >= 0i64) { own = raw copy_of(raw part(own, 0i64, column)); }
+    bool:named = false;
+    if (!d.run.meanwhile) { if (!(raw choose_given_frame(d, j, a, @named))) { pass NIL; } }
+    Fits:f = raw complete_line(d, own);
+    d.failed = false;
+    drop json_list(o, "targets");
+    for (int64:i in 0i64...f.lines.count) {
+        drop json_open(o, "");
+        drop json_text(o, "label", string_concat(f.before, f.lines[i]));
+        drop json_number(o, "start", 0i64);
+        drop json_number(o, "length", own.len);
+        drop json_close(o);
+    }
+    drop json_list_over(o);
+    pass NIL;
+};
+
+// Places where the program could go on instead.
+func:goto_targets = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
+    string:path = raw path_given(d, j, a);
+    if (d.failed) { pass NIL; }
+    Where:w = raw read_where(d, raw numbered(string_concat(path, ":"), raw line_meant(d, raw number_in_json(j, a, "line", 0i64))), 0i64, false);
+    if (!w.good || d.failed) { pass NIL; }
+    List<Spot>:places = raw stop_places(d, @w.spots, w.line);
+    drop json_list(o, "targets");
+    for (int64:i in 0i64...places.count) {
+        drop list_push(@d.dap.targets, GoTarget{ address: places[i].address, line: places[i].line });
+        drop json_open(o, "");
+        drop json_number(o, "id", d.dap.targets.count - 1i64);
+        drop json_text(o, "label", raw numbered("line ", places[i].line));
+        drop json_number(o, "line", raw line_told(d, places[i].line));
+        drop json_hex(o, "instructionPointerReference", places[i].address);
+        drop json_close(o);
+    }
+    drop json_list_over(o);
+    pass NIL;
+};
+func:goto_target = NIL(Desk->:d, int64:n) never fails {
+    if (n < 0i64 || n >= d.dap.targets.count) { drop wrong(d, Code.CliWords, "There's no such target."); pass NIL; }
+    if (!(raw runs(d)) || (raw register_is_shut(d, RIP))) { if (!d.failed) { drop wrong(d, Code.RunNoProgram, "The program is not being run."); } pass NIL; }
+    drop set_pc(d, d.s.here_thread, d.dap.targets[n].address);
+    drop forget_frames(d);
+    d.dap.why = "goto";
+    pass NIL;
+};

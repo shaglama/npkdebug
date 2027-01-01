@@ -24,6 +24,7 @@ pub struct:StartOrder = {
     string:wrapper;              // a command in front of the program, or ""
     string:terminal;             // another one than ours, or ""
     bool:random_places;          // its memory may be somewhere else each time
+    bool:no_input;               // it reads from nowhere, whatever its terminal is
 };
 
 pub struct:Started = { int64:process; string:fault; };       // the process, or 0 and what's wrong
@@ -129,6 +130,7 @@ pub func:become_if_asked = NIL(cstring[]:argv) never fails {
             for (int64:n in 0i64...3i64) { r = raw k_dup_to(t, n); if (r < 0i64) { drop give_up("t", r); } }
             drop k_close(t);
             r = raw k_ioctl(0i64, TIOCSCTTY, 0i64);            // what isn't a terminal, but a file, does as well
+            if (raw ends_in(how, "n")) { int64:nothing = raw k_open("/dev/null", OPEN_READ); r = raw k_dup_to(nothing, 0i64); if (r < 0i64) { drop give_up("t", r); } drop k_close(nothing); }
         }
     }
     for (int64:n in 1i64...65i64) { r = raw k_signal_default(n, b); }          // two of them can't be changed
@@ -244,7 +246,7 @@ pub func:start_program = Started(Live->:l, StartOrder->:o) never fails {
     List<string>:words = raw list_init::<string>(10i64);
     drop add(@words, "npkdebug");
     drop add(@words, BECOME);
-    drop add(@words, is (o.random_places) : "r" : "f");
+    drop add(@words, is (o.random_places) : (is (o.no_input) : "rn" : "r") : (is (o.no_input) : "fn" : "f"));
     drop add(@words, o.folder);
     drop add(@words, o.terminal);
     int64:programs = 1i64;                                      // how often the child becomes another one

@@ -60,6 +60,8 @@ GATES = {
     "options": OURS + "tests/commands.py options",
     "mi": OURS + "tests/mi.py",
     "background": OURS + "tests/commands.py background",
+    "dap": OURS + "tests/dap.py",
+    "deep": OURS + "tests/commands.py deep",
     "headers": OURS + "tests/commands.py headers",
     "own": OURS + "tests/commands.py own",
     "terminals": OURS + "tests/commands.py terminals",
@@ -486,6 +488,17 @@ PLANTED = [
     ("src/cmd/inferiors.npk", "    if (d.run.background) { drop go_on(d); pass NIL; }", "", "background"),
     ("src/cmd/line_editor.npk", "last_find: raw copy_of(e.last_find), goes_on: e.goes_on };", "last_find: raw copy_of(e.last_find), goes_on: false };", "typed"),
     ("src/cmd/breaks.npk", "if (w >= 0i64 && (raw is_present(d))) {", "if (w >= 0i64 && (raw runs(d))) {", "background"),
+    # WP-39
+    ("src/front/json.npk", "        if (c == 34u8 || c == 92u8) { drop put_byte(o, 92u8); drop put_byte(o, c); }\n        else if (c == 10u8)", "        if (c == 92u8) { drop put_byte(o, 92u8); drop put_byte(o, c); }\n        else if (c == 10u8)", "dap"),
+    ("src/front/json.npk", "(second - 56320i64); i = i + 6i64; }", "(second - 56320i64); i = i + 4i64; }", "dap"),
+    ("src/front/dap_breaks.npk", "d.dap.stops[k].number); d.dap.stops[k].named = true; }", "d.dap.stops[k].number); }", "dap", FEW),
+    ("src/front/dap_data.npk", "        missing = (0i64 - skip) - n;\n", "", "dap"),
+    ("src/front/dap_events.npk", "    drop json_list_over(@o);\n    }\n    d.front.reason", "    }\n    d.front.reason", "dap"),
+    ("src/front/dap_values.npk", "        if ((raw is_parameter(d, names[k])) != parameters ||", "        if ((raw is_parameter(d, names[k])) == parameters ||", "dap"),
+    ("src/live/start.npk", "if (raw ends_in(how, \"n\")) {", "if (false) {", "dap"),
+    ("src/run/going.npk", "if (d.run.pauses) { d.run.pauses = false; d.run.why = Why.Step;", "if (d.run.pauses) { d.run.pauses = false; d.run.why = Why.Signal;", "dap"),
+    ("src/dwarf/types.npk", "x.has_sign = d.s.types[own.i].has_sign; }", "}", "talks given"),
+    ("src/expr/parser.npk", "        if (n >= 800i64) { pass true; }\n", "", "deep"),
     # WP-25, a step in the first function of a program
     ("src/run/steps.npk", "if (!back && b.outermost && kind == StepKind.Over && (raw has_called(d, pc, sp))) { d.run.why = Why.Step; pass true; }", "", "talks interpreter"),
     # WP-40, colours

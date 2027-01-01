@@ -1,0 +1,73 @@
+// What an editor that speaks DAP has asked for and been told (plan doc 04 §8, WP-39).
+
+mod:adapter_store;
+
+use "../io/text.npk".*;
+use "../contracts/handles.npk".*;
+
+// A list of variables that can be opened. Inside: what's in a value.
+#[derive(Copy)]
+pub enum:HolderKind = { Arguments; Locals; Registers; Returned; Globals; Inside; };
+// The number that the editor has for it is its place in the list and 1. It holds until the program goes on.
+pub struct:Holder = {
+    HolderKind:kind;
+    int64:frame;                 // a row of `frames`, or -1
+    TypeId:type;                 // of the value
+    bool:in_memory;              // it lies there, at `address`. Otherwise it's kept, in this row of `ValueStore.held`
+    uint64:address;
+    int64:kept;
+    string:path;                 // how one would write it down, or nothing
+};
+#[derive(Copy)]
+pub struct:AdapterFrame = { ThreadId:by; int64:level; };
+
+// By which request a breakpoint was made. Each of them has a list of its own, and gives the whole list every time.
+#[derive(Copy)]
+pub enum:AskedBy = { Source; Function; Instruction; Exception; Data; };
+pub struct:AdapterStop = {
+    int64:number;
+    AskedBy:by;
+    string:file;                 // of a source
+    string:words;                // where it is
+    string:message;              // a log point says this, and the program goes on
+    bool:named;                  // the last request had it too
+};
+#[derive(Copy)]
+pub struct:GoTarget = { uint64:address; int64:line; };
+
+pub struct:AdapterStore = {
+    Buf:came;                    // what was read, and isn't a whole message yet or wasn't looked at
+    bool:over;                   // nothing comes any more
+    int64:sent;                  // so many messages went out
+    int64:request;               // the number of the one that's answered now
+    string:command;
+    bool:answered;
+    bool:ran;                    // the program went on for it
+    bool:collects;               // whatever is said belongs to the answer, also what's wrong
+    bool:tells_types;            // the editor wants to know them
+    bool:tells_memory;
+    bool:hears_memory;           // and is told when memory was changed
+    int64:first_line;            // it counts from here: 1, or 0
+    int64:first_column;
+    string:begin;                // `launch` or `attach`, which waits for `configurationDone`
+    int64:begin_request;
+    bool:attaches;
+    bool:configured;
+    bool:begun;
+    List<AdapterFrame>:frames;
+    List<Holder>:holders;
+    List<AdapterStop>:stops;
+    List<GoTarget>:targets;
+    int64:returned;              // the row of the history with what a function gave back, or -1
+    int64:terminal;              // our side of the one that the program writes to, or -1
+    string:tail;                 // the beginning of a character whose end hasn't come
+    string:why;                  // `pause`, `entry` and the like: why it stops next, as far as we know
+    bool:told_over;              // that the program has ended
+    List<int64>:told_modules;    // rows of the images
+    string:began_with;           // the arguments of `launch`, for `restart`
+};
+pub func:adapter_store_new = AdapterStore() never fails {
+    pass AdapterStore{ came: raw buf_new(), over: false, sent: 0i64, request: 0i64, command: "", answered: true, ran: false, collects: false, tells_types: false, tells_memory: false, hears_memory: false, first_line: 1i64, first_column: 1i64,
+                       begin: "", begin_request: 0i64, attaches: false, configured: false, begun: false, frames: raw list_init::<AdapterFrame>(16i64), holders: raw list_init::<Holder>(16i64), stops: raw list_init::<AdapterStop>(8i64),
+                       targets: raw list_init::<GoTarget>(4i64), returned: 0i64 - 1i64, terminal: 0i64 - 1i64, tail: "", why: "", told_over: true, told_modules: raw list_init::<int64>(8i64), began_with: "" };
+};

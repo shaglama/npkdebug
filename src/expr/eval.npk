@@ -654,6 +654,26 @@ func:call_value = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:as_type, bool:quie
     pass raw called(d, f, back_, @given);
 };
 
+// A sum, a comparison and the like, whose first part is worked out.
+func:with_second = ValueId(Desk->:d, Tree->:t, Node:x, ValueId:a, bool:quiet) never fails {
+    if (d.failed) { pass NO_VALUE; }
+    bool:cpp = t.scoped;
+    if ((x.op == Op.Both || x.op == Op.Either) && !(raw is_struct_kind(raw value_kind(d, a)))) {
+        bool:yes = raw is_true(d, a);
+        if (d.failed) { pass NO_VALUE; }
+        if (yes == (x.op == Op.Either)) { pass raw value_of_int(d, is (cpp) : T_BOOL : T_INT, is (yes) : 1i64 : 0i64); }
+    }
+    ValueId:b = raw worked_as(d, t, x.b, is (x.op == Op.Same || x.op == Op.Other) : raw value_type(d, a) : NO_TYPE, quiet);
+    if (d.failed) { pass NO_VALUE; }
+    if (cpp) { bool:done = false; ValueId:own = raw operator_of_two(d, t, raw sign_of(x.op), a, b, quiet, @done); if (done || d.failed) { pass own; } }
+    if (x.op == Op.Add || x.op == Op.Subtract) {
+        // An array would stand for its address there, and it has none
+        if ((raw value_kind(d, a)) == TypeKind.Array && (raw is_nowhere(d, t, x.a, a)) && !(raw has_vector(d, a))) { pass raw no_place(d, t.nodes[x.a], a); }
+        if ((raw value_kind(d, b)) == TypeKind.Array && (raw is_nowhere(d, t, x.b, b)) && !(raw has_vector(d, b))) { pass raw no_place(d, t.nodes[x.b], b); }
+    }
+    if (quiet && (x.op == Op.Divide || x.op == Op.Remainder) && (raw is_number_kind(raw value_kind(d, b)))) { if (!(raw is_true(d, b))) { b = raw value_of(d, raw value_type(d, b), 1i128); } }
+    pass raw binary(d, x.op, a, b, cpp);
+};
 // What's wrong if nobody can say what a parameter was at the entry: there's no caller, or the compiler wrote down nothing of the call.
 func:say_no_entry = NIL(Desk->:d, FrameId:f) never fails {
     if (f.i == 0i64) { pass NIL; }
@@ -735,23 +755,18 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             pass raw unary(d, x.op, v, cpp);
         },
         (NodeKind.Binary) {
-            ValueId:a = raw worked(d, t, x.a, quiet);
-            if (d.failed) { pass NO_VALUE; }
-            if ((x.op == Op.Both || x.op == Op.Either) && !(raw is_struct_kind(raw value_kind(d, a)))) {
-                bool:yes = raw is_true(d, a);
-                if (d.failed) { pass NO_VALUE; }
-                if (yes == (x.op == Op.Either)) { pass raw value_of_int(d, is (cpp) : T_BOOL : T_INT, is (yes) : 1i64 : 0i64); }
+            if (t.nodes[x.a].kind != NodeKind.Binary || t.rust) { ValueId:a = raw worked(d, t, x.a, quiet); pass raw with_second(d, t, x, a, quiet); }
+            // A long sum is worked out from its beginning, without going deeper for each part
+            List<int64>:sums = raw list_init::<int64>(8i64);
+            int64:k = n;
+            while (t.nodes[k].kind == NodeKind.Binary) unbounded {     // what's in front was read earlier, so this ends
+                if (quiet && k != n) { if (raw is_refused(d, t, t.nodes[k])) { pass NO_VALUE; } }
+                drop list_push(@sums, k);
+                k = t.nodes[k].a;
             }
-            ValueId:b = raw worked_as(d, t, x.b, is (x.op == Op.Same || x.op == Op.Other) : raw value_type(d, a) : NO_TYPE, quiet);
-            if (d.failed) { pass NO_VALUE; }
-            if (cpp) { bool:done = false; ValueId:own = raw operator_of_two(d, t, raw sign_of(x.op), a, b, quiet, @done); if (done || d.failed) { pass own; } }
-            if (x.op == Op.Add || x.op == Op.Subtract) {
-                // An array would stand for its address there, and it has none
-                if ((raw value_kind(d, a)) == TypeKind.Array && (raw is_nowhere(d, t, x.a, a)) && !(raw has_vector(d, a))) { pass raw no_place(d, t.nodes[x.a], a); }
-                if ((raw value_kind(d, b)) == TypeKind.Array && (raw is_nowhere(d, t, x.b, b)) && !(raw has_vector(d, b))) { pass raw no_place(d, t.nodes[x.b], b); }
-            }
-            if (quiet && (x.op == Op.Divide || x.op == Op.Remainder) && (raw is_number_kind(raw value_kind(d, b)))) { if (!(raw is_true(d, b))) { b = raw value_of(d, raw value_type(d, b), 1i128); } }
-            pass raw binary(d, x.op, a, b, cpp);
+            ValueId:a = raw worked(d, t, k, quiet);
+            while (sums.count > 0i64 && !d.failed) decreases sums.count { int64:at = raw list_pop(@sums); d.cpp_now = cpp; a = raw with_second(d, t, t.nodes[at], a, quiet); }
+            pass is (d.failed) : NO_VALUE : a;
         },
         (NodeKind.Assign) {
             ValueId:a = raw worked(d, t, x.a, quiet);
@@ -809,12 +824,20 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             pass raw worked(d, t, is (yes) : x.b : x.c, quiet);
         },
         (NodeKind.Comma) {
-            ValueId:a = raw worked(d, t, x.a, quiet);
-            if (d.failed) { pass NO_VALUE; }
-            ValueId:b = raw worked(d, t, x.b, quiet);
-            if (d.failed) { pass NO_VALUE; }
-            if (cpp) { bool:done = false; ValueId:own = raw operator_of_two(d, t, ",", a, b, quiet, @done); if (done || d.failed) { pass own; } }
-            pass b;
+            // The same with what stands between commas
+            List<int64>:rest = raw list_init::<int64>(4i64);
+            int64:k = n;
+            while (t.nodes[k].kind == NodeKind.Comma && (k == n || !t.rust)) unbounded { drop list_push(@rest, k); k = t.nodes[k].a; }            // what's in front was read earlier
+            ValueId:a = raw worked(d, t, k, quiet);
+            while (rest.count > 0i64 && !d.failed) decreases rest.count {
+                int64:at = raw list_pop(@rest);
+                ValueId:b = raw worked(d, t, t.nodes[at].b, quiet);
+                if (d.failed) { break; }
+                d.cpp_now = cpp;
+                if (cpp) { bool:done = false; ValueId:own = raw operator_of_two(d, t, ",", a, b, quiet, @done); if (d.failed) { break; } if (done) { a = own; continue; } }
+                a = b;
+            }
+            pass is (d.failed) : NO_VALUE : a;
         },
         (NodeKind.Index) {
             ValueId:a = raw worked(d, t, x.a, quiet);

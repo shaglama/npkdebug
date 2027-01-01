@@ -35,6 +35,7 @@ use "./input.npk".*;
 use "./settings.npk".*;
 use "../front/colours.npk".*;
 use "../front/front_store.npk".*;
+use "../front/adapter_store.npk".*;
 use "../front/events.npk".*;
 use "./line_editor.npk".*;
 
@@ -164,6 +165,7 @@ pub struct:Desk = {
     bool:reads_never;            // `file -readnever`
     int64:child_code;            // what the last program ended with, or -1: --return-child-result
     FrontStore:front;            // who listens: somebody at a terminal, or a program
+    AdapterStore:dap;
     int64:page_used;             // lines since the last key
     string:unfinished;           // the last output, if its line has no end yet
     bool:page_left;              // somebody has seen enough of this command
@@ -372,7 +374,7 @@ pub func:warn = NIL(Desk->:d, string:text) never fails {
 };
 // `set suppress-cli-notifications`: where the program has stopped, and which frame, thread or program is chosen now, isn't said. What's
 // written between these two goes again.
-pub func:quiet_from = int64(Desk->:d) never fails { pass is (raw is_on(d, S_SUPPRESS_CLI_NOTIFICATIONS)) : d.out.len : 0i64 - 1i64; };
+pub func:quiet_from = int64(Desk->:d) never fails { pass is (d.front.kind == Front.Adapter || (raw is_on(d, S_SUPPRESS_CLI_NOTIFICATIONS))) : d.out.len : 0i64 - 1i64; };
 pub func:quiet_to = NIL(Desk->:d, int64:from_) never fails { if (from_ >= 0i64 && from_ < d.out.len) { drop buf_truncate(@d.out, from_); } pass NIL; };
 // Which files are read for their names is told to whoever types, or with `set verbose on` always.
 pub func:tells_reading = bool(Desk->:d, bool:typed) never fails { pass ((typed && d.by_hand) || (raw is_on(d, S_VERBOSE))) && !(raw same(raw text_value(d, S_PRINT_SYMBOL_LOADING), "off")); };
@@ -598,7 +600,7 @@ pub func:desk_new = Desk() never fails {
                said: raw buf_new(), failed: false, code: Code.CliCommand, values: raw list_init::<string>(SETTING_COUNT),
                numbers: raw list_init::<int64>(SETTING_COUNT), lines: raw list_init::<Line>(16i64), quit: false, program: NO_IMAGE, program_path: "",
                environment: raw list_init::<string>(64i64), input: raw input_new(), editing: raw edit_state_new(), can_edit: false, prompted: false, work_at: 0i64, typed_text: "", has_typed: false, own: raw list_init::<Own>(8i64), before: "", again: "", history: raw list_init::<string>(64i64), shown_history: 0i64, page: 0i64,
-               page_width: 80i64, screen_columns: 0i64, screen_lines: 0i64, letters: raw list_init::<uint32>(1i64), text_utf8: false, locale_utf8: false, by_hand: false, wrap_width: 0i64, colours: false, uncoloured: false, errors_shown: false, wrap_indent: 0i64, column: 0i64, reads_never: false, child_code: 0i64 - 1i64, front: raw front_store_new(), page_used: 0i64, unfinished: "", page_left: false,
+               page_width: 80i64, screen_columns: 0i64, screen_lines: 0i64, letters: raw list_init::<uint32>(1i64), text_utf8: false, locale_utf8: false, by_hand: false, wrap_width: 0i64, colours: false, uncoloured: false, errors_shown: false, wrap_indent: 0i64, column: 0i64, reads_never: false, child_code: 0i64 - 1i64, front: raw front_store_new(), dap: raw adapter_store_new(), page_used: 0i64, unfinished: "", page_left: false,
                goings: 0i64, after_stop: "", depth: 0i64, hooks: 0i64, held: 0i64, log: 0i64 - 1i64, log_name: "", log_only: false };
 };
 // The first row of each list that nobody means.
@@ -607,6 +609,7 @@ pub func:desk_free = NIL(Desk->:d) never fails {
     drop buf_free(@d.out);
     drop buf_free(@d.said);
     drop buf_free(@d.demangler.text);
+    drop buf_free(@d.dap.came);
     drop input_free(@d.input);
     pass NIL;
 };
