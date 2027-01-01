@@ -109,7 +109,7 @@ class Adapter:
         self.process = subprocess.Popen(words, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=folder, env=ENV, start_new_session=True)
         self.came, self.seq, self.misfits = queue.Queue(), 0, []
         self.answers, self.waiting, self.events = {}, set(), []
-        self.stops, self.output, self.refs, self.frames = {}, "", {}, []
+        self.stops, self.output, self.refs, self.frames, self.over = {}, "", {}, [], False
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -146,6 +146,7 @@ class Adapter:
                 self.output += text
         else:
             self.events.append(m)
+            self.over = self.over or m["event"] == "terminated"
         return m
 
     def send(self, command, arguments):
@@ -251,7 +252,7 @@ class Talk:
 
     def had(self, tool, ours):
         """What's to compare of each line: its words, whether gdb counts, and what was said."""
-        out, guest = [], None
+        out, guest, refused = [], None, False
         with tempfile.TemporaryDirectory(prefix="npkdebug-dap-") as folder:
             a = Adapter(tool, harness.SOURCES)
             try:
@@ -286,9 +287,14 @@ class Talk:
                         break                       # whoever is silent once stays so
                     own = line.startswith("!")
                     command, _, words = line.lstrip("!").partition(" ")
+                    if own and not ours and a.over:
+                        out.append((line, False, "gdb's program has ended"))       # it would be silent for long
+                        continue
                     if command.startswith("..."):
                         name = command[3:]
-                        trouble = a.until(lambda: any(e["event"] == name for e in a.events))
+                        # What was refused, or has ended, doesn't stop any more
+                        ends = {name, "terminated"} if name == "stopped" else {name}
+                        trouble = None if own and refused else a.until(lambda: any(e["event"] in ends for e in a.events))
                         time.sleep(0.05)
                         while not a.came.empty():
                             a.take(0)
@@ -309,6 +315,7 @@ class Talk:
                                 out.append((line, False, self.told(a.answers[a.seq]) if a.seq in a.answers else "it waits"))
                             continue
                         answer = a.ask(command, arguments)
+                        refused = isinstance(answer, dict) and answer.get("success") is False
                         self.note(a, command, arguments, answer)
                         out.append((line, not own, self.told(answer)))
                 # What comes through a pipe and what comes at once have no order

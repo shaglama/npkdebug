@@ -21,6 +21,9 @@ use "./mi_rows.npk".*;
 use "./dap_events.npk".*;
 use "../io/names.npk".*;
 use "../run/stops.npk".*;
+use "../tape/tape_store.npk".*;
+use "../run/watched.npk".*;
+use "../cmd/running.npk".*;
 
 // --- writing ----------------------------------------------------------------------------------------------------------------------------------
 
@@ -169,10 +172,12 @@ pub func:tell_begun = NIL(Desk->:d) never fails {
         if (number <= 0i64) { continue; }
         int64:k = 0i64 - 1i64;
         for (int64:n in 0i64...d.front.stops.count) { if (d.front.stops[n] == number) { k = n; } }
+        if (d.run.looks_back) { continue; }                      // what's counted while the past is looked through isn't so for long
         Buf:now = raw buf_new();
         drop put_stop_row(d, @now, i);
         if (k >= 0i64) { if (raw same(string_from_bytes(d.front.shown_stops[k].ptr, d.front.shown_stops[k].len), raw buf_view(@now))) { drop buf_free(@now); continue; } }
-        if (!d.front.quiet) {
+        // That something watched has no program any more goes without saying
+        if (!d.front.quiet && (k < 0i64 || !(raw is_watch(d.s.stops[i].kind)) || (raw runs(d)))) {
             drop put(@o, is (k < 0i64) : "=breakpoint-created," : "=breakpoint-modified,");
             drop put(@o, raw buf_view(@now));
             drop write_record(d, @o);
@@ -251,6 +256,18 @@ pub func:note_written = NIL(Desk->:d, uint64:at, int64:n) never fails {
     pass NIL;
 };
 
+// A recording begins, or is over.
+pub func:note_record = NIL(Desk->:d, bool:begins_) never fails {
+    if (d.front.kind != Front.Machine) { pass NIL; }
+    Buf:o = raw buf_new();
+    drop put(@o, is (begins_) : "=record-started" : "=record-stopped");
+    drop put_group(@o, "thread-group", raw inferior_number(d));
+    if (begins_) { drop field(@o, "method", "full"); }
+    drop write_for_program(d);
+    drop write_record(d, @o);
+    drop buf_free(@o);
+    pass NIL;
+};
 // A setting gets another value. `value` is still the new one alone.
 pub func:note_setting = NIL(Desk->:d, int64:id, string:value) never fails {
     if (d.front.kind == Front.Adapter) { pass NIL; }
@@ -278,7 +295,7 @@ pub func:tell_running = NIL(Desk->:d) never fails {
     if (first) { drop put(@o, d.front.token); drop put(@o, "^running"); drop write_record(d, @o); }
     if (!d.front.running) {
         // All of them, unless threads of another program stay where they are
-        bool:all = true;
+        bool:all = !d.run.goes_back && d.g.tape.mode != TapeMode.Plays;
         for (int64:i in 1i64...d.s.threads.count) { if ((raw lives_on(d, i)) && d.s.threads[i].process.i != d.s.here_process.i && !(raw is_on(d, S_SCHEDULE_MULTIPLE))) { all = false; } }
         if (all) { drop put(@o, "*running,thread-id=\"all\""); drop write_record(d, @o); }
         else { for (int64:i in 1i64...d.s.threads.count) { if ((raw lives_on(d, i)) && d.s.threads[i].process.i == d.s.here_process.i) { drop put(@o, "*running"); drop field_number(@o, "thread-id", d.s.threads[i].overall); drop write_record(d, @o); } } }
