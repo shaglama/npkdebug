@@ -99,7 +99,7 @@ OWN = [
     # The dynamic linker may choose other places for what has none of its own
     (r'"libthread-db[^"]*"', '""'),
 ]
-NOT_OURS = re.compile(r'^[~&]"(\[Thread debugging using|Using host libthread_db|warning: Missing auto-load script|of file |Use `info auto-load|/\S*rusty\.\\n|python-scripts)')
+NOT_OURS = re.compile(r'^[~&]"(\[Thread debugging using|Using host libthread_db|warning: Missing auto-load script|warning: Unexpected size of section `\.reg-xstate|of file |Use `info auto-load|/\S*rusty\.\\n|python-scripts)')
 
 
 def parts(lines, programs, known):

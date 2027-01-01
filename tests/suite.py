@@ -33,6 +33,7 @@ EXPLAINED = [
     (r"programs family 19", r"next|step|info threads", "after a fork on the way gdb forgets in the child where the step was to end"),
     (r"placeless", r"continue", "gdb takes a call for the end of the block"),
     (r"lists scopes-fast", r"info scope nested", "it's in several places, and gdb takes any"),
+    (r"lists computed", r"info scope count", "it's in several places, and gdb takes any"),
     (r"insns (calls|scopes)", r"info locals", "variables without a value have junk that's another one in each run"),
 ]
 
