@@ -417,6 +417,36 @@ def refused(tool, way):
     return wrong, 1
 
 
+def stepped_back(tool, name, number, show):
+    """An instruction back shortly behind many places that are far from everything that's on the tape. npkdebug comes closer with shorter and
+    shorter times then, and how far it gets in one of them is chance. Where both have only one processor, it stayed where it was for ever
+    once in about fifteen times."""
+    here = sorted(os.sched_getaffinity(0))
+    here = {here[number * len(here) // 8]}
+    words = ["set confirm off", "handle all nostop noprint pass", "break main", "run memory > /dev/null", "delete", "record", "continue", "reverse-continue", "break place"]
+    there = ["continue"]
+    for far in (5, 39, 24, 2):
+        there += ["handle all stop", f"stepi {far}", 'printf "\\n= %lx %lx\\n", $pc, $sp', "reverse-stepi", "stepi", 'printf "\\n= %lx %lx\\n", $pc, $sp', "handle all nostop noprint"]
+    for _ in range(3):
+        words += there * 12 + ["delete", "reverse-continue", "break place"]
+    with turns.turn(), tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as where:
+        (pathlib.Path(where) / "typed").write_text("\n".join(words) + "\n")
+        began = time.monotonic()
+        try:
+            r = subprocess.run([tool, "-q", "-nx", "-batch", "-x", "typed", harness.build("outside")], cwd=where, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=LIMIT, preexec_fn=lambda: os.sched_setaffinity(0, here))
+        except subprocess.TimeoutExpired as e:
+            return [f"{name}: it goes on for more than {LIMIT} seconds: {(e.stdout or b'')[-300:]!r}"], 0
+        took = time.monotonic() - began
+    if show:
+        print(r.stdout + r.stderr)
+    places = re.findall(r"(?m)^= (.*)$", r.stdout)
+    wrong = [] if len(places) == 288 and r.returncode == 0 else [f"{name}: it has been at {len(places)} places and not 288: {(r.stdout + r.stderr)[-300:]}"]
+    wrong += [f"{name}: an instruction back and one forward lead from {x} to {y}" for x, y in zip(places[::2], places[1::2]) if x != y]
+    if show or took > 60:
+        print(f"{name}: {took:.1f} s")
+    return wrong, len(places) // 2
+
+
 def main():
     parser = argparse.ArgumentParser(usage=__doc__)
     parser.add_argument("--tool", default=str(ROOT / "build/npkdebug"))
@@ -430,6 +460,8 @@ def main():
             jobs[f"{built} {way}"] = lambda n, b=built, w=way: tried(tool, n, f"{harness.build(b)} {w}", "places", n, a.show)
     for name, command in SYSTEM.items():
         jobs[name] = lambda n, c=command: tried(tool, n, c, "calls", n, a.show)
+    for i in range(8):
+        jobs[f"stepped back {i + 1}"] = lambda n, i=i: stepped_back(tool, n, i, a.show)
     for way in [*REFUSED, "ring"]:
         jobs[f"refused {way}"] = lambda n, w=way: refused(tool, w)
     chosen = {n: j for n, j in jobs.items() if not a.words or any(w in n for w in a.words)}

@@ -211,7 +211,7 @@ def plain(value, pid, folder):
     text = text.replace(folder, "FOLDER")
     # A table is as wide as those numbers are long
     text = re.sub(r" {2,}", "  ", text)
-    return json.loads(text.replace(str(pid), "PID") if pid else text)
+    return json.loads(re.sub(rf"(?<![0-9a-z]){pid}(?![0-9a-z])", "PID", text) if pid else text)          # and not amid an address
 
 
 # What npkdebug says besides what gdb does

@@ -317,13 +317,14 @@ func:closer = bool(Live->:l, Tape->:x, Stand:to) never fails {
             if (raw is_news(s, TAPE_WRONG)) { pass false; }
             if (s.told != Told.Stopped || s.code != SIGALRM) { continue; }
             Block:b = raw regs_now(x);
+            // So short a time may be over before it has done anything, the more so if the processor is busy with others. That comes first: else it
+            // could stand where the next one looks for it, and go on like that for ever
+            if (raw same_regs(was, b)) { time = time * 2i64; continue; }
+            drop block_copy(was, 0i64, b, 0i64, REGS_LEN);
             // The alarm often finds it right where it's to go to, before the first instruction there: a page has to be fetched then, which takes
             // long. Nothing leads from there to there, so that's no place to begin from
             if ((raw get64(b, U_RIP)) == (raw awaited(x))) { continue; }
-            // So short a time may be over before it has done anything
-            if (raw same_regs(was, b)) { time = time * 2i64; continue; }
             n = n + 1i64;
-            drop block_copy(was, 0i64, b, 0i64, REGS_LEN);
             if (!(raw comes_near(l, x, false, 0i64 - 1i64))) { pass false; }
             if (n % 16i64 == 0i64) { time = time * 2i64; }
         }

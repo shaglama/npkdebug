@@ -207,9 +207,18 @@ pub func:stays_on_one = NIL(Live->:l, Tape->:x, int64:task) never fails {
         here = 0i64 - 1i64;
         for (int64:i in 0i64...(x.processors_len * 8i64)) { if (here < 0i64 && ((raw get8(x.processors, i / 8i64)) >> ((i % 8i64) =>! uint8) & 1u8) == 1u8) { here = i; } }
     }
-    if (here >= 0i64) { drop put8(one, here / 8i64, 1u8 << ((here % 8i64) =>! uint8)); discard(raw k_let_run_on(task, one, x.processors_len)); }
     drop block_free(@one);
+    x.processor = is (raw runs_only_on(task, here)) : here : 0i64 - 1i64;
     pass NIL;
+};
+pub func:runs_only_on = bool(int64:task, int64:processor) never fails {
+    if (processor < 0i64 || processor >= 8192i64) { pass false; }
+    Block:one = raw block_new(1024i64);
+    drop block_clear(one, 0i64, 1024i64);
+    drop put8(one, processor / 8i64, 1u8 << ((processor % 8i64) =>! uint8));
+    bool:does = (raw k_let_run_on(task, one, 1024i64)) >= 0i64;
+    drop block_free(@one);
+    pass does;
 };
 pub func:may_run_anywhere = NIL(Tape->:x, int64:task) never fails { if (x.processors_len > 0i64) { discard(raw k_let_run_on(task, x.processors, x.processors_len)); } pass NIL; };
 

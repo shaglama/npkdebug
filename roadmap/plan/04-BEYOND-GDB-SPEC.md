@@ -44,7 +44,7 @@ A fault inside made code, for instance through a null pointer in the condition, 
 | `rdtsc`, `cpuid` | trapped by the kernel (research, "Recording"), and their answers are on the tape. `cpuid` only where the processor can trap it |
 | `rdrand`, `rdseed` | `cpuid` says that they aren't there. A program that uses them all the same gets other numbers when it's played, and npkdebug says where that showed (`case:what_was_never_recorded_is_named`) |
 | time without a system call (`vdso`) | its functions make system calls for as long as there's a tape |
-| which processor it's on | the program and all its copies stay on one |
+| which processor it's on | the program and all its copies stay on one, also those from a file: where `cpuid` isn't trapped, its answers have the processor's number in them |
 | files that are mapped | the copies have them too |
 | memory that a copy wouldn't have (`MAP_DROPPABLE`, `MADV_DONTFORK`, `MADV_WIPEONFORK`) | the call is done in a way that leaves the memory to the copies |
 | `io_uring` | it's said that there's no such call, and programs do without |

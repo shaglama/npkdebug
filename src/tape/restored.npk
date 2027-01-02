@@ -394,6 +394,7 @@ pub func:tape_open = Restored(Live->:l, Tape->:x, string:path) never fails {
     x.ticks = raw next_address(@f);
     x.ticks_per_ms = raw next(@f);
     if (x.ticks_per_ms < 0i64 || x.ticks_per_ms > 100000000i64) { f.good = false; }
+    x.processor = raw next(@f);
     x.pool_to = raw int64_at(head, 40i64);
     if (x.pool_to < HEAD_LEN || x.pool_to > head.len) { pass raw give_up(l, x, 0i64, @made, NOT_ONE); }
     f.most = x.pool_to;
@@ -428,6 +429,15 @@ pub func:tape_open = Restored(Live->:l, Tape->:x, string:path) never fails {
     if (!(raw is_emptied(l, @f, x, husk, name))) { pass raw give_up(l, x, husk, @made, NOT_NOW); }
     if (trapped && !x.traps_cpuid) {
         for (int64:i in 0i64...x.events.count) { if (x.events[i].kind == EventKind.Asked && x.events[i].number == 4i64) { pass raw give_up(l, x, husk, @made, "this processor can't stop a program at `cpuid`, as the other one did"); } }
+    }
+    // `cpuid` and others have the number of the processor in their answers. The copies stay where this one is
+    bool:stays = raw runs_only_on(husk, x.processor);
+    if (!stays && !trapped && x.processor >= 0i64) {
+        Buf:o = raw buf_new();
+        drop put(@o, "the program ran on processor ");
+        drop put_signed(@o, x.processor);
+        drop put(@o, " and asked it what it is, and nothing of ours may run there");
+        pass raw give_up(l, x, husk, @made, raw buf_take(@o));
     }
     int64:from_ = husk;
     TapeImage:was = NOTHING;

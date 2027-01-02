@@ -76,6 +76,11 @@ static void ticking(void)
     }
     __cpuid_count(7, 0, a, b, c, d);
     place(a + b + c + d);
+    // Which processor it's on is in the answer to this, and in a place where the kernel keeps it for everybody
+    __cpuid(1, a, b, c, d);
+    place(b);
+    __asm__("lsl %1, %0" : "=r"(who) : "r"(0x7b) : "cc");
+    place(who);
 }
 static void chance(void)
 {
