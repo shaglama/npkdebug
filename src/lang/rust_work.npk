@@ -44,7 +44,7 @@ func:pair_value = ValueId(Desk->:d, TypeId:t, uint64:first, uint64:second) never
 // A text of ours, once it's needed in the program.
 pub func:placed_text = ValueId(Desk->:d, ValueId:v) never fails {
     int64:n = d.s.values[v.i].len - 16i64;
-    if (!(raw can_go(d))) { pass raw refuse_rust(d, "evaluation of this expression requires the target program to be active"); }
+    if (!(raw can_call(d))) { pass raw refuse_rust(d, "evaluation of this expression requires the target program to be active"); }
     uint64:at = raw room_in_program(d, is (n < 1i64) : 1i64 : n);
     if (d.failed) { pass NO_VALUE; }
     if (n > 0i64) { if (!(raw change_memory(d, at, d.vals.room, d.s.values[v.i].bytes_at + 16i64, n))) { pass NO_VALUE; } }
@@ -678,7 +678,7 @@ pub func:rust_worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet, bool->:d
 // Puts a value where another one is, or into a variable of the debugger's.
 func:rust_put = NIL(Desk->:d, Tree->:t, int64:to, ValueId:given) never fails {
     if (t.nodes[to].kind == NodeKind.Convenience) {
-        ValueId:v = is (d.vals.more[given.i].text && (raw is_struct_kind(raw value_kind(d, given))) && (raw can_go(d))) : raw placed_text(d, given) : given;
+        ValueId:v = is (d.vals.more[given.i].text && (raw is_struct_kind(raw value_kind(d, given))) && (raw can_call(d))) : raw placed_text(d, given) : given;
         if (d.failed) { pass NIL; }
         drop set_variable(d, raw copy_of(raw name_text(@d.s, t.nodes[to].name)), v);
         pass NIL;
@@ -770,7 +770,7 @@ func:rust_call_value = ValueId(Desk->:d, Tree->:t, int64:n, ValueId:given, bool:
             if (m.kind == MeaningKind.Function) { closure = f; env = raw pointer_to(d, raw value_type(d, f)); f = raw value_of_entry(d, m.entry, NO_FRAME); if (d.failed) { pass NO_VALUE; } p = raw plain_type(d, raw value_type(d, f)); }
         }
     }
-    if (d.s.types[p.i].kind != TypeKind.Function) { pass raw refuse_rust(d, is (raw can_go(d)) : "Invalid data type for function to be called." : "You can't do that without a process to debug."); }
+    if (d.s.types[p.i].kind != TypeKind.Function) { pass raw refuse_rust(d, is (raw can_call(d)) : "Invalid data type for function to be called." : "You can't do that without a process to debug."); }
     TypeId:back_ = d.s.types[p.i].target;
     if (raw is_bare_code(d, p)) {
         Named:y = raw symbol_at(@d.s, @d.f, d.s.values[f.i].address, true);

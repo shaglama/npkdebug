@@ -90,6 +90,12 @@ pub func:other_register = int64(Block:a, Block:b, bool:calls) never fails {
 // Those that an instruction of the program itself may bring about.
 pub func:may_be_a_fault = bool(int64:signal) pure never fails { pass signal == 4i64 || signal == 5i64 || signal == 7i64 || signal == 8i64 || signal == 11i64; };
 
+// Whether the signal that was just read comes from an instruction, and not from outside.
+pub func:is_from_inside = bool(Live->:l, int64:signal) never fails {
+    int64:code = raw signal_code(l);
+    pass code > 0i64 && code <= 128i64 && (raw may_be_a_fault(signal));
+};
+
 // What a system call gives that a signal has ended: then it begins anew, unless a handler comes first. The program never sees it.
 pub func:is_restarted = bool(int64:gave) pure never fails { pass gave == 0i64 - 512i64 || gave == 0i64 - 513i64 || gave == 0i64 - 514i64 || gave == 0i64 - 516i64; };
 // What a word of waitpid says, as news that wait.
@@ -115,13 +121,15 @@ pub func:one_instruction = int64(Live->:l, int64:task, int64:signal) never fails
     while (who == 0i64 - EINTR) unbounded { who = raw k_wait(task, l.words, WALL); }          // signals to us don't end it
     pass is (who <= 0i64) : 0i64 - 1i64 : raw wait_word(l.words);
 };
+// Whether a thread has stopped for what its own instruction did, such as one in memory where no code may be. It would do that for ever.
+func:fails_here = bool(Live->:l, int64:task, int64:signal) never fails { pass (raw may_be_a_fault(signal)) && (raw read_signal(l, task)) && (raw is_from_inside(l, signal)); };
 // One that's no system call, for us. Signals that come first are sent once more.
 pub func:one_for_us = int64(Live->:l, Tape->:x, int64:task) never fails {
     int64:word = raw one_instruction(l, task, 0i64);
     // only so many signals can wait
     while (word >= 0i64) unbounded {
         Status:s = raw status_of(word);
-        if (s.told != Told.Stopped || s.code == SIGTRAP) { break; }
+        if (s.told != Told.Stopped || s.code == SIGTRAP || (raw fails_here(l, task, s.code))) { break; }
         drop puts_off(l, x, task, s.code);
         word = raw one_instruction(l, task, 0i64);
     }
@@ -153,6 +161,7 @@ pub func:call_in = int64(Live->:l, Tape->:x, int64:task, Block:regs, int64:numbe
         if (s.told != Told.Stopped) { pass 0i64 - ESRCH; }
         // Behind a call that was left out there's a stop of its own, in front of ours
         if (s.code == SIGTRAP) { if (raw get_regs(task, b)) { if ((raw get64(b, U_RIP)) == (raw get64(regs, U_RIP))) { turn = turn + 1i64; continue; } } break; }
+        if (raw fails_here(l, task, s.code)) { if (task == x.task) { drop send_again(x); } pass 0i64 - EFAULT; }
         drop puts_off(l, x, task, s.code);
     }
     if (!(raw get_regs(task, b))) { pass 0i64 - ESRCH; }

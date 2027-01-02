@@ -83,7 +83,7 @@ pub func:tape_leaves = NIL(Live->:l, Tape->:x) never fails {
 // A system call of ours takes the place of one that the program stands in. So it goes out of that first, and into it once more afterwards.
 // The answer is where its registers are, or 0 if it stands in none.
 func:out_of_the_call = int64(Live->:l, Tape->:x) never fails {
-    if (!x.in_call || x.interrupted) { pass 0i64; }
+    if (!x.in_call || x.interrupted || x.file.len > 0i64) { pass 0i64; }
     int64:kept = raw kept_regs(x);
     if (kept != 0i64) { drop before_the_call(l, x); }
     pass kept;
@@ -229,6 +229,14 @@ pub func:next_part = bool(Live->:l, Tape->:x) never fails {
 // The program itself goes on from here.
 pub func:back_to_the_program = NIL(Live->:l, Tape->:x) never fails {
     if (x.mode != TapeMode.Plays) { pass NIL; }
+    if (x.file.len > 0i64) {
+        // There's no program that could go on, so a copy of its end is as far as it goes
+        drop near_goes(l, x, 0i64);
+        l.actor = 0i64;                                          // it's the end itself that's asked for a copy, and not who plays
+        l.real = 0i64;
+        discard(raw play_from(l, x, raw end_of_part(x, x.sections.count - 1i64), NOWHERE));
+        pass NIL;
+    }
     l.actor = 0i64;
     l.real = 0i64;
     l.said_signal = 0i64;
@@ -310,7 +318,7 @@ pub func:first_part_goes = NIL(Live->:l, Tape->:x) never fails {
 // each file. What comes behind this on the tape isn't true any more. If that's because the program is changed here, this part of the tape
 // ends where the process `ends_at` stands, or with the copy itself for 0.
 pub func:become_the_copy = bool(Live->:l, Tape->:x, bool:is_changed, int64:ends_at) never fails {
-    if (x.mode != TapeMode.Plays) { pass false; }
+    if (x.mode != TapeMode.Plays || x.file.len > 0i64) { pass false; }          // from a file there's no program
     drop near_goes(l, x, 0i64);
     int64:from_ = x.player;
     int64:section = x.section;

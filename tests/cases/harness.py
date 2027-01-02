@@ -49,7 +49,7 @@ LIMIT = 40          # seconds for one talk. None needs more than two, but the ma
 CC, CXX = "gcc -march=x86-64", "g++ -march=x86-64"
 C = CC + " -g -O0 -Wall -no-pie {src} -o {out}"
 PROGRAMS = {
-    "values": ("values.c", C), "calls": ("calls.c", C), "backs": ("backs.c", C), "rounds": ("rounds.c", C + " -Wl,-z,now"), "leftovers": ("leftovers.c", C), "flags": ("flags.c", C), "flickering": ("flickering.c", C + " -Wl,-z,now"), "crowded": ("crowded.c", C + " -Wl,-z,now"), "queued": ("queued.c", C + " -Wl,-z,now"), "sudden": ("sudden.c", C), "watched": ("watched.c", C), "signals": ("signals.c", C),
+    "values": ("values.c", C), "calls": ("calls.c", C), "backs": ("backs.c", C), "rounds": ("rounds.c", C + " -Wl,-z,now"), "leftovers": ("leftovers.c", C), "flags": ("flags.c", C), "flickering": ("flickering.c", C + " -Wl,-z,now"), "crowded": ("crowded.c", C + " -Wl,-z,now"), "queued": ("queued.c", C + " -Wl,-z,now"), "guarded": ("guarded.c", C), "sudden": ("sudden.c", C), "watched": ("watched.c", C), "signals": ("signals.c", C),
     "threads": ("threads.c", C), "leaving": ("leaving.c", C), "forks": ("forks.c", C), "loads": ("loads.c", C),
     "calls-pie": ("calls.c", CC + " -g -O0 -pie -fPIE {src} -o {out}"),
     "calls-static": ("calls.c", CC + " -g -O0 -static {src} -o {out}"),
@@ -180,6 +180,9 @@ def build(name):
     with open(BUILT / f".{name}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if out.exists() and stamp.exists() and stamp.read_text() == mark:
+            # Git writes a source anew when it goes from one branch to another, and a debugger warns of one that's younger than its program
+            if out.stat().st_mtime < path.stat().st_mtime:
+                os.utime(out)
             return out
         stamp.unlink(missing_ok=True)
         # The compiler runs beside the source, so that the debug information has the short name.

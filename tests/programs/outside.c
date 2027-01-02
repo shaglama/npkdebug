@@ -76,6 +76,11 @@ static void ticking(void)
     }
     __cpuid_count(7, 0, a, b, c, d);
     place(a + b + c + d);
+    // Which processor it's on is in the answer to this, and in a place where the kernel keeps it for everybody
+    __cpuid(1, a, b, c, d);
+    place(b);
+    __asm__("lsl %1, %0" : "=r"(who) : "r"(0x7b) : "cc");
+    place(who);
 }
 static void chance(void)
 {
@@ -123,6 +128,8 @@ static void memory(void)
     place(m[9 * 4096] + m[10 * 4096]);
     mmap(m + 12 * 4096, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     place(m[11 * 4096] + m[12 * 4096]);                            // one is as it was, the other is new
+    place(madvise(m + 14 * 4096, 2 * 4096, 102));                  // MADV_GUARD_INSTALL, since Linux 6.13: nobody can read them now
+    place(madvise(m + 15 * 4096, 4096, 103));                      // and one is as good as new
     bytes(kept, 3 * 4096);
     char *grown = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     strcpy(grown, "it may move");
