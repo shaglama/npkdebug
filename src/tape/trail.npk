@@ -88,7 +88,10 @@ func:passes_counted = int64(Live->:l, Tape->:x, uint64:at, uint64:sp, int64:most
         Status:s = Status{ told: Told.Continued, code: 0i64, event: 0i64 };
         bool:is_here = false;
         if ((raw get64(b, U_RIP)) == at) {
+            // Whoever stands here without having run into the register would do so now, and be counted twice
+            if (by_register) { discard(raw k_ptrace(PTRACE_POKEUSER, x.player, DEBUG_REGISTERS + 56i64, 0i64)); }
             s = raw advance(l, x, true);
+            if (by_register) { discard(raw k_ptrace(PTRACE_POKEUSER, x.player, DEBUG_REGISTERS + 56i64, 1i64)); }
             is_here = raw is_step(s);
         } else if (by_register) {
             if ((raw play_go(l, x, false, false)) < 0i64) { pass 0i64 - 1i64; }

@@ -161,6 +161,8 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:the_first_and_the_last_time_at_a_place` | D | `first` and `last` are commands of `npkdebug`'s own. |
 | `case:where_something_held` | D | The same. |
 | `case:all_calls_of_a_function_are_listed` | D | `calls` is a command of `npkdebug`'s own. |
+| `case:passes_are_counted_anew_behind_a_change_by_hand` | D | `calls` is a command of `npkdebug`'s own. |
+| `case:where_the_recording_begins_a_place_is_passed_once` | D | `calls` is a command of `npkdebug`'s own. |
 | `case:a_function_that_is_folded_in_has_calls_too` | D | The same. |
 | `case:a_condition_that_cant_be_worked_out_counts_as_false` | D | The same. At a breakpoint both stop there. |
 | `case:questions_need_a_recording` | D | All of these commands, without a recording. |

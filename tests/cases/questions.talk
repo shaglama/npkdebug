@@ -409,6 +409,65 @@ Position  Call
 1.5         deep (n=2) = 3, from deep at answers.c:21
 There are more. `set print elements` says how many are shown.
 
+== passes_are_counted_anew_behind_a_change_by_hand
+program: calls
+differs: D gdb has no such command
+>> break main
+>> run
+>> record
+>> break leaf
+>> continue
+>> continue
+>> set var total = 50
+>> delete
+>> break 35
+>> continue
+> calls leaf
+Position  Call
+0.1       leaf (n=0) = 0, from main at calls.c:34
+0.2       leaf (n=1) = 2, from main at calls.c:34
+0.3       leaf (n=2) = 4, from main at calls.c:34
+0.4       leaf (n=3) = 6, from main at calls.c:34
+0.5       leaf (n=4) = 8, from main at calls.c:34
+> goto 0.4
+#0  leaf (n=3) at calls.c:8
+8	    int doubled = n * 2;
+> print total
+$1 = 56
+> goto 0.2
+#0  leaf (n=1) at calls.c:8
+8	    int doubled = n * 2;
+> print total
+$2 = 0
+> goto 0.3
+#0  leaf (n=2) at calls.c:8
+8	    int doubled = n * 2;
+> print total
+$3 = 52
+
+== where_the_recording_begins_a_place_is_passed_once
+program: calls
+differs: D gdb has no such command
+>> break leaf
+>> run
+>> record
+>> delete
+>> break 35
+>> continue
+> calls leaf if n < 3
+Position  Call
+0.1       leaf (n=0) = 0, from main at calls.c:34
+0.2       leaf (n=1) = 2, from main at calls.c:34
+0.3       leaf (n=2) = 4, from main at calls.c:34
+> goto 0.2
+#0  leaf (n=1) at calls.c:8
+8	    int doubled = n * 2;
+> print total
+$1 = 0
+> goto 0.1
+#0  leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+
 == a_function_that_is_folded_in_has_calls_too
 program: folded
 differs: D gdb has no such command

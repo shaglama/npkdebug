@@ -932,9 +932,13 @@ func:calls = NIL(Desk->:d, string:words) never fails {
     int64:section = 0i64;
     int64:by_next = 0i64 - 1i64;                             // `by` counts behind this event, in this part
     int64:by_section = 0i64;
+    bool:was_listed = false;                                 // a call that begins right where the part in front ends, and this one begins there too
     // Each round looks at one part of the tape
     while (section <= (raw last_part(d)) && !(is_more && open_.count == 0i64)) unbounded {
         if (!(raw tour_goes(d, @t, raw first_of_part(d, section), raw end_of_part(x, section), true))) { break; }
+        uint64:begins_at = is (was_listed) : raw register_of(d, d.s.here_thread, RIP) : 0u64;
+        uint64:begins_with = raw register_of(d, d.s.here_thread, RSP);
+        was_listed = false;
         // ends with this part
         while (true) unbounded {
             Met:met = raw tour_on(d, @t);
@@ -948,6 +952,9 @@ func:calls = NIL(Desk->:d, string:words) never fails {
                 while (k < by.count) decreases by.count - k { if (by[k].at == pc) { break; } k = k + 1i64; }
                 if (k == by.count) { drop list_push(@by, PassedBy{ at: pc, times: 0i64 }); }
                 by[k].times = by[k].times + 1i64;
+                bool:is_known = pc == begins_at && sp == begins_with;
+                begins_at = 0u64;
+                if (is_known) { was_listed = t.ended; continue; }
             }
             // Who comes back here? What jumped on comes back with the one that took its place
             while (open_.count > 0i64) decreases open_.count {
@@ -981,6 +988,7 @@ func:calls = NIL(Desk->:d, string:words) never fails {
             for (int64:k in 0i64...by.count) { if (by[k].at == pc) { times = by[k].times; } }
             string:name = raw name_place(d, raw place_passed(t.section, t.next, pc, 0u64, times));
             drop list_push(@rows, CallRow{ place: move(name), words: raw call_words(d), from_: raw caller_words(d), depth: open_.count, state: is (folded) : CALL_FOLDED : CALL_OPEN, gave: "" });
+            was_listed = t.ended;
             if (folded || !d.frames[1i64].has_cfa) { continue; }
             FrameMore:up = raw no_frame_more();
             if (!(raw step_out(d, 1i64, @up))) { continue; }
