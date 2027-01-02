@@ -7,6 +7,9 @@ tests/programs/logged.c changes its variables in all sorts of ways, and notes ea
 Its functions note their calls. Each of N numbers has it do something else. It's recorded, in every third round with values that were
 changed by hand in between, and then `values`, `last-write`, `first`, `last`, `calls`, `when` and `goto` are asked, from the end, from
 places in the past, and from a file that the recording was saved to. Every answer is held against the notes.
+
+And nobody has to wait for an answer: in tests/programs/long_way.c there's so much to look through that it takes long, and Ctrl-C ends
+that at any moment. The program stands where it stood then.
 """
 import argparse
 import concurrent.futures
@@ -15,10 +18,12 @@ import pathlib
 import queue
 import random
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests/cases")]
@@ -301,6 +306,42 @@ def tried(tool, seed, by_hand, show):
         return wrong, n
 
 
+LONG = ["last-write total", "calls round_over", "values total", "first total == 3", "last-write rounds if rounds == 2", "reverse-continue"]
+
+
+def given_up(tool, seed):
+    """What's wrong with questions that nobody waits for, and how many were asked."""
+    chance, t = random.Random(seed), None
+    try:
+        t = Talk(tool, harness.BUILT, harness.BUILT / "long_way")
+        t.ask("break main", "run")
+        t.ask("record", "break 17", "continue")
+        t.ask("delete", "watch total if total == 3")
+        stands = t.ask("frame", "print total", "print rounds").replace("$", "")
+        for n in range(8):
+            question = LONG[(seed + n) % len(LONG)]
+            stop = threading.Timer(chance.choice([0.01, 0.1, 0.5, 1.5]) * (1 + chance.random()), t.p.send_signal, [signal.SIGINT])
+            stop.start()
+            began = time.monotonic()
+            said = t.ask(question)
+            stop.join()
+            if "Quit" not in said and time.monotonic() - began > 20:
+                raise Wrong(f"{question} isn't given up: {said[-300:]!r}")
+            # It may have been answered before, and then the next one is given up
+            t.ask("echo")
+            if question == "reverse-continue" and "Quit" not in said:
+                t.ask("goto end")
+            now = re.sub(r"(?m)^\$?\d+ = ", "", t.ask("frame", "print total", "print rounds"))
+            if now != re.sub(r"(?m)^\$?\d+ = ", "", stands):
+                raise Wrong(f"after {question} it stands elsewhere: {now!r}, and before {stands!r}")
+        return None, 8
+    except Wrong as e:
+        return f"long_way {seed}: {e}\n" + "".join(t.all[-4:] if t else []), 0
+    finally:
+        if t:
+            t.ends()
+
+
 def main():
     parser = argparse.ArgumentParser(usage=__doc__)
     parser.add_argument("--tool", default=str(ROOT / "build/npkdebug"))
@@ -310,12 +351,15 @@ def main():
     a = parser.parse_args()
     tool = os.path.abspath(a.tool)
     harness.build("logged")
+    harness.build("long_way")
     with concurrent.futures.ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
+        left = list(pool.map(lambda seed: given_up(tool, seed), range(a.seed, a.seed + max(1, a.count // 5))))
         results = list(pool.map(lambda seed: tried(tool, seed, seed % 3 == 0, a.show), range(a.seed, a.seed + a.count)))
-    wrong = [w for w, _ in results if w]
+    wrong = [w for w, _ in results + left if w]
     for w in wrong[:20]:
         print(w[:3000])
-    print(f"logged: {len(results) - len(wrong)} of {len(results)} recordings are as the program noted, with {sum(n for _, n in results)} answers")
+    good = sum(not w for w, _ in results)
+    print(f"logged: {good} of {len(results)} recordings are as the program noted, with {sum(n for _, n in results)} answers, and {sum(n for _, n in left)} questions of {8 * len(left)} are given up when asked to")
     return 1 if wrong or not results else 0
 
 
