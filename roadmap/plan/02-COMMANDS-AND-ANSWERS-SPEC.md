@@ -147,6 +147,7 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:a_line_back_into_a_folded_function` | A | gdb stops at the last instruction of a folded function, amid its line, and the next step leads past everything in front of it. `npkdebug` stops at the beginning of each line, as in other functions. |
 | `case:a_called_function_is_no_part_of_the_recording` | A | After `print leaf(3)`, gdb goes back into a function that the program itself has never called. |
 | `case:a_recording_has_no_limit` | D | gdb throws away all but the last 200,000 instructions, or as many as it's told to keep. `npkdebug` keeps the setting, and everything. |
+| `case:a_core_file_has_no_room` | A | The disk is full while a core file is written: gdb warns, and then says `Saved corefile`. Half a core file answers wrongly later on, so for `npkdebug` it's an error. |
 | `case:a_recording_is_kept_in_a_file` | C | `continue` and steps at the end of a recording that comes from a file: gdb ends with a fault of its own (17.1). `npkdebug` says that this is the end. |
 | `case:a_recording_from_a_file_does_nothing_for_real` | D | In both, a recording from a file can only be looked at. `npkdebug` says so when somebody changes a variable or calls a function. |
 | `case:a_recording_opens_without_its_program` | D | The file is npkdebug's own. It has the program's name and its memory, libraries included, so nothing else has to be given. gdb needs the program, and keeps a core file with what each instruction changed. |

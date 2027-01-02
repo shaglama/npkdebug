@@ -235,8 +235,20 @@ func:put_files = NIL(Buf->:o, string:t, List<Piece_>->:all) never fails {
 
 // --- the file ----------------------------------------------------------------------------------------------------------------------------------
 
-// Writes it. 0, or the error.
-pub func:write_core = int64(Desk->:d, string:path) never fails {
+// Writes all of it. A full disk may take a part first, and says so only the next time. 0, or the error's number, negative.
+func:write_all = int64(int64:file, int64:from_, int64:n, int64:at) never fails {
+    int64:done = 0i64;
+    while (done < n) decreases n - done {
+        int64:r = raw k_pwrite(file, from_ + done, n - done, at + done);
+        if (r < 0i64) { pass r; }
+        if (r == 0i64) { pass 0i64 - EIO; }
+        done = done + (is (r > n - done) : n - done : r);
+    }
+    pass 0i64;
+};
+// Writes it. 0, or the error's number, negative. `begun` says whether there's a file now.
+pub func:write_core = int64(Desk->:d, string:path, bool->:begun) never fails {
+    (<-begun) = false;
     int64:id = d.s.processes[d.s.here_process.i].id;
     string:maps = raw whole(raw in_proc(raw actor_of(@d.g.live, id), "/smaps"));          // what plays a recording may have other memory
     List<Piece_>:all = raw pieces_of(maps);
@@ -295,8 +307,12 @@ pub func:write_core = int64(Desk->:d, string:path) never fails {
     int64:f = raw k_open(path, OPEN_NEW);
     if (f < 0i64) { pass f; }
     defer { drop k_close(f); }
-    if (!(raw k_write_text(f, raw buf_view(@o)))) { pass 0i64 - EIO; }
-    int64:r = 0i64;
+    (<-begun) = true;
+    Block:front = raw block_new(o.len);
+    defer { drop block_free(@front); }
+    drop put_text_bytes(front, @o);
+    int64:r = raw write_all(f, front.at, o.len, 0i64);
+    if (r < 0i64) { pass r; }
     // The memory. What can't be read is left as a hole
     Block:room = raw block_new(1048576i64);
     defer { drop block_free(@room); }
@@ -306,7 +322,7 @@ pub func:write_core = int64(Desk->:d, string:path) never fails {
         while (done < p.held) decreases p.held - done {
             int64:n = is (p.held - done < 1048576i64) : p.held - done : 1048576i64;
             int64:got = raw t_read(@d.s, @d.g, d.s.here_process, p.low +% (done =>! uint64), room, 0i64, n);
-            if (got > 0i64) { r = raw k_pwrite(f, room.at, got, p.at + done); if (r < 0i64) { pass r; } }
+            if (got > 0i64) { r = raw write_all(f, room.at, got, p.at + done); if (r < 0i64) { pass r; } }
             // Behind a page that isn't there others may be
             done = done + (is (got == n) : n : (((is (got > 0i64) : got : 0i64) / PAGE) + 1i64) * PAGE);
         }
