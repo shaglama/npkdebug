@@ -1,0 +1,121 @@
+== average.c
+static int average(const int *all, int count)
+{
+    int sum = 0;
+    for (int i = 0; i < count; i++)
+        sum += all[i];
+    return sum / count;
+}
+int main(void)
+{
+    int none[1];
+    return average(none, 0);
+}
+--
+SIGFPE: average (average.c:6) divides by zero.
+  It divides `sum` by `count`, and `count` is 0.
+  `count` got 0 from main (average.c:11).
+== remainder_of_a_field.c
+struct wheel { int teeth; unsigned long turns; };
+int main(void)
+{
+    struct wheel w = {0, 12};
+    unsigned long at = w.turns % (unsigned long)w.teeth;
+    return (int)at;
+}
+--
+SIGFPE: main (remainder_of_a_field.c:5) divides by zero.
+  It divides `w.turns` by `w.teeth`, and `w.teeth` is 0.
+== smallest_by_minus_one.c
+#include <limits.h>
+int main(int argc, char **argv)
+{
+    int low = INT_MIN + argc - 1, by = -argc;
+    return low / by;
+}
+--
+SIGFPE: main (smallest_by_minus_one.c:5) divides -2147483648 by -1, and the result is too large for 4 bytes.
+  It divides `low` by `by`, and `by` is -1.
+  `by` got its value in line 4.
+== optimized_division.c -O2
+__attribute__((noinline)) int share(int cakes, int guests) { return cakes / guests; }
+int main(int argc, char **argv)
+{
+    return share(12, argc - 1);
+}
+--
+SIGFPE: share (optimized_division.c:1) divides by zero.
+  It divides `cakes` by `guests`, and `guests` is 0.
+== float_division.c -lm
+#define _GNU_SOURCE
+#include <fenv.h>
+int main(int argc, char **argv)
+{
+    feenableexcept(FE_DIVBYZERO);
+    double zero = argc - 1;
+    return (int)(1.0 / zero);
+}
+--
+SIGFPE: main (float_division.c:7) divides a floating-point number by zero.
+  It comes as a signal because the program wants it so: see feenableexcept().
+== trap_by_hand.c
+int main(int argc, char **argv)
+{
+    if (argc == 1)
+        __builtin_trap();
+    return 0;
+}
+--
+SIGILL: main (trap_by_hand.c:4) stops by itself, with the instruction ud2.
+  Compilers put it where the program calls __builtin_trap(), where a check failed, and where nobody should ever come.
+== sum_too_large.c clang -fsanitize=undefined -fsanitize-trap=undefined
+int main(int argc, char **argv)
+{
+    int most = 2147483647;
+    return most + argc;
+}
+--
+SIGILL: main (sum_too_large.c:4) stops by itself: an addition has a result that its type can't hold.
+  The check is from -fsanitize with -fsanitize-trap.
+== index_checked.c clang -fsanitize=bounds -fsanitize-trap=bounds
+int main(int argc, char **argv)
+{
+    int all[3] = {1, 2, 3};
+    return all[argc + 2];
+}
+--
+SIGILL: main (index_checked.c:4) stops by itself: an index is out of the array's bounds.
+  The check is from -fsanitize with -fsanitize-trap.
+== not_code.c
+#include <string.h>
+#include <sys/mman.h>
+int main(void)
+{
+    unsigned char *code = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    code[0] = 0x06;
+    ((void (*)(void))code)();
+    return 0;
+}
+--
+SIGILL: `code`, called by main (not_code.c:7), came to bytes that are no instruction.
+== breakpoint_inside.c
+int main(void)
+{
+    __asm__("int3");
+    return 0;
+}
+--
+SIGTRAP: main (breakpoint_inside.c:4) has a breakpoint of its own there, the instruction int3.
+== not_divisible.c -O2
+#include <emmintrin.h>
+__attribute__((noinline)) __m128i twice(const __m128i *at) { return _mm_add_epi32(_mm_load_si128(at), _mm_load_si128(at)); }
+int main(int argc, char **argv)
+{
+    static char room[64];
+    return _mm_cvtsi128_si32(twice((const __m128i *)(room + argc)));
+}
+--
+SIGSEGV: twice (not_divisible.c:2) reads 16 bytes at address {addr}.
+  `at` is {addr}.
+  `at` is an argument from main (not_divisible.c:6).
+  The instruction there only takes addresses that 16 divides.

@@ -8,6 +8,8 @@ use "../io/calls.npk".*;
 use "../io/names.npk".*;
 use "../io/paths.npk".*;
 use "../cmd/table.npk".*;
+use "../explain/fault.npk".*;
+use "../explain/reasons.npk".*;
 use "../cmd/framing.npk".*;
 use "../cmd/disassemble.npk".*;
 use "../contracts/handles.npk".*;
@@ -310,8 +312,19 @@ pub func:put_exception = NIL(Desk->:d, Buf->:o) never fails {
     else if (raw is_npk_catch(d.s.stops[d.run.hits[0i64]].kind)) { id = raw error_words(d, raw trapped(d)); d.failed = false; }
     else { string:type = raw thrown_type(d); d.failed = false; id = raw either(type.len > 0i64, type, words); }
     drop json_text(o, "exceptionId", id);
-    drop json_text(o, "description", words);
+    string:told = raw copy_of(words);
+    if (d.run.why == Why.Signal || (raw is_npk_catch(d.s.stops[d.run.hits[0i64]].kind))) {
+        // Editors show the description, and hardly any the details
+        Explained:e = raw explain_here(d);
+        d.failed = false;
+        told = raw copy_of(e.head);
+        for (int64:i in 0i64...e.lines.count) { told = string_concat(told, string_concat("\n", e.lines[i])); }
+    }
+    drop json_text(o, "description", told);
     drop json_text(o, "breakMode", is (dies) : "unhandled" : "always");
+    drop json_open(o, "details");
+    drop json_text(o, "message", words);
+    drop json_close(o);
     pass NIL;
 };
 

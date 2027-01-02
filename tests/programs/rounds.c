@@ -8,7 +8,7 @@ static volatile int rang;
 static void rings(int s) { rang = s; }
 int main(void)
 {
-    struct itimerval once = {{0, 0}, {0, 25000}};
+    struct itimerval once = {{0, 0}, {0, 120000}};
     register unsigned long rounds __asm__("rbx") = 0;
     signal(SIGALRM, rings);
     setitimer(ITIMER_REAL, &once, 0);

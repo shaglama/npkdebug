@@ -1,0 +1,866 @@
+// What went wrong where the program stands: the signal, the instruction and the memory there, as sentences (plan doc 04 §5, WP-50).
+//
+// Nothing is changed and nothing is called in the program, so that it's the same for a core file. What can't be known isn't guessed:
+// then fewer sentences come.
+
+mod:fault;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/paths.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../insn/decode.npk".*;
+use "../live/trace.npk".*;
+use "../live/signal_names.npk".*;
+use "../live/syscall_names.npk".*;
+use "../target/core.npk".*;
+use "../target/target.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/places.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../source/files.npk".*;
+use "../source/spots.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/framing.npk".*;
+use "../cmd/proc.npk".*;
+use "../run/run_store.npk".*;
+use "./origin.npk".*;
+use "./before.npk".*;
+use "../expr/scene.npk".*;
+use "../front/dap_values.npk".*;
+
+pub struct:Explained = {
+    string:cause;                // one word, for programs
+    string:head;
+    List<string>:lines;
+    int64:signal;                // or 0
+    bool:has_address;
+    uint64:address;              // what it was about
+    string:expression;           // what the source calls what's there, or empty
+    string:culprit;              // and the pointer or the number that led there
+    uint64:number;               // the pointer's own number, or 0
+    string:between;              // what's to be said of what's there, in front of where the pointer came from, or empty
+    bool:has_origin;             // the lines say where the pointer got its value
+    FrameId:frame;               // where the source is
+};
+pub func:nothing_explained = Explained() never fails { pass Explained{ cause: "unknown", head: "", lines: raw list_init::<string>(4i64), signal: 0i64, has_address: false, address: 0u64, expression: "", culprit: "", number: 0u64, between: "", has_origin: false, frame: NO_FRAME }; };
+pub func:tell_more = NIL(Explained->:e, string:line) never fails { drop list_push(@e.lines, raw copy_of(line)); pass NIL; };
+
+// --- words ------------------------------------------------------------------------------------------------------------------------------------------
+
+// The name of a signal by the kernel's number.
+pub func:signal_word = string(int64:signal) never fails {
+    for (int64:i in 0i64...SIGNAL_ROWS) {
+        string:row = string_from_bytes(SIGNALS[i].ptr, SIGNALS[i].len);
+        if ((raw column_number(raw between_bars(row, 2i64), 0i64)) == signal) { pass raw copy_of(raw between_bars(row, 0i64)); }
+    }
+    pass string_concat("signal ", raw count_of(signal));
+};
+func:has_line = bool(Desk->:d, FrameId:f) never fails { pass (raw frame_line(d, f)).line > 0i64; };
+// Whether a source belongs to the system or to a compiler: a header of the C++ library, Rust's own library, or the sanitizers'.
+func:is_systems = bool(string:path) never fails { pass (raw begins(path, "/usr/include/")) || (raw begins(path, "/usr/lib/")) || (raw begins(path, "/rustc/")) || (raw find(path, "/include/c++/", 0i64)) >= 0i64 || (raw find(path, "/lib/rustlib/", 0i64)) >= 0i64 || (raw find(path, "/libsanitizer/", 0i64)) >= 0i64 || (raw find(path, "/compiler-rt/lib/", 0i64)) >= 0i64; };
+// The innermost frame that's the user's own: one whose source is there. If none is, one of the program, and then any with a line.
+pub func:frame_with_source = FrameId(Desk->:d) never fails {
+    FrameId:second = NO_FRAME;
+    FrameId:third = NO_FRAME;
+    for (int64:level in 0i64...64i64) {
+        if (!(raw has_frame(d, level))) { break; }
+        FrameId:f = FrameId{ i: level + 1i64 };
+        if (d.s.frames[f.i].kind == FrameKind.Called || d.s.frames[f.i].kind == FrameKind.Handler) { continue; }
+        FrameLine:at = raw frame_line(d, f);
+        if (at.line <= 0i64) { continue; }
+        if (at.file > 0i64) { string:path = raw whereabouts(d, at.file); if (path.len > 0i64 && !(raw is_systems(path))) { pass f; } }
+        string:named = is (at.file > 0i64) : raw full_name(d, at.file) : "";
+        if (raw is_systems(named)) { if (third.i == 0i64) { third = f; } continue; }
+        ImageId:m = raw image_at(@d.s, d.s.frames[f.i].pc);
+        if (second.i == 0i64 && m.i != 0i64) { if (d.s.images[m.i].kind == ImageKind.Program) { second = f; } }
+        if (third.i == 0i64) { third = f; }
+    }
+    pass is (second.i != 0i64) : second : third;
+};
+// The same for a frame further out.
+func:who_else = string(Desk->:d, FrameId:source, FrameId:f) never fails {
+    if (source.i <= f.i) { pass raw place_of_frame(d, f); }
+    pass raw joined3(raw place_of_frame(d, f), ", called by ", raw place_of_frame(d, source));
+};
+// A function of the C library without what says which processor it's for: `__strlen_avx2`.
+func:plain_name = string(string:name) never fails {
+    string:n = raw copy_of(name);
+    string[6]:kinds = ["_evex", "_avx", "_sse", "_erms", "_unaligned", "_ssse"];
+    for (int64:i in 0i64...6i64) {
+        int64:at = raw find(n, string_from_bytes(kinds[i].ptr, kinds[i].len), 0i64);
+        if (at > 2i64) { n = raw copy_of(raw copy_of(raw part(raw copy_of(n), 0i64, at))); if (raw begins(n, "__")) { n = raw copy_of(raw copy_of(raw from(raw copy_of(n), 2i64))); } }
+    }
+    pass n;
+};
+// Whether all that's further in than this frame was folded into it: a small function of a header, say.
+pub func:is_folded_up_to = bool(Desk->:d, FrameId:f) never fails { pass f.i >= 1i64 && d.frames[1i64].physical >= f.i; };
+// Who did it. In a library, the program's own function that led there is named too.
+pub func:who_did = string(Desk->:d, FrameId:source) never fails {
+    FrameId:first = FrameId{ i: 1i64 };
+    if (source.i <= 1i64 || (raw is_folded_up_to(d, source))) { pass raw place_of_frame(d, source); }
+    string:from_ = raw place_of_frame(d, source);
+    string:own = raw plain_name(raw short_name(raw frame_function(d, first)));
+    string:called = raw short_name(raw name_of_called(d, source));
+    if (called.len == 0i64) { called = raw short_name(raw frame_function(d, FrameId{ i: source.i - 1i64 })); }
+    else if (own.len == 0i64 && source.i == 2i64 && (raw image_at(@d.s, d.s.frames[1i64].pc)).i == 0i64) { called = raw code_of(called); }          // what the source calls it, and no function's name
+    // Which function of the library called which, nobody wants to know
+    pass raw joined3(called, ", called by ", string_concat(from_, ","));
+};
+// The bytes of an address as text, if all of them are letters and the like.
+func:text_in = string(uint64:n) never fails {
+    int64:len = 0i64;
+    while (len < 8i64) decreases 8i64 - len {
+        uint64:c = (n >> ((len * 8i64) =>! uint64)) & 255u64;
+        if (c < 32u64 || c > 126u64 || c == 34u64) { break; }
+        len = len + 1i64;
+    }
+    if (len < 4i64) { pass ""; }
+    if (len < 8i64) { if ((n >> ((len * 8i64) =>! uint64)) != 0u64) { pass ""; } }
+    Buf:o = raw buf_new();
+    for (int64:i in 0i64...len) { drop put_byte(@o, ((n >> ((i * 8i64) =>! uint64)) & 255u64) =>! uint8); }
+    pass raw buf_take(@o);
+};
+
+// --- memory ---------------------------------------------------------------------------------------------------------------------------------------------
+
+// A piece of the program's memory, and what may be done there.
+pub struct:Region = { bool:there; uint64:low; uint64:high; bool:reads; bool:writes_; bool:runs_; bool:known; string:name; uint64:offset; };
+func:no_region = Region() never fails { pass Region{ there: false, low: 0u64, high: 0u64, reads: false, writes_: false, runs_: false, known: false, name: "", offset: 0u64 }; };
+func:hex_at = uint64(string:s, int64:at) never fails { pass (raw digits(s, at, 16u64)).value; };
+func:region_of_line = Region(string:line) never fails {
+    Region:r = raw no_region();
+    string:range_ = raw column(line, 0i64);
+    string:rights = raw column(line, 1i64);
+    int64:k = raw find_byte(range_, 45u8, 0i64);
+    if (k < 0i64) { pass r; }
+    r.there = true;
+    r.known = true;
+    r.low = raw hex_at(range_, 0i64);
+    r.high = raw hex_at(range_, k + 1i64);
+    r.reads = (raw byte_at(rights, 0i64)) == 114u8;
+    r.writes_ = (raw byte_at(rights, 1i64)) == 119u8;
+    r.runs_ = (raw byte_at(rights, 2i64)) == 120u8;
+    r.offset = raw hex_at(raw column(line, 2i64), 0i64);
+    // The name may have blanks in it
+    int64:at = raw find_byte(line, 47u8, 0i64);
+    if (at < 0i64) { at = raw find_byte(line, 91u8, 0i64); }
+    if (at >= 0i64) { r.name = raw copy_of(raw trim(raw from(line, at))); }
+    pass r;
+};
+func:add_region = NIL(List<Region>->:out, move Region:r) never fails { drop list_push(out, move(r)); pass NIL; };
+// A core file has the names of files only. The heap is the first piece without one behind the program's own file, which lies lowest. In
+// between there may be one with the program's variables that are zero, and the kernel may have made one piece of both.
+func:name_the_heap = NIL(Desk->:d, List<Region>->:all) never fails {
+    string:program = "";
+    for (int64:i in 0i64...all.count) {
+        string:name = raw copy_of((<-all)[i].name);
+        if (name.len > 0i64) {
+            if (program.len == 0i64) { program = raw copy_of(name); }
+            if (!(raw same(name, program))) { pass NIL; }
+        }
+        else if (program.len > 0i64 && (raw section_at(@d.s, @d.f, (<-all)[i].high -% 4096u64)) == 0i64) { (<-all)[i].name = raw copy_of("[heap]"); pass NIL; }
+    }
+    pass NIL;
+};
+// All of it, by address.
+pub func:all_regions = List<Region>(Desk->:d) never fails {
+    List<Region>:out = raw list_init::<Region>(32i64);
+    Process:p = d.s.processes[d.s.here_process.i];
+    if (p.core != 0i64) {
+        CoreFile->:c = @d.g.cores[p.core];
+        for (int64:i in 0i64...c.loads.count) {
+            Region:r = raw no_region();
+            CoreLoad:l = c.loads[i];
+            r.there = true;
+            r.low = l.address;
+            r.high = l.address +% l.len;
+            r.known = true;
+            r.reads = (l.may & 4u32) != 0u32;
+            r.writes_ = (l.may & 2u32) != 0u32;
+            r.runs_ = (l.may & 1u32) != 0u32;
+            for (int64:k in 0i64...c.maps.count) { if (l.address >= c.maps[k].low && l.address < c.maps[k].high) { r.name = raw map_name(c, k); r.offset = c.maps[k].offset +% (l.address -% c.maps[k].low); } }
+            drop add_region(@out, move(r));
+        }
+        drop name_the_heap(d, @out);
+        pass out;
+    }
+    string:maps = raw whole(raw in_proc(raw actor_of(@d.g.live, p.id), "/maps"));
+    int64:at = 0i64;
+    while (at < maps.len) unbounded {                          // each round takes a line
+        string:line = raw copy_of(raw next_line(maps, @at));
+        Region:r = raw region_of_line(line);
+        if (r.there) { drop add_region(@out, move(r)); }
+    }
+    pass out;
+};
+// The row that has an address, or the first one behind it. `inside` says which.
+pub func:region_at = int64(List<Region>->:all, uint64:address, bool->:inside) never fails {
+    (<-inside) = false;
+    for (int64:i in 0i64...all.count) {
+        uint64:low = (<-all)[i].low;
+        uint64:high = (<-all)[i].high;
+        if (address < low) { pass i; }
+        if (address < high) { (<-inside) = true; pass i; }
+    }
+    pass all.count;
+};
+// What a region is, in words.
+pub func:region_word = string(Desk->:d, List<Region>->:all, int64:i) never fails {
+    string:name = raw copy_of((<-all)[i].name);
+    uint64:low = (<-all)[i].low;
+    if (raw same(name, "[heap]")) { pass "the heap"; }
+    if (raw same(name, "[stack]")) { pass "the stack"; }
+    if (name.len == 0i64) { pass string_concat("the memory at ", raw hex_of(low)); }
+    if ((raw byte_at(name, 0i64)) == 91u8) { pass name; }
+    pass raw copy_of(raw last_part(name));
+};
+
+// --- what the instruction does -------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:Access = { Unknown; Read; Write; };
+#[derive(Copy)]
+struct:Touch = { bool:known; Access:how; uint64:address; int64:size; bool:by_operand; };         // `by_operand`: ModR/M says where
+
+pub func:register_of_frame = uint64(Desk->:d, int64:reg) never fails { pass (raw frame_register(d, FrameId{ i: 1i64 }, reg)).value; };
+// Where the operand in memory lies, by the registers as they are.
+pub func:place_of_operand = RegSaid(Desk->:d, Insn->:n, uint64:pc) never fails {
+    RegSaid:bad = RegSaid{ good: false, value: 0u64 };
+    if (!n.memory || (raw vector_index(n)) != 0i64) { pass bad; }
+    uint64:a = n.disp =>! uint64;
+    if (n.base == IS_RIP) { a = a +% pc +% (n.len =>! uint64); }
+    else if (n.base >= 16i64 || n.index >= 16i64) { pass bad; }
+    else if (n.base >= 0i64) { a = a +% (raw register_of_frame(d, raw reg_from_insn(n.base =>! uint64))); }
+    if (n.index >= 0i64) { a = a +% ((raw register_of_frame(d, raw reg_from_insn(n.index =>! uint64))) *% (n.scale =>! uint64)); }
+    if (n.address32) { a = a & 4294967295u64; }
+    if (n.segment == 4i64) { a = a +% (raw register_of_frame(d, FS_BASE)); }
+    if (n.segment == 5i64) { a = a +% (raw register_of_frame(d, GS_BASE)); }
+    pass RegSaid{ good: true, value: a };
+};
+func:touch_of = Touch(Desk->:d, Insn->:n, uint64:pc, bool:said, uint64:address) never fails {
+    Touch:t = Touch{ known: false, how: Access.Unknown, address: address, size: 0i64, by_operand: false };
+    if (!n.good) { pass t; }
+    int64:o = n.line;
+    uint64:sp = raw register_of_frame(d, RSP);
+    // What uses the stack without saying so
+    bool:pushes = (o >= 50hexi64 && o <= 57hexi64) || o == 68hexi64 || o == 6Ahexi64 || o == 0E8hexi64 || o == 9Chexi64 || (o == 0FFhexi64 && ((n.reg & 7i64) == 2i64 || (n.reg & 7i64) == 6i64));
+    bool:pops = (o >= 58hexi64 && o <= 5Fhexi64) || o == 0C3hexi64 || o == 0C2hexi64 || o == 0C9hexi64 || o == 9Dhexi64;
+    if (pushes && (!n.memory || !said || (address < sp && sp -% address <= 8u64))) { pass Touch{ known: true, how: Access.Write, address: sp -% 8u64, size: 8i64, by_operand: false }; }
+    if (pops) { pass Touch{ known: true, how: Access.Read, address: is (o == 0C9hexi64) : raw register_of_frame(d, RBP) : sp, size: 8i64, by_operand: false }; }
+    // Strings are read at %rsi and written at %rdi
+    bool:strings = (o >= 0A4hexi64 && o <= 0A7hexi64) || (o >= 0AAhexi64 && o <= 0AFhexi64);
+    if (strings && !n.memory) {
+        uint64:si = raw register_of_frame(d, RSI);
+        uint64:di = raw register_of_frame(d, RDI);
+        bool:to = (o == 0A4hexi64 || o == 0A5hexi64 || o == 0AAhexi64 || o == 0ABhexi64) && (!said || (address -% di) < (address -% si) || o >= 0AAhexi64);
+        int64:size = is ((o & 1i64) == 0i64) : 1i64 : is (n.wide) : 8i64 : is (n.has_66) : 2i64 : 4i64;
+        bool:by_di = to || o == 0AEhexi64 || o == 0AFhexi64;
+        pass Touch{ known: true, how: is (to) : Access.Write : Access.Read, address: is (said) : address : is (by_di) : di : si, size: is (n.repeats != 0u8) : 0i64 : size, by_operand: false };
+    }
+    RegSaid:at = raw place_of_operand(d, n, pc);
+    if (!at.good) { pass t; }
+    for (int64:k in 0i64...(raw cell(n, F_COUNT))) {
+        if ((raw cell(n, F_OPERANDS + (k * 2i64))) != IN_MEMORY) { continue; }
+        t.size = raw operand_bytes(n, k);
+        t.how = is (k == 0i64 && !(raw only_looks(n))) : Access.Write : Access.Read;
+        break;
+    }
+    // A call and a jump through memory read where it goes
+    if (o == 0FFhexi64 && (n.reg & 7i64) >= 2i64) { t.how = Access.Read; }
+    t.known = true;
+    t.address = at.value;
+    t.by_operand = true;
+    pass t;
+};
+
+// --- the signal -------------------------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:SignalHere = { int64:signal; bool:told; int64:code; uint64:address; int64:sender; int64:descriptor; int64:call; };        // `told`: the kernel said more than its number
+pub func:signal_here = SignalHere(Desk->:d) never fails {
+    SignalHere:x = SignalHere{ signal: 0i64, told: false, code: 0i64, address: 0u64, sender: 0i64, descriptor: 0i64, call: 0i64 };
+    Thread:t = d.s.threads[d.s.here_thread.i];
+    Block:b = Block{ at: 0i64, len: 128i64 };
+    if (raw is_core(d)) {
+        CoreFile->:c = @d.g.cores[d.s.processes[d.s.here_process.i].core];
+        for (int64:i in 0i64...c.threads.count) { if (c.threads[i].task == t.task) { x.signal = c.threads[i].signal; } }
+        b.at = raw core_reason(c, t.task);
+        if (b.at == 0i64) { pass x; }
+    }
+    else {
+        x.signal = t.signal;
+        b.at = d.g.live.words.at + W_SIGNAL;
+        if (d.run.last_signal_of.i == d.s.here_thread.i && d.s.here_thread.i != 0i64) { b.at = d.run.last_signal.at; }
+        else if (!(raw read_signal(@d.g.live, t.task))) { pass x; }
+    }
+    int64:own = raw int32_at(b, 0i64);
+    int64:code = raw int32_at(b, 8i64);
+    if (x.signal == 0i64) {
+        // One that the program doesn't get, as the one of Ctrl-C. Our own steps and traps come as signals too
+        if (own == 0i64 || code > SI_KERNEL || (own == SIGTRAP && d.run.why != Why.Signal)) { pass x; }
+        x.signal = own;
+    }
+    if (own != x.signal) { pass x; }
+    x.told = true;
+    x.code = code;
+    x.address = raw get64(b, 16i64);
+    x.sender = raw int32_at(b, 16i64);
+    x.descriptor = raw int32_at(b, 24i64);
+    x.call = raw int32_at(b, 24i64);
+    pass x;
+};
+
+// --- where an address came from --------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:null_or_number = string(uint64:n) never fails { pass is (n == 0u64) : "a null pointer" : raw hex_of(n); };
+
+// An element that an array doesn't have, if that's what the source asked for.
+func:say_bounds = bool(Explained->:e, Search->:q, string:expression) never fails {
+    for (int64:i in 0i64...q.bounds.count) {
+        int64:index = q.bounds[i].index;
+        int64:len = q.bounds[i].len;
+        if (index >= 0i64 && index < len) { continue; }
+        string:whole_ = raw copy_of(q.bounds[i].whole_);
+        string:words = raw copy_of(q.bounds[i].words);
+        if ((raw find(expression, raw joined3(whole_, "[", string_concat(words, "]")), 0i64)) < 0i64) { continue; }
+        e.cause = "index-out-of-bounds";
+        bool:literal = raw same(words, raw count_of(index));
+        string:line = raw joined3(raw code_of(whole_), " has ", string_concat(raw count_of(len), " elements"));
+        if (literal) { drop tell_more(e, string_concat(line, ".")); }
+        else { drop tell_more(e, string_concat(line, raw joined3(", and ", raw code_of(words), string_concat(" is ", string_concat(raw count_of(index), "."))))); }
+        pass true;
+    }
+    pass false;
+};
+// Says that something was given back that can't be: because it was given back before (1), because malloc() never gave it (2), or nobody knows why (0).
+// The answer is what to call it.
+pub func:say_freed = string(Explained->:e, string:front, string:called, Argument_->:a, int64:why) never fails {
+    string:words = is (a.words.len > 0i64 && !(raw is_digit(raw byte_at(a.words, 0i64)))) : raw copy_of(a.words) : "";
+    bool:has_code = (raw byte_at(words, 0i64)) == 96u8;
+    string:bare = is (has_code) : raw copy_of(raw part(words, 1i64, words.len - 1i64)) : raw copy_of(words);
+    string:what = is (has_code) : raw joined3(called, "(", string_concat(bare, ")")) : string_concat(called, "()");
+    e.culprit = raw copy_of(bare);
+    string:subject = is (words.len > 0i64) : raw copy_of(words) : "its argument";
+    string:reason = is (why == 1i64) : ", and that memory was given back before." : is (why == 2i64) : raw joined3(", and ", subject, " isn't what malloc() gave.") : ", and that can't be given back.";
+    e.head = string_concat(raw joined3(front, " calls ", raw code_of(what)), reason);
+    pass subject;
+};
+// What free() leaves in a small piece of memory that it took back: where the next such piece is, mixed with the place's own address.
+func:was_freed = bool(Desk->:d, uint64:place) never fails {
+    List<Region>:all = raw all_regions(d);
+    bool:inside = false;
+    int64:i = raw region_at(@all, place, @inside);
+    if (!inside) { pass false; }
+    bool:is_heap = raw same(all[i].name, "[heap]");
+    if (!is_heap && all[i].name.len > 0i64) { pass false; }
+    uint64:start = place & ~15u64;
+    Block:b = Block{ at: d.b.at + 64592i64, len: 24i64 };
+    if (start < 65536u64 || (raw memory(d, start -% 8u64, b, 0i64, 24i64)) != 24i64) { pass false; }
+    // In front of it is its size, and a bit that says that the one before it is in use
+    uint64:size = (raw get64(b, 0i64)) & ~7u64;
+    if (size < 32u64 || size > 1040u64 || size % 16u64 != 0u64) { pass false; }
+    uint64:next = (raw get64(b, 8i64)) ^ (start >> 12u64);
+    if (next == 0u64) { pass true; }
+    pass next % 16u64 == 0u64 && next >= all[i].low && next < all[i].high;
+};
+// What's known of a pointer that leads nowhere: where it got its number, or what the number is.
+func:say_of_pointer = NIL(Desk->:d, Explained->:e, Search->:q, int64:pointer) never fails {
+    uint64:n = q.terms[pointer].number;
+    ValueId:o = q.terms[pointer].object;
+    uint64:place = is (o.i != NO_VALUE.i) : d.s.values[o.i].address : 0u64;
+    string:p = raw copy_of(q.terms[pointer].text);
+    if (o.i != NO_VALUE.i && !q.terms[pointer].is_plain && n != 0u64 && (raw was_freed(d, place))) {
+        e.cause = "use-after-free";
+        drop tell_more(e, raw joined3("The memory that ", raw code_of(p), " is in was given back with free()."));
+    }
+    if (n == ~0u64) { drop tell_more(e, "That's -1, with which many functions say that they failed."); }
+    if (n > 0u64 && n < 65536u64) { e.cause = "bad-pointer"; drop tell_more(e, "So small a number is no address."); }
+    if (n == 0AAAAAAAAhexu64 *% 4294967297u64 || n == 0FEFEFEFEhexu64 *% 4294967297u64) { e.cause = "never-set"; drop tell_more(e, "That's what the compiler puts into variables that nobody gives a value."); }
+    if (q.terms[pointer].variable.of.i == 0i64) { pass NIL; }
+    Named_:v = Named_{ entry: q.terms[pointer].variable, frame: q.terms[pointer].frame };
+    uint64:now = n;
+    if (!q.terms[pointer].is_plain) {
+        // It's about what the text begins with
+        bool:was = d.failed;
+        d.failed = false;
+        ValueId:x = raw value_of_entry(d, v.entry, v.frame);
+        TypeKind:k = is (d.failed || x.i == NO_VALUE.i) : TypeKind.Void : raw value_kind(d, x);
+        if (k != TypeKind.Pointer && !(raw is_reference_kind(k))) { d.failed = was; pass NIL; }
+        now = raw address_in(d, x);
+        bool:bad = d.failed;
+        d.failed = was;
+        if (bad) { pass NIL; }
+    }
+    int64:before = e.lines.count;
+    drop tell_where_it_got(d, @e.lines, q, v, now);
+    e.has_origin = e.lines.count > before;
+    if (q.terms[pointer].is_plain && e.lines.count > before) { if (raw begins(e.lines[before], "Nothing in ")) { e.cause = "never-set"; } }
+    pass NIL;
+};
+
+// Says what the source calls an address. The answer is whether anything was said.
+pub func:say_what_it_is = bool(Desk->:d, Explained->:e, Search->:q, Sum:s, uint64:address, int64:size) never fails {
+    if (!s.good) { pass false; }
+    drop settle(q, s, address);
+    RegSaid:all = raw number_of_sum(q, s);
+    if (!all.good || all.value != address) { pass false; }
+    int64:pointer = 0i64;
+    int64:o = raw object_at(d, q, s, is (size > 0i64) : size : 1i64, @pointer);
+    if (o != 0i64) {
+        if (q.terms[o].number != address) { pass false; }
+        e.expression = raw copy_of(q.terms[o].text);
+    }
+    if (pointer != 0i64) {
+        uint64:n = q.terms[pointer].number;
+        string:p = raw copy_of(q.terms[pointer].text);
+        e.culprit = raw copy_of(p);
+        e.number = n;
+        if (n == 0u64) { e.cause = "null-pointer"; }
+        string:word = raw joined3(raw code_of(p), " is ", string_concat(raw null_or_number(n), "."));
+        if (o == 0i64) {
+            // Nobody knows what it points to
+            string:front = is (address == n) : string_concat("That's ", raw code_of(p)) : raw joined3("That's ", raw count_of((address -% n) =>! int64), string_concat(" bytes behind ", raw code_of(p)));
+            drop tell_more(e, string_concat(front, is (n == 0u64) : ", a null pointer." : is (address == n) : "." : raw joined3(", which is ", raw hex_of(n), ".")));
+        }
+        else if (raw same(e.expression, string_concat("*", p))) { drop tell_more(e, word); }
+        else { drop tell_more(e, string_concat(raw joined3("It's ", raw code_of(e.expression), ", and "), word)); }
+        discard(raw say_bounds(e, q, is (o != 0i64) : raw copy_of(e.expression) : raw copy_of(p)));
+        if (e.between.len > 0i64 && !(raw same(e.cause, "index-out-of-bounds"))) { string:more = raw copy_of(e.between); drop tell_more(e, more); e.between = ""; }
+        drop say_of_pointer(d, e, q, pointer);
+        pass true;
+    }
+    if (o != 0i64) {
+        drop tell_more(e, raw joined3("It's ", raw code_of(e.expression), "."));
+        discard(raw say_bounds(e, q, raw copy_of(e.expression)));
+        pass true;
+    }
+    pass false;
+};
+
+// Somebody who keeps an address in an `int` keeps 32 bits of it. If with the others in front it would be in the heap, on the stack or in the
+// program, that can't be chance: these are small.
+func:say_lost_half = bool(Desk->:d, Explained->:e, List<Region>->:all, uint64:n) never fails {
+    uint64:upper = n >> 32u64;
+    uint64:lower = n & 4294967295u64;
+    if (lower < 65536u64 || (upper != 0u64 && (upper != 4294967295u64 || lower < 2147483648u64))) { pass false; }
+    string:program = "";
+    for (int64:i in 0i64...all.count) {
+        string:name = raw copy_of((<-all)[i].name);
+        if (program.len == 0i64) { program = raw copy_of(name); }
+        if (!(raw same(name, "[heap]")) && !(raw same(name, "[stack]")) && !(name.len > 0i64 && (raw same(name, program)))) { continue; }
+        uint64:low = (<-all)[i].low;
+        uint64:high = (<-all)[i].high;
+        uint64:whole_ = ((low >> 32u64) << 32u64) | lower;
+        if (whole_ < low) { whole_ = whole_ +% 4294967296u64; }
+        if (low < 4294967296u64 || whole_ < low || whole_ >= high) { continue; }
+        e.cause = "half-a-pointer";
+        drop tell_more(e, string_concat(raw joined3("Only 32 of its 64 bits are left: ", raw hex_of(whole_), " would be in "), string_concat(raw region_word(d, all, i), ".")));
+        pass true;
+    }
+    pass false;
+};
+// Why nothing can be done at an address that isn't null.
+func:say_what_is_there = NIL(Desk->:d, Explained->:e, uint64:address, Access:how, int64:code) never fails {
+    bool:bus = e.signal == SIGBUS;
+    List<Region>:all = raw all_regions(d);
+    bool:inside = false;
+    int64:i = raw region_at(@all, address, @inside);
+    if (!bus && !inside) { if (raw say_lost_half(d, e, @all, is (e.number != 0u64) : e.number : address)) { pass NIL; } }
+    if (address >= (1u64 << 47u64)) {
+        e.cause = "bad-address";
+        string:t = raw text_in(is (e.number != 0u64) : e.number : address);
+        string:whose = is (e.number != 0u64 && e.number != address && e.culprit.len > 0i64) : string_concat("The bytes of ", raw code_of(raw copy_of(e.culprit))) : "Its bytes";
+        drop tell_more(e, is (t.len > 0i64) : raw joined3(raw joined3("No memory has such an address. ", whose, " are the text \""), t, "\".") : "No memory has such an address.");
+        pass NIL;
+    }
+    if (!bus && code == SEGV_ACCERR && (!inside || !all[i].known) && how != Access.Write) { e.cause = "no-access"; drop tell_more(e, "Memory is there, but it may not be read."); pass NIL; }
+    if (!inside) {
+        if (raw same(e.cause, "unknown")) { e.cause = "not-mapped"; }
+        string:t = raw text_in(address);
+        Buf:o = raw buf_new();
+        drop put(@o, "No memory is there");
+        uint64:near = 1048576u64;
+        uint64:above = is (i < all.count) : all[i].low -% address : ~0u64;
+        uint64:below = is (i > 0i64) : (address -% all[i - 1i64].high) +% 1u64 : ~0u64;
+        uint64:gap = below -% 1u64;
+        if (below <= above && below <= near) { drop put(@o, ": "); drop put(@o, raw region_word(d, @all, i - 1i64)); drop put(@o, " ends "); if (gap == 0u64) { drop put(@o, "right"); } else { drop put_unsigned(@o, gap); drop put(@o, is (gap == 1u64) : " byte" : " bytes"); } drop put(@o, " in front of it"); }
+        else if (above <= near) { drop put(@o, ": "); drop put(@o, raw region_word(d, @all, i)); drop put(@o, " begins "); drop put_unsigned(@o, above); drop put(@o, is (above == 1u64) : " byte behind it" : " bytes behind it"); }
+        drop put(@o, ".");
+        if (t.len > 3i64) { drop put(@o, " As text it's \""); drop put(@o, t); drop put(@o, "\"."); }
+        drop tell_more(e, raw buf_take(@o));
+        pass NIL;
+    }
+    if (!(bus && code == BUS_ADRERR) && !(!bus && code == SEGV_ACCERR)) { pass NIL; }
+    int64:c = raw section_at(@d.s, @d.f, address);
+    string:name = is (c != 0i64) : raw section_name(@d.s, @d.f, c) : "";
+    string:file = raw region_word(d, @all, i);
+    if (bus) {
+        e.cause = "file-too-short";
+        int64:deleted = raw find(file, " (deleted)", 0i64);
+        // What never had a name has a number for one
+        string:which = is (deleted >= 0i64 || (raw begins(file, "#"))) : "a file that's deleted" : raw copy_of(file);
+        drop tell_more(e, string_concat(raw joined3("That's byte ", raw count_of((all[i].offset +% (address -% all[i].low)) =>! int64), " of "), string_concat(which, ", and the file ends before that.")));
+        pass NIL;
+    }
+    bool:closed = all[i].known && !all[i].reads;
+    if (closed) { e.cause = "no-access"; drop tell_more(e, "Nobody may read or write there (PROT_NONE)."); pass NIL; }
+    if (how != Access.Write) { pass NIL; }
+    e.cause = "read-only";
+    if (raw begins(name, ".rodata")) {
+        string:text = raw text_around(d, address);
+        if (text.len > 5i64) { drop tell_more(e, raw joined3("That's in the text ", string_concat(text, ", a constant of "), string_concat(file, ", and nobody may write there."))); pass NIL; }
+    }
+    if (raw begins(name, ".rodata")) { drop tell_more(e, raw joined3("That's where ", file, " has its constants and texts, and nobody may write there.")); pass NIL; }
+    if (raw begins(name, ".data.rel.ro")) { drop tell_more(e, raw joined3("That's where ", file, " has its constants, and nobody may write there.")); pass NIL; }
+    if (raw begins(name, ".text")) { drop tell_more(e, raw joined3("That's code of ", file, ", and nobody may write there.")); pass NIL; }
+    drop tell_more(e, raw joined3("In ", file, " nothing may be written there."));
+    pass NIL;
+};
+
+// --- the stack is full ------------------------------------------------------------------------------------------------------------------------------------------------
+
+// Which variable of a function has more than half of a stack of `whole_` bytes for itself, or "".
+func:by_one_variable = string(Desk->:d, FrameId:f, uint64:whole_) never fails {
+    uint64:cfa = d.frames[f.i].cfa;
+    List<DieRef>:all = raw entries_of(d, f, false);
+    for (int64:i in 0i64...all.count) {
+        Mark:m = raw values_mark(d);
+        d.failed = false;
+        ValueId:v = raw value_of_entry(d, all[i], f);
+        Value:x = d.s.values[v.i];
+        int64:size = is (d.failed || v.i == NO_VALUE.i) : 0i64 : raw type_size(d, x.type);
+        // One that lives for ever isn't on the stack
+        bool:is_it = x.whereabouts == Whereabouts.Memory && size > 0i64 && (size =>! uint64) > whole_ / 2u64 && cfa -% x.address >= (size =>! uint64) && cfa -% x.address < (size =>! uint64) +% 1048576u64;
+        d.failed = false;
+        drop values_drop(d, m);
+        if (!is_it) { continue; }
+        Buf:o = raw buf_new();
+        drop put(@o, "`");
+        drop put(@o, raw name_at(d, all[i]));
+        drop put(@o, "` in ");
+        drop put(@o, raw frame_function(d, f));
+        drop put(@o, " alone takes ");
+        drop put(@o, raw bytes_of(size));
+        drop put(@o, ".");
+        pass raw buf_take(@o);
+    }
+    pass "";
+};
+// Whether it's the end of the stack that was reached, and by whom.
+func:is_stack_full = bool(Desk->:d, Explained->:e, uint64:address) never fails {
+    uint64:sp = raw register_of_frame(d, RSP);
+    FrameId:first = FrameId{ i: 1i64 };
+    uint64:cfa = d.frames[1i64].cfa;
+    if (!d.frames[1i64].has_cfa) { pass false; }
+    List<Region>:all = raw all_regions(d);
+    bool:inside = false;
+    int64:i = raw region_at(@all, address, @inside);
+    // It lies right below the memory where the frames are
+    if (inside) { if (!all[i].known || all[i].reads) { pass false; } i = i + 1i64; }
+    if (i >= all.count) { pass false; }
+    uint64:low = all[i].low;
+    uint64:high = all[i].high;
+    FrameId:outer = first;
+    for (int64:level in 1i64...4i64) { if (raw has_frame(d, level)) { outer = FrameId{ i: level + 1i64 }; } }
+    uint64:home = d.frames[outer.i].cfa;
+    if (home < low || home > high || address >= low || low -% address > (high -% low) +% 67108864u64) { pass false; }
+    // What a function asks for at once may be more than there is; else it's near the stack pointer
+    if (address +% 65536u64 < sp && address +% 65536u64 < cfa -% 67108864u64) { pass false; }
+    e.cause = "stack-overflow";
+    string:much = raw joined3("The stack is full, with ", raw count_of(((high -% low) / 1024u64) =>! int64), " KB: ");
+    if (cfa -% sp > (high -% low) / 2u64) {
+        string:whose = raw by_one_variable(d, first, high -% low);
+        if (whose.len > 0i64) { drop tell_more(e, string_concat(much, whose)); pass true; }
+        drop tell_more(e, string_concat(much, raw joined3(raw frame_function(d, first), " alone has taken ", string_concat(raw bytes_of((cfa -% sp) =>! int64), " of it so far."))));
+        pass true;
+    }
+    // A circle of functions that call each other
+    List<uint64>:who = raw list_init::<uint64>(64i64);
+    List<uint64>:homes = raw list_init::<uint64>(64i64);
+    List<int64>:rows = raw list_init::<int64>(64i64);
+    for (int64:level in 0i64...200i64) {
+        if (!(raw has_frame(d, level))) { break; }
+        if (d.frames[level + 1i64].physical != level + 1i64) { continue; }
+        drop list_push(@who, d.s.frames[level + 1i64].function);
+        drop list_push(@homes, d.frames[level + 1i64].cfa);
+        drop list_push(@rows, level + 1i64);
+    }
+    for (int64:first_ in 0i64...8i64) {
+        for (int64:long_ in 1i64...21i64) {
+            if (first_ + (long_ * 4i64) > who.count) { continue; }
+            bool:fits = true;
+            for (int64:k in first_...first_ + (long_ * 3i64)) { if (who[k] == 0u64 || who[k] != who[k + long_]) { fits = false; } }
+            if (!fits) { continue; }
+            uint64:each = (homes[first_ + (long_ * 3i64)] -% homes[first_]) / 3u64;
+            if (each == 0u64) { continue; }
+            uint64:times = (high -% homes[first_]) / each;
+            Buf:o = raw buf_new();
+            drop put(@o, much);
+            // Which one it was in the end is chance. So one of them is always named first
+            int64:front = 0i64;
+            for (int64:k in 1i64...long_) { if (raw less(raw frame_function(d, FrameId{ i: rows[first_ + long_ - 1i64 - k] }), raw frame_function(d, FrameId{ i: rows[first_ + long_ - 1i64 - front] }))) { front = k; } }
+            for (int64:k in 0i64...long_) {
+                if (k > 0i64) { drop put(@o, is (k == long_ - 1i64) : " and " : ", "); }
+                drop put(@o, raw frame_function(d, FrameId{ i: rows[first_ + long_ - 1i64 - ((front + k) % long_)] }));
+            }
+            drop put(@o, is (long_ == 1i64) : " calls itself" : " call each other");
+            drop put(@o, ", about ");
+            drop put_unsigned(@o, times);
+            drop put(@o, " times by now, and takes ");
+            if (long_ > 1i64) { drop buf_truncate(@o, o.len - 6i64); drop put(@o, "take "); }
+            drop put_unsigned(@o, each);
+            drop put(@o, " bytes each time.");
+            drop tell_more(e, raw buf_take(@o));
+            pass true;
+        }
+    }
+    drop tell_more(e, raw joined3(raw part(much, 0i64, much.len - 2i64), ".", ""));
+    pass true;
+};
+
+// --- each kind of signal ------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// The program went to an address where no code is.
+func:explain_jump = NIL(Desk->:d, Explained->:e, SignalHere:s, uint64:pc) never fails {
+    string:word = string_concat(raw signal_word(s.signal), ": ");
+    e.has_address = true;
+    e.address = pc;
+    e.cause = is (pc == 0u64) : "null-pointer" : "bad-jump";
+    bool:called = false;
+    bool:through = false;
+    if (raw has_frame(d, 1i64)) {
+        FrameId:outer = FrameId{ i: 2i64 };
+        Search:q = raw search_at_call(d, outer);
+        if (q.good) {
+            q.registers = FrameId{ i: 1i64 };                  // nothing has happened since the call
+            int64:k = q.here_ - 1i64;
+            Insn:n = raw insn_of(@q, k);
+            e.frame = raw frame_with_source(d);
+            string:who = raw who_else(d, e.frame, outer);
+            if (n.line == 0E8hexi64) {
+                uint64:to = raw target_of(@n, raw address_of_step(@q, k));
+                called = to == pc;
+                through = !called;
+                if (through) {
+                    Named:y = raw symbol_at(@d.s, @d.f, to, true);
+                    string:name = is (y.symbol.i != 0i64) : raw symbol_name(@d.s, @d.f, y.image, y.symbol) : raw hex_of(to);
+                    e.head = string_concat(raw joined3(word, name, ", called by "), raw joined3(who, raw joined3(", jumps to address ", raw hex_of(pc), ""), ", where no code is."));
+                }
+            }
+            else {
+                Sum:from_ = raw of_operand(d, @q, k, @n, 8i64, 0i64);
+                drop settle(@q, from_, pc);
+                RegSaid:r = raw number_of_sum(@q, from_);
+                called = !(r.good && r.value != pc);
+                if (called) {
+                    e.head = string_concat(word, raw joined3(who, " calls address ", string_concat(raw hex_of(pc), ", where no code is.")));
+                    if (from_.good && from_.count == 1i64 && from_.number == 0u64 && from_.times[0i64] == 1u64) {
+                        int64:row = from_.terms[0i64];
+                        string:text = raw copy_of(q.terms[row].text);
+                        if (text.len > 0i64) {
+                            e.expression = raw copy_of(text);
+                            e.culprit = raw copy_of(text);
+                            string:what = is (q.terms[row].behind_call != 0u64) : raw joined3("what ", raw code_of(text), " gave back") : raw code_of(text);
+                            drop tell_more(e, raw joined3("It's ", what, is (pc == 0u64) : ", a null pointer." : "."));
+                            discard(raw say_bounds(e, @q, text));
+                            if (q.terms[row].behind_call == 0u64) { drop say_of_pointer(d, e, @q, row); }
+                        }
+                    }
+                }
+            }
+        }
+        drop search_end(@q);
+    }
+    if (!called && !through) {
+        uint64:sp = raw register_of_frame(d, RSP);
+        Block:b = Block{ at: d.b.at + 64592i64, len: 8i64 };
+        bool:returned = (raw memory(d, sp -% 8u64, b, 0i64, 8i64)) == 8i64 && (raw get64(b, 0i64)) == pc;
+        e.head = string_concat(word, raw joined3(is (returned) : "a function returned to address " : "the program went to address ", raw hex_of(pc), ", where no code is."));
+        if (returned) { e.cause = "stack-smashed"; drop tell_more(e, "The return address on the stack was overwritten."); }
+    }
+    if (pc >= 65536u64) { drop say_why_no_code(d, e, pc); }
+    pass NIL;
+};
+func:say_why_no_code = NIL(Desk->:d, Explained->:e, uint64:pc) never fails {
+    List<Region>:all = raw all_regions(d);
+    bool:inside = false;
+    int64:i = raw region_at(@all, pc, @inside);
+    if (!inside) { drop say_what_is_there(d, e, pc, Access.Unknown, SEGV_MAPERR); pass NIL; }
+    Named:y = raw symbol_at(@d.s, @d.f, pc, false);
+    if (y.symbol.i != 0i64) { string:name = raw symbol_name(@d.s, @d.f, y.image, y.symbol); drop tell_more(e, raw joined3("The variable ", raw code_of(name), " is there.")); pass NIL; }
+    drop tell_more(e, raw joined3("It's in ", raw region_word(d, @all, i), ", and that isn't for code."));
+    pass NIL;
+};
+// One that an instruction may not do at all, or to an address that it can't take. The kernel tells no address then.
+func:explain_protection = bool(Desk->:d, Explained->:e, Insn->:n, string:front, uint64:pc) never fails {
+    int64:o = n.line;
+    uint64:sp = raw register_of_frame(d, RSP);
+    bool:returns = o == 0C3hexi64 || o == 0C2hexi64;
+    if (returns) {
+        Block:b = Block{ at: d.b.at + 64592i64, len: 8i64 };
+        if ((raw memory(d, sp, b, 0i64, 8i64)) != 8i64) { pass false; }
+        uint64:to = raw get64(b, 0i64);
+        if (to < (1u64 << 47u64)) { pass false; }
+        e.cause = "stack-smashed";
+        e.has_address = true;
+        e.address = to;
+        e.head = string_concat(front, raw joined3(" returns to address ", raw hex_of(to), ", and no memory has such an address."));
+        string:t = raw text_in(to);
+        if (t.len > 0i64) { drop tell_more(e, raw joined3("Its bytes are the text \"", t, "\".")); }
+        drop tell_more(e, "The return address on the stack was overwritten.");
+        drop say_local_arrays(d, e, FrameId{ i: 1i64 });
+        pass true;
+    }
+    if (o == 0FFhexi64 && ((n.reg & 7i64) == 2i64 || (n.reg & 7i64) == 4i64)) {
+        Search:q = raw search_begin(d, FrameId{ i: 1i64 }, pc);
+        bool:said = false;
+        if (q.good) {
+            Sum:s = raw of_operand(d, @q, q.here_, n, 8i64, 0i64);
+            RegSaid:r = raw number_of_sum(@q, s);
+            if (r.good && r.value >= (1u64 << 47u64)) {
+                said = true;
+                e.cause = "bad-jump";
+                e.has_address = true;
+                e.address = r.value;
+                e.head = string_concat(front, raw joined3(is ((n.reg & 7i64) == 2i64) : " calls address " : " jumps to address ", raw hex_of(r.value), ", and no memory has such an address."));
+                string:t = raw text_in(r.value);
+                if (t.len > 0i64) { drop tell_more(e, raw joined3("Its bytes are the text \"", t, "\".")); }
+                if (s.count == 1i64 && s.number == 0u64 && q.terms[s.terms[0i64]].text.len > 0i64 && q.terms[s.terms[0i64]].behind_call == 0u64) {
+                    string:text = raw copy_of(q.terms[s.terms[0i64]].text);
+                    e.expression = raw copy_of(text);
+                    e.culprit = raw copy_of(text);
+                    drop tell_more(e, raw joined3("It's ", raw code_of(text), "."));
+                    discard(raw say_bounds(e, @q, text));
+                    drop say_of_pointer(d, e, @q, s.terms[0i64]);
+                }
+            }
+        }
+        drop search_end(@q);
+        pass said;
+    }
+    // hlt, in, out, cli, sti and what else only the kernel may do
+    bool:kernels = o == 0F4hexi64 || o == 0FAhexi64 || o == 0FBhexi64 || (o >= 0E4hexi64 && o <= 0E7hexi64) || (o >= 0EChexi64 && o <= 0EFhexi64) || o == 100hexi64 || (o == 101hexi64 && n.memory) || (o >= 120hexi64 && o <= 123hexi64) || o == 130hexi64 || o == 132hexi64 || o == 106hexi64 || o == 107hexi64 || o == 108hexi64 || o == 109hexi64;
+    if (kernels) { e.cause = "privileged"; e.head = string_concat(front, " runs an instruction that only the kernel may run."); pass true; }
+    pass false;
+};
+
+// The arrays that a function has on the stack, for one of them was written beyond its end.
+pub func:say_local_arrays = NIL(Desk->:d, Explained->:e, FrameId:f) never fails {
+    Scene:s = raw scene_of(d, f);
+    List<DieRef>:blocks = raw blocks_of(d, @s);
+    Buf:o = raw buf_new();
+    int64:n = 0i64;
+    for (int64:b in 0i64...blocks.count) {
+        List<DieRef>:own = raw list_init::<DieRef>(8i64);
+        drop names_of_block(d, blocks[b], @own);
+        for (int64:i in 0i64...own.count) {
+            TypeId:t = raw type_of_entry(d, own[i]);
+            TypeId:p = raw plain_type(d, t);
+            if ((raw kind_of_type(d, p)) != TypeKind.Array || (raw is_elsewhere(d, own[i]))) { continue; }
+            int64:size = raw type_size(d, p);
+            if (size <= 0i64) { continue; }
+            if (n > 0i64) { drop put(@o, ", "); }
+            drop put(@o, raw code_of(raw name_at(d, own[i])));
+            drop put(@o, " (");
+            drop put(@o, raw bytes_of(size));
+            drop put(@o, ")");
+            n = n + 1i64;
+        }
+    }
+    if (n > 0i64) {
+        string:those = raw buf_take(@o);
+        drop tell_more(e, string_concat(raw joined3(raw frame_function(d, f), is (n == 1i64) : " has one array there: " : " has these arrays there: ", those), "."));
+    }
+    else { drop buf_free(@o); }
+    pass NIL;
+};
+
+// Which argument of the function of a library led to an address.
+func:say_library_argument = NIL(Desk->:d, Explained->:e, uint64:address) never fails {
+    Search:q = raw search_at_call(d, e.frame);
+    if (q.good) {
+        string:called = raw called_name(d, @q, q.here_ - 1i64, 0i64);
+        int64:best = 0i64 - 1i64;
+        uint64:least = 1048576u64;
+        for (int64:i in 0i64...6i64) {
+            Argument_:a = raw argument_of(d, @q, i, POINTER_MEANT);
+            if (!a.known || a.number > address || address -% a.number >= least) { continue; }
+            // A small number is rather how much of something than where
+            if (a.number != 0u64 && a.number < 65536u64 && a.number != address) { continue; }
+            best = i;
+            least = address -% a.number;
+        }
+        if (best >= 0i64 && called.len > 0i64) {
+            Argument_:a = raw argument_of(d, @q, best, POINTER_MEANT);
+            bool:literal = a.words.len == 0i64 || (raw is_digit(raw byte_at(a.words, 0i64))) || (raw byte_at(a.words, 0i64)) == 34u8;
+            string:front = raw joined3(raw code_of(string_concat(called, "()")), " was given ", "");
+            if (a.number == 0u64) { e.cause = "null-pointer"; }
+            string:number = is (a.number == 0u64) : "a null pointer" : raw hex_of(a.number);
+            string:behind = raw joined3(" as argument ", raw count_of(best + 1i64), ".");
+            if (literal && a.number != 0u64 && a.words.len > 0i64) { number = raw joined3(a.words, ", which is ", raw hex_of(a.number)); if (raw is_digit(raw byte_at(a.words, 0i64))) { number = raw copy_of(a.words); } }
+            if (literal) { drop tell_more(e, raw joined3(front, number, behind)); }
+            else { e.culprit = raw copy_of(a.words); drop tell_more(e, string_concat(raw joined3(front, a.words, is (a.number == 0u64) : ", " : ", which is "), string_concat(number, "."))); }
+            if (a.has_variable) { drop tell_where_it_got(d, @e.lines, @q, a.variable, a.number); }
+        }
+    }
+    drop search_end(@q);
+    pass NIL;
+};
+
+pub func:explain_memory = NIL(Desk->:d, Explained->:e, SignalHere:s) never fails {
+    FrameId:first = FrameId{ i: 1i64 };
+    uint64:pc = d.s.frames[1i64].pc;
+    if (s.told && s.address == pc && s.code != SI_KERNEL && s.code != SI_USER && s.code != SI_TKILL) { drop explain_jump(d, e, s, pc); pass NIL; }
+    e.frame = raw frame_with_source(d);
+    string:who = raw who_did(d, e.frame);
+    string:word = raw joined3(raw signal_word(s.signal), ": ", "");
+    bool:says = s.told && (s.code == SEGV_MAPERR || s.code == SEGV_ACCERR || s.code == SEGV_PKUERR);
+    Block:b = raw block_new(16i64);
+    drop block_clear(b, 0i64, 16i64);
+    int64:got = raw memory(d, pc, b, 0i64, 15i64);
+    Insn:n = raw decode(b, 0i64, got);
+    drop block_free(@b);
+    if (!says) { if (raw explain_protection(d, e, @n, string_concat(word, who), pc)) { pass NIL; } }
+    Touch:t = raw touch_of(d, @n, pc, says, s.address);
+    // Many instructions for 16 bytes and more take only addresses that their size divides
+    if (!says && s.told && t.known && t.by_operand && t.size >= 16i64 && t.address % (t.size =>! uint64) != 0u64 && t.address < (1u64 << 47u64)) { e.cause = "misaligned"; }
+    // The kernel's word counts. What the instruction says has to fit
+    bool:fits = t.known && (!says || (s.address >= t.address && s.address -% t.address < (is (t.size > 0i64) : t.size : 1i64) =>! uint64));
+    uint64:address = is (fits) : t.address : s.address;
+    e.has_address = fits || says;
+    e.address = address;
+    Buf:o = raw buf_new();
+    drop put(@o, word);
+    drop put(@o, who);
+    if (!e.has_address) { drop put(@o, " did something with memory that it may not do."); e.head = raw buf_take(@o); pass NIL; }
+    drop put(@o, is (fits && t.how == Access.Write) : " writes " : is (fits && t.how == Access.Read) : " reads " : " uses ");
+    if (fits && t.size > 0i64) { drop put(@o, raw bytes_of(t.size)); drop put(@o, is (t.how == Access.Write) : " to" : " at"); }
+    else { drop put(@o, is (fits) : "memory at" : "the"); }
+    drop put(@o, " address ");
+    drop put_hex(@o, address);
+    drop put(@o, ".");
+    e.head = raw buf_take(@o);
+    if (fits && (raw is_stack_full(d, e, is (says) : s.address : address))) { pass NIL; }
+    bool:own_code = raw is_folded_up_to(d, e.frame);
+    if (e.frame.i > 1i64 && !own_code) { drop say_library_argument(d, e, is (says) : s.address : address); }
+    else if (fits && t.by_operand) {
+        Search:q = raw search_begin(d, is (own_code) : e.frame : first, pc);
+        if (q.good) { discard(raw say_what_it_is(d, e, @q, raw sum_of_address(d, @q, q.here_, @n, 0i64), address, t.size)); }
+        drop search_end(@q);
+    }
+    if (raw same(e.cause, "misaligned")) { drop tell_more(e, raw joined3("The instruction there only takes addresses that ", raw count_of(t.size), " divides.")); pass NIL; }
+    if (address >= 65536u64) { drop say_what_is_there(d, e, is (says) : s.address : address, t.how, s.code); }
+    else if (raw same(e.cause, "unknown")) { e.cause = "null-pointer"; if (address != 0u64 && e.lines.count == 0i64) { drop tell_more(e, "So small a number is no address."); } }
+    pass NIL;
+};

@@ -1,0 +1,1586 @@
+Programs that somebody wrote who had never seen `explain` (plan doc 04 §5), with one mistake in each: what it says of them was compared with what
+their author says is wrong, which is what the last lines of each source are. tests/explain.py says what the parts of this file are.
+
+== log_stamp.c -O0
+/* Access log: one line per request, with the time in UTC. */
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+
+struct request {
+    const char *method;
+    const char *path;
+    int status;
+    int64_t started;
+};
+
+static int64_t clock_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static void request_begin(struct request *r, const char *method, const char *path)
+{
+    r->method = method;
+    r->path = path;
+    r->status = 0;
+    r->started = clock_now();
+}
+
+static int format_stamp(char *out, size_t room, time_t when)
+{
+    struct tm *tm = gmtime(&when);
+    int year = tm->tm_year + 1900;
+    return snprintf(out, room, "%04d-%02d-%02dT%02d:%02d:%02dZ", year,
+                    tm->tm_mon + 1, tm->tm_mday,
+                    tm->tm_hour, tm->tm_min, tm->tm_sec);
+}
+
+static void log_request(const struct request *r)
+{
+    char stamp[40];
+    format_stamp(stamp, sizeof stamp, r->started);
+    printf("%s %s %s %d\n", stamp, r->method, r->path, r->status);
+}
+
+int main(void)
+{
+    struct request r;
+    request_begin(&r, "GET", "/index.html");
+    r.status = 200;
+    log_request(&r);
+    return 0;
+}
+// format_stamp, log_stamp.c:31: tm is NULL because gmtime (line 30) can't express the time it was given. The value in r->started is
+// in nanoseconds (clock_now, line 17) and is passed as seconds at line 40, which makes a year too large for an int.
+--
+SIGSEGV: format_stamp (log_stamp.c:31) reads 4 bytes at address 0x14.
+  It's `tm->tm_year`, and `tm` is a null pointer.
+  `tm` got what `gmtime()` gave back in line 30.
+== session_cache.c -O0
+/* Sessions of a small server: found by number, thrown out by age. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define BUCKETS 8
+
+struct session {
+    const char *user;
+    struct session *chain;
+    struct session *younger;
+    unsigned id;
+    int idle;
+};
+
+static struct session *table[BUCKETS], *oldest, *youngest;
+static char *journal[16], **journal_end = journal;
+
+static struct session *session_open(unsigned id, const char *user)
+{
+    struct session *s = calloc(1, sizeof *s);
+    s->id = id;
+    s->user = user;
+    s->chain = table[id % BUCKETS];
+    table[id % BUCKETS] = s;
+    *(youngest ? &youngest->younger : &oldest) = s;
+    youngest = s;
+    return s;
+}
+
+static void journal_add(const char *what, unsigned id)
+{
+    char *line = malloc(40);
+    snprintf(line, 40, "%s: session number %u", what, id);
+    *journal_end++ = line;
+}
+
+static void expire(int max_idle)
+{
+    while (oldest && oldest->idle > max_idle) {
+        struct session *s = oldest;
+        unsigned id = s->id;
+        oldest = s->younger;
+        if (!oldest)
+            youngest = NULL;
+        free(s);
+        journal_add("idle for too long", id);
+    }
+}
+
+static struct session *session_find(unsigned id)
+{
+    struct session *s = table[id % BUCKETS];
+    while (s && s->id != id)
+        s = s->chain;
+    return s;
+}
+
+int main(void)
+{
+    session_open(17, "alice")->idle = 900;
+    session_open(18, "bob")->idle = 20;
+    session_open(25, "carol")->idle = 5;
+    expire(600);
+    for (unsigned id = 25; id <= 33; id += 8) {
+        struct session *s = session_find(id);
+        printf("%u is %s\n", id, s ? s->user : "nobody");
+    }
+    return 0;
+}
+// session_find, session_cache.c:54: s is text, not a pointer: it was read from the chain field of session 17, which expire freed at
+// line 46 without taking it out of its bucket in table. The line that journal_add allocated and wrote (lines 33 and 34) now lies in
+// the freed block.
+--
+SIGSEGV: session_find (session_cache.c:54) reads 4 bytes at address 0x6e6f6c206f6f7438.
+  It's `s->id`, and `s` is 0x6e6f6c206f6f7420.
+  No memory has such an address. The bytes of `s` are the text " too lon".
+== device_label.c clang -O0
+/* A list of devices, each with a driver that answers for it. */
+#include <stdio.h>
+
+struct driver {
+    const char *name;
+    int (*poll)(int unit);
+};
+
+struct device {
+    int unit;
+    char label[20];
+    const struct driver *drv;
+    int ready;
+};
+
+static int serial_poll(int unit) { return unit % 2; }
+static int disk_poll(int unit) { return unit + 1; }
+
+static const struct driver serial = { "serial", serial_poll };
+static const struct driver disk = { "disk", disk_poll };
+
+static struct device devices[3] = {
+    { 0, "sda", &disk, 0 },
+    { 1, "ttyS1", &serial, 0 },
+    { 2, "ttyS2", &serial, 0 },
+};
+
+/* The name that the user sees; blanks would break the status line. */
+static void set_label(struct device *d, const char *text)
+{
+    char *to = d->label;
+    for (; *text; text++)
+        *to++ = *text == ' ' ? '_' : *text;
+    *to = '\0';
+}
+
+static int poll_all(void)
+{
+    int ready = 0;
+    for (int i = 0; i < 3; i++) {
+        struct device *d = &devices[i];
+        d->ready = d->drv->poll(d->unit);
+        ready += d->ready != 0;
+    }
+    return ready;
+}
+
+int main(void)
+{
+    printf("%d ready\n", poll_all());
+    set_label(&devices[0], "Main disk");
+    set_label(&devices[1], "FT232R USB UART (rack 4)");
+    printf("%d ready\n", poll_all());
+    return 0;
+}
+// poll_all, device_label.c:42: d->drv of devices[1] is overwritten: set_label (line 33, and the zero at line 34) copied a label of
+// 24 characters, given at line 52, into label[20], and the rest went over the low five bytes of drv.
+--
+SIGSEGV: poll_all (device_label.c:42) reads 8 bytes at address 0x550029345f73.
+  It's `d->drv->poll`, and `d->drv` is 0x550029345f6b.
+  `d` got `&devices[i]` in line 41.
+  No memory is there.
+== tlv_reader.c -O2
+/* Reads records of type, length and text out of a message. */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define HEAD 4          /* two bytes of type, two of length */
+#define TEXT_MAX 120
+
+struct record {
+    int type;
+    int len;
+    char text[TEXT_MAX + 1];
+    struct record *next;
+};
+
+static unsigned get16(const uint8_t *p)
+{
+    return p[0] << 8 | p[1];
+}
+
+/* The length in a record counts its head too. */
+__attribute__((noinline))
+static int read_record(struct record *r, const uint8_t *p, const uint8_t *stop)
+{
+    int whole = get16(p + 2);
+    int len = whole - HEAD;
+
+    if (p + whole > stop || len > TEXT_MAX)
+        return -1;
+    r->type = get16(p);
+    r->len = len;
+    memcpy(r->text, p + HEAD, len);
+    r->text[len] = '\0';
+    return whole;
+}
+
+static struct record *read_message(const uint8_t *p, size_t size)
+{
+    const uint8_t *stop = p + size;
+    struct record *first = NULL, **at = &first;
+
+    while (stop - p >= HEAD) {
+        struct record *r = calloc(1, sizeof *r);
+        int used = read_record(r, p, stop);
+        if (used < 0) {
+            free(r);
+            break;
+        }
+        *at = r;
+        at = &r->next;
+        p += used;
+    }
+    return first;
+}
+
+int main(void)
+{
+    static const uint8_t message[] = {
+        0, 1, 0, 9, 'h', 'e', 'l', 'l', 'o',
+        0, 2, 0, 7, 'y', 'o', 'u',
+        0, 3, 0, 2, 'o', 'k', 0, 0,
+    };
+    for (struct record *r = read_message(message, sizeof message); r; r = r->next)
+        printf("%d: %s\n", r->type, r->text);
+    return 0;
+}
+// read_record, tlv_reader.c:33 (memcpy, inlined): len is -2, because the third record says its whole length is 2, less than its head
+// of 4 (line 27). The check at line 29 only looks for lengths that are too large, and memcpy takes -2 as a huge unsigned size and
+// writes past the end of the heap.
+--
+SIGSEGV: read_record (tlv_reader.c:33) writes memory at address {addr}.
+  No memory is there: the heap ends right in front of it.
+== argv_build.c -O1
+/* Splits command lines and works out how wide a table of them will be. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAX_WORDS 6
+
+struct command {
+    char *words[MAX_WORDS];
+    unsigned long flags;
+    char *text;
+};
+
+enum { IN_BACKGROUND = 1, FROM_SCRIPT = 16 };
+
+static struct command *command_parse(const char *line, unsigned long flags)
+{
+    struct command *c = calloc(1, sizeof *c);
+    int n = 0;
+
+    c->flags = flags;
+    c->text = strdup(line);
+    for (char *w = strtok(c->text, " "); w && n < MAX_WORDS; w = strtok(NULL, " "))
+        c->words[n++] = w;
+    return c;
+}
+
+static size_t command_width(const struct command *c)
+{
+    size_t width = 0;
+    for (char *const *w = c->words; *w; w++)
+        width += strlen(*w) + 1;
+    return width;
+}
+
+int main(void)
+{
+    static const char *const script[] = {
+        "cd /srv",
+        "tar -c -f backup.tar data",
+        "rsync -a -v --delete data backup:/data",
+        "rm backup.tar",
+    };
+    size_t widest = 0;
+
+    for (size_t i = 0; i < sizeof script / sizeof *script; i++) {
+        struct command *c = command_parse(script[i], FROM_SCRIPT | (i == 2));
+        size_t width = command_width(c);
+        if (width > widest)
+            widest = width;
+        free(c->text);
+        free(c);
+    }
+    printf("%zu columns\n", widest);
+    return 0;
+}
+// command_width, argv_build.c:32 (calls strlen): The list c->words has no NULL at its end: the command has exactly six words and
+// command_parse (lines 23 and 24) filled all six places. The loop at line 31 goes on into the next field, flags, and passes its
+// value 17 (0x11) to strlen as a pointer.
+--
+SIGSEGV: strlen, called by command_width (argv_build.c:32), reads 32 bytes at address 0x11.
+  So small a number is no address.
+== alias_expand.c clang -O1
+/* Aliases of a shell: the words of an alias may be aliases themselves. */
+#include <stdio.h>
+
+struct alias {
+    const char *name;
+    const char *value;
+};
+
+static const struct alias aliases[] = {
+    { "ll", "list -l" },
+    { "list", "ls --color" },
+    { "find", "search -name" },
+    { "search", "nice find" },
+};
+
+static char line[4096];
+static size_t used;
+
+static const char *alias_value(const char *word)
+{
+    for (size_t i = 0; i < sizeof aliases / sizeof *aliases; i++) {
+        const char *a = aliases[i].name, *b = word;
+        while (*a && *a == *b)
+            a++, b++;
+        if (*a == *b)
+            return aliases[i].value;
+    }
+    return NULL;
+}
+
+static void put(const char *word)
+{
+    while (*word && used < sizeof line - 2)
+        line[used++] = *word++;
+    line[used] = ' ';
+    used += used < sizeof line - 2;
+}
+
+static int expand(const char *text)
+{
+    char word[256];
+    int words = 0;
+
+    while (*text) {
+        size_t n = 0;
+        while (*text && *text != ' ' && n < sizeof word - 1)
+            word[n++] = *text++;
+        word[n] = '\0';
+        while (*text == ' ')
+            text++;
+        const char *value = alias_value(word);
+        if (value)
+            words += expand(value);
+        else
+            put(word), words++;
+    }
+    return words;
+}
+
+int main(void)
+{
+    int n = expand("ll src");
+    printf("%d words: %s\n", n, line);
+    used = 0;
+    n = expand("find src");
+    printf("%d words: %s\n", n, line);
+    return 0;
+}
+// expand, alias_expand.c:47 (now and then line 40, the start of expand): The stack is full: expand calls itself without end at line
+// 53, because the aliases find and search (lines 12 and 13) name each other and nothing remembers which ones are being expanded.
+--
+SIGSEGV: expand (alias_expand.c:47) writes 1 byte to address {far}.
+  The stack is full, with 8192 KB: expand calls itself, about {n} times by now, and takes 320 bytes each time.
+== path_trim.c -O2
+/* Folders of a server, from its settings or else the usual ones. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct folder {
+    const char *key;
+    char *path;
+};
+
+static struct folder folders[] = {
+    { "data", "/var/lib/app" },
+    { "cache", "/var/cache/app" },
+    { "logs", "/var/log/app" },
+};
+
+static const char *const settings[] = {
+    "data=/srv//app/data/",
+    "logs=/srv/app/logs",
+};
+
+static void apply(const char *setting)
+{
+    size_t key = strcspn(setting, "=");
+    for (size_t i = 0; i < sizeof folders / sizeof *folders; i++)
+        if (strlen(folders[i].key) == key && !memcmp(folders[i].key, setting, key))
+            folders[i].path = strdup(setting + key + 1);
+}
+
+/* One slash between two names, and none at the end. */
+__attribute__((noinline))
+static char *tidy(char *path)
+{
+    char *to = path;
+    for (const char *from = path; *from; from++) {
+        if (*from == '/' && (from[1] == '/' || from[1] == '\0'))
+            continue;
+        *to++ = *from;
+    }
+    *to = '\0';
+    return path;
+}
+
+int main(void)
+{
+    for (size_t i = 0; i < sizeof settings / sizeof *settings; i++)
+        apply(settings[i]);
+    for (size_t i = 0; i < sizeof folders / sizeof *folders; i++)
+        printf("%s: %s\n", folders[i].key, tidy(folders[i].path));
+    return 0;
+}
+// tidy, path_trim.c:38: path points to the string literal "/var/cache/app" from line 13, which lies in read-only memory, and tidy
+// writes into it. Only folders that have a setting got a copy that can be written (line 27); cache has none.
+--
+SIGSEGV: tidy (path_trim.c:38) writes 1 byte to address {addr}.
+  That's in the text "/var/cache/app", a constant of path_trim, and nobody may write there.
+== opcode_vm.c -Og
+/* A machine with a stack, for the formulas of a spreadsheet. */
+#include <stdio.h>
+
+struct vm;
+typedef void (*handler)(struct vm *);
+
+struct vm {
+    const char *pc;
+    long stack[16];
+    int depth;
+    long used[64];          /* how often each operation ran */
+    handler ops[64];
+};
+
+static void op_push(struct vm *m) { m->stack[m->depth++] = *m->pc++; }
+static void op_add(struct vm *m) { m->depth--; m->stack[m->depth - 1] += m->stack[m->depth]; }
+static void op_mul(struct vm *m) { m->depth--; m->stack[m->depth - 1] *= m->stack[m->depth]; }
+static void op_none(struct vm *m) { (void)m; }
+
+static void vm_init(struct vm *m)
+{
+    for (int i = 0; i < 64; i++) {
+        m->used[i] = 0;
+        m->ops[i] = op_none;
+    }
+    m->ops[1] = op_push;
+    m->ops[2] = op_add;
+    m->ops[3] = op_mul;
+}
+
+static int vm_run(struct vm *m, const char *code, long *answer)
+{
+    m->pc = code;
+    m->depth = 0;
+    while (*m->pc) {
+        int op = *m->pc++;
+        if (op >= 64)
+            return -1;
+        m->used[op & 63]++;
+        m->ops[op](m);
+    }
+    *answer = m->stack[0];
+    return 0;
+}
+
+int main(void)
+{
+    static const char *const formulas[] = {
+        "\1\6\1\7\3",               /* 6 * 7 */
+        "\1\2\1\3\2\1\4\3",         /* (2 + 3) * 4 */
+        "\1\5\1\5\303",             /* from a newer version */
+    };
+    static struct vm m;
+    long answer;
+
+    vm_init(&m);
+    for (int i = 0; i < 3; i++) {
+        if (vm_run(&m, formulas[i], &answer) < 0)
+            printf("can't calculate this\n");
+        else
+            printf("%ld\n", answer);
+    }
+    return 0;
+}
+// called from vm_run, opcode_vm.c:40 (the program counter is 3): op is -61, because the byte 0xC3 is read as a signed char at line
+// 36, and the check at line 37 has no lower bound. ops[-61] is really used[3], a counter with the value 3, which is then called as a
+// function.
+--
+SIGSEGV: vm_run (opcode_vm.c:40) calls address 0x3, where no code is.
+  It's `m->ops[op]`.
+  `m->ops` has 64 elements, and `op` is -61.
+  So small a number is no address.
+  `m` got `&m` from main (opcode_vm.c:58).
+== tail_map.c -O2
+/* Counts the lines of a log that is mapped while it's written. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+struct log {
+    int fd;
+    size_t size;
+    size_t seen;
+    const char *text;
+};
+
+static int log_open(struct log *l)
+{
+    char name[] = "/tmp/logXXXXXX";
+    l->fd = mkstemp(name);
+    if (l->fd < 0)
+        return -1;
+    unlink(name);
+    for (int i = 0; i < 400; i++)
+        dprintf(l->fd, "%05d request served in %d ms\n", i, i * 7 % 50);
+    l->size = lseek(l->fd, 0, SEEK_END);
+    l->seen = 0;
+    l->text = mmap(NULL, l->size, PROT_READ, MAP_SHARED, l->fd, 0);
+    return l->text == MAP_FAILED ? -1 : 0;
+}
+
+static int count_lines(struct log *l, size_t upto)
+{
+    int lines = 0;
+    for (; l->seen < upto; l->seen++)
+        lines += l->text[l->seen] == '\n';
+    return lines;
+}
+
+/* Keeps the file, but not what's in it. */
+static int log_rotate(struct log *l)
+{
+    if (ftruncate(l->fd, 0) < 0 || lseek(l->fd, 0, SEEK_SET) < 0)
+        return -1;
+    return dprintf(l->fd, "log begins again\n");
+}
+
+int main(void)
+{
+    struct log l;
+    if (log_open(&l) < 0)
+        return 1;
+    printf("%d lines so far\n", count_lines(&l, l.size / 2));
+    if (log_rotate(&l) < 0)
+        return 1;
+    printf("%d more\n", count_lines(&l, l.size));
+    return 0;
+}
+// count_lines, tail_map.c:34: l->text[l->seen] lies in a page of the mapping that no longer has a file behind it: log_rotate cut the
+// file to nothing at line 41 while it was still mapped, and l.size still has the old size (line 54).
+--
+SIGBUS: count_lines (tail_map.c:34) reads 16 bytes at address {far}.
+  That's byte 5960 of a file that's deleted, and the file ends before that.
+core:
+SIGBUS: count_lines (tail_map.c:34) reads 16 bytes at address {far}.
+  That's byte 5960 of {*}, and the file ends before that.
+== grid_rows.c clang -O0
+/* A picture made of letters, kept row by row. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct grid {
+    int rows, cols;
+    char **row;
+};
+
+static struct grid *grid_new(int rows, int cols)
+{
+    struct grid *g = malloc(sizeof *g);
+    g->rows = rows;
+    g->cols = cols;
+    g->row = malloc(rows * sizeof *g->row);
+    for (int y = 0; y < rows; y++) {
+        g->row[y] = malloc(cols);
+        memset(g->row[y], '.', cols);
+    }
+    return g;
+}
+
+static void grid_line(struct grid *g, int y, int from, int to, char c)
+{
+    for (int x = from; x < to; x++)
+        g->row[y][x] = c;
+}
+
+/* Rows are printed as they are, so each one ends as a line. */
+static void grid_finish(struct grid *g)
+{
+    for (int y = 0; y < g->rows; y++)
+        strcpy(g->row[y] + g->cols, "\n");
+}
+
+static void grid_print(const struct grid *g)
+{
+    for (int y = 0; y < g->rows; y++)
+        fputs(g->row[y], stdout);
+}
+
+static void grid_free(struct grid *g)
+{
+    for (int y = 0; y < g->rows; y++)
+        free(g->row[y]);
+    free(g->row);
+    free(g);
+}
+
+int main(void)
+{
+    struct grid *g = grid_new(4, 40);
+    grid_line(g, 1, 4, 30, '#');
+    grid_line(g, 2, 10, 36, '*');
+    grid_finish(g);
+    grid_print(g);
+    grid_free(g);
+    return 0;
+}
+// grid_free, grid_rows.c:46 (free says: invalid size): The size that malloc keeps in front of row 1 is overwritten: grid_finish
+// (line 34) writes a newline and a zero after the 40 columns of row 0, but each row was allocated with only cols bytes at line 18.
+--
+SIGABRT: grid_free (grid_rows.c:46) calls `free()`, and that found the heap in disorder.
+  The C library says "free(): invalid size".
+  Some time before, something has written beyond the end of a piece of memory from malloc(), or into one that was given back.
+== trace_fmt.c -O0
+/* Messages of a daemon, built in a block of just the right size. */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Writes the message to out, or only measures it when out is NULL. */
+static size_t build(char *out, const char *fmt, va_list ap)
+{
+    size_t n = 0;
+    for (; *fmt; fmt++) {
+        char number[24];
+        const char *piece = number;
+        number[0] = *fmt;
+        number[1] = '\0';
+        if (*fmt == '%') {
+            fmt++;
+            if (*fmt == 's')
+                piece = va_arg(ap, const char *);
+            else if (*fmt == 'd')
+                snprintf(number, sizeof number, "%d", va_arg(ap, int));
+        }
+        while (*piece) {
+            if (out)
+                out[n] = *piece;
+            n++;
+            piece++;
+        }
+    }
+    if (out)
+        out[n] = '\0';
+    return n;
+}
+
+static char *message(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    char *text = malloc(build(NULL, fmt, ap) + 1);
+    build(text, fmt, ap);
+    va_end(ap);
+    return text;
+}
+
+static void report(int day, int month, const char *host, const char *what, int left)
+{
+    char *m = message("%d.%d. %s: %s, %d left", day, month, host, what, left);
+    puts(m);
+    free(m);
+}
+
+int main(void)
+{
+    char *m = message("starting");
+    puts(m);
+    free(m);
+    report(14, 3, "db-2", "disk is filling up", 812);
+    return 0;
+}
+// build, trace_fmt.c:23: piece isn't a string: ap was already used up by the first call of build, which measures (line 39), and the
+// second call at line 40 goes on behind the last argument without a fresh va_start or va_copy. The va_arg at line 19 therefore takes
+// 0xe00000003, the numbers day and month from the caller's frame.
+--
+SIGSEGV: build (trace_fmt.c:23) reads 1 byte at address 0xe00000003.
+  `piece` is 0xe00000003.
+  No memory is there.
+== worker_ctx.c clang -O0 -pthread -Wl,-z,now
+/* A thread that looks through files as soon as the settings are there. */
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+
+struct scan {
+    const char *folder;
+    const char *pattern;
+    int depth;
+};
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static int configured;
+static char settings[8][48];
+
+static void *scanner(void *arg)
+{
+    struct scan *s = arg;
+
+    pthread_mutex_lock(&lock);
+    while (!configured)
+        pthread_cond_wait(&changed, &lock);
+    pthread_mutex_unlock(&lock);
+
+    size_t room = 0;
+    for (const char *p = s->folder; *p; p++)
+        room++;
+    printf("looking for %s in %s (%zu)\n", s->pattern, s->folder, room);
+    return NULL;
+}
+
+static int start_scan(pthread_t *thread, const char *folder, const char *pattern)
+{
+    char title[1024];
+    struct scan s = { folder, pattern, 3 };
+
+    snprintf(title, sizeof title, "scan of %s for %s", folder, pattern);
+    puts(title);
+    return pthread_create(thread, NULL, scanner, &s);
+}
+
+static void load_settings(void)
+{
+    char text[2048];
+    int lines = 0;
+
+    for (size_t at = 0; at + 48 <= sizeof text; at += 48)
+        memcpy(text + at, "follow_links=no   max_size=100000   threads=4  \n", 48);
+    for (size_t at = 0; at < sizeof text - 48 && lines < 8; at += 48)
+        memcpy(settings[lines++], text + at, 48);
+
+    pthread_mutex_lock(&lock);
+    configured = 1;
+    pthread_cond_signal(&changed);
+    pthread_mutex_unlock(&lock);
+}
+
+int main(void)
+{
+    pthread_t thread;
+    if (start_scan(&thread, "/usr/include", "*.h") != 0)
+        return 1;
+    load_settings();
+    pthread_join(thread, NULL);
+    return 0;
+}
+// scanner (second thread), worker_ctx.c:27: s points to the local variable s of start_scan (line 36, passed at line 40), which had
+// already returned. load_settings has since written its text over that part of the stack (line 49), so s->folder is text and not a
+// pointer.
+--
+SIGSEGV: scanner (worker_ctx.c:27) reads 1 byte at address 0x206f6e3d736b6e69.
+  `p` is 0x206f6e3d736b6e69.
+  `p` got `s->folder` in line 27.
+  No memory has such an address. Its bytes are the text "inks=no ".
+== cookie32.c -O1
+/* Events that carry a number for whoever asked to hear of them. */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+enum kind { EV_READABLE, EV_CLOSED };
+
+struct event {
+    uint16_t kind;
+    uint16_t size;
+    uint32_t cookie;
+};
+
+struct client {
+    int fd;
+    long received;
+    const char *name;
+};
+
+static struct event queue[32];
+static unsigned head, tail;
+
+static void post(enum kind kind, unsigned size, uint32_t cookie)
+{
+    struct event *e = &queue[tail++ % 32];
+    e->kind = kind;
+    e->size = size;
+    e->cookie = cookie;
+}
+
+static struct client *client_new(int fd, const char *name)
+{
+    struct client *c = malloc(sizeof *c);
+    c->fd = fd;
+    c->received = 0;
+    c->name = name;
+    return c;
+}
+
+static void client_data(struct client *c, unsigned size)
+{
+    post(EV_READABLE, size, (uintptr_t)c);
+}
+
+static int dispatch(void)
+{
+    int handled = 0;
+    while (head != tail) {
+        struct event *e = &queue[head++ % 32];
+        struct client *c = (struct client *)(uintptr_t)e->cookie;
+        if (e->kind == EV_READABLE)
+            c->received += e->size;
+        else
+            free(c);
+        handled++;
+    }
+    return handled;
+}
+
+int main(void)
+{
+    struct client *a = client_new(4, "printer");
+    struct client *b = client_new(5, "scanner");
+    client_data(a, 512);
+    client_data(b, 80);
+    printf("%d events\n", dispatch());
+    printf("%s %ld, %s %ld\n", a->name, a->received, b->name, b->received);
+    return 0;
+}
+// dispatch, cookie32.c:52: c has lost the upper half of its address: client_data passes the pointer as a uint32_t cookie at line 42,
+// and line 50 makes a pointer out of the 32 bits that are left.
+--
+SIGSEGV: dispatch (cookie32.c:52) writes 8 bytes to address {*}.
+  It's `c->received`, and `c` is {*}.
+  Only 32 of its 64 bits are left: {addr} would be in the heap.
+== thumbnail.c clang -O2
+/* Makes an empty picture of the size that the head of a file asks for. */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct image {
+    uint32_t width, height;
+    uint32_t *pixels;
+};
+
+static uint32_t get32(const unsigned char *p)
+{
+    return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static struct image *image_new(uint32_t width, uint32_t height)
+{
+    if (width == 0 || height == 0 || width > 65535 || height > 65535)
+        return NULL;
+    uint32_t bytes = width * height * sizeof(uint32_t);
+    struct image *im = malloc(sizeof *im);
+    im->width = width;
+    im->height = height;
+    im->pixels = malloc(bytes);
+    if (!im->pixels) {
+        free(im);
+        return NULL;
+    }
+    return im;
+}
+
+__attribute__((noinline))
+static void image_clear(struct image *im, uint32_t colour)
+{
+    for (uint32_t y = 0; y < im->height; y++) {
+        uint32_t *row = im->pixels + (size_t)y * im->width;
+        for (uint32_t x = 0; x < im->width; x++)
+            row[x] = colour;
+    }
+}
+
+int main(void)
+{
+    static const unsigned char heads[2][12] = {
+        { 'P', 'I', 'C', '1', 64, 0, 0, 0, 48, 0, 0, 0 },
+        { 'P', 'I', 'C', '1', 0x00, 0x44, 0, 0, 0xf1, 0xf0, 0, 0 },
+    };
+    for (int i = 0; i < 2; i++) {
+        struct image *im = image_new(get32(heads[i] + 4), get32(heads[i] + 8));
+        if (!im)
+            continue;
+        image_clear(im, 0xffe0e0e0);
+        printf("%ux%u, first is %x\n", im->width, im->height, im->pixels[0]);
+        free(im->pixels);
+        free(im);
+    }
+    return 0;
+}
+// image_clear, thumbnail.c:39: im->pixels is far too small: width * height * 4 for 17408 x 61681 doesn't fit into the uint32_t bytes
+// at line 21 and wraps to 4096, which is what line 25 allocates. The loop writes the full size and runs off the end of the heap.
+--
+SIGSEGV: image_clear (thumbnail.c:39) writes 4 bytes to address {addr}.
+  No memory is there: the heap ends right in front of it.
+== filter_rules.c -O2
+/* Rules of a packet filter, read from text and kept in their order. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct rule {
+    int port;
+    int allow;
+    unsigned long hits;
+    const char *service;
+    struct rule *next;
+};
+
+static struct rule *first, *last;
+
+static void rule_add(int allow, int port, const char *service)
+{
+    struct rule *r = malloc(sizeof *r);
+    r->port = port;
+    r->allow = allow;
+    r->hits = 0;
+    r->service = service;
+    if (last)
+        last->next = r;
+    else
+        first = r;
+    last = r;
+}
+
+static int rule_parse(const char *line)
+{
+    char *copy = strdup(line);
+    char *verb = strtok(copy, " ");
+    char *word, *number = NULL;
+    while ((word = strtok(NULL, " ")))
+        number = word;
+    int allow = strcmp(verb, "allow") == 0;
+    int port = number ? atoi(number) : 0;
+    free(copy);
+    if (port <= 0)
+        return -1;
+    rule_add(allow, port, port == 22 ? "ssh" : port == 443 ? "https" : "other");
+    return 0;
+}
+
+__attribute__((noinline))
+static const struct rule *rule_match(int port)
+{
+    struct rule *r;
+    for (r = first; r; r = r->next)
+        if (r->port == port) {
+            r->hits++;
+            break;
+        }
+    return r;
+}
+
+int main(void)
+{
+    rule_parse("allow tcp from any to any port 22");
+    rule_parse("allow tcp from any to any port 443");
+    rule_parse("deny  udp from any to any port 53");
+    static const int packets[] = { 443, 22, 53, 8080 };
+    for (int i = 0; i < 4; i++) {
+        const struct rule *r = rule_match(packets[i]);
+        printf("%d: %s\n", packets[i], r ? r->service : "no rule");
+    }
+    return 0;
+}
+// rule_match, filter_rules.c:51: r comes from the next field of the last rule, which was never set: rule_add (lines 18 to 27)
+// allocates with malloc and doesn't set next to NULL. The block was used before for the copy of the line freed at line 39, so next
+// holds old text.
+--
+SIGSEGV: rule_match (filter_rules.c:51) reads 4 bytes at address 0x350074726f700079.
+  It's `r->port`, and `r` is 0x350074726f700079.
+  `r` got its value in line 50.
+  No memory has such an address.
+== job_queue.cc -std=c++17 -O0
+// Jobs wait in a queue by their weight; heavy ones are announced.
+#include <deque>
+#include <iostream>
+#include <memory>
+#include <string>
+
+struct Job {
+    std::string name;
+    int weight;
+    Job(std::string n, int w) : name(std::move(n)), weight(w) {}
+};
+
+class Queue {
+public:
+    void add(std::unique_ptr<Job> job)
+    {
+        total_ += job->weight;
+        if (job->weight > 10)
+            jobs_.push_front(std::move(job));
+        else
+            jobs_.push_back(std::move(job));
+    }
+    size_t size() const { return jobs_.size(); }
+    int total() const { return total_; }
+
+private:
+    std::deque<std::unique_ptr<Job>> jobs_;
+    int total_ = 0;
+};
+
+static void announce(const Job &job, size_t place)
+{
+    std::cout << "job " << place << " weighs " << job.weight << "\n";
+}
+
+static void submit(Queue &queue, const std::string &name, int weight)
+{
+    auto job = std::make_unique<Job>(name, weight);
+    queue.add(std::move(job));
+    size_t waiting = queue.size();
+    if (queue.total() > 20)
+        announce(*job, waiting);
+}
+
+int main()
+{
+    Queue queue;
+    submit(queue, "index", 4);
+    submit(queue, "thumbnails", 9);
+    submit(queue, "backup", 30);
+    std::cout << queue.size() << " jobs\n";
+}
+// submit, job_queue.cc:42 (the check in unique_ptr::operator* of libstdc++): job is an empty unique_ptr: it was moved into the queue
+// at line 39 and is dereferenced afterwards.
+--
+SIGABRT: submit (job_queue.cc:42) asks the C++ library for something that can't be: `std::unique_ptr<Job, std::default_delete<Job> >::operator*`.
+  It has to be that `get() != pointer()`.
+== peer_table.cc clang++ -std=c++17 -O2
+// The peers of a node, looked up by number for each message.
+#include <cstdio>
+#include <map>
+#include <string>
+
+struct Peer {
+    std::string address;
+    long sent = 0;
+    int missed = 0;
+};
+
+class Peers {
+public:
+    void join(int id, const char *address) { peers_[id] = new Peer{address}; changes_++; }
+
+    void missed(int id)
+    {
+        auto it = peers_.find(id);
+        if (it != peers_.end() && ++it->second->missed >= 3)
+            drop(id);
+    }
+
+    __attribute__((noinline)) Peer &at(int id)
+    {
+        auto it = peers_.find(id);
+        return *it->second;
+    }
+
+private:
+    void drop(int id)
+    {
+        auto it = peers_.find(id);
+        delete it->second;
+        peers_.erase(it);
+        changes_++;
+    }
+
+    std::map<int, Peer *> peers_;
+    unsigned long changes_ = 0;
+};
+
+__attribute__((noinline)) static void deliver(Peers &peers, int to, int bytes)
+{
+    Peer &peer = peers.at(to);
+    peer.sent += bytes;
+}
+
+int main()
+{
+    Peers peers;
+    peers.join(10, "10.0.0.1:7000");
+    peers.join(20, "10.0.0.2:7000");
+    peers.join(30, "10.0.0.3:7000");
+    deliver(peers, 20, 100);
+    for (int round = 0; round < 3; round++)
+        peers.missed(20);
+    deliver(peers, 10, 64);
+    deliver(peers, 20, 64);
+    std::printf("%ld\n", peers.at(10).sent);
+}
+// deliver, peer_table.cc:45: peer is a reference to address 4: peers_.find(20) at line 25 gave end(), and line 26 dereferences it
+// without a check, which reads the counter changes_ behind the map as a pointer. Peer 20 had been removed by drop (line 34) after
+// missing three rounds.
+--
+SIGSEGV: deliver (peer_table.cc:45) writes 8 bytes to address 0x24.
+  It's `peer.sent`, and `peer` is 0x4.
+  So small a number is no address.
+  `peer` got what `Peers::at()` gave back in line 44.
+== codec_registry.cc -std=c++17 -O0
+// Codecs enter themselves into a table before main begins.
+#include <iostream>
+#include <string>
+#include <unordered_map>
+
+using Codec = std::string (*)(const std::string &);
+
+class Registry {
+public:
+    static bool add(const std::string &name, Codec codec)
+    {
+        return codecs.emplace(name, codec).second;
+    }
+    static Codec find(const std::string &name)
+    {
+        auto it = codecs.find(name);
+        return it == codecs.end() ? nullptr : it->second;
+    }
+
+private:
+    static std::unordered_map<std::string, Codec> codecs;
+};
+
+static std::string rot13(const std::string &text)
+{
+    std::string out = text;
+    for (char &c : out)
+        if (c >= 'a' && c <= 'z')
+            c = 'a' + (c - 'a' + 13) % 26;
+    return out;
+}
+
+static std::string reversed(const std::string &text)
+{
+    return std::string(text.rbegin(), text.rend());
+}
+
+static const bool has_rot13 = Registry::add("rot13", rot13);
+static const bool has_reverse = Registry::add("reverse", reversed);
+
+std::unordered_map<std::string, Codec> Registry::codecs;
+
+int main()
+{
+    std::cout << has_rot13 << has_reverse << "\n";
+    if (Codec codec = Registry::find("rot13"))
+        std::cout << codec("hello") << "\n";
+}
+// Registry::add, codec_registry.cc:12 (called from line 38 before main; the division is in unordered_map): The map Registry::codecs
+// isn't constructed yet, so its number of buckets is 0 and the hash is divided by it. It's defined at line 41, after has_rot13 at
+// line 38, whose initialiser already uses it.
+--
+SIGFPE: std::unordered_map<...>::emplace<...>, called by Registry::add (codec_registry.cc:12), divides by zero.
+  It divides `__num` by `__den`, and `__den` is 0.
+  `__den` got `__bkt_count` from std::__detail::_Hash_code_base<...>::_M_bucket_index (hashtable_policy.h:1093).
+  `__bkt_count` got `this->_M_bucket_count` from std::_Hashtable<...>::_M_bucket_index (hashtable.h:811).
+== level_name.cc clang++ -std=c++17 -O0
+// Reads the level at the start of each log line and counts by level.
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <vector>
+
+enum class Level { Debug, Info, Warning, Error };
+
+static const char *level_name(Level level)
+{
+    switch (level) {
+    case Level::Debug: return "debug";
+    case Level::Info: return "info";
+    case Level::Warning: return "warning";
+    case Level::Error: return "error";
+    }
+}
+
+struct Line {
+    Level level;
+    std::string text;
+};
+
+static Line parse(const std::string &raw)
+{
+    // "<2>text", as the kernel writes it
+    Line line;
+    line.level = static_cast<Level>(std::atoi(raw.c_str() + 1));
+    line.text = raw.substr(raw.find('>') + 1);
+    return line;
+}
+
+int main()
+{
+    const std::vector<std::string> input = {
+        "<1>link is up",
+        "<2>fan is slow",
+        "<6>new device found",
+        "<1>link is down",
+    };
+    std::vector<Line> lines;
+    for (const auto &raw : input)
+        lines.push_back(parse(raw));
+
+    std::map<std::string, int> counts;
+    for (const auto &line : lines)
+        counts[level_name(line.level)]++;
+    for (const auto &[name, count] : counts)
+        std::printf("%s: %d\n", name.c_str(), count);
+}
+// level_name, level_name.cc:17: level is 6, which isn't a value of the enum: line 29 casts the number from the line "<6>new device
+// found" without a check. No case of the switch fits, and the function reaches its end without a return, where the compiler put a
+// trap.
+--
+SIGILL: level_name (level_name.cc:17) stops by itself, with the instruction ud2.
+  Compilers put it where the program calls __builtin_trap(), where a check failed, and where nobody should ever come.
+== uploader.cc -std=c++17 -O2 -pthread
+// Sends the parts of a file side by side.
+#include <atomic>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+struct Part {
+    std::string name;
+    size_t size;
+};
+
+static std::atomic<size_t> sent{0};
+
+static void check(const Part &part)
+{
+    if (part.size == 0)
+        throw std::invalid_argument("part " + part.name + " is empty");
+}
+
+static void send(const Part &part)
+{
+    sent += part.size;
+}
+
+static size_t upload(const std::vector<Part> &parts)
+{
+    std::vector<std::thread> senders;
+    senders.reserve(parts.size());
+    for (const Part &part : parts) {
+        check(part);
+        senders.emplace_back([&part] { send(part); });
+    }
+    for (std::thread &t : senders)
+        t.join();
+    return sent;
+}
+
+int main()
+{
+    static const std::vector<Part> good = {{"a", 100}, {"b", 250}};
+    static const std::vector<Part> bad = {{"a", 100}, {"b", 250}, {"c", 0}};
+    for (const auto *parts : {&good, &bad}) {
+        try {
+            std::cout << upload(*parts) << " bytes sent\n";
+        } catch (const std::exception &e) {
+            std::cout << "not sent: " << e.what() << "\n";
+        }
+    }
+}
+// upload, uploader.cc:38 (std::terminate from the destructor of std::thread): The vector senders is destroyed while its two threads
+// are still joinable: check threw an exception for the empty part c (line 19, called at line 32), which skips the join at line 36.
+// The handler in main is never reached.
+--
+SIGABRT: upload (uploader.cc:38) lets go of a std::thread that hasn't been joined or detached.
+== task_order.cc -std=c++17 -O2
+// Puts tasks into the order in which they're to run.
+#include <algorithm>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct Task {
+    std::string name;
+    int priority;
+    int minutes;
+};
+
+class Plan {
+public:
+    void add(const std::string &name, int priority, int minutes)
+    {
+        tasks_.push_back(std::make_unique<Task>(Task{name, priority, minutes}));
+    }
+
+    std::vector<const Task *> ordered() const
+    {
+        std::vector<const Task *> order;
+        order.reserve(tasks_.size());
+        for (const auto &task : tasks_)
+            order.push_back(task.get());
+        std::sort(order.begin(), order.end(), [](const Task *a, const Task *b) {
+            return a->priority >= b->priority;
+        });
+        return order;
+    }
+
+private:
+    std::vector<std::unique_ptr<Task>> tasks_;
+};
+
+static int minutes_before(const Plan &plan, const std::string &name)
+{
+    int minutes = 0;
+    for (const Task *task : plan.ordered()) {
+        if (task->name == name)
+            break;
+        minutes += task->minutes;
+    }
+    return minutes;
+}
+
+int main()
+{
+    Plan small, large;
+    for (int i = 0; i < 6; i++)
+        small.add("step " + std::to_string(i), i % 3, 5);
+    std::printf("%d\n", minutes_before(small, "step 4"));
+    for (int i = 0; i < 40; i++)
+        large.add("step " + std::to_string(i), 1, 5);
+    std::printf("%d\n", minutes_before(large, "step 4"));
+}
+// Plan::ordered, task_order.cc:27 (in std::sort, the comparison of line 28): a is a null pointer read from behind the end of the
+// vector order. The comparison at line 28 uses >= and so says true for equal elements, which std::sort doesn't allow; all 40 tasks
+// have the same priority, and its search runs past the end.
+--
+SIGSEGV: std::__introsort_loop<...>, called by Plan::ordered (task_order.cc:27), reads 4 bytes at address 0x20.
+  So small a number is no address.
+== event_bus.cc clang++ -std=c++17 -O1
+// Parts of a program tell each other what happened.
+#include <cstdio>
+#include <string>
+#include <vector>
+
+class Bus {
+public:
+    using Handler = void (*)(Bus &, void *, int);
+
+    void subscribe(Handler handler, void *self, int mask)
+    {
+        listeners_.push_back({handler, self, mask});
+    }
+
+    __attribute__((noinline)) void publish(int event)
+    {
+        for (const Listener &l : listeners_)
+            if (l.mask & event)
+                l.handler(*this, l.self, event);
+    }
+
+    void note(std::string text) { history_.push_back(std::move(text)); }
+    size_t notes() const { return history_.size(); }
+
+private:
+    struct Listener {
+        Handler handler;
+        void *self;
+        long mask;
+    };
+    std::vector<Listener> listeners_;
+    std::vector<std::string> history_;
+};
+
+enum { Connected = 1, Message = 2 };
+
+static void on_message(Bus &, void *self, int)
+{
+    ++*static_cast<int *>(self);
+}
+
+static void on_connect(Bus &bus, void *self, int)
+{
+    bus.subscribe(on_message, self, Message);
+    bus.note("somebody has connected and will hear of messages");
+}
+
+static void on_any(Bus &bus, void *, int event)
+{
+    bus.note("event " + std::to_string(event));
+}
+
+int main()
+{
+    Bus bus;
+    int messages = 0;
+    bus.subscribe(on_connect, &messages, Connected);
+    bus.subscribe(on_any, nullptr, Connected | Message);
+    bus.publish(Message);
+    bus.publish(Connected);
+    bus.publish(Message);
+    std::printf("%d messages, %zu notes\n", messages, bus.notes());
+}
+// Bus::publish, event_bus.cc:19: l refers to freed memory: the handler on_connect subscribed another listener (line 44) during the
+// loop of line 17, so push_back at line 12 moved listeners_ to a new block and freed the old one. The note of line 45 was then
+// stored in the old block, so l.handler is text.
+--
+SIGSEGV: Bus::publish (event_bus.cc:19) calls address 0x206c6c697720646e, and no memory has such an address.
+  Its bytes are the text "nd will ".
+  It's `l.handler`.
+== pixel_buffer.cc -std=c++17 -O0
+// Compares two pictures by how bright they are.
+#include <cstdio>
+#include <cstring>
+
+class Pixels {
+public:
+    Pixels(int width, int height, unsigned char value)
+        : size_(width * height), data_(new unsigned char[size_])
+    {
+        std::memset(data_, value, size_);
+    }
+    ~Pixels() { delete[] data_; }
+
+    void set(int at, unsigned char value) { data_[at] = value; }
+    unsigned char get(int at) const { return data_[at]; }
+    int size() const { return size_; }
+
+private:
+    int size_;
+    unsigned char *data_;
+};
+
+static double brightness(const Pixels &p)
+{
+    double sum = 0;
+    for (int i = 0; i < p.size(); i++)
+        sum += p.get(i);
+    return sum / p.size();
+}
+
+// How bright it would be with a frame around it.
+static double framed(Pixels p, int width)
+{
+    for (int i = 0; i < width; i++) {
+        p.set(i, 255);
+        p.set(p.size() - 1 - i, 255);
+    }
+    return brightness(p);
+}
+
+static bool brighter(const Pixels &a, const Pixels &b, int width)
+{
+    return framed(a, width) > brightness(b);
+}
+
+int main()
+{
+    Pixels night(16, 16, 20);
+    Pixels day(16, 16, 200);
+    if (brighter(night, day, 16))
+        std::puts("night is brighter");
+    else
+        std::puts("day is brighter");
+}
+// Pixels::~Pixels, pixel_buffer.cc:12, called at the end of main, line 54 (free says: double free): data_ of night is freed twice.
+// framed takes its Pixels by value (line 32, called at line 43), and the class has no copy constructor of its own, so the copy has
+// the same data_ and its destructor already freed it.
+--
+SIGABRT: Pixels::~Pixels (pixel_buffer.cc:12) calls `operator delete[](this->data_)`, and that memory was given back before.
+  The C library says "free(): double free detected in tcache 2".
+== endpoints.cc -std=c++17 -Og
+// Reads a list of servers, "host:port,host:port".
+#include <iostream>
+#include <string>
+#include <vector>
+
+struct Endpoint {
+    std::string host;
+    int port;
+};
+
+static std::vector<std::string> split(const std::string &text, char by)
+{
+    std::vector<std::string> parts;
+    size_t from = 0;
+    while (from <= text.size()) {
+        size_t to = text.find(by, from);
+        if (to == std::string::npos)
+            to = text.size();
+        parts.push_back(text.substr(from, to - from));
+        from = to + 1;
+    }
+    return parts;
+}
+
+static Endpoint parse_endpoint(const std::string &text)
+{
+    size_t colon = text.find(':');
+    std::string host = text.substr(0, colon);
+    std::string port = text.substr(colon + 1);
+    return {host, std::stoi(port)};
+}
+
+static std::vector<Endpoint> parse_list(const std::string &text)
+{
+    std::vector<Endpoint> list;
+    for (const std::string &part : split(text, ','))
+        list.push_back(parse_endpoint(part));
+    return list;
+}
+
+int main()
+{
+    for (const Endpoint &e : parse_list("db-1:5432,db-2:5433"))
+        std::cout << e.host << " at " << e.port << "\n";
+    for (const Endpoint &e : parse_list("cache-1:6379,cache-2,cache-3:6379"))
+        std::cout << e.host << " at " << e.port << "\n";
+}
+// parse_endpoint, endpoints.cc:30 (std::stoi throws invalid_argument, nobody catches it): port is "cache-2", which isn't a number.
+// That entry has no colon, so colon is npos (line 27), colon + 1 wraps to 0 at line 29, and substr gives the whole text.
+--
+SIGABRT: nobody caught the `std::invalid_argument` that `__gnu_cxx::__stoa<long, int, char, int>()`, called by parse_endpoint (endpoints.cc:30), threw.
+  It says "stoi".

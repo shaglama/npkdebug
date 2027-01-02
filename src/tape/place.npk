@@ -164,7 +164,10 @@ func:is_in_use = bool(Tape->:x, int64:copy) never fails {
     }
     pass false;
 };
-fixed int64:LONG_ENOUGH = 250000000i64;     // nanoseconds: what comes later than that isn't this place any more
+// Nanoseconds of work, the copy's and ours: what comes later than that isn't this place any more. By the clock it takes longer where many
+// want a processor, and a copy that gets none for a while hasn't gone by anything.
+fixed int64:LONG_ENOUGH = 250000000i64;
+fixed int64:MUCH_TOO_LONG = 60000000000i64;  // and by the clock
 // `a` is at the address of `b` with the same registers, and has other memory. Whether that's as close as it gets before the next event.
 // `comes` in the tape says afterwards whether it's known to come exactly.
 pub func:is_closest = bool(Live->:l, Tape->:x, int64:a, Standing:b) never fails {
@@ -195,13 +198,20 @@ func:own_byte = uint8(Tape->:x, Standing:b, uint64:at, Block:c) never fails {
     discard(raw k_peek(process, at, c.at, 1i64, raw pair_of(x)));
     pass raw get8(c, 0i64);
 };
+#[derive(Copy)]
+struct:Until = { int64:work; int64:clock; };
 func:time_now = int64(Tape->:x) never fails { pass raw k_nanoseconds(Block{ at: x.work.at + 32784i64, len: 16i64 }); };
+func:work_done = int64(Tape->:x, int64:copy) never fails {
+    Block:b = Block{ at: x.work.at + 32784i64, len: 16i64 };
+    pass (raw k_nanoseconds_of_work(0i64, b)) + (raw k_nanoseconds_of_work(copy, b));
+};
+func:is_time_left = bool(Tape->:x, int64:copy, Until:u) never fails { pass (raw work_done(x, copy)) < u.work && (raw time_now(x)) < u.clock; };
 // Lets the copy go on. The word of waitpid, 0 if it's still at it when the time is over, or -1 if it's gone or nobody wants to wait.
-func:word_of_copy = int64(Live->:l, Tape->:x, int64:copy, int64:request, int64:until) never fails {
+func:word_of_copy = int64(Live->:l, Tape->:x, int64:copy, int64:request, Until:until) never fails {
     if ((raw k_ptrace(request, copy, 0i64, 0i64)) < 0i64) { pass 0i64 - 1i64; }
     // Most of the time it has news at once
     for (int64:turn in 0i64...200i64) { int64:who = raw k_wait(copy, l.words, WALL | WNOHANG); if (who == copy) { pass raw wait_word(l.words); } if (who < 0i64 && who != 0i64 - EINTR) { pass who; } }
-    while ((raw time_now(x)) < until) unbounded {                // ends with the time at the latest
+    while (raw is_time_left(x, copy, until)) unbounded {                // ends with the time at the latest
         if (x.asked.len > 0i64) { if ((raw asked_for(x.asked)) != 0i64) { pass 0i64 - 1i64; } }
         int64:who = raw k_wait(copy, l.words, WALL | WNOHANG);
         if (who == copy) { pass raw wait_word(l.words); }
@@ -219,8 +229,8 @@ func:comes_closer = bool(Live->:l, Tape->:x, int64:copy, Standing:b, int64:least
     if (!(raw get_regs(copy, there))) { pass true; }
     uint64:at = raw get64(there, U_RIP);
     drop put8(trap, 0i64, 204u8);
-    int64:until = (raw time_now(x)) + LONG_ENOUGH;
-    while ((raw time_now(x)) < until) unbounded {                // ends with the time at the latest
+    Until:until = Until{ work: (raw work_done(x, copy)) + LONG_ENOUGH, clock: (raw time_now(x)) + MUCH_TOO_LONG };
+    while (raw is_time_left(x, copy, until)) unbounded {                // ends with the time at the latest
         uint8:own = raw own_byte(x, b, at, c);
         discard(raw write_memory(l, copy, at, c, 0i64, 1i64));
         int64:word = raw word_of_copy(l, x, copy, PTRACE_SYSEMU_SINGLESTEP, until);

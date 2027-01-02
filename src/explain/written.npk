@@ -1,0 +1,45 @@
+// What a recording knows about a wrong value: who wrote it (plan doc 04 §5, WP-50).
+//
+// The code of a function says where its own variables got their values. For what's in memory that many may write, only the program's past
+// can tell. With a recording that's a question like `last-write`, and afterwards the program stands where it stood.
+
+mod:written;
+
+use "../contracts/handles.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../run/back.npk".*;
+use "../cmd/table.npk".*;
+use "../tape/questions.npk".*;
+use "./before.npk".*;
+use "./fault.npk".*;
+use "../run/run_store.npk".*;
+
+pub func:tell_who_wrote = NIL(Desk->:d, Explained->:e) never fails {
+    if (e.has_origin || e.culprit.len == 0i64 || !e.has_address || !(raw is_recording(d))) { pass NIL; }
+    bool:failed = d.failed;
+    d.failed = false;
+    string:words = raw copy_of(e.culprit);
+    FrameId:chosen = d.s.here_frame;
+    d.s.here_frame = e.frame;
+    AskedValue:a = raw nothing_asked_for();
+    bool:good = raw ask_value(d, words, @a);
+    d.s.here_frame = chosen;
+    string:who = "";
+    bool:by_hand = false;
+    if (good) {
+        Tour:t = raw tour_begins(d);
+        int64:i = raw own_watch(d, a);
+        drop find_call(d, @a, @t);
+        Change:c = is (t.w.good) : raw last_change(d, @t, i, t.w.here) : Change.Astray;
+        if (c == Change.ByProgram) { FrameId:f = raw frame_with_source(d); if (f.i != 0i64) { who = raw who_did(d, f); } }
+        // In the middle of a sentence it ends with a comma
+        if (who.len > 0i64) { if ((raw byte_at(who, who.len - 1i64)) == 44u8) { who = raw copy_of(raw part(raw copy_of(who), 0i64, who.len - 1i64)); } }
+        by_hand = c == Change.ByHand;
+        drop tour_ends(d, @t, true);
+    }
+    d.failed = failed;
+    if (who.len > 0i64) { drop tell_more(e, string_concat(raw joined3("The recording says that ", raw code_of(words), " got that in "), string_concat(who, "."))); }
+    if (by_hand) { drop tell_more(e, raw joined3("The recording says that ", raw code_of(words), " was changed by hand.")); }
+    pass NIL;
+};

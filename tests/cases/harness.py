@@ -163,6 +163,8 @@ PROGRAMS = {
     "lending": ("lending.c", "sh -c '" + CC + " -g -O0 -shared -fPIC lending_library.c -o {out}.so && " + CC + " -g -O0 -no-pie {src} {out}.so -o {out}'"),
     "handled": ("handled.c", CC + " -g -O0 -no-pie {src} -o {out}"),
     "traps": ("traps.npk", "scripts/build.sh -O0 {src} {out}"),
+    "ends": ("ends.c", "gcc -g -O0 {src} -o {out}"),
+    "locked": ("locked.c", "gcc -g -O0 -pthread {src} -o {out}"),
     "errors": ("errors.npk", "scripts/build.sh -O0 {src} {out}"),
     "errors-fast": ("errors.npk", "scripts/build.sh -O2 {src} {out}"),
 }

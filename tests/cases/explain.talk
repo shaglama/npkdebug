@@ -1,0 +1,74 @@
+== the_reason_of_a_signal_is_told
+program: ends
+differs: D gdb tells of the signal and the line, and leaves the reason to whoever asks
+> explain
+! The program is not being run.
+> explain now
+! explain takes no words: it's about where the program stands.
+>> run both
+> explain
+SIGSEGV: look_at (ends.c:11) reads 4 bytes at address 0x0.
+  `p` is a null pointer.
+  `p` got 0 from main (ends.c:23).
+> up
+#1  {addr} in main (argc=2, argv={addr}) at ends.c:23
+23	                look_at(NULL);
+> explain
+SIGSEGV: look_at (ends.c:11) reads 4 bytes at address 0x0.
+  `p` is a null pointer.
+  `p` got 0 from main (ends.c:23).
+>> continue
+>> continue
+> explain
+SIGSEGV: look_at (ends.c:11) reads 4 bytes at address 0x10.
+  `p` is 0x10.
+  So small a number is no address.
+  `p` got 16 from main (ends.c:27).
+>> continue
+> explain
+SIGSEGV ended the program, and nothing is left of it. If `handle SIGSEGV stop` is said before, it stops there.
+
+== where_nothing_is_wrong_nothing_is_said_to_be
+program: ends
+differs: D gdb has no such command
+>> break look_at
+>> run handled
+> explain
+No signal came. The program stands in look_at (ends.c:11), and nothing is known to be wrong.
+>> delete
+>> handle SIGSEGV nostop noprint
+>> continue
+> explain
+The program came to its end by itself, with exit code 3.
+
+== threads_that_wait_for_each_other_are_named
+program: locked
+differs: D gdb shows where each thread stands, and whoever wants to know has to look into the locks
+> info deadlocks
+! The program is not being run.
+>> break settled
+>> run
+> info deadlocks
+No thread waits for another one.
+> info deadlocks now
+! info deadlocks takes no words: it's about all threads of the program.
+>> continue
+> info deadlocks
+Thread 2 in move (locked.c:18) waits for the mutex `to->lock`, which thread 3 has.
+Thread 3 in move (locked.c:18) waits for the mutex `to->lock`, which thread 2 has.
+Threads 2 and 3 wait for each other, and neither can go on.
+>> continue
+> info deadlocks
+Thread 2 in move (locked.c:18) waits for the mutex `to->lock`, which thread 3 has.
+Thread 3 in move (locked.c:18) waits for the mutex `to->lock`, which thread 2 has.
+Thread 4 in twice (locked.c:26) waits for the mutex `alone`, which it has itself.
+Thread 5 in waits_for_end (locked.c:29) waits for the end of thread 2.
+Threads 2 and 3 wait for each other, and neither can go on. Thread 4 waits for itself, and can't go on.
+>> continue
+> info deadlocks
+Thread 2 in move (locked.c:18) waits for the mutex `to->lock`, which thread 3 has.
+Thread 3 in move (locked.c:18) waits for the mutex `to->lock`, which thread 2 has.
+Thread 4 in twice (locked.c:26) waits for the mutex `alone`, which it has itself.
+Thread 5 in waits_for_end (locked.c:29) waits for the end of thread 2.
+Thread 7 in reads (locked.c:31) waits for the lock `book`, which a thread had that has ended since (LWP {n}).
+Threads 2 and 3 wait for each other, and neither can go on. Thread 4 waits for itself, and can't go on.

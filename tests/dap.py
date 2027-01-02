@@ -36,6 +36,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "cases"))
 import harness  # noqa: E402
+from schema import misfit  # noqa: E402
 
 FOLDER = harness.ROOT / "tests/dap"
 ANSWERS = FOLDER / "answers.txt"
@@ -44,42 +45,6 @@ ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8", "TERM
 FIRST = {"clientID": "tests", "adapterID": "npkdebug", "linesStartAt1": True, "columnsStartAt1": True, "supportsVariableType": True, "supportsVariablePaging": True, "supportsMemoryReferences": True}
 
 # --- the schema -------------------------------------------------------------------------------------------------------------------------------
-
-KINDS = {"string": str, "integer": int, "number": (int, float), "boolean": bool, "object": dict, "array": list, "null": type(None)}
-
-
-def misfit(schema, value, where="message"):
-    """What about a value doesn't fit a schema, or None. It knows what the protocol's schema uses."""
-    if "$ref" in schema:
-        return misfit(SCHEMA[schema["$ref"].rsplit("/", 1)[1]], value, where)
-    for part in schema.get("allOf", []):
-        if wrong := misfit(part, value, where):
-            return wrong
-    if "oneOf" in schema and all(misfit(s, value, where) for s in schema["oneOf"]):
-        return f"{where}: none of several"
-    kinds = schema.get("type", [])
-    kinds = [kinds] if isinstance(kinds, str) else kinds
-    if kinds and not any(isinstance(value, KINDS[k]) and not (isinstance(value, bool) and k != "boolean") for k in kinds):
-        return f"{where}: {value!r} isn't {' or '.join(kinds)}"
-    if "enum" in schema and value not in schema["enum"]:
-        return f"{where}: {value!r} isn't one of {schema['enum']}"
-    if isinstance(value, dict):
-        for name in schema.get("required", []):
-            if name not in value:
-                return f"{where} lacks {name}"
-        for name, inner in schema.get("properties", {}).items():
-            if name in value and (wrong := misfit(inner, value[name], f"{where}.{name}")):
-                return wrong
-        if isinstance(more := schema.get("additionalProperties"), dict):
-            for name in value.keys() - schema.get("properties", {}).keys():
-                if wrong := misfit(more, value[name], f"{where}.{name}"):
-                    return wrong
-    if isinstance(value, list) and "items" in schema:
-        for i, one in enumerate(value):
-            if wrong := misfit(schema["items"], one, f"{where}[{i}]"):
-                return wrong
-    return None
-
 
 def named(name, kind):
     return (name[:1].upper() + name[1:]).replace("GotoR", "GotoR") + kind
@@ -90,10 +55,10 @@ def unfit(message):
     if message["type"] == "event":
         name = named(message["event"], "Event")
     elif not message.get("success"):
-        return misfit(SCHEMA["Response"], message)
+        return misfit(SCHEMA["Response"], message, SCHEMA)
     else:
         name = named(message["command"], "Response")
-    return misfit(SCHEMA[name], message, name) if name in SCHEMA else f"there's no {name}"
+    return misfit(SCHEMA[name], message, SCHEMA, name) if name in SCHEMA else f"there's no {name}"
 
 
 # --- a talk -----------------------------------------------------------------------------------------------------------------------------------

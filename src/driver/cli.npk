@@ -64,7 +64,15 @@ pub func:read_command_line = Asked(cstring[]:argv) never fails {
         if (raw same(key, "readnever")) { a.options.reads_never = true; continue; }
         if (raw same(key, "configuration")) { a.configuration = true; continue; }
         if (raw same(key, "tui")) { a.options.interface = Interface.Screen; continue; }
-        if (raw same(key, "report")) { a.options.interface = Interface.Report; a.options.json = raw same(value, "json"); continue; }
+        if (raw same(key, "report")) { 
+            if (!(raw same(value, "json"))) { a.wrong = "--report knows one way to write: --report=json"; pass a; }
+            a.options.interface = Interface.Report;
+            a.options.json = true;
+            a.options.has_arguments = true;
+            a.options.batch = true;
+            a.options.silent = true;
+            continue;
+        }
         if ((raw same(key, "help")) || (raw same(key, "h"))) { a.help = true; continue; }
         if ((raw same(key, "version")) || (raw same(key, "v"))) { a.version = true; continue; }
         if (raw is_ignored(key)) { continue; }
@@ -107,8 +115,9 @@ pub func:read_command_line = Asked(cstring[]:argv) never fails {
     }
     // The word that isn't an option counts more than what -e, -s and -se name
     if (program.len > 0i64) { a.options.program = move(program); a.options.only_exec = false; a.options.symbols = ""; }
+    if (a.options.interface == Interface.Report && !a.help && !a.version && !a.configuration && a.options.program.len == 0i64 && a.options.core.len == 0i64 && a.options.attach_to.len == 0i64 && a.options.tape.len == 0i64) { a.wrong = "--report needs a program, a core file or a process"; }
     pass a;
 };
 
 pub fixed string:HELP =
-    "npkdebug: a debugger for Linux programs on x86-64\n\n  npkdebug [OPTION]... [PROGRAM [CORE | PID]]\n  npkdebug [OPTION]... --args PROGRAM [ARGUMENT]...\n\nWhat's debugged:\n  --args              what stands behind PROGRAM are its arguments\n  -p, --pid=PID       a process that runs already\n  -c, --core=FILE     a core file\n  --tape=FILE         a recording that `record save` has written\n  -e, --exec=FILE     the program\n  -s, --symbols=FILE  the names, from another file\n  --se=FILE           both\n  -d, --directory=DIR look for source there too\n  --readnow, --readnever\n                      read all debug information at once, or none\n  --write             the program's file may be changed\n\nWhat's done:\n  -ex COMMAND         do a command, and behind it the next one\n  -x FILE             do the commands of a file\n  -iex, -ix           the same, before the program is loaded\n  --batch             end after that, and ask nothing\n  --batch-silent      the same, and say nothing\n  --return-child-result\n                      end with the program's exit code\n  --nh, --nx          read no file with settings in the home folder, or none at all\n\nWhere:\n  --cd=DIR            begin in another folder\n  --tty=NAME          the program has another terminal\n  -q, --quiet         no greeting\n  -i, --interpreter=NAME\n                      console, mi, dap or tui\n  -l SECONDS          how long to wait for the other side of `target remote`\n\n  --configuration, --version, --help\n                      say so, and end";
+    "npkdebug: a debugger for Linux programs on x86-64\n\n  npkdebug [OPTION]... [PROGRAM [CORE | PID]]\n  npkdebug [OPTION]... --args PROGRAM [ARGUMENT]...\n\nWhat's debugged:\n  --args              what stands behind PROGRAM are its arguments\n  -p, --pid=PID       a process that runs already\n  -c, --core=FILE     a core file\n  --tape=FILE         a recording that `record save` has written\n  -e, --exec=FILE     the program\n  -s, --symbols=FILE  the names, from another file\n  --se=FILE           both\n  -d, --directory=DIR look for source there too\n  --readnow, --readnever\n                      read all debug information at once, or none\n  --write             the program's file may be changed\n\nWhat's done:\n  -ex COMMAND         do a command, and behind it the next one\n  -x FILE             do the commands of a file\n  -iex, -ix           the same, before the program is loaded\n  --batch             end after that, and ask nothing\n  --batch-silent      the same, and say nothing\n  --report=json       run PROGRAM with all words behind it, or look at --core or\n                      --pid, and write how it ended and why, as JSON\n  --return-child-result\n                      end with the program's exit code\n  --nh, --nx          read no file with settings in the home folder, or none at all\n\nWhere:\n  --cd=DIR            begin in another folder\n  --tty=NAME          the program has another terminal\n  -q, --quiet         no greeting\n  -i, --interpreter=NAME\n                      console, mi, dap or tui\n  -l SECONDS          how long to wait for the other side of `target remote`\n\n  --configuration, --version, --help\n                      say so, and end";

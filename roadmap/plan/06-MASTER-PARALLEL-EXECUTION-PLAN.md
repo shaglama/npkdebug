@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 386 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 390 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -90,7 +90,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-47` | 8 | `open` | `src/tape/player.npk`, `src/tape/place.npk`, `src/tape/format.npk`, `src/tape/restored.npk`, `src/cmd/tape_commands.npk` | `PORT-04, PORT-12 -> PORT-14` | `WP-46` | `AT-21` |
 | `WP-48` | 8 | `open` | `src/tape/trail.npk`, `src/run/back.npk` | `PORT-11, PORT-14 -> NONE` | `WP-47` | `AT-08`, `AT-21` |
 | `WP-49` | 8 | `open` | `src/tape/questions.npk`, `tests/logged.py` | `PORT-09, PORT-14 -> NONE` | `WP-48` | `AT-21` |
-| `WP-50` | 8 | `open` | `src/explain/fault.npk`, `src/explain/words.npk`, `src/explain/locks.npk`, `src/explain/report.npk`, `docs/report.schema.json`, `tests/explain.py` | `PORT-10, PORT-11, PORT-14 -> NONE` | `WP-34`, `WP-39`, `WP-49` | `AT-23` |
+| `WP-50` | 8 | `open` | `src/explain/origin.npk`, `src/explain/before.npk`, `src/explain/fault.npk`, `src/explain/reasons.npk`, `src/explain/stack_notes.npk`, `src/explain/sanitizers.npk`, `src/explain/written.npk`, `src/explain/locks.npk`, `src/explain/words.npk`, `src/explain/report.npk`, `docs/report.schema.json`, `tests/explain.py`, `tests/explain/`, `tests/schema.py` | `PORT-10, PORT-11, PORT-14 -> NONE` | `WP-34`, `WP-39`, `WP-49` | `AT-23` |
 | `WP-51` | 8 | `open` | `src/live/wide_watch.npk` | `PORT-12 -> NONE` | `WP-36`, `WP-38`, `WP-40`, `WP-42`, `WP-45`, `WP-50` | `AT-08`, `AT-20` |
 | `WP-52` | 9 | `open` | `tests/speed.py`, `docs/PERFORMANCE.md` | `PORT-06, PORT-14 -> NONE` | `WP-35`, `WP-51` | `AT-22` |
 | `WP-53` | 9 | `open` | `tests/real.py` | `PORT-11 -> NONE` | `WP-52` | `AT-11`, `AT-14` |
@@ -129,7 +129,7 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `AT-20` | `made` | `WP-43` | every form of instruction does the same after it was moved; conditions stop at the same passes as an ordinary trap | the processor, `npkdebug` without made code |
 | `AT-21` | `tape`, `logged` | `WP-46` | doc 05 §9 | the program itself |
 | `AT-22` | `speed` | `WP-52` | doc 05 §7. Alone, so that nothing disturbs the clock | gdb beside it |
-| `AT-23` | `explain` | `WP-50` | 60 programs that fail in known ways: the cause is named. The report fits its schema | by hand |
+| `AT-23` | `explain` | `WP-50` | 136 programs that fail in known ways: the cause is named, also from a core file. The report fits its schema | by hand |
 | `AT-24` | `rung1` to `rung6` | `WP-55` | doc 05 §10. Rungs 1 to 3 in CI | gdb, the programs' own tests |
 
 ## 5. The routine

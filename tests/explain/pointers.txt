@@ -1,0 +1,254 @@
+Programs that fail, and why (plan doc 04 §5). tests/explain.py says what the parts of this file are.
+
+== null_field.c
+#include <stddef.h>
+struct item { int size; struct item *next; };
+static int follow(struct item *i)
+{
+    return i->next->size;
+}
+int main(void)
+{
+    struct item last = {3, NULL};
+    struct item first = {4, &last};
+    return follow(first.next);
+}
+--
+SIGSEGV: follow (null_field.c:5) reads 4 bytes at address 0x0.
+  It's `i->next->size`, and `i->next` is a null pointer.
+  `i` got `first.next` from main (null_field.c:11).
+== null_write.c
+int main(void)
+{
+    int *p = 0;
+    *p = 5;
+    return 0;
+}
+--
+SIGSEGV: main (null_write.c:4) writes 4 bytes to address 0x0.
+  `p` is a null pointer.
+  `p` got 0 in line 3.
+== null_array.c
+static long sum(long *numbers, int n)
+{
+    long s = 0;
+    for (int i = n; i > 0; i--)
+        s += numbers[i - 1];
+    return s;
+}
+int main(void)
+{
+    return (int)sum(0, 4);
+}
+--
+SIGSEGV: sum (null_array.c:5) reads 8 bytes at address 0x18.
+  It's `numbers[i - 1]`, and `numbers` is a null pointer.
+  `numbers` got 0 from main (null_array.c:10).
+== null_global.c
+struct table { char name[40]; struct { int from, to; } range[4]; } *table;
+int main(void)
+{
+    int k = 2;
+    table->range[k].to = 7;
+    return 0;
+}
+--
+SIGSEGV: main (null_global.c:5) writes 4 bytes to address 0x3c.
+  It's `table->range[k].to`, and `table` is a null pointer.
+== null_call.c
+struct ways { int (*open)(const char *); int (*close)(int); };
+static struct ways ways;
+int main(void)
+{
+    struct ways *w = &ways;
+    return w->close(3);
+}
+--
+SIGSEGV: main (null_call.c:6) calls address 0x0, where no code is.
+  It's `w->close`, a null pointer.
+  `w` got `&ways` in line 5.
+== text_as_pointer.c
+#include <string.h>
+struct entry { char name[8]; int *count; };
+int main(void)
+{
+    int n = 1;
+    struct entry e = {"", &n};
+    memcpy(e.name, "AAAAAAAAAAAAAAAA", 16);
+    ++*e.count;
+    return n;
+}
+--
+SIGSEGV: main (text_as_pointer.c:8) reads 4 bytes at address 0x4141414141414141.
+  `e.count` is 0x4141414141414141.
+  No memory has such an address. Its bytes are the text "AAAAAAAA".
+== constant_text.c
+int main(void)
+{
+    char *s = "constant";
+    s[0] = 'C';
+    return 0;
+}
+--
+SIGSEGV: main (constant_text.c:4) writes 1 byte to address {addr}.
+  `s` is {addr}.
+  `s` got "constant" in line 3.
+  That's in the text "constant", a constant of constant_text, and nobody may write there.
+== far_element.c
+int table[10];
+int main(void)
+{
+    int i = 1000000;
+    return table[i];
+}
+--
+SIGSEGV: main (far_element.c:5) reads 4 bytes at address {addr}.
+  It's `table[i]`.
+  `table` has 10 elements, and `i` is 1000000.
+  No memory is there.
+== endless.c
+int fall(int n)
+{
+    return fall(n + 1) + 1;
+}
+int main(void)
+{
+    return fall(0);
+}
+--
+SIGSEGV: fall (endless.c:{n}) writes {n} bytes to address {far}.
+  The stack is full, with 8192 KB: fall calls itself, about 262143 times by now, and takes 32 bytes each time.
+== in_a_circle.c
+int odd(int n);
+int even(int n)
+{
+    return n == 0 ? 1 : odd(n - 1);
+}
+int odd(int n)
+{
+    return n == 0 ? 0 : even(n - 1);
+}
+int main(void)
+{
+    return even(-1);
+}
+--
+SIGSEGV: {*} (in_a_circle.c:{n}) writes {n} bytes to address {far}.
+  The stack is full, with 8192 KB: even and odd call each other, about 131071 times by now, and take 64 bytes each time.
+== much_at_once.c
+int main(int argc, char **argv)
+{
+    char room[20000000];
+    room[argc] = 1;
+    return room[argc];
+}
+--
+SIGSEGV: main (much_at_once.c:2) writes 8 bytes to address {far}.
+  The stack is full, with 8192 KB: `room` in main alone takes 20000000 bytes.
+== as_much_as_asked.c
+#include <alloca.h>
+#include <string.h>
+static int fill(unsigned long n)
+{
+    char *room = alloca(n);
+    memset(room + n - 100, 1, 100);
+    return room[n - 1];
+}
+int main(void)
+{
+    return fill(30000000);
+}
+--
+SIGSEGV: fill (as_much_as_asked.c:5) writes 8 bytes to address {far}.
+  The stack is full, with 8192 KB: fill alone has taken {n} bytes of it so far.
+== no_rights.c
+#include <sys/mman.h>
+int main(void)
+{
+    char *p = mmap(0, 8192, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p[100];
+}
+--
+SIGSEGV: main (no_rights.c:5) reads 1 byte at address {far}.
+  It's `p[100]`, and `p` is {far}.
+  `p` got what `mmap()` gave back in line 4.
+  Nobody may read or write there (PROT_NONE).
+== gone_again.c
+#include <sys/mman.h>
+int main(void)
+{
+    long *p = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    p[1] = 3;
+    munmap(p, 8192);
+    return (int)p[1];
+}
+--
+SIGSEGV: main (gone_again.c:7) reads 8 bytes at address {far}.
+  It's `p[1]`, and `p` is {far}.
+  `p` got what `mmap()` gave back in line 4.
+  No memory is there: the memory at {far} begins {n} bytes behind it.
+== short_file.c
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+int main(void)
+{
+    FILE *f = tmpfile();
+    ftruncate(fileno(f), 8192);
+    char *p = mmap(0, 8192, PROT_READ, MAP_SHARED, fileno(f), 0);
+    ftruncate(fileno(f), 100);
+    return p[5000];
+}
+--
+SIGBUS: main (short_file.c:10) reads 1 byte at address {far}.
+  It's `p[5000]`, and `p` is {far}.
+  `p` got what `mmap()` gave back in line 8.
+  That's byte 5000 of a file that's deleted, and the file ends before that.
+== optimized.c -O2
+#include <stddef.h>
+struct item { int size; struct item *next; };
+__attribute__((noinline)) static int follow(struct item *i)
+{
+    int s = 0;
+    while (i->size != 77) {
+        s += i->size;
+        i = i->next;
+    }
+    return s;
+}
+int main(int argc, char **argv)
+{
+    struct item last = {argc, NULL};
+    struct item first = {4, &last};
+    return follow(&first);
+}
+--
+SIGSEGV: follow (optimized.c:6) reads 4 bytes at address 0x0.
+  It's `i->size`, and `i` is a null pointer.
+  `i` got its value in line 7.
+== kept_in_an_int.c
+#include <stdlib.h>
+struct node { long a, b; };
+static unsigned known_as(struct node *n) { return (unsigned)(unsigned long)n; }
+static long read_it(unsigned number) { struct node *n = (struct node *)(unsigned long)number; return n->b; }
+int main(void)
+{
+    return read_it(known_as(calloc(1, sizeof(struct node))));
+}
+--
+SIGSEGV: read_it (kept_in_an_int.c:4) reads 8 bytes at address {*}.
+  It's `n->b`, and `n` is {*}.
+  `n` got `number` in line 4.
+  Only 32 of its 64 bits are left: {addr} would be in the heap.
+== nobody_declared_it.c -fno-pic -no-pie
+int get_place(void) { return 0x80001234; }
+int main(void)
+{
+    char *p = (char *)(long)get_place();
+    return *p;
+}
+--
+SIGSEGV: main (nobody_declared_it.c:5) reads 1 byte at address 0xffffffff80001234.
+  `p` is 0xffffffff80001234.
+  `p` got what `get_place()` gave back in line 4.
+  No memory has such an address.

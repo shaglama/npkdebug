@@ -1,0 +1,61 @@
+// `explain` and `info deadlocks` (plan doc 04 §5, WP-50).
+
+mod:words;
+
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/handles.npk".*;
+use "../io/text.npk".*;
+use "../value/value.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "./fault.npk".*;
+use "./reasons.npk".*;
+use "./locks.npk".*;
+use "./written.npk".*;
+
+// The program has ended. How it did is known for as long as no other one runs.
+func:tell_the_end = NIL(Desk->:d) never fails {
+    bool:by_signal = raw has_variable(d, "_exitsignal");
+    if (!by_signal && !(raw has_variable(d, "_exitcode"))) { drop wrong(d, Code.RunNoProgram, "The program is not being run."); pass NIL; }
+    int64:n = (raw number_in(d, raw variable_value(d, is (by_signal) : "_exitsignal" : "_exitcode"))) =>! int64;
+    if (!by_signal) { drop say(d, "The program came to its end by itself, with exit code "); drop say_number(d, n); drop say_line(d, "."); pass NIL; }
+    string:word = raw signal_word(n);
+    drop say(d, word);
+    drop say(d, " ended the program, and nothing is left of it. If `handle ");
+    drop say(d, word);
+    drop say_line(d, " stop` is said before, it stops there.");
+    pass NIL;
+};
+
+func:explain = NIL(Desk->:d, string:words) never fails {
+    if (words.len > 0i64) { drop wrong(d, Code.CliWords, "explain takes no words: it's about where the program stands."); pass NIL; }
+    if (!(raw runs(d))) { drop tell_the_end(d); pass NIL; }
+    bool:was = d.failed;
+    Explained:e = raw explain_here(d);
+    d.failed = was;
+    drop tell_who_wrote(d, @e);
+    drop say_line(d, e.head);
+    for (int64:i in 0i64...e.lines.count) { drop say(d, "  "); string:line = raw copy_of(e.lines[i]); drop say_line(d, line); }
+    pass NIL;
+};
+
+func:deadlocks = NIL(Desk->:d, string:words) never fails {
+    if (words.len > 0i64) { drop wrong(d, Code.CliWords, "info deadlocks takes no words: it's about all threads of the program."); pass NIL; }
+    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "The program is not being run."); pass NIL; }
+    List<Waiting_>:all = raw all_waiting(d);
+    for (int64:i in 0i64...all.count) { string:line = raw waiting_words(d, @all, i); drop say_line(d, line); }
+    string:circle = raw circle_words(d, @all);
+    if (circle.len > 0i64) { drop say_line(d, circle); }
+    else { drop say_line(d, is (all.count == 0i64) : "No thread waits for another one." : "They don't wait for each other in a circle."); }
+    pass NIL;
+};
+
+pub func:explain_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_EXPLAIN) { drop explain(d, words); },
+        (C_INFO_DEADLOCKS) { drop deadlocks(d, words); },
+        (*) { pass false; }
+    }
+    pass true;
+};

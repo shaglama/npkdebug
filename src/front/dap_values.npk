@@ -108,12 +108,6 @@ func:frame_words = string(Desk->:d, FrameId:f, FrameFormat->:w, int64:line, stri
     if (w.module && module_.len > 0i64) { drop put(@o, ", module "); drop put(@o, module_); }
     pass raw buf_take(@o);
 };
-func:module_of = string(Desk->:d, FrameId:f) never fails {
-    uint64:at = raw look_at(d, f);
-    for (int64:i in 0i64...d.run.libraries.count) { SharedLibrary:l = d.run.libraries[i]; if (at >= l.low && at < l.high) { pass raw copy_of(raw name_text(@d.s, l.path)); } }
-    ImageId:i = raw image_at(@d.s, at);
-    pass is (i.i == 0i64) : "" : raw copy_of(raw name_text(@d.s, d.s.images[i.i].path));
-};
 pub func:put_stack = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
     int64:first = raw number_in_json(j, a, "startFrame", 0i64);
     int64:most = raw number_in_json(j, a, "levels", 0i64);
@@ -154,7 +148,7 @@ pub func:put_stack = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
 // --- lists ------------------------------------------------------------------------------------------------------------------------------------
 
 // The parameters of a frame's function, or its other variables: those of the innermost block come first.
-func:entries_of = List<DieRef>(Desk->:d, FrameId:f, bool:parameters) never fails {
+pub func:entries_of = List<DieRef>(Desk->:d, FrameId:f, bool:parameters) never fails {
     List<DieRef>:out = raw list_init::<DieRef>(8i64);
     Scene:s = raw scene_of(d, f);
     List<DieRef>:blocks = raw blocks_of(d, @s);

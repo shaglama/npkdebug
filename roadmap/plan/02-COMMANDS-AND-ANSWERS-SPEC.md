@@ -27,7 +27,7 @@ Options have one dash or two, and a value behind `=` or as the next word.
 | `--return-child-result` | the exit code is the program's |
 | `--tape FILE` | open a recording (doc 04 §3) |
 | `--serve PLACE` | be the other side of `target remote` (doc 03 §11) |
-| `--report[=json]` | run the program, and explain its end (doc 04 §5) |
+| `--report=json` | run the program, and write how it ended and why (doc 04 §5) |
 | `--version`, `--help`, `--configuration` | say so, and end |
 
 With `-batch`, the exit code is 1 if the last command failed, or the start if no command follows. `-statistics`, `-data-directory` and the like, which are about gdb's insides, are taken and do nothing. `-P` and other options for Python are refused.
@@ -147,6 +147,7 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:a_line_back_into_a_folded_function` | A | gdb stops at the last instruction of a folded function, amid its line, and the next step leads past everything in front of it. `npkdebug` stops at the beginning of each line, as in other functions. |
 | `case:a_called_function_is_no_part_of_the_recording` | A | After `print leaf(3)`, gdb goes back into a function that the program itself has never called. |
 | `case:a_recording_has_no_limit` | D | gdb throws away all but the last 200,000 instructions, or as many as it's told to keep. `npkdebug` keeps the setting, and everything. |
+| `case:a_core_file_has_no_room` | A | The disk is full while a core file is written: gdb warns, and then says `Saved corefile`. Half a core file answers wrongly later on, so for `npkdebug` it's an error. |
 | `case:a_recording_is_kept_in_a_file` | C | `continue` and steps at the end of a recording that comes from a file: gdb ends with a fault of its own (17.1). `npkdebug` says that this is the end. |
 | `case:a_recording_from_a_file_does_nothing_for_real` | D | In both, a recording from a file can only be looked at. `npkdebug` says so when somebody changes a variable or calls a function. |
 | `case:a_recording_opens_without_its_program` | D | The file is npkdebug's own. It has the program's name and its memory, libraries included, so nothing else has to be given. gdb needs the program, and keeps a core file with what each instruction changed. |
@@ -166,6 +167,9 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:a_function_that_is_folded_in_has_calls_too` | D | The same. |
 | `case:a_condition_that_cant_be_worked_out_counts_as_false` | D | The same. At a breakpoint both stop there. |
 | `case:questions_need_a_recording` | D | All of these commands, without a recording. |
+| `case:the_reason_of_a_signal_is_told` | D | `explain` is a command of `npkdebug`'s own. gdb tells of the signal and the line. |
+| `case:where_nothing_is_wrong_nothing_is_said_to_be` | D | The same, where no signal came. |
+| `case:threads_that_wait_for_each_other_are_named` | D | `info deadlocks` is a command of `npkdebug`'s own. In gdb it takes a look at each thread, and into the C library's data. |
 | `case:a_page_that_was_opened_is_empty_in_a_file` | D | If the program opens such a page again (`MADV_GUARD_REMOVE`), it's empty in the file too, until something is written there. |
 | `case:a_breakpoint_at_a_chosen_function` | C | A function such as `strlen` is chosen by a resolver. In a program that binds all its names at the start, the resolver has done that before gdb looks, so gdb waits for it in vain. `npkdebug` reads what was chosen from the program's own table. |
 | `case:a_frame_that_goes_ends_frame_apply` | B | gdb goes on with another frame when the command let one go, and with `-c` it never ends. `npkdebug` ends there. |
@@ -283,7 +287,7 @@ The number, the address unless the frame is at the start of a line, the function
 
 ## 10. Messages
 
-An error is one line on standard error, in plain words, with the name or address it's about. It has a code, which MI, DAP and `--report` carry and which a terminal shows only with `set verbose on`.
+An error is one line on standard error, in plain words, with the name or address it's about. It has a code, which `--report` gives with it.
 
 | Code | Severity | Meaning |
 | :--- | :--- | :--- |

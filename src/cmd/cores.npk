@@ -126,7 +126,9 @@ pub func:core_file = NIL(Desk->:d, string:words) never fails {
 func:generate = NIL(Desk->:d, string:words) never fails {
     if (!(raw can_go(d))) { drop wrong(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass NIL; }
     string:name = is (words.len > 0i64) : raw unquoted(words) : raw numbered("core.", d.s.processes[d.s.here_process.i].id);
-    int64:r = raw write_core(d, name);
+    bool:begun = false;
+    int64:r = raw write_core(d, name, @begun);
+    if (r < 0i64 && begun) { drop wrong_name(d, Code.FileAccess, "'", name, "' can't be written: "); drop put(@d.said, raw errno_words(0i64 - r)); drop put_byte(@d.said, 46u8); pass NIL; }
     if (r < 0i64) { drop wrong_name(d, Code.FileAccess, "Failed to open '", name, "' for output."); pass NIL; }
     drop say(d, "Saved corefile ");
     drop say(d, name);

@@ -1,0 +1,429 @@
+Programs in which AddressSanitizer and its relatives find something (plan doc 04 §5). tests/explain.py says what the parts of this file are.
+Without a debugger they'd write a report of their own. The tests tell them to end with abort() then.
+
+== behind_a_piece.c -fsanitize=address
+#include <stdlib.h>
+#include <string.h>
+static int get(int *all, int i)
+{
+    return all[i];
+}
+int main(void)
+{
+    int *all = malloc(10 * sizeof *all);
+    memset(all, 0, 40);
+    return get(all, 10);
+}
+--
+AddressSanitizer: get (behind_a_piece.c:5) reads 4 bytes at address 0x7c3ff67e0038.
+  It's `all[i]`, and `all` is 0x7c3ff67e0010.
+  That's right behind a piece of 40 bytes from malloc().
+  `all` got `all` from main (behind_a_piece.c:11).
+  `all` got what `malloc()` gave back in line 9.
+core:
+AddressSanitizer: get (behind_a_piece.c:5) reads 4 bytes at address 0x7c3ff67e0038.
+  It's `all[i]`, and `all` is 0x7c3ff67e0010.
+  `all` got `all` from main (behind_a_piece.c:11).
+  `all` got what `malloc()` gave back in line 9.
+== given_back_before.c -fsanitize=address
+#include <stdlib.h>
+struct node { struct node *next; int value; };
+int main(void)
+{
+    struct node *first = malloc(sizeof *first);
+    first->value = 3;
+    free(first);
+    first->value = 4;
+    return 0;
+}
+--
+AddressSanitizer: main (given_back_before.c:8) writes 4 bytes to address 0x7c1ff67e0018.
+  It's `first->value`, and `first` is 0x7c1ff67e0010.
+  That memory was given back with free().
+  `first` got what `malloc()` gave back in line 5.
+core:
+AddressSanitizer: main (given_back_before.c:8) writes 4 bytes to address 0x7c1ff67e0018.
+  It's `first->value`, and `first` is 0x7c1ff67e0010.
+  `first` got what `malloc()` gave back in line 5.
+== index_on_the_stack.c -fsanitize=address
+int main(int argc, char **argv)
+{
+    int before[4] = {0}, all[3] = {1, 2, 3};
+    int i = argc + 2;
+    all[i] = 5;
+    return all[0] + before[0];
+}
+--
+AddressSanitizer: main (index_on_the_stack.c:5) writes 4 bytes to address 0x7bfff53f002c.
+  It's `all[i]`.
+  `all` has 3 elements, and `i` is 3.
+== index_of_a_table.c -fsanitize=address
+static int table[5] = {1, 2, 3, 4, 5};
+int main(int argc, char **argv)
+{
+    return table[argc + 5];
+}
+--
+AddressSanitizer: main (index_of_a_table.c:4) reads 4 bytes at address {addr}.
+  It's `table[argc + 5]`.
+  `table` has 5 elements, and `argc + 5` is 6.
+== block_is_over.c -fsanitize=address
+int main(void)
+{
+    int *at = 0;
+    {
+        int inner = 3;
+        at = &inner;
+    }
+    return *at;
+}
+--
+AddressSanitizer: main (block_is_over.c:8) reads 4 bytes at address 0x7bfff52f0020.
+  `at` is 0x7bfff52f0020.
+  That memory belonged to `inner`, whose block has come to its end.
+  `at` got its value in line 6.
+core:
+AddressSanitizer: main (block_is_over.c:8) reads 4 bytes at address 0x7bfff52f0020.
+  `at` is 0x7bfff52f0020.
+  `at` got its value in line 6.
+== too_long_a_name.c -fsanitize=address
+#include <string.h>
+int main(int argc, char **argv)
+{
+    char name[8];
+    strcpy(name, argc > 5 ? argv[1] : "longer than eight");
+    return name[0];
+}
+--
+AddressSanitizer: main (too_long_a_name.c:5) calls `strcpy()`, and that would use memory that it may not use.
+  `name` has room for 8 bytes.
+core:
+AddressSanitizer: main (too_long_a_name.c:5) calls `strcpy()`, and that would use memory that it may not use.
+== copied_beyond.c -fsanitize=address
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv)
+{
+    char *to = malloc(20);
+    char from[64] = "";
+    memcpy(to, from, 20 + argc);
+    return to[0];
+}
+--
+AddressSanitizer: main (copied_beyond.c:7) calls `memcpy()`, and that would use memory that it may not use.
+  It's about 21 bytes, and `to` has room for 20 bytes.
+  `to` got what `malloc()` gave back in line 5.
+core:
+AddressSanitizer: main (copied_beyond.c:7) calls `memcpy()`, and that would use memory that it may not use.
+== free_again.c -fsanitize=address
+#include <stdlib.h>
+int main(void)
+{
+    char *room = malloc(50);
+    free(room);
+    free(room);
+    return 0;
+}
+--
+AddressSanitizer: main (free_again.c:6) calls `free(room)`, and that memory was given back before.
+  `room` got what `malloc()` gave back in line 4.
+core:
+AddressSanitizer: main (free_again.c:6) calls `free(room)`, and that can't be given back.
+  `room` got what `malloc()` gave back in line 4.
+== last_element.cc -fsanitize=address
+#include <vector>
+int main()
+{
+    std::vector<int> all;
+    all.reserve(10);
+    all.push_back(1);
+    int *first = all.data();
+    return first[4];
+}
+--
+LeakSanitizer stopped the program at its end: it can't look for memory that nobody gave back while a debugger holds the program.
+  That's no fault of the program. `set environment ASAN_OPTIONS=detect_leaks=0` leaves it out.
+== clang_looks.c clang -fsanitize=address
+#include <stdlib.h>
+int main(void)
+{
+    long *all = calloc(4, sizeof *all);
+    all[-1] = 3;
+    free(all);
+    return 0;
+}
+--
+AddressSanitizer: main (clang_looks.c:5) writes 8 bytes to address 0x7c2ff6fe0038.
+  It's `all[-1]`, and `all` is 0x7c2ff6fe0040.
+  That's 8 bytes in front of a piece of memory from malloc().
+  `all` got what `calloc()` gave back in line 4.
+core:
+AddressSanitizer: main (clang_looks.c:5) writes 8 bytes to address 0x7c2ff6fe0038.
+  It's `all[-1]`, and `all` is 0x7c2ff6fe0040.
+  `all` got what `calloc()` gave back in line 4.
+== sum_checked.c -fsanitize=undefined
+int main(int argc, char **argv)
+{
+    int most = 2147483647;
+    return most + argc;
+}
+--
+UndefinedBehaviorSanitizer stopped main (sum_checked.c:4): an addition has a result that its type can't hold.
+  It's 2147483647 + 1, and the type is `int`.
+  `most` is 2147483647, and `argc` is 1.
+== shifted_too_far.c clang -fsanitize=undefined
+int main(int argc, char **argv)
+{
+    int by = 31 + argc;
+    return 1 << by;
+}
+--
+UndefinedBehaviorSanitizer stopped main (shifted_too_far.c:4): a shift is by more bits than there are, or of a negative number.
+  It's 1, shifted by 32, and the type is `int`.
+== null_member.c -fsanitize=undefined -fno-sanitize-recover=undefined
+struct wheel { int teeth, turns; };
+static int turns_of(struct wheel *w) { return w->turns; }
+int main(void)
+{
+    return turns_of(0);
+}
+--
+UndefinedBehaviorSanitizer stopped turns_of (null_member.c:2): a null pointer is used.
+  It's `w`, and it should lead to `struct wheel`.
+  `w` got 0 from main (null_member.c:5).
+== two_at_once.c -pthread -fsanitize=thread
+#include <pthread.h>
+#include <unistd.h>
+static long count;
+static volatile int turn;
+/* The sanitizer doesn't see that one waits for the other, so it's the same each time, and still a mistake */
+__attribute__((no_sanitize_thread, noinline)) static void say(int n) { turn = n; }
+__attribute__((no_sanitize_thread, noinline)) static void wait_for(int n) { while (turn < n) usleep(1000); }
+static void *first(void *arg)
+{
+    count = 1;
+    say(1);
+    wait_for(2);
+    return arg;
+}
+static void *second(void *arg)
+{
+    wait_for(1);
+    count++;
+    say(2);
+    return arg;
+}
+int main(void)
+{
+    pthread_t a, b;
+    pthread_create(&a, 0, first, 0);
+    pthread_create(&b, 0, second, 0);
+    pthread_join(a, 0);
+    pthread_join(b, 0);
+    return 0;
+}
+--
+ThreadSanitizer: second (two_at_once.c:18) reads 8 bytes at address {addr}.
+  It's `count`.
+  Another thread uses the same memory, and nothing keeps the two apart.
+== nobody_has_set_it.c clang -fsanitize=memory
+#include <stdlib.h>
+int main(void)
+{
+    int *all = malloc(4 * sizeof *all);
+    if (all[2] > 3)
+        return 1;
+    return 0;
+}
+--
+MemorySanitizer: main (nobody_has_set_it.c:5) does something that depends on memory that nobody has set.
+== freed_in_the_middle.c -fsanitize=address
+#include <stdlib.h>
+int main(void)
+{
+    int *all = calloc(8, sizeof *all);
+    int *at = all + 3;
+    free(at);
+    return 0;
+}
+--
+AddressSanitizer: main (freed_in_the_middle.c:6) calls `free(at)`, and `at` isn't what malloc() gave.
+  `at` is 12 bytes behind the beginning of a piece from malloc().
+  `at` got `&all[3]` in line 5.
+core:
+AddressSanitizer: main (freed_in_the_middle.c:6) calls `free(at)`, and that can't be given back.
+  `at` got `&all[3]` in line 5.
+== freed_a_variable.c -fsanitize=address
+#include <stdlib.h>
+int main(int argc, char **argv)
+{
+    long here[4] = {argc};
+    long *at = argc > 3 ? malloc(8) : here;
+    free(at);
+    return 0;
+}
+--
+AddressSanitizer: main (freed_a_variable.c:6) calls `free(at)`, and `at` isn't what malloc() gave.
+  `at` leads to the variable `here`.
+core:
+AddressSanitizer: main (freed_a_variable.c:6) calls `free(at)`, and that can't be given back.
+== no_zero_at_the_end.c -fsanitize=address
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+int main(void)
+{
+    char *word = malloc(5), all[40];
+    memcpy(word, "seven", 5);
+    strcpy(all, word);
+    puts(all);
+    return 0;
+}
+--
+AddressSanitizer: main (no_zero_at_the_end.c:8) calls `strcpy()`, and that would use memory that it may not use.
+  `word` has room for 5 bytes.
+  No zero ends the text that's there.
+  `word` got what `malloc()` gave back in line 6.
+core:
+AddressSanitizer: main (no_zero_at_the_end.c:8) calls `strcpy()`, and that would use memory that it may not use.
+== from_what_was_freed.c -fsanitize=address
+#include <stdlib.h>
+#include <string.h>
+int main(void)
+{
+    char *from = malloc(30), *to = malloc(30);
+    memset(from, 0, 30);
+    free(from);
+    memcpy(to, from, 30);
+    return to[2];
+}
+--
+AddressSanitizer: main (from_what_was_freed.c:8) calls `memcpy()`, and that would use memory that it may not use.
+  It's about 30 bytes.
+  `from` is 0x7c2ff67e0040.
+  That memory was given back with free().
+  `from` got what `malloc()` gave back in line 5.
+core:
+AddressSanitizer: main (from_what_was_freed.c:8) calls `memcpy()`, and that would use memory that it may not use.
+== one_behind_the_other.c -fsanitize=address
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv)
+{
+    char path[12] = "/home/";
+    strcat(path, argc > 4 ? argv[1] : "somebody");
+    puts(path);
+    return 0;
+}
+--
+AddressSanitizer: main (one_behind_the_other.c:6) calls `strcat()`, and that would use memory that it may not use.
+  `path` has room for 12 bytes.
+core:
+AddressSanitizer: main (one_behind_the_other.c:6) calls `strcat()`, and that would use memory that it may not use.
+== after_the_return.c -fsanitize=address
+static int *kept;
+static void keep(int n)
+{
+    int own = n;
+    kept = &own;
+}
+int main(void)
+{
+    keep(4);
+    return *kept;
+}
+--
+AddressSanitizer: main (after_the_return.c:10) reads 4 bytes at address 0x7bfff52f0020.
+  `kept` is 0x7bfff52f0020.
+  That memory belonged to `own` in keep, and that has come to its end.
+== a_loop_too_long.c -O2 -fsanitize=address
+#include <stdio.h>
+static int table[16];
+__attribute__((noinline)) static int sum(const int *all, int n)
+{
+    int s = 0;
+    for (int i = 0; i <= n; i++)
+        s += all[i];
+    return s;
+}
+int main(int argc, char **argv)
+{
+    printf("%d\n", sum(table, 15 + argc));
+    return 0;
+}
+--
+AddressSanitizer: sum (a_loop_too_long.c:7) reads 4 bytes at a place that it may not use.
+== index_under_a_check.c -fsanitize=undefined -fno-sanitize-recover=undefined
+int main(int argc, char **argv)
+{
+    int all[3] = {1, 2, 3};
+    return all[argc + 2];
+}
+--
+UndefinedBehaviorSanitizer stopped main (index_under_a_check.c:4): an index is out of the array's bounds.
+  The index is 3, and the type of the array is `int [3]`.
+== divided_by_none.c -fsanitize=integer-divide-by-zero -fno-sanitize-recover=all
+int main(int argc, char **argv)
+{
+    int people = argc - 1;
+    return 12 / people;
+}
+--
+UndefinedBehaviorSanitizer stopped main (divided_by_none.c:4): a division by zero.
+  It's 12 divided by 0, and the type is `int`.
+  `people` is 0.
+== at_an_odd_place.c clang -fsanitize=undefined
+#include <string.h>
+int main(int argc, char **argv)
+{
+    char bytes[16] = "0123456789abcde";
+    int *number = (int *)(bytes + argc);
+    if ((unsigned long)number % 4 == 0)
+        number = (int *)(bytes + argc + 1);
+    return *number;
+}
+--
+UndefinedBehaviorSanitizer stopped main (at_an_odd_place.c:8): a pointer leads to where its type can't lie.
+  `number` is {far}, and `int` needs a multiple of 4.
+  `number` got its value in line 5.
+== neither_true_nor_false.c clang -fsanitize=undefined
+#include <string.h>
+int main(int argc, char **argv)
+{
+    _Bool ready;
+    memset(&ready, 4 + argc, 1);
+    return ready ? 3 : 4;
+}
+--
+UndefinedBehaviorSanitizer stopped main (neither_true_nor_false.c:6): a variable has a number that its type doesn't have.
+  It's 5, and the type is `_Bool`.
+== least_of_all.c -fsanitize=undefined
+int main(int argc, char **argv)
+{
+    int n = -2147483647 - argc, m = -n;
+    return m;
+}
+--
+UndefinedBehaviorSanitizer stopped main (least_of_all.c:3): a number has no negative in its type.
+  It's -2147483648, and the type is `int`.
+  `n` is -2147483648.
+== no_room_at_all.c -fsanitize=undefined
+int main(int argc, char **argv)
+{
+    int n = 1 - argc;
+    char room[n];
+    return sizeof room;
+}
+--
+UndefinedBehaviorSanitizer stopped main (no_room_at_all.c:4): the length of an array is zero or negative.
+  It's 0, and the type is `int`.
+  `n` is 0.
+== large_for_an_int.c -fsanitize=float-cast-overflow
+int main(int argc, char **argv)
+{
+    double far = 1e12 * argc;
+    return (int)far;
+}
+--
+UndefinedBehaviorSanitizer stopped main (large_for_an_int.c:4): a floating-point number is too large for the whole number that it should become.
+  It has the type `double`, and should become `int`.

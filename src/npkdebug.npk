@@ -31,6 +31,7 @@ use "./front/mi.npk".*;
 use "./front/dap.npk".*;
 use "./front/front_store.npk".*;
 use "./cmd/tape_commands.npk".*;
+use "./explain/report.npk".*;
 
 // Writes one text to standard output or standard error, and ends.
 func:say_and_end = NIL(string:text, int64:file) never fails {
@@ -102,6 +103,11 @@ async func:main = int32(cstring[]:argv) {
     if (!d.s.options.quiet && !d.s.options.batch) { drop say_line(@d, GREETING); }
     drop take_options(@d);
     drop read_own_settings(@d);
+    int64:report_to = 0i64 - 1i64;
+    if (d.s.options.interface == Interface.Report) {
+        report_to = raw report_begin();
+        if (report_to < 0i64) { drop say_and_end("npkdebug: there's no standard output for the report", 2i64); drop desk_free(@d); exit EXIT_USAGE; }
+    }
     drop do_work(@d, true);
     if (d.s.options.program.len > 0i64 && !d.quit) {
         string:program = raw copy_of(string_from_bytes(d.s.options.program.ptr, d.s.options.program.len));
@@ -145,6 +151,7 @@ async func:main = int32(cstring[]:argv) {
     drop do_work(@d, false);
     if (d.front.kind == Front.Machine && !d.quit) { drop serve_machine(@d); }
     else if (d.front.kind == Front.Adapter) { if (!d.quit) { drop serve_adapter(@d); } }
+    else if (report_to >= 0i64) { drop report(@d, report_to); }
     else if (!d.s.options.batch && !d.quit) { drop listen(@d); }
     drop leave_all(@d);
     drop write_out(@d);

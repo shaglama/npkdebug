@@ -1,0 +1,705 @@
+// Why the program stands where it does, if it isn't for an address (plan doc 04 §5, WP-50): a division, an instruction that isn't one, an
+// abort and who asked for it, an exception that nobody caught, and signals from outside.
+//
+// Whoever gives up leaves a trace: a message that the C library keeps for core files, a function of the C++ library that's being run, or
+// what a function was called with. Each is looked for, and if there's none, only what's seen is said.
+
+mod:reasons;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/paths.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../insn/decode.npk".*;
+use "../target/core.npk".*;
+use "../target/target.npk".*;
+use "../live/trace.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/places.npk".*;
+use "../lang/cpp_names.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../source/spots.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/print_value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/eval.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/framing.npk".*;
+use "../cmd/proc.npk".*;
+use "../run/stops.npk".*;
+use "../run/run_store.npk".*;
+use "./origin.npk".*;
+use "./before.npk".*;
+use "./fault.npk".*;
+use "./locks.npk".*;
+use "./sanitizers.npk".*;
+use "../lang/npk.npk".*;
+use "../lang/exceptions.npk".*;
+
+// --- helpers ----------------------------------------------------------------------------------------------------------------------------------------
+
+func:front_of = string(SignalHere:s) never fails { pass string_concat(raw signal_word(s.signal), ": "); };
+// The innermost frame of a function, by the beginning of its name, up to `(` or the end. NO_FRAME if it isn't being run.
+func:frame_of = FrameId(Desk->:d, string:name) never fails {
+    for (int64:level in 0i64...40i64) {
+        if (!(raw has_frame(d, level))) { break; }
+        string:own = raw frame_function(d, FrameId{ i: level + 1i64 });
+        if (!(raw begins(own, name))) { continue; }
+        uint8:c = raw byte_at(own, name.len);
+        if (own.len == name.len || c == 40u8 || c == 64u8) { pass FrameId{ i: level + 1i64 }; }
+    }
+    pass NO_FRAME;
+};
+func:frame_behind = FrameId(Desk->:d, FrameId:f) never fails { pass is (f.i != 0i64 && (raw has_frame(d, f.i))) : FrameId{ i: f.i + 1i64 } : NO_FRAME; };
+func:word_at_ = RegSaid(Desk->:d, uint64:address) never fails {
+    Block:b = Block{ at: d.b.at + 64592i64, len: 8i64 };
+    if ((raw memory(d, address, b, 0i64, 8i64)) != 8i64) { pass RegSaid{ good: false, value: 0u64 }; }
+    pass RegSaid{ good: true, value: raw get64(b, 0i64) };
+};
+// A value of the program as `print` shows it, or nothing. Only names, members and numbers come here: nothing in the program is run or changed.
+func:shown_value = string(Desk->:d, string:words, FrameId:f, int64:most) never fails {
+    bool:was = d.failed;
+    d.failed = false;
+    Mark:mark = raw values_mark(d);
+    ValueId:v = raw value_in_scene(d, words, raw scene_of(d, f));
+    string:said = "";
+    if (!d.failed && v.i != NO_VALUE.i) {
+        Look:l = raw look_now(d);
+        Buf:o = raw buf_new();
+        bool:colours = d.uncoloured;
+        int64:width = d.wrap_width;
+        d.uncoloured = true;
+        d.wrap_width = 0i64;
+        drop put_value(d, @o, v, @l);
+        d.uncoloured = colours;
+        d.wrap_width = width;
+        if (!d.failed && o.len <= most) { said = raw buf_take(@o); } else { drop buf_free(@o); }
+    }
+    drop values_drop(d, mark);
+    d.failed = was;
+    pass said;
+};
+// The names in an expression with what they are now: for `n < room->size` it's n and room->size. What calls a function isn't asked for.
+func:say_values = NIL(Desk->:d, Explained->:e, string:words, FrameId:f) never fails {
+    int64:at = 0i64;
+    int64:told = 0i64;
+    List<string>:seen = raw list_init::<string>(4i64);
+    while (at < words.len && told < 5i64) unbounded {          // each round takes a byte or more
+        uint8:c = raw byte_at(words, at);
+        if (c == 34u8 || c == 39u8) {
+            at = at + 1i64;
+            while (at < words.len) decreases words.len - at { if ((raw byte_at(words, at)) == c) { break; } at = at + 1i64; }
+            at = at + 1i64;
+            continue;
+        }
+        if (raw is_digit(c)) { while (at < words.len) decreases words.len - at { if (!(raw is_word(raw byte_at(words, at)))) { break; } at = at + 1i64; } continue; }
+        if (!(raw starts_name(c))) { at = at + 1i64; continue; }
+        int64:from_ = at;
+        bool:plain = true;
+        while (at < words.len) decreases words.len - at {
+            uint8:x = raw byte_at(words, at);
+            uint8:y = raw byte_at(words, at + 1i64);
+            if (raw is_word(x)) { at = at + 1i64; continue; }
+            if (x == 46u8 && (raw starts_name(y))) { at = at + 1i64; continue; }
+            if (((x == 45u8 && y == 62u8) || (x == 58u8 && y == 58u8)) && (raw starts_name(raw byte_at(words, at + 2i64)))) { at = at + 2i64; if (at > words.len) { at = words.len; } continue; }
+            if (x == 91u8) {
+                int64:close = raw find_byte(words, 93u8, at);
+                if (close < 0i64) { break; }
+                // An index may have a function in it
+                if ((raw find_byte(raw copy_of(raw part(words, at, close)), 40u8, 0i64)) >= 0i64) { plain = false; }
+                at = close + 1i64;
+                continue;
+            }
+            break;
+        }
+        int64:next = at;
+        while (next < words.len) decreases words.len - next { if ((raw byte_at(words, next)) != 32u8) { break; } next = next + 1i64; }
+        if (!plain || (raw byte_at(words, next)) == 40u8) { continue; }
+        string:own = raw copy_of(raw part(words, from_, at));
+        bool:again = false;
+        for (int64:i in 0i64...seen.count) { if (raw same(seen[i], own)) { again = true; } }
+        if (again || (raw same(own, "sizeof")) || (raw same(own, "true")) || (raw same(own, "false")) || (raw same(own, "nullptr")) || (raw same(own, "NULL"))) { continue; }
+        drop list_push(@seen, raw copy_of(own));
+        string:said = raw shown_value(d, own, f, 80i64);
+        if (said.len == 0i64 || (raw same(said, own)) || (raw byte_at(said, 0i64)) == 123u8) { continue; }
+        drop tell_more(e, raw joined3(raw code_of(own), " is ", string_concat(said, ".")));
+        told = told + 1i64;
+    }
+    pass NIL;
+};
+
+// --- an instruction that can't be done ----------------------------------------------------------------------------------------------------------------
+
+func:insn_at = Insn(Desk->:d, uint64:pc) never fails {
+    Block:b = raw block_new(16i64);
+    drop block_clear(b, 0i64, 16i64);
+    int64:got = raw memory(d, pc, b, 0i64, 15i64);
+    Insn:n = raw decode(b, 0i64, got);
+    drop block_free(@b);
+    pass n;
+};
+func:number_of_operand = RegSaid(Desk->:d, Insn->:n, uint64:pc, int64:size) never fails {
+    RegSaid:bad = RegSaid{ good: false, value: 0u64 };
+    uint64:all = 0u64;
+    if (n.memory) {
+        RegSaid:at = raw place_of_operand(d, n, pc);
+        if (!at.good) { pass bad; }
+        Block:b = Block{ at: d.b.at + 64592i64, len: 8i64 };
+        drop put64(b, 0i64, 0u64);
+        if ((raw memory(d, at.value, b, 0i64, size)) != size) { pass bad; }
+        all = raw get64(b, 0i64);
+    }
+    else {
+        int64:r = raw as_register(n.rm);
+        if (r < 0i64) { pass bad; }
+        bool:second = size == 1i64 && n.rex < 0i64 && n.rm >= 4i64 && n.rm < 8i64;
+        all = raw register_of_frame(d, is (second) : raw as_register(n.rm - 4i64) : r);
+        if (second) { all = all >> 8u64; }
+    }
+    pass RegSaid{ good: true, value: is (size >= 8i64) : all : all & ((1u64 << ((size * 8i64) =>! uint64)) - 1u64) };
+};
+func:explain_division = NIL(Desk->:d, Explained->:e, SignalHere:s) never fails {
+    uint64:pc = d.s.frames[1i64].pc;
+    string:front = string_concat(raw front_of(s), raw who_did(d, e.frame));
+    if (s.code >= FPE_FLTDIV && s.code <= FPE_FLTINV) {
+        string[5]:words = [" divides a floating-point number by zero.", " gets a floating-point number that's too large.", " gets a floating-point number that's too small.", " gets a floating-point number that had to be rounded.", " does something with floating-point numbers that has no result."];
+        e.cause = "floating-point";
+        e.head = string_concat(front, string_from_bytes(words[s.code - FPE_FLTDIV].ptr, words[s.code - FPE_FLTDIV].len));
+        drop tell_more(e, "It comes as a signal because the program wants it so: see feenableexcept().");
+        pass NIL;
+    }
+    Insn:n = raw insn_at(d, pc);
+    int64:o = n.line;
+    bool:divides = n.good && (o == 0F6hexi64 || o == 0F7hexi64) && (n.reg & 7i64) >= 6i64;
+    if (!divides) { e.head = string_concat(front, " did something with numbers that can't be done."); pass NIL; }
+    bool:has_sign = (n.reg & 7i64) == 7i64;
+    int64:size = is (o == 0F6hexi64) : 1i64 : is (n.wide) : 8i64 : is (n.has_66) : 2i64 : 4i64;
+    RegSaid:by = raw number_of_operand(d, @n, pc, size);
+    Meant_:m = Meant_{ pointer: false, text: false, has_sign: has_sign, size: size, points_to: 1i64 };
+    string:whole_ = "";
+    string:part_ = "";
+    Search:q = raw search_begin(d, FrameId{ i: 1i64 }, pc);
+    if (q.good && size >= 4i64) {
+        part_ = raw words_for_sum(d, @q, raw of_operand(d, @q, q.here_, @n, size, 0i64), m);
+        whole_ = raw words_for_sum(d, @q, raw register_before(d, @q, q.here_, RAX, 1i64), m);
+    }
+    bool:zero = by.good && by.value == 0u64;
+    if (zero) { e.cause = "division-by-zero"; e.head = string_concat(front, " divides by zero."); }
+    else {
+        e.cause = "division-overflow";
+        int64:low = (raw extended(raw register_of_frame(d, RAX), size, 8i64)) =>! int64;
+        int64:under = (raw extended(by.value, size, 8i64)) =>! int64;
+        if (by.good && has_sign && under == 0i64 - 1i64 && size >= 4i64) { e.head = string_concat(front, string_concat(raw joined3(" divides ", raw count_of(low), " by -1, and the result is too large for "), string_concat(raw bytes_of(size), "."))); }
+        else { e.head = string_concat(front, raw joined3(" divides, and the result is too large for ", raw bytes_of(size), ".")); }
+    }
+    string:number = raw count_of((raw extended(by.value, size, 8i64)) =>! int64);
+    if (part_.len > 0i64 && !(raw same(part_, number))) {
+        string:what = raw joined3(", and ", part_, raw joined3(" is ", number, "."));
+        if (whole_.len > 0i64) { drop tell_more(e, string_concat(raw joined3("It divides ", whole_, " by "), string_concat(part_, what))); }
+        else { drop tell_more(e, raw joined3("It divides by ", part_, what)); }
+        e.culprit = raw copy_of(part_);
+    }
+    else if (whole_.len > 0i64) { drop tell_more(e, string_concat(raw joined3("It divides ", whole_, " by "), string_concat(number, "."))); }
+    if (q.good && by.good && size >= 4i64) {
+        Sum:sum = raw of_operand(d, @q, q.here_, @n, size, 0i64);
+        if (sum.good && sum.count == 1i64 && sum.number == 0u64 && sum.times[0i64] == 1u64) {
+            int64:k = sum.terms[0i64];
+            if (q.terms[k].is_plain && q.terms[k].variable.of.i != 0i64) { drop tell_where_it_got(d, @e.lines, @q, Named_{ entry: q.terms[k].variable, frame: q.terms[k].frame }, by.value); }
+        }
+    }
+    drop search_end(@q);
+    pass NIL;
+};
+
+func:explain_illegal = NIL(Desk->:d, Explained->:e, SignalHere:s) never fails {
+    uint64:pc = d.s.frames[1i64].pc;
+    string:front = string_concat(raw front_of(s), raw who_did(d, e.frame));
+    Insn:n = raw insn_at(d, pc);
+    // Clang puts the reason into the name of a function that it only pretends to have folded in there
+    string:own = raw frame_function(d, FrameId{ i: 1i64 });
+    string:mark = "__clang_trap_msg$";
+    if (raw begins(own, mark)) {
+        int64:at = raw find_byte(own, 36u8, mark.len);
+        string:category = raw copy_of(raw part(own, mark.len, is (at < 0i64) : own.len : at));
+        string:text = is (at < 0i64) : "" : raw copy_of(raw from(own, at + 1i64));
+        FrameId:outer = raw frame_behind(d, FrameId{ i: 1i64 });
+        e.cause = "sanitizer";
+        e.head = string_concat(raw front_of(s), raw joined3(raw place_of_frame(d, outer), " stops by itself: ", string_concat(raw joined3(category, is (text.len > 0i64 && category.len > 0i64) : ", " : "", text), ".")));
+        pass NIL;
+    }
+    if (n.good && n.line == 1B9hexi64 && n.memory && n.base == 0i64) {
+        int64:kind = n.disp & 255i64;
+        e.cause = "sanitizer";
+        string:what = raw check_words(kind);
+        if (what.len > 0i64) { e.head = string_concat(front, raw joined3(" stops by itself: ", what, ".")); }
+        else { e.head = string_concat(front, raw joined3(" stops by itself: Clang's sanitizer found something, number ", raw count_of(kind), ".")); }
+        drop tell_more(e, "The check is from -fsanitize with -fsanitize-trap.");
+        pass NIL;
+    }
+    if (n.good && n.line == 10Bhexi64) {
+        e.cause = "trap";
+        e.head = string_concat(front, " stops by itself, with the instruction ud2.");
+        drop tell_more(e, "Compilers put it where the program calls __builtin_trap(), where a check failed, and where nobody should ever come.");
+        pass NIL;
+    }
+    if (!n.good) { e.cause = "not-code"; e.head = string_concat(front, " came to bytes that are no instruction."); pass NIL; }
+    e.cause = "unknown-instruction";
+    e.head = string_concat(front, " runs an instruction that this processor doesn't know.");
+    pass NIL;
+};
+func:explain_trap = NIL(Desk->:d, Explained->:e, SignalHere:s) never fails {
+    uint64:pc = d.s.frames[1i64].pc;
+    Block:b = Block{ at: d.b.at + 64592i64, len: 8i64 };
+    bool:by_int3 = pc > 0u64 && (raw memory(d, pc -% 1u64, b, 0i64, 1i64)) == 1i64 && (raw get8(b, 0i64)) == 0CChexu8;
+    string:front = string_concat(raw front_of(s), raw who_did(d, e.frame));
+    if (by_int3) { e.cause = "breakpoint-of-its-own"; e.head = string_concat(front, " has a breakpoint of its own there, the instruction int3."); pass NIL; }
+    e.head = string_concat(front, " got the signal of a debugger.");
+    pass NIL;
+};
+
+// --- an exception of C++ ------------------------------------------------------------------------------------------------------------------------------
+
+struct:Thrown_ = { bool:good; uint64:at; uint64:info; FrameId:frame; };
+func:mangled_type = string(Desk->:d, uint64:info) never fails {
+    RegSaid:name = raw word_at_(d, info +% 8u64);
+    if (!name.good) { pass ""; }
+    string:t = raw text_from(d, name.value, 400i64);
+    pass is ((raw byte_at(t, 0i64)) == 42u8) : raw copy_of(raw from(t, 1i64)) : raw copy_of(t);
+};
+func:readable_type = string(Desk->:d, string:mangled) never fails {
+    if (mangled.len == 0i64) { pass ""; }
+    string:front = "typeinfo for ";
+    string:said = raw readable(d, string_concat("_ZTI", mangled), false);
+    pass is (raw begins(said, front)) : raw copy_of(raw from(said, front.len)) : "";
+};
+// In which part of an exception the text is that one of the standard library's kinds has, or -1.
+func:text_within = int64(Desk->:d, uint64:info, int64:depth) never fails {
+    if (depth > 12i64) { pass 0i64 - 1i64; }
+    string:name = raw mangled_type(d, info);
+    if (name.len == 0i64) { pass 0i64 - 1i64; }
+    if ((raw same(name, "St13runtime_error")) || (raw same(name, "St11logic_error"))) { pass 8i64; }
+    // What describes a type is of one of three kinds: without a base, with one, and with several
+    RegSaid:kind = raw word_at_(d, info);
+    if (!kind.good) { pass 0i64 - 1i64; }
+    Named:y = raw symbol_at(@d.s, @d.f, kind.value, false);
+    if (y.symbol.i == 0i64) { pass 0i64 - 1i64; }
+    string:own = raw symbol_name(@d.s, @d.f, y.image, y.symbol);
+    if ((raw find(own, "__si_class_type_info", 0i64)) >= 0i64) {
+        RegSaid:base = raw word_at_(d, info +% 16u64);
+        pass is (base.good) : raw text_within(d, base.value, depth + 1i64) : 0i64 - 1i64;
+    }
+    if ((raw find(own, "__vmi_class_type_info", 0i64)) >= 0i64) {
+        RegSaid:count = raw word_at_(d, info +% 16u64);
+        if (!count.good) { pass 0i64 - 1i64; }
+        int64:n = (count.value >> 32u64) =>! int64;
+        for (int64:i in 0i64...(is (n > 16i64) : 16i64 : n)) {
+            RegSaid:base = raw word_at_(d, info +% 24u64 +% ((i * 16i64) =>! uint64));
+            RegSaid:how = raw word_at_(d, info +% 32u64 +% ((i * 16i64) =>! uint64));
+            if (!base.good || !how.good || (how.value & 1u64) != 0u64) { continue; }
+            int64:inner = raw text_within(d, base.value, depth + 1i64);
+            if (inner >= 0i64) { pass inner + ((how.value >> 8u64) =>! int64); }
+        }
+    }
+    pass 0i64 - 1i64;
+};
+// What the exception says of itself, as a sentence, or nothing.
+func:say_exception = NIL(Desk->:d, Explained->:e, Thrown_:t, string:type) never fails {
+    int64:at = raw text_within(d, t.info, 0i64);
+    if (at >= 0i64) {
+        RegSaid:p = raw word_at_(d, t.at +% (at =>! uint64));
+        string:text = is (p.good) : raw text_from(d, p.value, 300i64) : "";
+        if (text.len > 0i64) { drop tell_more(e, raw joined3("It says \"", text, "\".")); pass NIL; }
+    }
+    string:said = raw shown_value(d, string_concat(raw joined3("*((", type, ") *) "), raw hex_of(t.at)), t.frame, 200i64);
+    if (said.len == 0i64) { said = raw shown_value(d, string_concat(raw joined3("*(", type, " *) "), raw hex_of(t.at)), t.frame, 200i64); }
+    if (said.len > 0i64) { drop tell_more(e, raw joined3("It's ", said, ".")); }
+    pass NIL;
+};
+// The exception that the program can't go on with: from the call of `__cxa_throw`, if it's still there, or from its head, whose first
+// word says which compiler threw it, and which the library's functions have on the stack.
+func:thrown_here = Thrown_(Desk->:d, FrameId:ends) never fails {
+    Thrown_:t = Thrown_{ good: false, at: 0u64, info: 0u64, frame: NO_FRAME };
+    FrameId:f = raw frame_of(d, "__cxa_throw");
+    if (f.i != 0i64) {
+        FrameId:outer = raw frame_behind(d, f);
+        if (outer.i != 0i64) {
+            Argument_:at = raw argument_in(d, outer, 0i64, POINTER_MEANT);
+            Argument_:info = raw argument_in(d, outer, 1i64, POINTER_MEANT);
+            t.frame = outer;
+            if (at.known && info.known) { pass Thrown_{ good: true, at: at.number, info: info.number, frame: outer }; }
+        }
+    }
+    uint64:sp = raw register_of_frame(d, RSP);
+    Block:b = raw block_new(16384i64);
+    int64:got = raw memory(d, sp, b, 0i64, 16384i64);
+    for (int64:i in 0i64...got / 8i64) {
+        uint64:p = raw get64(b, i * 8i64);
+        if (p < 65536u64 || p % 16u64 != 0u64 || p >= (1u64 << 47u64)) { continue; }
+        RegSaid:kind = raw word_at_(d, p);
+        if (!kind.good || ((kind.value >> 8u64) != (474E5543432B2B00hexu64 >> 8u64) && (kind.value >> 8u64) != (434C4E47432B2B00hexu64 >> 8u64))) { continue; }
+        RegSaid:info = raw word_at_(d, p -% 80u64);
+        if (!info.good) { continue; }
+        string:name = raw mangled_type(d, info.value);
+        if (name.len == 0i64) { continue; }
+        t = Thrown_{ good: true, at: p +% 32u64, info: info.value, frame: is (t.frame.i != 0i64) : t.frame : ends };
+        break;
+    }
+    drop block_free(@b);
+    pass t;
+};
+func:explain_terminate = NIL(Desk->:d, Explained->:e, SignalHere:s, FrameId:ends) never fails {
+    string:front = raw front_of(s);
+    string:place = is (e.frame.i != 0i64) : raw place_of_frame(d, e.frame) : "the program";
+    // A thread that still runs ends the program when its object goes away
+    for (int64:i in ends.i...ends.i + 5i64) {
+        if (!(raw has_frame(d, i))) { break; }
+        string:by = raw frame_function(d, FrameId{ i: i + 1i64 });
+        if (!(raw begins(by, "std::thread::"))) { continue; }
+        e.cause = "thread-not-joined";
+        e.head = string_concat(front, string_concat(place, is ((raw find(by, "~thread", 0i64)) >= 0i64) : " lets go of a std::thread that hasn't been joined or detached." : " puts something else into a std::thread that hasn't been joined or detached."));
+        pass NIL;
+    }
+    Thrown_:t = raw thrown_here(d, e.frame);
+    if (t.good) {
+        string:type = raw readable_type(d, raw mangled_type(d, t.info));
+        e.cause = "uncaught-exception";
+        FrameId:thrower = raw frame_behind(d, raw frame_of(d, "__cxa_throw"));
+        string:shown = is (type.len > 0i64) : raw code_of(type) : "exception";
+        // It may have been thrown by a function of a library
+        string:called = is (thrower.i != 0i64 && e.frame.i > thrower.i && d.frames[thrower.i].physical < e.frame.i) : raw name_of_called(d, e.frame) : "";
+        if (called.len > 0i64) { place = string_concat(raw joined3(raw code_of(string_concat(called, "()")), ", called by ", place), ","); }
+        bool:stopped = (raw frame_of(d, "__cxa_call_terminate")).i != 0i64 || (raw frame_of(d, "__clang_call_terminate")).i != 0i64;
+        if (thrower.i != 0i64) { e.head = string_concat(front, string_concat(raw joined3("nobody caught the ", shown, " that "), string_concat(place, " threw."))); }
+        else { e.head = string_concat(front, string_concat(raw joined3("nobody caught a ", shown, ", and "), raw joined3("it came to ", place, "."))); }
+        if (type.len > 0i64) { drop say_exception(d, e, t, type); }
+        if (stopped) { drop tell_more(e, "One of the functions that it came through lets no exception out (noexcept, or a destructor)."); }
+        pass NIL;
+    }
+    e.cause = "terminate";
+    e.head = string_concat(front, raw joined3("the C++ library gave up in ", place, " (std::terminate)."));
+    pass NIL;
+};
+
+// --- abort ------------------------------------------------------------------------------------------------------------------------------------------------
+
+// The last words of the C library. It keeps them for whoever looks at a core file.
+func:last_words = string(Desk->:d) never fails {
+    Named:y = raw symbol_named(@d.s, @d.f, "__abort_msg");
+    if (y.symbol.i == 0i64) { pass ""; }
+    RegSaid:p = raw word_at_(d, y.address);
+    if (!p.good || p.value == 0u64) { pass ""; }
+    string:t = raw text_from(d, p.value +% 4u64, 2000i64);
+    int64:n = t.len;
+    while (n > 0i64) decreases n { if ((raw byte_at(t, n - 1i64)) != 10u8) { break; } n = n - 1i64; }
+    pass raw copy_of(raw part(t, 0i64, n));
+};
+func:explain_assertion = NIL(Desk->:d, Explained->:e, SignalHere:s, string:words, FrameId:f) never fails {
+    e.cause = "assertion";
+    e.expression = raw copy_of(words);
+    string:place = is (f.i != 0i64) : raw place_of_frame(d, f) : "the program";
+    e.head = string_concat(raw front_of(s), string_concat(raw joined3(place, " asserts ", raw code_of(words)), ", and that isn't so."));
+    if (f.i != 0i64) { drop say_values(d, e, words, f); }
+    pass NIL;
+};
+// Which argument of a checked function says how much room there is, which one is the room, and how much was to be written. -1: none.
+fixed int64:CHECKED_ROWS = 14i64;
+fixed string[14]:CHECKED = ["strcpy 0 2 -", "stpcpy 0 2 -", "strcat 0 2 -", "strncpy 0 3 -", "strncat 0 3 -", "memcpy 0 3 2", "memmove 0 3 2", "memset 0 3 2", "mempcpy 0 3 2", "sprintf 0 2 -", "snprintf 0 3 1", "fgets 0 1 2", "read 1 3 2", "gets 0 1 -"];
+func:explain_overflow = NIL(Desk->:d, Explained->:e, SignalHere:s, FrameId:f) never fails {
+    e.cause = "buffer-overflow";
+    string:front = raw front_of(s);
+    if (f.i == 0i64) { e.head = string_concat(front, "a function of the C library would have written beyond the end of an array."); pass NIL; }
+    string:called = raw name_of_called(d, f);
+    if (raw begins(called, "__")) { called = raw copy_of(raw copy_of(raw from(raw copy_of(called), 2i64))); }
+    int64:end_ = raw find(called, "_chk", 0i64);
+    if (end_ > 0i64) { called = raw copy_of(raw copy_of(raw part(raw copy_of(called), 0i64, end_))); }
+    e.head = string_concat(front, string_concat(raw joined3(raw place_of_frame(d, f), " calls ", raw code_of(string_concat(called, "()"))), ", which would have written beyond the end of what it was given."));
+    for (int64:i in 0i64...CHECKED_ROWS) {
+        string:row = raw copy_of(string_from_bytes(CHECKED[i].ptr, CHECKED[i].len));
+        if (!(raw same(raw column(row, 0i64), called))) { continue; }
+        Argument_:to = raw argument_in(d, f, raw column_number(row, 1i64), POINTER_MEANT);
+        Argument_:room = raw argument_in(d, f, raw column_number(row, 2i64), SIZE_MEANT);
+        string:third = raw column(row, 3i64);
+        Argument_:much = is (raw same(third, "-")) : raw no_argument() : raw argument_in(d, f, raw column_number(row, 3i64), SIZE_MEANT);
+        if (!room.known) { break; }
+        string:where_ = is (to.words.len > 0i64 && !(raw is_digit(raw byte_at(to.words, 0i64)))) : raw copy_of(to.words) : "the place for it";
+        string:line = string_concat(where_, string_concat(" has room for ", string_concat(raw bytes_of(room.number =>! int64), ".")));
+        if (much.known && much.number > room.number) { line = string_concat(raw joined3("It's about ", raw bytes_of(much.number =>! int64), ", and "), line); }
+        drop tell_more(e, line);
+        break;
+    }
+    pass NIL;
+};
+// Where a pointer leads that was never given out by malloc().
+func:say_whose = NIL(Desk->:d, Explained->:e, Search->:q, uint64:address, string:words) never fails {
+    Spot_:s = raw variable_at(d, q, address);
+    if (s.good) { drop tell_more(e, raw joined3(words, " leads to the variable ", string_concat(raw code_of(s.text), ", and that isn't from malloc()."))); pass NIL; }
+    List<Region>:all = raw all_regions(d);
+    bool:inside = false;
+    int64:i = raw region_at(@all, address, @inside);
+    if (!inside) { pass NIL; }
+    string:where_ = raw region_word(d, @all, i);
+    if (raw same(where_, "the heap")) {
+        // A piece has its size in front of it, and begins where 16 divides
+        drop tell_more(e, is (address % 16u64 != 0u64) : string_concat(words, " leads into the middle of something from malloc(), and not to where it begins.") : string_concat(words, " leads to somewhere in the heap where nothing from malloc() begins."));
+        pass NIL;
+    }
+    // What's large has memory of its own, which has no name
+    if (all[i].name.len == 0i64) { drop tell_more(e, raw joined3(words, " leads to a place in ", string_concat(where_, " where nothing from malloc() begins."))); pass NIL; }
+    drop tell_more(e, raw joined3(words, " leads to ", string_concat(where_, ", and that isn't from malloc().")));
+    pass NIL;
+};
+func:explain_heap = NIL(Desk->:d, Explained->:e, SignalHere:s, string:message, FrameId:f) never fails {
+    string:front = raw front_of(s);
+    bool:twice = (raw find(message, "double free detected", 0i64)) >= 0i64 || (raw find(message, "(fasttop)", 0i64)) >= 0i64;
+    bool:wrong_ = (raw find(message, "invalid pointer", 0i64)) >= 0i64;
+    e.cause = is (twice) : "double-free" : is (wrong_) : "invalid-free" : "heap-corruption";
+    string:called = is (f.i != 0i64) : raw name_of_called(d, f) : "";
+    string:says = raw joined3("The C library says \"", message, "\".");
+    if (f.i == 0i64 || called.len == 0i64) { e.head = string_concat(front, "the C library found its heap in disorder."); drop tell_more(e, says); pass NIL; }
+    string:place = raw place_of_frame(d, f);
+    if (!twice && !wrong_) {
+        e.head = string_concat(front, string_concat(raw joined3(place, " calls ", raw code_of(string_concat(called, "()"))), ", and that found the heap in disorder."));
+        drop tell_more(e, says);
+        drop tell_more(e, is ((raw find(message, "double free", 0i64)) >= 0i64) : "Either that memory was given back before, or something has written beyond the end of a piece of memory from malloc()." : "Some time before, something has written beyond the end of a piece of memory from malloc(), or into one that was given back.");
+        pass NIL;
+    }
+    Search:q = raw search_at_call(d, f);
+    Argument_:a = is (q.good) : raw argument_of(d, @q, 0i64, POINTER_MEANT) : raw no_argument();
+    string:subject = raw say_freed(e, string_concat(front, place), called, @a, is (twice) : 1i64 : 2i64);
+    drop tell_more(e, says);
+    if (q.good && a.known && !twice) { drop say_whose(d, e, @q, a.number, subject); }
+    if (q.good && a.has_variable && a.known) { drop tell_where_it_got(d, @e.lines, @q, a.variable, a.number); }
+    drop search_end(@q);
+    pass NIL;
+};
+// Why Rust's library gave up, by the function that did.
+fixed int64:PANICS = 20i64;
+fixed string[20]:PANIC_WORDS = ["panic_bounds_check|an index is out of bounds", "panic_const_div_by_zero|it divides by zero", "panic_const_rem_by_zero|it divides by zero", "panic_const_add_overflow|an addition has a result that its type can't hold", "panic_const_sub_overflow|a subtraction has a result that its type can't hold", "panic_const_mul_overflow|a multiplication has a result that its type can't hold", "panic_const_div_overflow|a division has a result that its type can't hold", "panic_const_rem_overflow|a division has a result that its type can't hold", "panic_const_neg_overflow|a number has no negative in its type", "panic_const_shl_overflow|a shift is by more bits than there are", "panic_const_shr_overflow|a shift is by more bits than there are", "option::unwrap_failed|`unwrap()` of a `None`", "option::expect_failed|`expect()` of a `None`", "result::unwrap_failed|`unwrap()` or `expect()` of an `Err`", "panic_misaligned_pointer|a pointer leads to where its type can't lie", "panic_null_pointer|a pointer is null", "slice_start_index_len_fail|a range begins behind the end of a slice", "slice_end_index_len_fail|a range ends behind the end of a slice", "slice_index_order_fail|a range ends before it begins", "assert_failed|an assertion doesn't hold"];
+func:explain_panic = bool(Desk->:d, Explained->:e, SignalHere:s) never fails {
+    bool:panics = false;
+    string:why = "";
+    FrameId:bounds = NO_FRAME;
+    for (int64:level in 0i64...40i64) {
+        if (!(raw has_frame(d, level))) { break; }
+        string:own = raw frame_function(d, FrameId{ i: level + 1i64 });
+        if ((raw find(own, "rust_panic", 0i64)) >= 0i64 || (raw find(own, "panicking::", 0i64)) >= 0i64) { panics = true; }
+        for (int64:i in 0i64...PANICS) {
+            string:row = raw copy_of(string_from_bytes(PANIC_WORDS[i].ptr, PANIC_WORDS[i].len));
+            string:key = raw copy_of(raw between_bars(row, 0i64));
+            if (why.len == 0i64 && (raw find(own, key, 0i64)) >= 0i64) { why = raw copy_of(raw between_bars(row, 1i64)); panics = true; if (i == 0i64) { bounds = raw frame_behind(d, FrameId{ i: level + 1i64 }); } }
+        }
+        if (e.frame.i == level + 1i64) { break; }
+    }
+    if (!panics) { pass false; }
+    e.cause = "panic";
+    string:front = string_concat(raw front_of(s), is (e.frame.i != 0i64) : raw place_of_frame(d, e.frame) : "the program");
+    e.head = is (why.len > 0i64) : string_concat(front, raw joined3(" panics: ", why, ".")) : string_concat(front, " panics.");
+    if (bounds.i != 0i64) {
+        Argument_:index = raw argument_in(d, bounds, 0i64, SIZE_MEANT);
+        Argument_:len = raw argument_in(d, bounds, 1i64, SIZE_MEANT);
+        if (index.known && len.known) { drop tell_more(e, string_concat(raw joined3("The index is ", raw count_of(index.number =>! int64), ", and there are "), string_concat(raw count_of(len.number =>! int64), " elements."))); }
+    }
+    pass true;
+};
+func:explain_abort = NIL(Desk->:d, Explained->:e, SignalHere:s) never fails {
+    string:front = raw front_of(s);
+    string:message = raw last_words(d);
+    FrameId:f = e.frame;
+    FrameId:own = raw frame_of(d, "std::__glibcxx_assert_fail");
+    if (own.i != 0i64) {
+        // The library's own containers check what they're asked for
+        FrameId:inner = raw frame_behind(d, own);
+        Argument_:words = raw argument_in(d, inner, 3i64, POINTER_MEANT);
+        string:text = is (words.known) : raw text_from(d, words.number, 200i64) : "";
+        e.cause = "assertion";
+        string:place = is (f.i != 0i64) : raw place_of_frame(d, f) : "the program";
+        string:asked = is (inner.i != 0i64) : raw short_name(raw frame_function(d, inner)) : "";
+        e.head = string_concat(front, string_concat(raw joined3(place, " asks the C++ library for something that can't be: ", raw code_of(asked)), "."));
+        if (text.len > 0i64) { drop tell_more(e, raw joined3("It has to be that ", raw code_of(text), ".")); drop say_values(d, e, text, inner); }
+        pass NIL;
+    }
+    FrameId:ends = raw frame_of(d, "std::terminate");
+    if (ends.i == 0i64) { ends = raw frame_of(d, "__cxa_call_terminate"); }
+    if (ends.i == 0i64) { ends = raw frame_of(d, "__cxa_throw"); }
+    FrameId:pure_ = raw frame_of(d, "__cxa_pure_virtual");
+    if (pure_.i != 0i64) {
+        e.cause = "pure-virtual-call";
+        FrameId:outer = raw frame_behind(d, pure_);
+        e.head = string_concat(front, string_concat(is (outer.i != 0i64) : raw place_of_frame(d, outer) : "the program", " calls a virtual function that only derived classes have."));
+        drop tell_more(e, "That happens while the base class is being made or taken apart: the object isn't one of the derived class then.");
+        pass NIL;
+    }
+    if (ends.i != 0i64) { drop explain_terminate(d, e, s, ends); pass NIL; }
+    if (raw explain_panic(d, e, s)) { pass NIL; }
+    FrameId:checks = raw frame_of(d, "__assert_fail");
+    int64:from_ = raw find(message, "Assertion `", 0i64);
+    if (from_ >= 0i64) {
+        int64:to = raw find(message, "' failed.", from_);
+        if (to > from_) { drop explain_assertion(d, e, s, raw copy_of(raw part(message, from_ + 11i64, to)), is (checks.i != 0i64) : raw frame_behind(d, checks) : f); pass NIL; }
+    }
+    if ((raw find(message, "stack smashing detected", 0i64)) >= 0i64) {
+        FrameId:guard = raw frame_of(d, "__stack_chk_fail");
+        FrameId:where_ = is (guard.i != 0i64) : raw frame_behind(d, guard) : f;
+        e.cause = "stack-smashed";
+        e.head = string_concat(front, string_concat(is (where_.i != 0i64) : raw place_of_frame(d, where_) : "a function", " finds at its end that something has written beyond an array on the stack."));
+        if (where_.i != 0i64) { drop say_local_arrays(d, e, where_); }
+        pass NIL;
+    }
+    if ((raw find(message, "buffer overflow detected", 0i64)) >= 0i64) { drop explain_overflow(d, e, s, f); pass NIL; }
+    string[6]:heap_words = ["free()", "malloc", "realloc()", "double free", "corrupt", "munmap_chunk"];
+    for (int64:i in 0i64...6i64) { if ((raw find(message, string_from_bytes(heap_words[i].ptr, heap_words[i].len), 0i64)) >= 0i64) { drop explain_heap(d, e, s, message, f); pass NIL; } }
+    e.cause = "abort";
+    string:called = is (f.i != 0i64) : raw name_of_called(d, f) : "";
+    string:who = is (f.i != 0i64) : raw place_of_frame(d, f) : raw place_of_frame(d, FrameId{ i: 1i64 });
+    if (raw same(called, "abort")) { e.head = string_concat(front, string_concat(who, " calls abort().")); }
+    else if (called.len > 0i64 && f.i > 1i64) { e.head = string_concat(front, string_concat(raw joined3(who, " calls ", raw code_of(string_concat(called, "()"))), ", and that gives up.")); }
+    else { e.head = string_concat(front, string_concat(who, " gives up.")); }
+    if (message.len > 0i64) { drop tell_more(e, raw joined3("The C library says \"", message, "\".")); }
+    pass NIL;
+};
+
+// --- signals from outside ----------------------------------------------------------------------------------------------------------------------------------
+
+// How the function was called that the program's own code is in: " with `write()`", or nothing.
+func:by_which = string(Desk->:d, FrameId:f) never fails {
+    if (f.i <= 1i64) { pass ""; }
+    string:called = raw name_of_called(d, f);
+    pass is (called.len > 0i64) : raw joined3(" with ", raw code_of(string_concat(called, "()")), "") : "";
+};
+func:explain_sent = NIL(Desk->:d, Explained->:e, SignalHere:s) never fails {
+    string:front = raw front_of(s);
+    string:who = raw place_of_frame(d, is (e.frame.i != 0i64) : e.frame : FrameId{ i: 1i64 });
+    string:by = raw by_which(d, e.frame);
+    int64:own = raw actor_of(@d.g.live, d.s.processes[d.s.here_process.i].id);
+    bool:by_hand = s.told && (s.code == SI_USER || s.code == SI_TKILL || s.code == SI_QUEUE);
+    int64:call = raw system_call_here(d);
+    if (s.signal == SIGPIPE && (!by_hand || s.sender == own)) {
+        e.cause = "broken-pipe";
+        e.head = string_concat(front, string_concat(who, raw joined3(" writes", by, " to where nobody reads any more.")));
+        if (call == 1i64 || call == 20i64 || call == 44i64 || call == 46i64) { drop tell_more(e, raw joined3("It's file descriptor ", raw count_of((raw register_of_frame(d, RDI)) =>! int64), ".")); }
+        pass NIL;
+    }
+    if (s.signal == SIGSYS) {
+        e.cause = "forbidden-system-call";
+        e.head = string_concat(front, string_concat(who, raw joined3(" makes a system call", by, " that it may not make.")));
+        if (s.told && s.code == SYS_SECCOMP) { drop tell_more(e, raw joined3("It's ", raw code_of(raw call_name(s.call)), ", and a filter that was loaded for the program (seccomp) forbids it.")); }
+        pass NIL;
+    }
+    if (s.signal == SIGXCPU) { e.cause = "limit"; e.head = string_concat(front, "the program has used all the time of the processor that it may (ulimit -t)."); drop tell_more(e, raw joined3("It was in ", who, " when it came.")); pass NIL; }
+    if (s.signal == SIGXFSZ) { e.cause = "limit"; e.head = string_concat(front, string_concat(who, raw joined3(" makes a file larger", by, " than it may be (ulimit -f)."))); pass NIL; }
+    string:then_ = raw joined3("It was in ", who, " when it came.");
+    if (by_hand) {
+        e.cause = "sent";
+        if (s.sender == own || s.sender == d.s.threads[d.s.here_thread.i].task) { e.head = string_concat(front, string_concat(who, raw joined3(" sends it", by, " to the program itself."))); pass NIL; }
+        string:name = is (s.sender > 0i64) : raw comm_of(s.sender) : "";
+        string:sender = is (s.sender <= 0i64) : "a process that can't be seen from here" : string_concat(string_concat("process ", raw count_of(s.sender)), is (name.len > 0i64) : raw joined3(" (", name, ")") : "");
+        e.head = string_concat(front, string_concat(sender, " sent it."));
+        drop tell_more(e, then_);
+        if (s.signal == SIGINT || s.signal == SIGSTOP || s.signal == SIGQUIT) { discard(raw say_circle(d, e)); }
+        pass NIL;
+    }
+    if (s.told && (s.signal == SIGALRM || s.signal == SIGVTALRM || s.signal == SIGPROF || s.code == SI_TIMER)) {
+        e.cause = "timer";
+        e.head = string_concat(front, "a timer of the program ran out.");
+        drop tell_more(e, then_);
+        pass NIL;
+    }
+    if (s.signal == SIGINT && s.told && s.code == SI_KERNEL) { e.cause = "interrupted"; e.head = string_concat(front, "somebody pressed Ctrl-C."); drop tell_more(e, then_); discard(raw say_circle(d, e)); pass NIL; }
+    e.cause = "signal";
+    e.head = string_concat(front, "the kernel sent it.");
+    drop tell_more(e, then_);
+    pass NIL;
+};
+// Threads that wait for each other are the reason why somebody stops a program. The answer is whether there are any.
+func:say_circle = bool(Desk->:d, Explained->:e) never fails {
+    List<Waiting_>:all = raw all_waiting(d);
+    string:words = raw circle_words(d, @all);
+    if (words.len == 0i64) { pass false; }
+    e.cause = "deadlock";
+    for (int64:i in 0i64...all.count) { drop tell_more(e, raw waiting_words(d, @all, i)); }
+    drop tell_more(e, words);
+    pass true;
+};
+// --- no signal -----------------------------------------------------------------------------------------------------------------------------------------------
+
+func:explain_calm = NIL(Desk->:d, Explained->:e) never fails {
+    e.cause = "none";
+    string:who = raw place_of_frame(d, is (e.frame.i != 0i64) : e.frame : FrameId{ i: 1i64 });
+    if (raw say_circle(d, e)) { e.head = raw joined3("No signal came. The program can't go on by itself: threads wait for each other. It stands in ", who, "."); pass NIL; }
+    int64:call = raw system_call_here(d);
+    if (call >= 0i64) { e.head = string_concat(raw joined3("No signal came. ", who, " is in the system call "), string_concat(raw code_of(raw call_name(call)), ".")); pass NIL; }
+    e.head = raw joined3("No signal came. The program stands in ", who, ", and nothing is known to be wrong.");
+    pass NIL;
+};
+
+// --- Nitpick ----------------------------------------------------------------------------------------------------------------------------------------------
+
+// What was done where the program trapped. Whatever isn't here is an error of the program's own, or one that's only passed on.
+fixed string[18]:TRAPS = [
+    "OutOfBounds uses an index that's out of bounds",
+    "IntOverflow works out a number that its type can't hold",
+    "CastRange turns a number into a type that can't hold it",
+    "DivByZero divides by zero",
+    "DivOverflow divides the smallest number of a type by -1, and the result is too large",
+    "ShiftRange shifts by more bits than the type has",
+    "RequiresViolated is called with what its `requires` doesn't allow",
+    "EnsuresViolated gives back what its `ensures` doesn't allow",
+    "InvariantViolated breaks an invariant",
+    "LimitViolated gives something a value that its `limit` doesn't allow",
+    "DecreasesViolated goes on without getting nearer to the end that `decreases` promises",
+    "HeapOom asks for memory, and there's none left",
+    "HeapBadRequest asks for an amount of memory that can't be",
+    "StackExhausted needs more stack than there is",
+    "Unreachable came to a place where nobody should ever come",
+    "WildLeak ends the program, and some memory was never given back",
+    "DeadlineExceeded took longer than it may",
+    "BorrowOverlap borrows something that somebody else is changing"
+];
+func:explain_npk_trap = NIL(Desk->:d, Explained->:e) never fails {
+    string:name = raw error_words(d, raw trapped(d));
+    bool:was = d.failed;
+    FrameId:chosen = d.s.here_frame;
+    drop choose_failed(d);
+    e.frame = d.s.here_frame;
+    d.s.here_frame = chosen;
+    d.failed = was;
+    e.cause = raw copy_of(name);
+    string:front = raw joined3(name, ": ", raw place_of_frame(d, e.frame));
+    for (int64:i in 0i64...18i64) {
+        string:row = string_from_bytes(TRAPS[i].ptr, TRAPS[i].len);
+        if ((raw begins(row, name)) && (raw byte_at(row, name.len)) == 32u8) { e.head = raw joined3(front, raw from(row, name.len), "."); pass NIL; }
+    }
+    e.head = string_concat(front, " ends the program with this error.");
+    pass NIL;
+};
+
+// Why the program stands where it does.
+pub func:explain_here = Explained(Desk->:d) never fails {
+    Explained:e = raw nothing_explained();
+    SignalHere:s = raw signal_here(d);
+    e.signal = s.signal;
+    if (!(raw has_frame(d, 0i64))) { e.head = "Nothing is known of where the program stands."; pass e; }
+    e.frame = raw frame_with_source(d);
+    bool:sent = s.told && (s.code == SI_USER || s.code == SI_TKILL || s.code == SI_QUEUE);
+    bool:traps_ = false;
+    if (s.signal == 0i64 && d.run.why == Why.Place && d.run.hits.count > 0i64) { traps_ = raw is_npk_catch(d.s.stops[d.run.hits[0i64]].kind); }
+    if (s.signal == 0i64 || s.signal == SIGABRT) { if (raw explain_sanitizer(d, @e, s.signal)) { pass e; } }
+    if (traps_) { drop explain_npk_trap(d, @e); }
+    else if (s.signal == 0i64) { drop explain_calm(d, @e); }
+    else if ((s.signal == SIGSEGV || s.signal == SIGBUS) && !sent) { drop explain_memory(d, @e, s); }
+    else if (s.signal == SIGFPE && !sent) { drop explain_division(d, @e, s); }
+    else if (s.signal == SIGILL && !sent) { drop explain_illegal(d, @e, s); }
+    else if (s.signal == SIGTRAP && !sent) { drop explain_trap(d, @e, s); }
+    else if (s.signal == SIGABRT) { drop explain_abort(d, @e, s); }
+    else { drop explain_sent(d, @e, s); }
+    pass e;
+};
