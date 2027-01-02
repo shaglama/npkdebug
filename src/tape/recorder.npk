@@ -397,27 +397,32 @@ func:puts_by = int64(Live->:l, Tape->:x, int64:signal, int64:info) never fails {
 fixed int64:PATIENCE = 10i64;            // milliseconds
 func:holds_back = bool(Live->:l, Tape->:x, int64:signal, int64:info) never fails {
     int64:waiting = raw puts_by(l, x, signal, info);
+    bool:ahead = raw is_trap_ahead(l, x);
     if ((raw k_ptrace(PTRACE_SYSCALL, x.task, 0i64, 0i64)) < 0i64) { pass false; }
     int64:word = 0i64 - 1i64;
-    for (int64:round in 0i64...PATIENCE) {
-        int64:who = raw k_wait(x.task, l.words, WALL | WNOHANG);
-        if (who != x.task) { discard(raw wait_for_any(l, 0i64 - 1i64, 1i64)); continue; }
+    int64:left_ = PATIENCE;
+    // Each round lets some time go by, or takes one more signal
+    while (true) unbounded {
+        int64:who = 0i64;
+        if (!ahead && left_ > 0i64) {
+            who = raw k_wait(x.task, l.words, WALL | WNOHANG);
+            if (who != x.task) { left_ = left_ - 1i64; discard(raw wait_for_any(l, 0i64 - 1i64, 1i64)); continue; }
+        } else {
+            // It computes for long. Then it's here. But if there's a trap right ahead it runs into that, however busy the machine is, and isn't
+            // asked to stop: if it just has, that would come later, and look as if somebody had been told of this place
+            if (!ahead) { discard(raw interrupt(l, x.task)); }
+            who = raw k_wait(x.task, l.words, WALL);
+            while (who == 0i64 - EINTR) unbounded { who = raw k_wait(x.task, l.words, WALL); }          // signals to us don't end it
+            if (who <= 0i64) { pass true; }
+        }
         word = raw wait_word(l.words);
         Status:now = raw status_of(word);
         if (now.told != Told.Stopped || now.code == SIGTRAP || !(raw is_trap_ahead(l, x))) { break; }
         int64:came_with = raw was_held(l, x, now.code, waiting);
         if (came_with == 0i64) { if (!(raw read_signal(l, x.task)) || (raw is_from_inside(l, now.code))) { break; } }
         waiting = waiting + (raw puts_by(l, x, now.code, came_with));
-        word = 0i64 - 1i64;
+        ahead = true;
         if ((raw k_ptrace(PTRACE_SYSCALL, x.task, 0i64, 0i64)) < 0i64) { pass false; }
-    }
-    if (word < 0i64) {
-        // It computes for long. Then it's here
-        discard(raw interrupt(l, x.task));
-        int64:who = raw k_wait(x.task, l.words, WALL);
-        while (who == 0i64 - EINTR) unbounded { who = raw k_wait(x.task, l.words, WALL); }          // signals to us don't end it
-        if (who <= 0i64) { pass true; }
-        word = raw wait_word(l.words);
     }
     for (int64:k in 0i64...waiting) { discard(raw k_tgkill(x.task, x.task, x.held_signals[x.held_signals.count - waiting + k].signal)); }
     Status:s = raw status_of(word);

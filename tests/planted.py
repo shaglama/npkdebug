@@ -601,6 +601,7 @@ PLANTED = [
     ("src/tape/recorder.npk", "|| !(raw is_trap_ahead(l, x))) { break; }", "|| (raw is_trap_ahead(l, x))) { break; }", "reverse"),
     ("src/tape/recorder.npk", "signal < 32i64", "signal < 65i64", "reverse"),
     ("src/tape/recorder.npk", "(x.held_signals.count - waiting)", "x.held_signals.count", "reverse"),
+    ("src/tape/recorder.npk", "            if (!ahead) { discard(raw interrupt(l, x.task)); }", "            discard(raw interrupt(l, x.task));", "reverse"),
     ("src/tape/recorder.npk", "    if (!(raw get_regs(x.task, regs)) || (raw same_regs(regs, raw went_from(x)))) { pass false; }\n", "    if (!(raw get_regs(x.task, regs))) { pass false; }\n", "talks tape arriving"),
     ("src/tape/recorder.npk", "        e.stood = raw same_regs(raw regs_in(e.before), raw went_from(x));\n", "", "talks tape arriving"),
     ("src/run/back.npk", "!part_ends && from_.next == to.next && (raw same_state(@d.g.live, @d.g.tape, from_.process, to.process))", "false", "reverse"),
