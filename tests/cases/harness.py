@@ -187,8 +187,11 @@ def build(name):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if out.exists() and stamp.exists() and stamp.read_text() == mark:
             # Git writes a source anew when it goes from one branch to another, and a debugger warns of one that's younger than its program
-            if out.stat().st_mtime < path.stat().st_mtime:
-                os.utime(out)
+            # The same goes for its library and its other sources
+            sources = [path, *SOURCES.glob(path.stem + "[_.]*")]
+            for made in [out, *BUILT.glob(name + ".*")]:
+                if made.stat().st_mtime < max(p.stat().st_mtime for p in sources):
+                    os.utime(made)
             return out
         stamp.unlink(missing_ok=True)
         # The compiler runs beside the source, so that the debug information has the short name.

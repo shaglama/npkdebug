@@ -148,6 +148,7 @@ def about_program(tool, name):
     for e in all_.values():
         if e.tag in ("structure_type", "union_type", "class_type") and "byte_size" in e.says and "declaration" not in e.says and name_of(all_, e):
             sizes[name_of(all_, e)].add(number(e.says["byte_size"]))
+    types = {name_of(all_, e) for e in all_.values() if e.tag in ("structure_type", "class_type", "union_type", "enumeration_type")}
     for e in all_.values():
         own = name_of(all_, e)
         top = e.parent is not None and e.parent.tag in ("compile_unit", "namespace")
@@ -182,8 +183,8 @@ def about_program(tool, name):
                 rows.append((f"print/d (long)&(({word} {own} *)0)->{name_of(all_, m)}", rf"\$\d+ = {at}", f"the place of {own}.{name_of(all_, m)}"))
         elif e.tag == "variable" and top and plain and own and own not in seen and "location" in e.says:
             m = re.fullmatch(r"DW_OP_addr (0x[0-9a-f]+)", e.says["location"])
-            # A name that several files have may mean any of these
-            if m and int(m[1], 16) and sum(x.tag == "variable" and own in (name_of(all_, x), name_of(all_, x, word="linkage_name")) for x in all_.values()) == 1:
+            # A name that several files have may mean any of these, a type of C++ too
+            if m and int(m[1], 16) and own not in types and sum(x.tag == "variable" and own in (name_of(all_, x), name_of(all_, x, word="linkage_name")) for x in all_.values()) == 1:
                 seen.add(own)
                 rows.append((f"print &{own}", rf".*0x0*{int(m[1], 16):x}( <.*)?", f"the address of {own}"))
     some = sorted(lines)[:: max(1, len(lines) // 400)]
