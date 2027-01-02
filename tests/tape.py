@@ -107,7 +107,7 @@ WALKS = """define forwards
   while $here
     look
     if $argc
-      if $arg0 == 0
+      if $arg0 == 0 || $arg0 == 3
         made
       end
     end

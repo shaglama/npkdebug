@@ -316,8 +316,11 @@ func:closer = bool(Live->:l, Tape->:x, Stand:to) never fails {
             if (raw is_news(s, TAPE_COPY)) { drop copy_now(l, x); continue; }
             if (raw is_news(s, TAPE_WRONG)) { pass false; }
             if (s.told != Told.Stopped || s.code != SIGALRM) { continue; }
-            // So short a time may be over before it has done anything
             Block:b = raw regs_now(x);
+            // The alarm often finds it right where it's to go to, before the first instruction there: a page has to be fetched then, which takes
+            // long. Nothing leads from there to there, so that's no place to begin from
+            if ((raw get64(b, U_RIP)) == (raw awaited(x))) { continue; }
+            // So short a time may be over before it has done anything
             if (raw same_regs(was, b)) { time = time * 2i64; continue; }
             n = n + 1i64;
             drop block_copy(was, 0i64, b, 0i64, REGS_LEN);
