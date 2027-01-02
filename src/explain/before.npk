@@ -1,0 +1,472 @@
+// Where a variable got its number, without a recording (plan doc 04 §5, WP-50).
+//
+// A parameter got it from the call. Any other variable got it from the instruction that set it last, and which one that was is certain if
+// no way through the function leads from another one to here. What was given there is worked out anew and compared with what the variable
+// has now: if they differ, somebody else has been there, and nothing is said.
+
+mod:before;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../io/paths.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/placed.npk".*;
+use "../dwarf/places.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/lines.npk".*;
+use "../insn/decode.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../source/files.npk".*;
+use "../source/spots.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../expr/scene.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/framing.npk".*;
+use "../target/target.npk".*;
+use "./origin.npk".*;
+
+// --- words ------------------------------------------------------------------------------------------------------------------------------------------
+
+pub func:joined3 = string(string:a, string:b, string:c) never fails { pass string_concat(string_concat(a, b), c); };
+pub func:hex_of = string(uint64:n) never fails { Buf:o = raw buf_new(); drop put_hex(@o, n); pass raw buf_take(@o); };
+pub func:count_of = string(int64:n) never fails { Buf:o = raw buf_new(); drop put_signed(@o, n); pass raw buf_take(@o); };
+// The names of functions in the C++ library may have hundreds of letters, for the types they're made for are in them. Nobody reads that: so those of
+// long names are left out. `operator<` and its like are no brackets.
+fixed int64:LONG_NAME = 60i64;
+pub func:short_name = string(string:name) never fails {
+    if (name.len <= LONG_NAME) { pass raw copy_of(name); }
+    Buf:o = raw buf_new();
+    int64:deep = 0i64;
+    int64:k = 0i64;
+    while (k < name.len) unbounded {                           // each round takes a byte or more
+        if (deep == 0i64 && (raw begins(raw from(name, k), "operator"))) {
+            drop put(@o, "operator");
+            k = k + 8i64;
+            while (k < name.len) decreases name.len - k { uint8:sign = raw byte_at(name, k); if (sign != 60u8 && sign != 62u8 && sign != 45u8 && sign != 61u8) { break; } drop put_byte(@o, sign); k = k + 1i64; }
+            continue;
+        }
+        uint8:c = raw byte_at(name, k);
+        bool:arrow = c == 62u8 && k > 0i64 && (raw byte_at(name, k - 1i64)) == 45u8;
+        if (c == 62u8 && deep > 0i64 && !arrow) { deep = deep - 1i64; }
+        if (deep == 0i64) { drop put_byte(@o, c); }
+        if (c == 60u8) { if (deep == 0i64) { drop put(@o, "..."); } deep = deep + 1i64; }
+        k = k + 1i64;
+    }
+    // One that isn't what it looked like stays as it is
+    if (deep != 0i64) { drop buf_free(@o); pass raw copy_of(name); }
+    pass raw buf_take(@o);
+};
+// A function and its line: `main (f.c:12)`.
+pub func:place_of_frame = string(Desk->:d, FrameId:f) never fails {
+    string:name = raw short_name(raw frame_function(d, f));
+    if (name.len == 0i64) { name = string_concat("the code at ", raw hex_of(d.s.frames[f.i].pc)); }
+    FrameLine:at = raw frame_line(d, f);
+    if (at.line == 0i64) { pass name; }
+    string:file = raw shown_name(d, at.file);
+    pass string_concat(raw joined3(name, is (at.nearby) : " (near " : " (", raw last_part(file)), raw joined3(":", raw count_of(at.line), ")"));
+};
+
+// Words of the source, so that nobody takes them for ours. A text in quotes and a number need nothing.
+pub func:code_of = string(string:words) never fails {
+    uint8:c = raw byte_at(words, 0i64);
+    if (words.len == 0i64 || c == 34u8 || c == 96u8 || ((raw is_digit(c)) && (raw find_byte(words, 32u8, 0i64)) < 0i64) || (c == 45u8 && (raw is_digit(raw byte_at(words, 1i64))))) { pass raw copy_of(words); }
+    pass raw joined3("`", words, "`");
+};
+pub func:text_from = string(Desk->:d, uint64:address, int64:most) never fails {
+    Block:b = raw block_new(most + 1i64);
+    int64:got = raw memory(d, address, b, 0i64, most);
+    Buf:o = raw buf_new();
+    for (int64:i in 0i64...got) { uint8:c = raw get8(b, i); if (c == 0u8) { break; } drop put_byte(@o, is (c < 32u8 && c != 10u8) : 63u8 : c); }
+    drop block_free(@b);
+    pass raw buf_take(@o);
+};
+pub func:bytes_of = string(int64:n) never fails { pass string_concat(raw count_of(n), is (n == 1i64) : " byte" : " bytes"); };
+
+// --- where a variable lies --------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+struct:Slot_ = { bool:good; bool:in_register; int64:reg; uint64:address; int64:size; };
+fixed Slot_:NO_SLOT = Slot_{ good: false, in_register: false, reg: 0i64, address: 0u64, size: 0i64 };
+func:slot_of = Slot_(Desk->:d, Search->:q, Named_:v, int64:size) never fails {
+    if (size <= 0i64 || size > 8i64) { pass NO_SLOT; }
+    Block:b = raw place_words(d, v, (raw address_of_step(q, q.seen_from)) -% q.bias);
+    for (int64:reg in 0i64...16i64) { if (raw is_in_register(b, reg)) { pass Slot_{ good: true, in_register: true, reg: reg, address: 0u64, size: size }; } }
+    bool:was = d.failed;
+    d.failed = false;
+    ValueId:x = raw value_of_entry(d, v.entry, v.frame);
+    bool:bad = d.failed;
+    d.failed = was;
+    if (bad || x.i == NO_VALUE.i) { pass NO_SLOT; }
+    Value:row = d.s.values[x.i];
+    // One that isn't the function's own may have been set by anybody
+    if (row.whereabouts != Whereabouts.Memory || !(raw is_frame_pointer(d, q, row.address))) { pass NO_SLOT; }
+    pass Slot_{ good: true, in_register: false, reg: 0i64, address: row.address, size: size };
+};
+
+#[derive(Copy)]
+enum:Does = { Nothing; Sets; Lends; };                         // `Lends`: it takes the address, and anybody may set it then
+func:does_to = Does(Desk->:d, Insn->:n, Slot_:s, uint64:frame_pointer) never fails {
+    if (s.in_register) { pass is (raw writes(n, s.reg)) : Does.Sets : Does.Nothing; }
+    if (!n.memory || n.segment == 4i64 || n.segment == 5i64 || (raw as_register(n.base)) != RBP || n.index >= 0i64) { pass Does.Nothing; }
+    uint64:at = frame_pointer +% (n.disp =>! uint64);
+    if (n.line == 8Dhexi64) { pass is (at >= s.address && at < s.address +% (s.size =>! uint64)) : Does.Lends : Does.Nothing; }
+    if ((raw only_looks(n)) || (raw cell(n, F_COUNT)) == 0i64 || (raw cell(n, F_OPERANDS)) != IN_MEMORY) { pass Does.Nothing; }
+    int64:len = raw operand_bytes(n, 0i64);
+    pass is (at < s.address +% (s.size =>! uint64) && at +% ((is (len > 0i64) : len : 64i64) =>! uint64) > s.address) : Does.Sets : Does.Nothing;
+};
+
+// --- who set it last ---------------------------------------------------------------------------------------------------------------------------------
+
+fixed int64:MOST_STEPS = 60000i64;
+struct:Sets_ = { bool:clear_; bool:from_start; List<int64>:rows; };
+// The steps that may have set it last before step `from_`, and whether the function may have got there without any.
+func:last_sets = Sets_(Desk->:d, Search->:q, Slot_:s, int64:from_) never fails {
+    Sets_:out = Sets_{ clear_: false, from_start: false, rows: raw list_init::<int64>(4i64) };
+    int64:count = q.steps.count;
+    if (count > MOST_STEPS) { pass out; }
+    RegSaid:fp = raw frame_register(d, q.frame, RBP);
+    if (!s.in_register && !(fp.good && (raw is_frame_pointer(d, q, fp.value)))) { pass out; }
+    // What each step does, and where the jumps come from
+    Block:does = raw block_new(count + 8i64);
+    drop block_clear(does, 0i64, count + 8i64);
+    List<int64>:goals = raw list_init::<int64>(16i64);
+    List<int64>:origins = raw list_init::<int64>(16i64);
+    bool:lent = false;
+    for (int64:k in 0i64...count) {
+        Insn:n = raw insn_of(q, k);
+        Does:x = raw does_to(d, @n, s, fp.value);
+        if (x == Does.Lends) { lent = true; }
+        // 1: sets it, 2: what's behind it doesn't come next
+        int64:bits = (is (x == Does.Sets) : 1i64 : 0i64) + (is (!n.good || !(raw goes_on(@n))) : 2i64 : 0i64);
+        drop put8(does, k, bits =>! uint8);
+        if (n.good && !(raw is_call(@n)) && (raw has_target(@n))) {
+            int64:to = raw row_of(q, raw target_of(@n, raw address_of_step(q, k)));
+            if (to >= 0i64) { drop list_push(@goals, to); drop list_push(@origins, k); }
+        }
+    }
+    if (lent) { drop block_free(@does); pass out; }
+    out.clear_ = true;
+    Block:seen = raw block_new(count + 8i64);
+    drop block_clear(seen, 0i64, count + 8i64);
+    List<int64>:todo = raw list_init::<int64>(32i64);
+    drop list_push(@todo, from_);
+    while (todo.count > 0i64) unbounded {                      // each step comes in once
+        int64:k = todo[todo.count - 1i64];
+        discard(raw list_pop(@todo));
+        if (k == 0i64) { out.from_start = true; continue; }
+        bool:led = false;
+        for (int64:i in 0i64...goals.count + 1i64) {
+            int64:p = k - 1i64;
+            if (i > 0i64) { if (goals[i - 1i64] != k) { continue; } p = origins[i - 1i64]; }
+            else if (((raw get8(does, p)) & 2u8) != 0u8) { continue; }
+            led = true;
+            if ((raw get8(seen, p)) != 0u8) { continue; }
+            drop put8(seen, p, 1u8);
+            if (((raw get8(does, p)) & 1u8) != 0u8) { drop list_push(@out.rows, p); } else { drop list_push(@todo, p); }
+        }
+        // Nobody knows how it gets there: a `switch`, or where an exception is caught
+        if (!led) { out.clear_ = false; }
+    }
+    drop block_free(@does);
+    drop block_free(@seen);
+    pass out;
+};
+
+// --- what it was given --------------------------------------------------------------------------------------------------------------------------------
+
+pub func:low_bytes = uint64(uint64:n, int64:size) pure never fails { pass is (size >= 8i64) : n : n & ((1u64 << ((size * 8i64) =>! uint64)) - 1u64); };
+// Which register a step brings into a slot, or NO_REG.
+func:brought = int64(Insn->:n, Slot_:s) never fails {
+    if (n.line == 89hexi64 && !n.has_66) { pass raw as_register(n.reg); }
+    if (n.line == 8Bhexi64 && !n.has_66 && !n.memory && s.in_register) { pass raw as_register(n.rm); }
+    pass NO_REG;
+};
+func:given_by = Sum(Desk->:d, Search->:q, int64:k, Slot_:s) never fails {
+    Insn:x = raw insn_of(q, k);
+    if (s.in_register) { Sum:out = NO_SUM; if ((raw what_it_did(d, q, k, s.reg, @out, 0i64)) == Did.Gave) { pass out; } pass NO_SUM; }
+    int64:from_ = raw brought(@x, s);
+    if (from_ >= 0i64) { pass raw register_before(d, q, k, from_, 1i64); }
+    if (x.line == 0C7hexi64) { pass raw only_number(x.imms[0i64]); }
+    pass NO_SUM;
+};
+func:is_text_kind = bool(Desk->:d, TypeId:t) never fails {
+    TypeId:p = raw plain_type(d, t);
+    if (d.s.types[p.i].kind != TypeKind.Pointer) { pass false; }
+    TypeId:to = raw plain_type(d, d.s.types[p.i].target);
+    pass (raw type_size(d, to)) == 1i64 && d.s.types[to.i].kind != TypeKind.Structure && d.s.types[to.i].kind != TypeKind.Boolean;
+};
+// A text that the program has as a constant, in quotes, or nothing.
+func:constant_text = string(Desk->:d, uint64:at) never fails {
+    int64:c = raw section_at(@d.s, @d.f, at);
+    if (c == 0i64) { pass ""; }
+    string:section = raw section_name(@d.s, @d.f, c);
+    if (!(raw begins(section, ".rodata"))) { pass ""; }
+    Block:b = Block{ at: d.b.at + 64592i64, len: 32i64 };
+    int64:got = raw memory(d, at, b, 0i64, 32i64);
+    int64:n = 0i64;
+    while (n < got) decreases got - n { uint8:c8 = raw get8(b, n); if (c8 < 32u8 || c8 > 126u8 || c8 == 34u8 || c8 == 92u8) { break; } n = n + 1i64; }
+    if (n == 0i64 || n >= got || (n < 24i64 && (raw get8(b, n)) != 0u8)) { pass ""; }
+    Buf:o = raw buf_new();
+    drop put_byte(@o, 34u8);
+    for (int64:i in 0i64...(is (n > 24i64) : 24i64 : n)) { drop put_byte(@o, raw get8(b, i)); }
+    drop put_byte(@o, 34u8);
+    if (n > 24i64) { drop put(@o, "..."); }
+    pass raw buf_take(@o);
+};
+// The whole of the text around an address among the constants, in quotes, or nothing.
+pub func:text_around = string(Desk->:d, uint64:at) never fails {
+    Block:b = Block{ at: d.b.at + 64592i64, len: 32i64 };
+    uint64:start = at;
+    for (int64:i in 0i64...200i64) {
+        if ((raw memory(d, start -% 1u64, b, 0i64, 1i64)) != 1i64) { break; }
+        uint8:c = raw get8(b, 0i64);
+        if (c == 0u8) { pass raw constant_text(d, start); }
+        if (c < 32u8 || c > 126u8) { pass ""; }
+        start = start -% 1u64;
+    }
+    pass "";
+};
+// The address of something. An array's own name is the address of its first element.
+func:address_words = string(string:text, bool:loose) never fails {
+    int64:n = text.len;
+    if (n > 3i64 && (raw same(raw copy_of(raw from(text, n - 3i64)), "[0]"))) { pass raw copy_of(raw part(text, 0i64, n - 3i64)); }
+    pass string_concat("&", raw in_brackets(text, loose));
+};
+// What a number is: how the source would say it, or the number itself.
+#[derive(Copy)]
+pub struct:Meant_ = { bool:pointer; bool:text; bool:has_sign; int64:size; int64:points_to; };          // `points_to`: how many bytes, or 1
+func:meant_by = Meant_(Desk->:d, TypeId:t, int64:size) never fails {
+    TypeId:p = raw plain_type(d, t);
+    bool:pointer = d.s.types[p.i].kind == TypeKind.Pointer || (raw is_reference_kind(d.s.types[p.i].kind));
+    int64:there = is (pointer) : raw type_size(d, d.s.types[p.i].target) : 1i64;
+    pass Meant_{ pointer: pointer, text: pointer && (raw is_text_kind(d, t)), has_sign: pointer || d.s.types[p.i].has_sign, size: size, points_to: is (there > 0i64) : there : 1i64 };
+};
+pub func:words_for_number = string(Desk->:d, Search->:q, uint64:given, Meant_:m) never fails {
+    uint64:n = raw low_bytes(given, m.size);
+    if (m.pointer && n >= 65536u64) {
+        if (m.text) { string:s = raw constant_text(d, n); if (s.len > 0i64) { pass s; } }
+        Named:y = raw symbol_at(@d.s, @d.f, n, true);
+        if (y.symbol.i != 0i64 && y.address == n) { pass raw symbol_name(@d.s, @d.f, y.image, y.symbol); }
+        Spot_:s = raw variable_at(d, q, n);
+        if (s.good && s.rest == 0i64) { pass is ((raw value_kind(d, s.object)) == TypeKind.Array) : raw copy_of(s.text) : string_concat("&", s.text); }
+        if (s.good) {
+            int64:pointer = 0i64;
+            int64:o = raw object_at(d, q, raw only_number(n), m.points_to, @pointer);
+            if (o != 0i64) { pass raw address_words(q.terms[o].text, false); }
+        }
+        pass raw hex_of(n);
+    }
+    if (m.pointer && n >= 4096u64) { pass raw hex_of(n); }
+    pass is (m.has_sign) : raw count_of((raw extended(n, m.size, 8i64)) =>! int64) : raw text_of_number(n);
+};
+func:text_of_number = string(uint64:n) never fails { Buf:o = raw buf_new(); drop put_unsigned(@o, n); pass raw buf_take(@o); };
+// And what it calls a sum, or nothing.
+pub func:words_for_sum = string(Desk->:d, Search->:q, Sum:s, Meant_:m) never fails {
+    if (!s.good) { pass ""; }
+    if (s.count == 0i64) { pass raw code_of(raw words_for_number(d, q, s.number, m)); }
+    if (s.count == 1i64 && s.number == 0u64 && s.times[0i64] == 1u64) {
+        int64:k = s.terms[0i64];
+        string:text = raw copy_of(q.terms[k].text);
+        if (text.len == 0i64) { pass ""; }
+        if (q.terms[k].behind_call != 0u64) { pass raw joined3("what ", raw code_of(text), " gave back"); }
+        if (q.terms[k].is_address) { pass raw code_of(raw address_words(text, q.terms[k].loose)); }
+        pass raw code_of(text);
+    }
+    int64:pointer = 0i64;
+    int64:o = raw object_at(d, q, s, m.points_to, @pointer);
+    if (o != 0i64) { pass raw code_of(raw address_words(q.terms[o].text, q.terms[o].loose)); }
+    pass "";
+};
+
+// --- the way back -------------------------------------------------------------------------------------------------------------------------------------
+
+pub struct:Got = {
+    bool:known;
+    bool:never_set;              // nothing in the function gives it a number
+    string:text;                 // what it got, or empty
+    bool:from_call;              // from the one who called, in `frame`
+    FrameId:frame;
+    int64:line;
+    Named_:next;                 // the variable whose number it got, if it was just one
+    bool:has_next;
+};
+func:nothing_got = Got() never fails { pass Got{ known: false, never_set: false, text: "", from_call: false, frame: NO_FRAME, line: 0i64, next: Named_{ entry: NO_DIE, frame: NO_FRAME }, has_next: false }; };
+func:fill_from = NIL(Desk->:d, Search->:q, Sum:s, TypeId:t, int64:size, Got->:g) never fails {
+    g.text = raw words_for_sum(d, q, s, raw meant_by(d, t, size));
+    if (s.good && s.count == 1i64 && s.number == 0u64 && s.times[0i64] == 1u64) {
+        int64:k = s.terms[0i64];
+        if (q.terms[k].is_plain && !q.terms[k].is_address && q.terms[k].variable.of.i != 0i64) { g.has_next = true; g.next = Named_{ entry: q.terms[k].variable, frame: q.terms[k].frame }; }
+    }
+    pass NIL;
+};
+// The frame that called the one that a frame's registers belong to, if it did so the usual way.
+pub func:caller_of = FrameId(Desk->:d, FrameId:f) never fails {
+    int64:own = d.frames[f.i].physical;
+    if (d.frames[own].guessed || !(raw has_frame(d, own))) { pass NO_FRAME; }
+    if (d.s.frames[own + 1i64].kind == FrameKind.Called || d.s.frames[own + 1i64].kind == FrameKind.Handler) { pass NO_FRAME; }
+    pass FrameId{ i: own + 1i64 };
+};
+// What the caller had put into a register for the function that `q` is about.
+func:from_the_call = Got(Desk->:d, Search->:q, int64:reg, uint64:now, TypeId:t, int64:size) never fails {
+    Got:g = raw nothing_got();
+    FrameId:outer = raw caller_of(d, q.frame);
+    if (outer.i == 0i64) { pass g; }
+    Search:c = raw search_at_call(d, outer);
+    if (!c.good) { drop search_end(@c); pass g; }
+    Insn:n = raw insn_of(@c, c.here_ - 1i64);
+    bool:right = true;
+    if (n.line == 0E8hexi64) {
+        // It may have gone by a stub, but not by another function that jumped here at its end
+        uint64:to = raw target_of(@n, raw address_of_step(@c, c.here_ - 1i64));
+        right = to == q.low;
+        if (!right) { int64:s = raw section_at(@d.s, @d.f, to); if (s != 0i64) { string:name = raw section_name(@d.s, @d.f, s); right = raw begins(name, ".plt"); } }
+    }
+    if (right) {
+        Sum:s = raw register_before(d, @c, c.here_ - 1i64, reg, 0i64);
+        RegSaid:r = raw number_of_sum(@c, s);
+        if (!(r.good && (raw low_bytes(r.value, size)) != (raw low_bytes(now, size)))) {
+            g.known = true;
+            g.from_call = true;
+            g.frame = outer;
+            drop fill_from(d, @c, s, t, size, @g);
+        }
+    }
+    drop search_end(@c);
+    pass g;
+};
+pub fixed int64[6]:GIVEN_IN = [5i64, 4i64, 3i64, 2i64, 8i64, 9i64];
+func:is_given = bool(int64:reg) pure never fails { for (int64:i in 0i64...6i64) { if (GIVEN_IN[i] == reg) { pass true; } } pass false; };
+
+// Where a variable of `q.frame` got the number that it has now.
+pub func:where_it_got = Got(Desk->:d, Search->:q, Named_:v, uint64:now) never fails {
+    Got:g = raw nothing_got();
+    if (v.frame.i != d.frames[q.frame.i].physical && v.frame.i != q.frame.i) { pass g; }
+    bool:folded = v.frame.i != d.frames[v.frame.i].physical;
+    TypeId:t = raw type_of_entry(d, v.entry);
+    int64:size = raw type_size(d, t);
+    Slot_:s = raw slot_of(d, q, v, size);
+    if (!s.good) { pass g; }
+    bool:given = (raw is_parameter(d, v.entry)) && !folded;
+    int64:from_ = q.here_;
+    for (int64:turn in 0i64...8i64) {
+        Sets_:sets = raw last_sets(d, q, s, from_);
+        if (!sets.clear_) { pass g; }
+        int64:fits = 0i64;
+        int64:row = 0i64;
+        Sum:what = NO_SUM;
+        for (int64:i in 0i64...sets.rows.count) {
+            Sum:x = raw given_by(d, q, sets.rows[i], s);
+            RegSaid:r = raw number_of_sum(q, x);
+            if (r.good && (raw low_bytes(r.value, size)) != (raw low_bytes(now, size))) { continue; }
+            fits = fits + 1i64;
+            row = sets.rows[i];
+            what = x;
+        }
+        if (sets.from_start && sets.rows.count == 0i64) {
+            if (given && s.in_register && (raw is_given(s.reg))) { pass raw from_the_call(d, q, s.reg, now, t, size); }
+            if (!given && !folded && !s.in_register) { g.known = true; g.never_set = true; g.frame = q.frame; }
+            pass g;
+        }
+        if (fits != 1i64 || sets.from_start) { pass g; }
+        // A move within the function: the parameter is put onto the stack at the beginning, or into a register that calls keep
+        Insn:n = raw insn_of(q, row);
+        int64:other = raw brought(@n, s);
+        bool:moved = false;
+        if (other >= 0i64 && what.count == 1i64) {
+            int64:k = what.terms[0i64];
+            moved = (q.terms[k].text.len == 0i64 && given && (raw is_given(other)) && q.terms[k].behind_call == 0u64 && q.terms[k].object.i == NO_VALUE.i) || (q.terms[k].is_plain && q.terms[k].variable.of.i == v.entry.of.i && q.terms[k].variable.at == v.entry.at);
+        }
+        if (moved) { s = Slot_{ good: true, in_register: true, reg: other, address: 0u64, size: size }; from_ = row; continue; }
+        Here:h = raw here_at(d, raw address_of_step(q, row));
+        if (h.line.line == 0i64) { pass g; }
+        g.known = true;
+        g.frame = q.frame;
+        g.line = h.line.line;
+        drop fill_from(d, q, what, t, size, @g);
+        // `p = p->next`: that's another number by now
+        if (g.has_next && g.next.entry.of.i == v.entry.of.i && g.next.entry.at == v.entry.at) { g.has_next = false; }
+        pass g;
+    }
+    pass g;
+};
+
+// Sentences about it, up to a few functions further out. `name` is the variable.
+pub func:tell_where_it_got = NIL(Desk->:d, List<string>->:out, Search->:q, Named_:v, uint64:now) never fails {
+    Named_:who = v;
+    FrameId:at = q.frame;
+    for (int64:turn in 0i64...6i64) {
+        string:name = raw code_of(raw name_at(d, who.entry));
+        Got:g = raw nothing_got();
+        if (turn == 0i64) { g = raw where_it_got(d, q, who, now); }
+        else {
+            Search:c = raw search_at_call(d, at);
+            if (c.good) { g = raw where_it_got(d, @c, who, now); }
+            drop search_end(@c);
+        }
+        if (!g.known) { pass NIL; }
+        string:text = raw copy_of(g.text);
+        if (g.never_set) {
+            drop list_push(out, string_concat(raw joined3("Nothing in ", raw frame_function(d, g.frame), " gives "), string_concat(name, " a value, so it has what happened to be there.")));
+            pass NIL;
+        }
+        if (g.from_call) {
+            string:place = raw place_of_frame(d, g.frame);
+            if (text.len > 0i64) { drop list_push(out, string_concat(raw joined3(name, " got ", text), raw joined3(" from ", place, "."))); }
+            else { drop list_push(out, string_concat(name, raw joined3(" is an argument from ", place, "."))); }
+        }
+        else { drop list_push(out, string_concat(raw joined3(name, " got ", is (text.len > 0i64) : raw copy_of(text) : "its value"), raw joined3(" in line ", raw count_of(g.line), "."))); }
+        if (!g.has_next) { pass NIL; }
+        // In the same function the other one may have been set anew since. Further out nothing has happened since the call
+        if (!g.from_call) { pass NIL; }
+        who = g.next;
+        at = g.frame;
+    }
+    pass NIL;
+};
+
+// --- what a call was given ------------------------------------------------------------------------------------------------------------------------------
+
+pub struct:Argument_ = { bool:good; bool:known; uint64:number; string:words; Named_:variable; bool:has_variable; };
+pub func:no_argument = Argument_() never fails { pass Argument_{ good: false, known: false, number: 0u64, words: "", variable: Named_{ entry: NO_DIE, frame: NO_FRAME }, has_variable: false }; };
+// The argument `which`, from 0 on, of the call that `q` is about.
+pub func:argument_of = Argument_(Desk->:d, Search->:q, int64:which, Meant_:m) never fails {
+    Argument_:a = raw no_argument();
+    if (!q.good || which < 0i64 || which > 5i64) { pass a; }
+    Sum:s = raw register_before(d, q, q.here_ - 1i64, GIVEN_IN[which], 0i64);
+    a.good = s.good;
+    RegSaid:r = raw number_of_sum(q, s);
+    a.known = r.good;
+    a.number = raw low_bytes(r.value, m.size);
+    a.words = raw words_for_sum(d, q, s, m);
+    if (s.good && s.count == 1i64 && s.number == 0u64 && s.times[0i64] == 1u64) {
+        int64:k = s.terms[0i64];
+        if (q.terms[k].is_plain && !q.terms[k].is_address && q.terms[k].variable.of.i != 0i64) { a.has_variable = true; a.variable = Named_{ entry: q.terms[k].variable, frame: q.terms[k].frame }; }
+    }
+    pass a;
+};
+pub fixed Meant_:POINTER_MEANT = Meant_{ pointer: true, text: true, has_sign: true, size: 8i64, points_to: 1i64 };
+pub fixed Meant_:INT_MEANT = Meant_{ pointer: false, text: false, has_sign: true, size: 4i64, points_to: 1i64 };
+pub fixed Meant_:SIZE_MEANT = Meant_{ pointer: false, text: false, has_sign: false, size: 8i64, points_to: 1i64 };
+// The same for a frame that made a call.
+pub func:argument_in = Argument_(Desk->:d, FrameId:f, int64:which, Meant_:m) never fails {
+    Search:q = raw search_at_call(d, f);
+    Argument_:a = is (q.good) : raw argument_of(d, @q, which, m) : raw no_argument();
+    drop search_end(@q);
+    pass a;
+};
+pub func:name_of_called = string(Desk->:d, FrameId:f) never fails {
+    Search:q = raw search_at_call(d, f);
+    string:name = is (q.good) : raw called_name(d, @q, q.here_ - 1i64, 0i64) : "";
+    drop search_end(@q);
+    pass name;
+};

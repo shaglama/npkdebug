@@ -49,7 +49,7 @@ A program that's recorded can also go backwards: `stepBack` and `reverseContinue
 - Breakpoints are checked before the program begins, so the editor shows where they are.
 - Memory and variables can be read while the program runs, and the commands of a person too.
 - A breakpoint on data: on a variable, or on a part of one.
-- A stop for a signal, an exception of C++ or a trap of Nitpick says which one it is (`exceptionInfo`).
+- A stop for a signal, an exception of C++ or a trap of Nitpick says which one it is (`exceptionInfo`). For a signal and a trap it also says what `explain` does: which pointer led nowhere, and where it got its value.
 - `goto`, and `restart` with the same breakpoints.
 - In a list of variables each has its value, or says what's wrong with it. In gdb one that can't be read hides all others.
 - A `std::map` shows its keys and values, and a union without a name its members.

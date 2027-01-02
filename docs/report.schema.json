@@ -1,0 +1,389 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/shaglama/npkdebug/blob/main/docs/report.schema.json",
+  "title": "A report of npkdebug",
+  "description": "What `npkdebug --report=json` writes: how a program ended, and why. Addresses are texts such as \"0x401136\", for many readers of JSON can't hold such large numbers. New members may come with the same version, so a reader passes over what it doesn't know.",
+  "type": "object",
+  "required": [
+    "version",
+    "debugger",
+    "program",
+    "arguments",
+    "end"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "description": "The version of this format.",
+      "type": "integer",
+      "enum": [
+        1
+      ]
+    },
+    "debugger": {
+      "description": "npkdebug and its version.",
+      "type": "string"
+    },
+    "program": {
+      "description": "The program's file, or an empty text if none is known.",
+      "type": "string"
+    },
+    "arguments": {
+      "description": "What the program was given.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "core": {
+      "description": "The core file, if the report is about one.",
+      "type": "string"
+    },
+    "process": {
+      "description": "The process as the kernel knows it. It's over when somebody reads this, unless npkdebug was only attached to it.",
+      "type": "integer"
+    },
+    "end": {
+      "$ref": "#/$defs/end"
+    },
+    "handled": {
+      "$ref": "#/$defs/handled"
+    },
+    "explanation": {
+      "$ref": "#/$defs/explanation"
+    },
+    "waiting": {
+      "description": "Threads that wait for what another thread has. It's missing if there are none.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/waiting"
+      }
+    },
+    "deadlock": {
+      "description": "Which threads wait for each other in a circle, as a sentence.",
+      "type": "string"
+    },
+    "thread": {
+      "description": "The number of the thread that the explanation is about.",
+      "type": "integer"
+    },
+    "threads": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/thread"
+      }
+    },
+    "more_threads": {
+      "description": "There are more threads than the report has.",
+      "type": "boolean"
+    },
+    "libraries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/library"
+      }
+    }
+  },
+  "$defs": {
+    "end": {
+      "description": "How the program ended, or why it stands. After `exit`, and after a signal that left nothing behind, there are no threads and no explanation.",
+      "type": "object",
+      "required": [
+        "how"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "how": {
+          "description": "`exit`: by itself. `signal`: by a signal that it had no handler for. `trap`: a program in Nitpick trapped. `sanitizer`: AddressSanitizer or one of its relatives found something. `interrupted`: somebody wanted the report now, with SIGINT or SIGTERM to npkdebug. `stopped`: it stands for another reason, such as a breakpoint or because npkdebug was attached to it. `not started`: `why` says what was wrong.",
+          "type": "string",
+          "enum": [
+            "exit",
+            "signal",
+            "trap",
+            "sanitizer",
+            "interrupted",
+            "stopped",
+            "not started"
+          ]
+        },
+        "code": {
+          "description": "The exit code.",
+          "type": "integer"
+        },
+        "signal": {
+          "description": "The signal's name, such as SIGSEGV.",
+          "type": "string"
+        },
+        "number": {
+          "description": "Its number.",
+          "type": "integer"
+        },
+        "meaning": {
+          "description": "What it means, in a few words.",
+          "type": "string"
+        },
+        "trap": {
+          "description": "The error of Nitpick, such as OutOfBounds.",
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        },
+        "error": {
+          "description": "The code of npkdebug's error, such as NPKDEBUG-FILE-001.",
+          "type": "string"
+        }
+      }
+    },
+    "handled": {
+      "description": "Faults on the way to the end that the program had a handler for. The sentence is about the last one. It's missing if there were more than 100.",
+      "type": "object",
+      "required": [
+        "count",
+        "signal",
+        "number"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "type": "integer"
+        },
+        "signal": {
+          "type": "string"
+        },
+        "number": {
+          "type": "integer"
+        },
+        "meaning": {
+          "type": "string"
+        },
+        "cause": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "explanation": {
+      "description": "What the command `explain` says.",
+      "type": "object",
+      "required": [
+        "cause",
+        "summary",
+        "details"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "cause": {
+          "description": "One word for it. `unknown` if npkdebug doesn't know, and `none` if nothing is wrong. Otherwise a word such as null-pointer, or the name of Nitpick's error.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "One sentence: what happened, and where.",
+          "type": "string"
+        },
+        "details": {
+          "description": "More of them, the nearest first.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expression": {
+          "description": "What the source calls the thing that couldn't be reached.",
+          "type": "string"
+        },
+        "culprit": {
+          "description": "The pointer or the number in it that was wrong.",
+          "type": "string"
+        },
+        "address": {
+          "$ref": "#/$defs/address"
+        }
+      }
+    },
+    "waiting": {
+      "type": "object",
+      "required": [
+        "thread",
+        "for",
+        "summary"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "thread": {
+          "type": "integer"
+        },
+        "for": {
+          "type": "string",
+          "enum": [
+            "mutex",
+            "lock",
+            "end of a thread"
+          ]
+        },
+        "owner": {
+          "description": "The thread that has it, if it still runs.",
+          "type": "integer"
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "thread": {
+      "type": "object",
+      "required": [
+        "number",
+        "id",
+        "frames"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "number": {
+          "description": "As npkdebug counts them, from 1.",
+          "type": "integer"
+        },
+        "id": {
+          "description": "As the kernel knows it.",
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "frames": {
+          "description": "The innermost function first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/frame"
+          }
+        },
+        "more_frames": {
+          "description": "There are more frames than the report has.",
+          "type": "boolean"
+        }
+      }
+    },
+    "frame": {
+      "type": "object",
+      "required": [
+        "level",
+        "pc"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "level": {
+          "type": "integer"
+        },
+        "pc": {
+          "$ref": "#/$defs/address"
+        },
+        "kind": {
+          "description": "It's no function: here the kernel called a signal handler, or npkdebug a function.",
+          "type": "string",
+          "enum": [
+            "signal handler called",
+            "called by npkdebug"
+          ]
+        },
+        "function": {
+          "type": "string"
+        },
+        "inlined": {
+          "description": "The compiler has put this function into the next one.",
+          "type": "boolean"
+        },
+        "module": {
+          "description": "The file of the program or of the library where its code is.",
+          "type": "string"
+        },
+        "file": {
+          "description": "The source, by the path that the compiler has noted.",
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        },
+        "source": {
+          "description": "The lines around it, if the source is there.",
+          "type": "object",
+          "required": [
+            "first",
+            "lines"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "first": {
+              "description": "The number of the first one.",
+              "type": "integer"
+            },
+            "lines": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "arguments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/variable"
+          }
+        },
+        "locals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/variable"
+          }
+        }
+      }
+    },
+    "variable": {
+      "type": "object",
+      "required": [
+        "name",
+        "type",
+        "value"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "value": {
+          "description": "As `print` shows it.",
+          "type": "string"
+        }
+      }
+    },
+    "library": {
+      "type": "object",
+      "required": [
+        "path",
+        "from",
+        "to"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "from": {
+          "$ref": "#/$defs/address"
+        },
+        "to": {
+          "$ref": "#/$defs/address"
+        }
+      }
+    },
+    "address": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]+$"
+    }
+  }
+}

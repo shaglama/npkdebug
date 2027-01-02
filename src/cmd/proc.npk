@@ -352,18 +352,18 @@ func:name_in = string(string:file, int64:number) never fails {
 func:user = string(int64:number) never fails { pass raw name_in("/etc/passwd", number); };
 func:group = string(int64:number) never fails { pass raw name_in("/etc/group", number); };
 // Field `n` of a line whose fields have blanks in between, from 0 on.
-func:field = string(string:line, int64:n) never fails {
+pub func:column = string(string:line, int64:n) never fails {
     int64:at = 0i64;
     string:w = "";
     for (int64:i in 0i64...(n + 1i64)) { w = raw copy_of(raw next_word(line, @at)); }
     pass w;
 };
-func:field_number = int64(string:line, int64:n) never fails { Number:x = raw digits(raw field(line, n), 0i64, 10u64); pass is (x.good) : (x.value & 9223372036854775807u64) =>! int64 : 0i64; };
+pub func:column_number = int64(string:line, int64:n) never fails { Number:x = raw digits(raw column(line, n), 0i64, 10u64); pass is (x.good) : (x.value & 9223372036854775807u64) =>! int64 : 0i64; };
 // A field of /proc/PID/stat behind the name, counted as the kernel's manual does. The state is number 3.
 pub func:stat_field = int64(string:stat, int64:n) never fails {
     int64:close = stat.len - 1i64;
     while (close > 0i64) decreases close { if ((raw byte_at(stat, close)) == 41u8) { break; } close = close - 1i64; }
-    pass raw field_number(raw copy_of(raw trim(raw from(stat, close + 1i64))), n - 3i64);
+    pass raw column_number(raw copy_of(raw trim(raw from(stat, close + 1i64))), n - 3i64);
 };
 func:user_of = int64(int64:id) never fails {
     Block:b = raw block_new(512i64);
@@ -520,19 +520,19 @@ func:say_sockets_of = NIL(Desk->:d, string:file, string:family, string:kind) nev
     discard(raw next_line(t, @at));                              // the head
     while (at < t.len) unbounded {                             // each round takes a line
         string:line = raw copy_of(raw trim(raw next_line(t, @at)));
-        string:here_ = raw field(line, 1i64);
-        string:there = raw field(line, 2i64);
+        string:here_ = raw column(line, 1i64);
+        string:there = raw column(line, 2i64);
         int64:a = raw find_byte(here_, 58u8, 0i64);
         int64:b = raw find_byte(there, 58u8, 0i64);
         if (a < 0i64 || b < 0i64) { continue; }
-        Number:s = raw digits(raw field(line, 3i64), 0i64, 16u64);
+        Number:s = raw digits(raw column(line, 3i64), 0i64, 16u64);
         Row_:r = raw row_new();
         drop cell(@r, raw address_said(raw part(here_, 0i64, a)));
         drop number_cell(@r, (raw digits(here_, a + 1i64, 16u64)).value =>! int64);
         drop cell(@r, raw address_said(raw part(there, 0i64, b)));
         drop number_cell(@r, (raw digits(there, b + 1i64, 16u64)).value =>! int64);
         drop cell(@r, is (s.value > 0u64 && s.value < 13u64) : string_from_bytes(SOCKET_STATES[s.value =>! int64].ptr, SOCKET_STATES[s.value =>! int64].len) : "(unknown)");
-        drop cell(@r, raw user(raw field_number(line, 7i64)));
+        drop cell(@r, raw user(raw column_number(line, 7i64)));
         drop cell(@r, family);
         drop cell(@r, kind);
         drop say_and_free(d, @r);
@@ -546,8 +546,8 @@ func:say_modules = NIL(Desk->:d) never fails {
     while (at < t.len) unbounded {                             // each round takes a line
         string:line = raw next_line(t, @at);
         Row_:r = raw row_new();
-        for (int64:k in 0i64...5i64) { drop cell(@r, raw field(line, k)); }
-        Number:where_ = raw digits(raw field(line, 5i64), 2i64, 16u64);
+        for (int64:k in 0i64...5i64) { drop cell(@r, raw column(line, k)); }
+        Number:where_ = raw digits(raw column(line, 5i64), 2i64, 16u64);
         Buf:o = raw buf_new();
         drop put_base(@o, where_.value, 16u64, 1i64);
         drop cell(@r, raw buf_take(@o));
@@ -591,8 +591,8 @@ func:say_shared = NIL(Desk->:d, string:file, string:names, string:what) never fa
         Row_:r = raw row_new();
         for (int64:k in 0i64...what.len) {
             uint8:c = raw byte_at(what, k);
-            int64:n = raw field_number(line, k);
-            if (c == 115u8) { drop cell(@r, raw field(line, k)); }
+            int64:n = raw column_number(line, k);
+            if (c == 115u8) { drop cell(@r, raw column(line, k)); }
             if (c == 117u8) { drop cell(@r, raw user(n)); }
             if (c == 103u8) { drop cell(@r, raw group(n)); }
             if (c == 112u8) { string:own = raw comm_of(n); if (own.len > 0i64) { drop cell(@r, own); } else { drop number_cell(@r, n); } }

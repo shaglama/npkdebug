@@ -14,7 +14,7 @@ use "../io/region.npk".*;
 use "../io/text.npk".*;
 
 #[derive(Copy)]
-pub struct:CoreLoad = { uint64:address; uint64:len; int64:at; int64:held; };          // `held` bytes at `at` of the file; the rest was left out
+pub struct:CoreLoad = { uint64:address; uint64:len; int64:at; int64:held; uint32:may; };          // `held` bytes at `at` of the file; the rest was left out. `may`: 4 read, 2 write, 1 run
 #[derive(Copy)]
 pub struct:CoreThread = {
     int64:task;
@@ -79,7 +79,7 @@ pub func:open_core = CoreFile(string:path) never fails {
         if (held > f.len - from_) { held = f.len - from_; }          // the file was cut short
         if (kind == 1u32) {
             uint64:len = raw u64_at(b, at + 40i64);
-            drop list_push(@c.loads, CoreLoad{ address: raw u64_at(b, at + 16i64), len: len, at: from_, held: held });
+            drop list_push(@c.loads, CoreLoad{ address: raw u64_at(b, at + 16i64), len: len, at: from_, held: held, may: raw u32_at(b, at + 4i64) });
         }
         if (kind == 4u32) { drop read_notes(@c, b, from_, held); }
     }

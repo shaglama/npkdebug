@@ -1,0 +1,104 @@
+== no_function.c
+typedef int (*way)(int);
+static way ways[3];
+int main(void)
+{
+    int i = 1;
+    return ways[i](3);
+}
+--
+SIGSEGV: main (no_function.c:6) calls address 0x0, where no code is.
+  It's `ways[i]`, a null pointer.
+== function_given.c
+#include <stdlib.h>
+static int smaller(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+static void each(int *all, int n, void (*what)(int))
+{
+    for (int i = 0; i < n; i++)
+        what(all[i]);
+}
+int main(void)
+{
+    int all[3] = {3, 1, 2};
+    qsort(all, 3, sizeof all[0], smaller);
+    each(all, 3, NULL);
+    return 0;
+}
+--
+SIGSEGV: each (function_given.c:6) calls address 0x0, where no code is.
+  It's `what`, a null pointer.
+  `what` got 0 from main (function_given.c:12).
+== runs_data.c
+static unsigned char code[16] = {0xc3};
+int main(void)
+{
+    ((void (*)(void))code)();
+    return 0;
+}
+--
+SIGSEGV: main (runs_data.c:4) calls address {addr}, where no code is.
+  The variable `code` is there.
+== wild_call.c
+struct table { char name[8]; void (*say)(void); };
+#include <string.h>
+int main(void)
+{
+    struct table t = {"", 0};
+    strcpy(t.name, "much too long");
+    t.say();
+    return 0;
+}
+--
+SIGSEGV: main (wild_call.c:7) calls address 0x676e6f6c20, where no code is.
+  It's `t.say`.
+  No memory is there. As text it's " long".
+== smashed.c -O0 -fno-stack-protector
+#include <string.h>
+static void greet(const char *name)
+{
+    char text[16];
+    strcpy(text, name);
+}
+int main(void)
+{
+    greet("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    return 0;
+}
+--
+SIGSEGV: greet (smashed.c:6) returns to address 0x4141414141414141, and no memory has such an address.
+  Its bytes are the text "AAAAAAAA".
+  The return address on the stack was overwritten.
+  greet has one array there: `text` (16 bytes).
+== back_to_nowhere.c -O0 -fno-stack-protector
+static void change(void)
+{
+    long here[2];
+    here[3] = 0x123456;
+}
+int main(void)
+{
+    change();
+    return 0;
+}
+--
+SIGSEGV: a function returned to address 0x123456, where no code is.
+  The return address on the stack was overwritten.
+  No memory is there.
+== jumped_at_the_end.c -O2
+typedef int (*way)(int);
+way next_one;
+__attribute__((noinline)) int go(int n) { return next_one(n + 1); }
+int main(int argc, char **argv)
+{
+    return go(argc) + 1;
+}
+--
+SIGSEGV: go, called by main (jumped_at_the_end.c:6), jumps to address 0x0, where no code is.
+== only_the_kernel_may.c
+int main(void)
+{
+    __asm__("hlt");
+    return 0;
+}
+--
+SIGSEGV: main (only_the_kernel_may.c:3) runs an instruction that only the kernel may run.

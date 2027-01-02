@@ -1,0 +1,327 @@
+// `npkdebug --report=json`: how a program ended, and all that a person would ask about it, for other programs to read (plan doc 04 §5,
+// WP-50). docs/report.schema.json describes it.
+//
+// Standard output is the report's alone. What the program and npkdebug write there goes to standard error.
+
+mod:report;
+
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../live/interrupts.npk".*;
+use "../live/signals.npk".*;
+use "../run/run_store.npk".*;
+use "../run/going.npk".*;
+use "../stack/frames.npk".*;
+use "../source/files.npk".*;
+use "../value/value.npk".*;
+use "../value/print_type.npk".*;
+use "../expr/scene.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/plain.npk".*;
+use "../cmd/proc.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/framing.npk".*;
+use "../cmd/threads.npk".*;
+use "../lang/npk.npk".*;
+use "../lang/exceptions.npk".*;
+use "../front/json.npk".*;
+use "../front/mi.npk".*;
+use "../front/dap_data.npk".*;
+use "../front/dap_values.npk".*;
+use "./fault.npk".*;
+use "./reasons.npk".*;
+use "./locks.npk".*;
+use "./sanitizers.npk".*;
+use "../io/names.npk".*;
+
+fixed int64:OF_THE_ONE = 64i64;          // so many frames of the thread that has stopped
+fixed int64:OF_OTHERS = 32i64;
+fixed int64:MOST_THREADS = 256i64;
+fixed int64:LINES_AROUND = 3i64;
+fixed int64:MOST_EXPLAINED = 100i64;      // some programs want a fault a thousand times, and have a handler for it
+
+// Standard output goes to standard error from now on. The file that was standard output, or the error.
+pub func:report_begin = int64() never fails {
+    int64:file = raw k_above(1i64, 10i64);
+    if (file < 0i64) { pass file; }
+    int64:r = raw k_dup_to(2i64, 1i64);
+    pass is (r < 0i64) : r : file;
+};
+
+// A fault that the program had a handler for.
+struct:Handled_ = { int64:count; int64:signal; string:summary; string:cause; };
+
+// Whether the program has something of its own to do for a signal, or ignores it.
+func:deals_with = bool(Desk->:d, int64:signal) never fails {
+    if (signal == SIGKILL || signal == SIGSTOP || signal < 1i64 || signal > 64i64) { pass false; }
+    if (signal == SIGCHLD || signal == SIGCONT || signal == SIGURG || signal == SIGWINCH) { pass true; }
+    string:t = raw whole(raw in_proc(d.s.threads[d.s.here_thread.i].task, "/status"));
+    string[2]:sets = ["SigCgt:\t", "SigIgn:\t"];
+    for (int64:i in 0i64...2i64) {
+        int64:at = raw find(t, string_from_bytes(sets[i].ptr, sets[i].len), 0i64);
+        if (at < 0i64) { continue; }
+        uint64:set = (raw digits(t, at + 8i64, 16u64)).value;
+        if (((set >> ((signal - 1i64) =>! uint64)) & 1u64) == 1u64) { pass true; }
+    }
+    pass false;
+};
+func:is_a_fault = bool(int64:signal) pure never fails { pass signal == SIGSEGV || signal == SIGBUS || signal == SIGFPE || signal == SIGILL || signal == SIGABRT || signal == SIGTRAP || signal == SIGSYS; };
+
+func:has_ended = bool(Desk->:d) never fails { pass (raw has_variable(d, "_exitsignal")) || (raw has_variable(d, "_exitcode")); };
+func:number_of_variable = int64(Desk->:d, string:name) never fails { pass (raw number_in(d, raw variable_value(d, name))) =>! int64; };
+
+// What a command did wrong, without the end of its line, or nothing.
+func:does = string(Desk->:d, string:line) never fails {
+    drop have_done(d, line, false);
+    if (!d.failed) { pass ""; }
+    d.failed = false;
+    pass raw copy_of(raw trim(raw buf_view(@d.said)));
+};
+
+// Lets the program go until it ends, or until something ends it. `asked`: somebody wanted to know right now.
+func:goes_to_its_end = NIL(Desk->:d, Handled_->:h, bool->:asked) never fails {
+    while ((raw runs(d)) && !d.quit) unbounded {               // each round lets the program go on
+        if (d.run.why != Why.Signal) { break; }
+        if (d.run.signal == SIGINT) { if (raw has_sent_one(d.asked)) { <-asked = true; break; } }
+        if (!(raw deals_with(d, d.run.signal))) { break; }
+        if (raw is_a_fault(d.run.signal)) {
+            h.count = h.count + 1i64;
+            h.signal = d.run.signal;
+            if (h.count <= MOST_EXPLAINED) {
+                Explained:e = raw explain_here(d);
+                d.failed = false;
+                h.summary = raw copy_of(e.head);
+                h.cause = raw copy_of(e.cause);
+            }
+            else { h.summary = ""; h.cause = ""; }
+        }
+        string:fault = raw does(d, "continue");
+        if (fault.len > 0i64) { break; }
+    }
+    if (d.quit) { <-asked = true; }
+    pass NIL;
+};
+
+func:put_signal = NIL(Buf->:o, int64:signal) never fails {
+    int64:row = raw signal_row(signal);
+    drop json_text(o, "signal", raw signal_word(signal));
+    drop json_number(o, "number", signal);
+    if (row >= 0i64) { drop json_text(o, "meaning", raw signal_words(row)); }
+    pass NIL;
+};
+// How it ended, or why it stands where it does.
+func:put_end = NIL(Desk->:d, Buf->:o, bool:asked, string:fault) never fails {
+    drop json_open(o, "end");
+    if (raw runs(d)) {
+        bool:by_signal = d.run.why == Why.Signal && d.run.signal != 0i64;
+        bool:traps_ = false;
+        if (d.run.why == Why.Place && d.run.hits.count > 0i64) { traps_ = raw is_npk_catch(d.s.stops[d.run.hits[0i64]].kind); }
+        bool:found = false;
+        if (!asked && !by_signal && !traps_ && d.run.why == Why.Place) { found = raw is_found_at(raw frame_function(d, FrameId{ i: 1i64 })); }
+        drop json_text(o, "how", is (asked) : "interrupted" : is (by_signal) : "signal" : is (traps_) : "trap" : is (found) : "sanitizer" : "stopped");
+        if (by_signal && !asked) { drop put_signal(o, d.run.signal); }
+        if (traps_) { drop json_text(o, "trap", raw error_words(d, raw trapped(d))); d.failed = false; }
+    }
+    else if (raw has_variable(d, "_exitsignal")) { drop json_text(o, "how", "signal"); drop put_signal(o, raw number_of_variable(d, "_exitsignal")); }
+    else if (raw has_variable(d, "_exitcode")) { drop json_text(o, "how", "exit"); drop json_number(o, "code", raw number_of_variable(d, "_exitcode")); }
+    else { drop json_text(o, "how", "not started"); drop json_text(o, "why", fault); drop json_text(o, "error", (raw message_of(d.code)).name); }
+    drop json_close(o);
+    pass NIL;
+};
+
+func:put_explanation = NIL(Desk->:d, Buf->:o) never fails {
+    Explained:e = raw explain_here(d);
+    d.failed = false;
+    drop json_open(o, "explanation");
+    drop json_text(o, "cause", e.cause);
+    drop json_text(o, "summary", e.head);
+    drop json_list(o, "details");
+    for (int64:i in 0i64...e.lines.count) { drop json_text(o, "", raw copy_of(e.lines[i])); }
+    drop json_list_over(o);
+    if (e.expression.len > 0i64) { drop json_text(o, "expression", e.expression); }
+    if (e.culprit.len > 0i64) { drop json_text(o, "culprit", e.culprit); }
+    if (e.has_address) { drop json_hex(o, "address", e.address); }
+    drop json_close(o);
+    pass NIL;
+};
+
+func:put_variables_of = NIL(Desk->:d, Buf->:o, FrameId:f, string:name, bool:parameters) never fails {
+    List<DieRef>:all = raw entries_of(d, f, parameters);
+    drop json_list(o, name);
+    for (int64:i in 0i64...all.count) {
+        Mark:m = raw values_mark(d);
+        d.failed = false;
+        drop json_open(o, "");
+        drop json_text(o, "name", raw name_at(d, all[i]));
+        drop json_text(o, "type", raw shown_type(d, raw type_of_entry(d, all[i])));
+        d.failed = false;
+        ValueId:v = raw value_of_entry(d, all[i], f);
+        drop json_text(o, "value", raw text_of_value(d, v, false));
+        drop json_close(o);
+        d.failed = false;
+        drop values_drop(d, m);
+    }
+    drop json_list_over(o);
+    pass NIL;
+};
+// The lines around the one where a frame stands, if the source is there.
+func:put_lines = NIL(Desk->:d, Buf->:o, FrameLine:at) never fails {
+    int64:s = raw open_source(d, at.file);
+    if (!(raw is_open(d, s)) || at.line > (raw line_count(d, s))) { pass NIL; }
+    int64:first = is (at.line > LINES_AROUND) : at.line - LINES_AROUND : 1i64;
+    drop json_open(o, "source");
+    drop json_number(o, "first", first);
+    drop json_list(o, "lines");
+    for (int64:n in first..(at.line + LINES_AROUND)) { if (n <= (raw line_count(d, s))) { drop json_text(o, "", raw source_line(d, s, n)); } }
+    drop json_list_over(o);
+    drop json_close(o);
+    pass NIL;
+};
+func:put_frames = NIL(Desk->:d, Buf->:o, int64:most) never fails {
+    drop json_list(o, "frames");
+    int64:level = 0i64;
+    while (level < most && (raw has_frame(d, level))) decreases most - level {
+        FrameId:f = FrameId{ i: level + 1i64 };
+        FrameKind:k = d.s.frames[f.i].kind;
+        FrameLine:at = raw frame_line(d, f);
+        string:name = raw frame_function(d, f);
+        string:where_ = raw module_of(d, f);
+        drop json_open(o, "");
+        drop json_number(o, "level", level);
+        drop json_hex(o, "pc", d.s.frames[f.i].pc);
+        if (k == FrameKind.Handler) { drop json_text(o, "kind", "signal handler called"); }
+        else if (k == FrameKind.Called) { drop json_text(o, "kind", "called by npkdebug"); }
+        else {
+            if (name.len > 0i64) { drop json_text(o, "function", name); }
+            if (d.frames[f.i].physical != f.i) { drop json_yes(o, "inlined", true); }
+        }
+        if (where_.len > 0i64) { drop json_text(o, "module", where_); }
+        if (at.line > 0i64 && at.file > 0i64) { drop json_text(o, "file", raw full_name(d, at.file)); drop json_number(o, "line", at.line); drop put_lines(d, o, at); }
+        if (k != FrameKind.Handler && k != FrameKind.Called && at.line > 0i64) {
+            drop put_variables_of(d, o, f, "arguments", true);
+            drop put_variables_of(d, o, f, "locals", false);
+        }
+        drop json_close(o);
+        d.failed = false;
+        level = level + 1i64;
+    }
+    drop json_list_over(o);
+    if (raw has_frame(d, level)) { drop json_yes(o, "more_frames", true); }
+    d.failed = false;
+    pass NIL;
+};
+func:put_threads = NIL(Desk->:d, Buf->:o) never fails {
+    ThreadId:own = d.s.here_thread;
+    int64:inferior = d.run.here_inferior;
+    drop json_number(o, "thread", d.s.threads[own.i].number);
+    drop json_list(o, "threads");
+    List<int64>:rows = raw all_threads(d);
+    int64:n = 0i64;
+    for (int64:i in 0i64...rows.count) {
+        int64:row = rows[i];
+        if (row != own.i && n >= MOST_THREADS) { continue; }
+        n = n + 1i64;
+        drop stand_at(d, row);
+        drop json_open(o, "");
+        drop json_number(o, "number", d.s.threads[row].number);
+        drop json_number(o, "id", d.s.threads[row].task);
+        string:name = raw thread_name(d, ThreadId{ i: row });
+        if (name.len > 0i64) { drop json_text(o, "name", name); }
+        drop put_frames(d, o, is (row == own.i) : OF_THE_ONE : OF_OTHERS);
+        drop json_close(o);
+    }
+    drop go_back(d, inferior, own);
+    drop json_list_over(o);
+    if (rows.count > n) { drop json_yes(o, "more_threads", true); }
+    pass NIL;
+};
+// Threads that wait for what another one has.
+func:put_waiting = NIL(Desk->:d, Buf->:o) never fails {
+    List<Waiting_>:all = raw all_waiting(d);
+    d.failed = false;
+    if (all.count == 0i64) { pass NIL; }
+    drop json_list(o, "waiting");
+    for (int64:i in 0i64...all.count) {
+        WaitsFor:what = all[i].what;
+        drop json_open(o, "");
+        drop json_number(o, "thread", d.s.threads[all[i].row].number);
+        drop json_text(o, "for", is (what == WaitsFor.End) : "end of a thread" : is (what == WaitsFor.Mutual) : "mutex" : "lock");
+        if (all[i].owner != 0i64) { drop json_number(o, "owner", d.s.threads[all[i].owner].number); }
+        drop json_text(o, "summary", raw waiting_words(d, @all, i));
+        drop json_close(o);
+    }
+    drop json_list_over(o);
+    string:circle = raw circle_words(d, @all);
+    if (circle.len > 0i64) { drop json_text(o, "deadlock", circle); }
+    pass NIL;
+};
+func:put_libraries = NIL(Desk->:d, Buf->:o) never fails {
+    drop json_list(o, "libraries");
+    for (int64:i in 0i64...d.run.libraries.count) {
+        SharedLibrary:l = d.run.libraries[i];
+        drop json_open(o, "");
+        drop json_text(o, "path", raw copy_of(raw name_text(@d.s, l.path)));
+        drop json_hex(o, "from", l.low);
+        drop json_hex(o, "to", l.high);
+        drop json_close(o);
+    }
+    drop json_list_over(o);
+    pass NIL;
+};
+
+// Runs the program if nothing is there yet, and writes the report.
+pub func:report = NIL(Desk->:d, int64:file) never fails {
+    string:fault = "";
+    bool:asked = false;
+    Handled_:h = Handled_{ count: 0i64, signal: 0i64, summary: "", cause: "" };
+    if (d.program.i == 0i64) { fault = raw copy_of(raw trim(raw buf_view(@d.said))); }          // that's why it wasn't loaded
+    if (!(raw runs(d)) && !(raw has_ended(d)) && !d.quit && d.program.i != 0i64) {
+        if (d.s.images[d.program.i].nitpick) { discard(raw does(d, "catch trap")); }          // behind a trap comes only what the program has to say about it
+        if (raw has_sanitizer(d)) {
+            // They'd end the program with exit code 1, or only write what they have found
+            discard(raw does(d, "set breakpoint pending on"));
+            for (int64:i in 0i64...4i64) { discard(raw does(d, string_concat("break -qualified ", string_from_bytes(FOUND_AT[i].ptr, FOUND_AT[i].len)))); }
+        }
+        fault = raw does(d, "run");
+    }
+    bool:lives_ = d.s.processes[d.s.here_process.i].core == 0i64;
+    if (lives_) { drop goes_to_its_end(d, @h, @asked); }
+
+    Buf:o = raw buf_new();
+    drop put_byte(@o, 123u8);
+    drop json_number(@o, "version", 1i64);
+    drop json_text(@o, "debugger", VERSION);
+    drop json_text(@o, "program", raw copy_of(string_from_bytes(d.program_path.ptr, d.program_path.len)));
+    drop json_list(@o, "arguments");
+    for (int64:i in 0i64...d.s.options.arguments.count) { drop json_text(@o, "", raw copy_of(string_from_bytes(d.s.options.arguments[i].ptr, d.s.options.arguments[i].len))); }
+    drop json_list_over(@o);
+    if (d.s.options.core.len > 0i64) { drop json_text(@o, "core", raw copy_of(string_from_bytes(d.s.options.core.ptr, d.s.options.core.len))); }
+    if (raw runs(d)) { drop json_number(@o, "process", d.s.processes[d.s.here_process.i].id); }
+    drop put_end(d, @o, asked, fault);
+    if (h.count > 0i64) {
+        drop json_open(@o, "handled");
+        drop json_number(@o, "count", h.count);
+        drop put_signal(@o, h.signal);
+        if (h.summary.len > 0i64) { drop json_text(@o, "cause", h.cause); drop json_text(@o, "summary", h.summary); }
+        drop json_close(@o);
+    }
+    if (raw runs(d)) {
+        drop put_explanation(d, @o);
+        drop put_waiting(d, @o);
+        drop put_threads(d, @o);
+        drop put_libraries(d, @o);
+    }
+    drop put_byte(@o, 125u8);
+    drop put_byte(@o, 10u8);
+    bool:good = (raw runs(d)) || (raw has_ended(d));
+    d.s.last_result = is ((raw flush_to(@o, file)) && good) : EXIT_OK : EXIT_FAILED;
+    drop buf_free(@o);
+    drop k_close(file);
+    pass NIL;
+};

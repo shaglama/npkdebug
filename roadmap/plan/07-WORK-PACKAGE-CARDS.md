@@ -665,6 +665,8 @@ Many settings were taken and shown, and nothing came of them. Each has been trie
 
 **Done when** the cause is named in all 60, and in 20 more that somebody else wrote it's named or "not known", never wrong.
 
+**As built.** An instruction's operand is followed backwards through the function, until each part of the address has a name in the source (`origin.npk`), and the pointer's number through the calls to where it came from (`before.npk`). What's worked out has to give the number that's there, else nothing is said of it. 112 programs of ours say so, with GCC and Clang, C and C++, from `-O0` to `-O2`, with AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer, LeakSanitizer and MemorySanitizer, and each again from a core file. Somebody who had never seen `explain` wrote 24 more and noted what's wrong in each (`tests/explain/foreign.txt`): it names the line each time, the cause or what the source calls it in 20, and in the other four only what's certain. What the mistake was far earlier, such as a size that's too small by two bytes, it can't know, and doesn't say. With a recording, it says who wrote the wrong number.
+
 ### WP-51 — Wide watching
 
 **Read.** Doc 04 §2.

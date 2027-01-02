@@ -102,20 +102,43 @@ They work on any tape, also with `-batch` and with one from a file. Whoever asks
 
 ## 5. Explaining a fault
 
-`explain` says in a few sentences why the program stands where it does, from the instruction, the values that made its address, and the source:
+`explain` says in a few sentences why the program stands where it does:
 
 ```
 (npkdebug) explain
-SIGSEGV: follow (signals.c:8) reads 4 bytes at address 0x0.
-  The address is i->next, which is a null pointer; `size` is at offset 0 of struct item.
-  i is 0x7fffffffe2a0, an argument from main (signals.c:20).
+SIGSEGV: length (passed_on.c:5) reads 4 bytes at address 0x0.
+  It's `list[n]`, and `list` is a null pointer.
+  `list` got `given` from twice (passed_on.c:11).
+  `given` got 0 from main (passed_on.c:15).
 ```
 
-What it knows: null pointers and members behind them, addresses that no memory can have, memory that isn't mapped or is read-only and what's nearest, the end of the stack and the recursion that got there, jumps to where no code is, division by zero, `abort` with the message of `assert`, `malloc` or the stack protector, `_FORTIFY_SOURCE`, an uncaught exception with its `what()`, sanitizers, and every trap of Nitpick. With a tape it adds where the wrong value was written. If it doesn't know, it says what it sees, and doesn't guess.
+**What was reached for.** The instruction says how its address came about, from registers and memory. npkdebug reads the instructions in front of it backwards, as far as it takes, and looks for what the source calls each part: a variable, a member, an element, something behind a pointer. So an address becomes `list[n]`, also in code from `-O2`. The instruction has to lead to exactly the address that the kernel named. If it doesn't, nothing is said about the source.
 
-`info deadlocks` shows threads that wait for each other: for each that stands in `futex` below `pthread_mutex_lock`, the mutex and its owner, and a circle if there is one.
+**Where the wrong value came from.** It looks for the last place in the function that wrote the variable: a call, another variable, a number, or nobody at all. An argument leads to the caller, and so on outwards. If several places may have been the last one, none is named.
 
-`npkdebug --report=json PROGRAM ARGS…` runs a program or opens a core file, and writes one JSON object: how it ended, the signal, the explanation, the threads with frames, arguments and locals, the source lines around, and the libraries. It's for CI and for agents. The schema comes with it (`docs/report.schema.json`).
+With a recording it also asks who wrote the value, as `last-write` does (§4), if the code doesn't say. That's for memory that many may write: a member that a long name ran over, for one. The program stands where it stood afterwards.
+
+```
+SIGSEGV: main (name_runs_over.c:12) reads 4 bytes at address 0x724f20666f20617e.
+  It's `first.next->age`, and `first.next` is 0x724f20666f20616e.
+  No memory has such an address. The bytes of `first.next` are the text "na of Or".
+  The recording says that `first.next` got that in strcpy, called by call_it (name_runs_over.c:5).
+```
+
+**What it knows**: null pointers and members behind them; addresses that no memory can have, and the text that they really are; memory that isn't mapped, is read-only or was given back, and what's nearest; an index behind the end of an array; the end of the stack, and who called whom until it was full; jumps and returns to where no code is; division by zero; instructions that aren't any, and the checks of `-fsanitize-trap`; `abort`, with the message of `assert`, of `malloc`, of the stack protector or of `_FORTIFY_SOURCE`; an exception that nobody caught, with what it says; a system call that a filter forbids; who sent a signal; and every trap of Nitpick. If it doesn't know, it says what it sees, and doesn't guess.
+
+**Sanitizers** find more than the processor does, and end the program in a function of their own. `explain` goes on from there: the function that the program called says what was found, and its first argument where. AddressSanitizer keeps one byte for each eight of the program's, which say why nobody may use them, and notes the variables of each function on the stack. So it's said that an index runs over an array or a piece from `malloc`, by how much, that memory was given back, or whose variable it was. Of UndefinedBehaviorSanitizer's checks the two numbers and their type are told. ThreadSanitizer and MemorySanitizer are known by name. `report` stops at what they find, also where they'd only write about it.
+
+A core file gives the same answers. What isn't in one, such as the name of a deleted file or AddressSanitizer's bytes, is left out.
+
+**Threads.** `info deadlocks` shows which threads wait for others: for a mutex or a lock for readers and a writer, and who has it, or for the end of a thread. A circle is named. Without a signal, or when somebody pressed Ctrl-C, `explain` names it too. The owner of a mutex is in the C library's own data, so that's for glibc.
+
+**For programs.** `npkdebug --report=json PROGRAM ARGS…` runs a program, and writes one JSON object: how it ended, the explanation, the threads with their frames, arguments and locals, the source lines around, and the libraries. With `--core FILE PROGRAM` or `--pid PID` it's about a core file, or about a process that runs already and goes on afterwards. It's for CI and for agents. [docs/report.schema.json](../../docs/report.schema.json) describes it.
+
+- Standard output is the report's alone. What the program writes goes to standard error.
+- A signal that the program handles or ignores doesn't end it. Faults that it had a handler for are counted.
+- SIGINT or SIGTERM to npkdebug stops the program, and the report says where it stands. So `timeout 60 npkdebug --report=json …` shows why a test hangs.
+- The exit code is 0 if there is a report about the program, and 1 if it couldn't be started. With `--return-child-result` it's the program's own.
 
 ## 6. Nitpick
 

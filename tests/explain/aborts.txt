@@ -1,0 +1,111 @@
+== assertion.c
+#include <assert.h>
+struct room { int size; };
+static void put(struct room *r, int n)
+{
+    assert(n < r->size && "no room");
+}
+int main(void)
+{
+    struct room r = {4};
+    put(&r, 7);
+    return 0;
+}
+--
+SIGABRT: put (assertion.c:5) asserts `n < r->size && "no room"`, and that isn't so.
+  `n` is 7.
+  `r->size` is 4.
+== given_back_twice.c
+#include <stdlib.h>
+int main(void)
+{
+    char *name = malloc(20);
+    free(name);
+    free(name);
+    return 0;
+}
+--
+SIGABRT: main (given_back_twice.c:6) calls `free(name)`, and that memory was given back before.
+  The C library says "free(): double free detected in tcache 2".
+  `name` got what `malloc()` gave back in line 4.
+== not_from_malloc.c
+#include <stdlib.h>
+int main(void)
+{
+    char room[40];
+    char *p = room + 8;
+    free(p);
+    return 0;
+}
+--
+SIGABRT: main (not_from_malloc.c:6) calls `free(p)`, and `p` isn't what malloc() gave.
+  The C library says "free(): invalid pointer".
+  `p` leads to the variable `room`, and that isn't from malloc().
+  `p` got `&room[8]` in line 5.
+== middle_of_a_piece.c
+#include <stdlib.h>
+int main(void)
+{
+    char *text = malloc(100);
+    text++;
+    free(text);
+    return 0;
+}
+--
+SIGABRT: main (middle_of_a_piece.c:6) calls `free(text)`, and `text` isn't what malloc() gave.
+  The C library says "free(): invalid pointer".
+  `text` leads into the middle of something from malloc(), and not to where it begins.
+  `text` got its value in line 5.
+== heap_overrun.c
+#include <stdlib.h>
+#include <string.h>
+int main(void)
+{
+    char *a = malloc(24), *b = malloc(2000), *c = malloc(24);
+    memset(a, 'x', 48);
+    free(b);
+    free(c);
+    return 0;
+}
+--
+SIGABRT: main (heap_overrun.c:7) calls `free()`, and that found the heap in disorder.
+  The C library says "double free or corruption (out)".
+  Either that memory was given back before, or something has written beyond the end of a piece of memory from malloc().
+== guarded_stack.c -O0 -fstack-protector-all
+#include <string.h>
+static void greet(const char *name)
+{
+    char text[8];
+    strcpy(text, name);
+}
+int main(void)
+{
+    greet("a long name, longer than that");
+    return 0;
+}
+--
+SIGABRT: greet (guarded_stack.c:6) finds at its end that something has written beyond an array on the stack.
+  greet has one array there: `text` (8 bytes).
+== checked_copy.c -O2 -D_FORTIFY_SOURCE=2
+#include <string.h>
+#include <stdio.h>
+int main(int argc, char **argv)
+{
+    char name[8];
+    strcpy(name, argc > 5 ? argv[1] : "much longer than that");
+    puts(name);
+    return 0;
+}
+--
+SIGABRT: main (checked_copy.c:6) calls `strcpy()`, which would have written beyond the end of what it was given.
+  `name` has room for 8 bytes.
+== just_abort.c
+#include <stdlib.h>
+static void give_up(void) { abort(); }
+int main(void)
+{
+    give_up();
+    return 0;
+}
+--
+SIGABRT: give_up (just_abort.c:2) calls abort().

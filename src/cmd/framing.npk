@@ -46,6 +46,7 @@ use "./disassemble.npk".*;
 use "../lang/language.npk".*;
 use "../view/show.npk".*;
 use "../front/colours.npk".*;
+use "../run/run_store.npk".*;
 
 // --- where a frame is ------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -70,6 +71,13 @@ func:outermost_beginning = DieRef(Desk->:d) never fails {
 // The source line that a frame stands at. For one that has another function folded into it, that's where it's called from.
 #[derive(Copy)]
 pub struct:FrameLine = { int64:file; int64:line; bool:exact; bool:calls; bool:nearby; };        // `exact`: the pc is where the line begins; `calls`: it's where a folded function is called from; `nearby`: that's all that a program in Nitpick says
+// The file of the library or the program that a frame's code is in, or nothing.
+pub func:module_of = string(Desk->:d, FrameId:f) never fails {
+    uint64:at = raw look_at(d, f);
+    for (int64:i in 0i64...d.run.libraries.count) { SharedLibrary:l = d.run.libraries[i]; if (at >= l.low && at < l.high) { pass raw copy_of(raw name_text(@d.s, l.path)); } }
+    ImageId:i = raw image_at(@d.s, at);
+    pass is (i.i == 0i64) : "" : raw copy_of(raw name_text(@d.s, d.s.images[i.i].path));
+};
 pub func:frame_line = FrameLine(Desk->:d, FrameId:f) never fails {
     FrameLine:none = FrameLine{ file: 0i64, line: 0i64, exact: false, calls: false, nearby: false };
     if (d.s.frames[f.i].kind == FrameKind.Called) { pass none; }

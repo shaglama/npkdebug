@@ -1,0 +1,81 @@
+What a recording adds (plan doc 04 §5): who wrote the wrong value into memory that many may write. From a core file there's none.
+tests/explain.py says what the parts of this file are.
+
+== name_runs_over.c
+#include <string.h>
+struct person { char name[8]; struct person *next; int age; };
+static void call_it(struct person *p, const char *name)
+{
+    strcpy(p->name, name);
+}
+int main(void)
+{
+    struct person second = {"Ada", 0, 36}, first = {"Bo", &second, 41};
+    call_it(&second, "Grace");
+    call_it(&first, "Wilhelmina of Orange");
+    return first.next->age;
+}
+--
+> break main
+> run
+> record
+> continue
+SIGSEGV: main (name_runs_over.c:12) reads 4 bytes at address 0x724f20666f20617e.
+  It's `first.next->age`, and `first.next` is 0x724f20666f20616e.
+  No memory has such an address. The bytes of `first.next` are the text "na of Or".
+  The recording says that `first.next` got that in strcpy, called by call_it (name_runs_over.c:5).
+core:
+SIGSEGV: main (name_runs_over.c:12) reads 4 bytes at address 0x724f20666f20617e.
+  It's `first.next->age`, and `first.next` is 0x724f20666f20616e.
+  No memory has such an address. The bytes of `first.next` are the text "na of Or".
+== counter_in_the_wrong_place.c
+struct work { int *at; long done; };
+static struct work all[3];
+static int numbers[3] = {1, 2, 3};
+static void count(long *place, int n)
+{
+    while (n-- > 0)
+        ++*place;
+}
+int main(void)
+{
+    for (int i = 0; i < 3; i++)
+        all[i].at = &numbers[i];
+    all[1].at = 0;
+    count(&all[0].done, 2);
+    count((long *)&all[1].at, 5);
+    int sum = 0;
+    for (int i = 0; i < 3; i++)
+        sum += *all[i].at;
+    return sum;
+}
+--
+> break main
+> run
+> record
+> continue
+SIGSEGV: main (counter_in_the_wrong_place.c:18) reads 4 bytes at address 0x5.
+  `all[i].at` is 0x5.
+  So small a number is no address.
+  The recording says that `all[i].at` got that in count (counter_in_the_wrong_place.c:7).
+core:
+SIGSEGV: main (counter_in_the_wrong_place.c:18) reads 4 bytes at address 0x5.
+  `all[i].at` is 0x5.
+  So small a number is no address.
+== written_before.c
+static int number = 7;
+static struct { int *at; } box;
+static void fill(void) { box.at = (int *)16; }
+static int read_it(void) { return *box.at + number; }
+int main(void)
+{
+    fill();
+    return read_it();
+}
+--
+> break read_it
+> run
+> record
+> continue
+SIGSEGV: read_it (written_before.c:4) reads 4 bytes at address 0x10.
+  So small a number is no address.

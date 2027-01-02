@@ -1,0 +1,122 @@
+== runtime_error.cc
+#include <stdexcept>
+#include <string>
+static int open_it(const std::string &name)
+{
+    throw std::runtime_error("cannot open " + name);
+}
+int main()
+{
+    return open_it("settings.txt");
+}
+--
+SIGABRT: nobody caught the `std::runtime_error` that open_it (runtime_error.cc:5) threw.
+  It says "cannot open settings.txt".
+== own_exception.cc
+struct Refused { int code; const char *by; };
+static void ask(int n)
+{
+    Refused r = {n, "the door"};
+    if (n > 2)
+        throw r;
+}
+int main()
+{
+    for (int i = 0; i < 5; i++)
+        ask(i);
+}
+--
+SIGABRT: nobody caught the `Refused` that ask (own_exception.cc:6) threw.
+  It's {code = 3, by = {addr} "the door"}.
+== derived_exception.cc
+#include <stdexcept>
+struct Broken : std::logic_error { int part; Broken(int n) : std::logic_error("a part is broken"), part(n) {} };
+int main()
+{
+    throw Broken(4);
+}
+--
+SIGABRT: nobody caught the `Broken` that main (derived_exception.cc:5) threw.
+  It says "a part is broken".
+== number_thrown.cc
+int main()
+{
+    throw 42;
+}
+--
+SIGABRT: nobody caught the `int` that main (number_thrown.cc:3) threw.
+  It's 42.
+== out_of_range.cc
+#include <vector>
+int main()
+{
+    std::vector<int> all = {1, 2, 3};
+    return all.at(7);
+}
+--
+SIGABRT: nobody caught the `std::out_of_range` that `std::vector<int, std::allocator<int> >::at()`, called by main (out_of_range.cc:5), threw.
+  It says "vector::_M_range_check: __n (which is 7) >= this->size() (which is 3)".
+== let_none_through.cc
+#include <stdexcept>
+static void work() { throw std::runtime_error("too late"); }
+static void finish() noexcept { work(); }
+int main()
+{
+    try { finish(); } catch (...) { return 1; }
+}
+--
+SIGABRT: nobody caught the `std::runtime_error` that work (let_none_through.cc:2) threw.
+  It says "too late".
+  One of the functions that it came through lets no exception out (noexcept, or a destructor).
+== checked_vector.cc -O0 -D_GLIBCXX_ASSERTIONS
+#include <vector>
+int main()
+{
+    std::vector<int> all = {1, 2, 3};
+    unsigned long i = 3;
+    return all[i];
+}
+--
+SIGABRT: main (checked_vector.cc:6) asks the C++ library for something that can't be: `std::vector<int, std::allocator<int> >::operator[]`.
+  It has to be that `__n < this->size()`.
+  `__n` is 3.
+== running_thread.cc -pthread
+#include <thread>
+#include <unistd.h>
+int main()
+{
+    std::thread t([] { sleep(5); });
+}
+--
+SIGABRT: main (running_thread.cc:6) lets go of a std::thread that hasn't been joined or detached.
+== pure_virtual.cc
+struct Shape {
+    Shape() { tell(); }
+    void tell() { draw(); }
+    virtual void draw() = 0;
+};
+struct Circle : Shape { void draw() override {} };
+int main() { Circle c; }
+--
+SIGABRT: Shape::tell (pure_virtual.cc:3) calls a virtual function that only derived classes have.
+  That happens while the base class is being made or taken apart: the object isn't one of the derived class then.
+== null_this.cc
+struct Counter { long skipped; int n; int next() { return ++n; } };
+int main()
+{
+    Counter *c = nullptr;
+    return c->next();
+}
+--
+SIGSEGV: Counter::next (null_this.cc:1) reads 4 bytes at address 0x8.
+  It's `this->n`, and `this` is a null pointer.
+  `this` got `c` from main (null_this.cc:5).
+  `c` got 0 in line 4.
+== null_virtual.cc
+struct Animal { virtual int legs() { return 4; } };
+static int count(Animal *a) { return a->legs(); }
+int main() { return count(nullptr); }
+--
+SIGSEGV: count (null_virtual.cc:2) reads 8 bytes at address 0x0.
+  That's `a`, a null pointer.
+  `a` got 0 from main (null_virtual.cc:3).

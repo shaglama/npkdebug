@@ -63,7 +63,7 @@ use "../front/events.npk".*;
 
 // --- playing for an answer -----------------------------------------------------------------------------------------------------------------
 
-struct:Tour = {
+pub struct:Tour = {
     Way:w;                       // `w.here` is where the program stands while this goes on, and `w.good` says whether all went well
     bool:plays;                  // that's in the past
     Counts:was;                  // the user's stops, which rest
@@ -80,7 +80,7 @@ struct:Tour = {
     int64:next;
     int64:times;
 };
-func:tour_begins = Tour(Desk->:d) never fails {
+pub func:tour_begins = Tour(Desk->:d) never fails {
     bool:plays = raw is_playing(d);
     FrameId:chosen = d.s.here_frame;
     Going_:stood = raw keep_going(d);
@@ -95,7 +95,7 @@ func:tour_begins = Tour(Desk->:d) never fails {
     pass t;
 };
 // Our own stops are gone, and the user's are there again. With `stays` the program stands where it stood, and else where it is now.
-func:tour_ends = NIL(Desk->:d, Tour->:t, bool:stays) never fails {
+pub func:tour_ends = NIL(Desk->:d, Tour->:t, bool:stays) never fails {
     for (int64:i in t.own...d.s.stops.count) { if (d.s.stops[i].number > 0i64 || d.s.stops[i].number == LEFT) { drop delete_stop(d, i); } }
     while (d.s.stops.count > t.own) decreases d.s.stops.count { if (d.s.stops[d.s.stops.count - 1i64].number != 0i64) { break; } discard(raw list_pop(@d.s.stops)); }
     while (d.s.locations.count > t.own_places) decreases d.s.locations.count { if (d.s.locations[d.s.locations.count - 1i64].stop.i != 0i64) { break; } discard(raw list_pop(@d.s.locations)); }
@@ -379,7 +379,7 @@ func:frame_with = int64(Desk->:d, uint64:address) never fails {
     pass 0i64;
 };
 // Reads what a question is about. What has a place in memory is that place from then on, and anything else the expression.
-func:ask_value = bool(Desk->:d, string:words, AskedValue->:a) never fails {
+pub func:ask_value = bool(Desk->:d, string:words, AskedValue->:a) never fails {
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (expression to compute)."); pass false; }
     Scene:s = raw scene_here(d);
     if (d.failed) { pass false; }
@@ -416,7 +416,7 @@ func:ask_value = bool(Desk->:d, string:words, AskedValue->:a) never fails {
     pass true;
 };
 // Something of our own is watched. The answer is its row among all that is.
-func:own_watch = int64(Desk->:d, AskedValue:a) never fails {
+pub func:own_watch = int64(Desk->:d, AskedValue:a) never fails {
     drop list_push(@d.s.stops, Stop{ number: d.s.last_stop_number + 1i64, kind: is (a.by_steps) : StopKind.WatchSteps : StopKind.Watch, afterwards: Afterwards.Keep, enabled: true, waits: false, place: a.words, condition: NO_NAME, commands: NO_NAME,
                                      only_thread: 0i64, only_inferior: 0i64, ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 0i64 });
     Watched:w = a.watched;
@@ -432,7 +432,7 @@ func:own_watch = int64(Desk->:d, AskedValue:a) never fails {
     pass i;
 };
 // Where the call of the function begins whose variable it is. Without one on the tape it's all about the whole recording.
-func:find_call = NIL(Desk->:d, AskedValue->:a, Tour->:t) never fails {
+pub func:find_call = NIL(Desk->:d, AskedValue->:a, Tour->:t) never fails {
     if (!a.is_local) { pass NIL; }
     Tape->:x = @d.g.tape;
     Stand:to = t.w.here;
@@ -486,9 +486,9 @@ func:is_as_it_was = bool(Desk->:d, int64:i, Was->:x) never fails {
 func:look_there = NIL(Desk->:d, int64:i) never fails { drop another_plays(d); drop learn_value(d, i); d.run.watches[i].is_old = false; pass NIL; };
 
 #[derive(Copy)]
-enum:Change = { Never; ByProgram; ByHand; Astray; };
+pub enum:Change = { Never; ByProgram; ByHand; Astray; };
 // The player goes to right in front of the last change between the beginning of all this and `given`.
-func:last_change = Change(Desk->:d, Tour->:t, int64:i, Stand:given) never fails {
+pub func:last_change = Change(Desk->:d, Tour->:t, int64:i, Stand:given) never fails {
     Tape->:x = @d.g.tape;
     Stand:to = given;
     int64:row = raw copy_before(x, to.section, to.next);
@@ -571,7 +571,7 @@ func:last_write = NIL(Desk->:d, string:words) never fails {
     pass NIL;
 };
 func:contains_line = bool(string:t) never fails { pass (raw find_byte(t, 10u8, 0i64)) >= 0i64; };
-func:nothing_asked_for = AskedValue() never fails {
+pub func:nothing_asked_for = AskedValue() never fails {
     pass AskedValue{ watched: raw no_watched(), words: NO_NAME, by_steps: false, is_local: false, from_: raw place_by(ComesBy.Beginning, 0i64, 0i64), home: 0u64, cfa: 0u64 };
 };
 func:function_at_start = string(Desk->:d, uint64:at) never fails {

@@ -1,0 +1,304 @@
+== nobody_set_it.c
+int main(int argc, char **argv)
+{
+    int *count;
+    long room[4];
+    if (argc > 5)
+        room[1] = 3;
+    *count = argc;
+    return *count;
+}
+--
+SIGSEGV: main (nobody_set_it.c:7) writes 4 bytes to address 0x0.
+  `count` is a null pointer.
+  Nothing in main gives `count` a value, so it has what happened to be there.
+== passed_on.c
+#include <stddef.h>
+static int length(const int *list)
+{
+    int n = 0;
+    while (list[n])
+        n++;
+    return n;
+}
+static int twice(const int *given)
+{
+    return 2 * length(given);
+}
+int main(void)
+{
+    return twice(NULL);
+}
+--
+SIGSEGV: length (passed_on.c:5) reads 4 bytes at address 0x0.
+  It's `list[n]`, and `list` is a null pointer.
+  `list` got `given` from twice (passed_on.c:11).
+  `given` got 0 from main (passed_on.c:15).
+== given_back.c
+#include <stdlib.h>
+#include <string.h>
+struct user { int id; char name[20]; };
+static struct user *find(struct user *all, int n, int id)
+{
+    for (int i = 0; i < n; i++)
+        if (all[i].id == id)
+            return &all[i];
+    return 0;
+}
+int main(void)
+{
+    struct user users[2] = {{1, "ada"}, {2, "bob"}};
+    struct user *found = find(users, 2, 3);
+    found->name[0] = 'A';
+    return 0;
+}
+--
+SIGSEGV: main (given_back.c:15) writes 1 byte to address 0x4.
+  It's `found->name[0]`, and `found` is a null pointer.
+  `found` got what `find()` gave back in line 14.
+== still_in_use.c
+#include <stdlib.h>
+#include <string.h>
+struct node { struct node *next; int value; };
+static int second(struct node *n) { return n->next->value; }
+int main(void)
+{
+    struct node *n = malloc(sizeof *n);
+    memset(n, 0x21, sizeof *n);
+    return second(n);
+}
+--
+SIGSEGV: second (still_in_use.c:4) reads 4 bytes at address 0x2121212121212129.
+  It's `n->next->value`, and `n->next` is 0x2121212121212121.
+  `n` got `n` from main (still_in_use.c:9).
+  `n` got what `malloc()` gave back in line 7.
+  No memory has such an address. The bytes of `n->next` are the text "!!!!!!!!".
+== given_back_at_once.c
+struct user { int id; char name[20]; };
+static struct user *find(int id)
+{
+    return 0;
+}
+static int first_letter(struct user *u)
+{
+    return u->name[0];
+}
+int main(void)
+{
+    return first_letter(find(3));
+}
+--
+SIGSEGV: first_letter (given_back_at_once.c:8) reads 1 byte at address 0x4.
+  It's `u->name[0]`, and `u` is a null pointer.
+  `u` got what `find()` gave back from main (given_back_at_once.c:12).
+== too_much_memory.c
+#include <stdlib.h>
+int main(void)
+{
+    long *big = malloc(1ul << 62);
+    big[3] = 1;
+    return 0;
+}
+--
+SIGSEGV: main (too_much_memory.c:5) writes 8 bytes to address 0x18.
+  It's `big[3]`, and `big` is a null pointer.
+  `big` got what `malloc()` gave back in line 4.
+== no_such_file.c
+#include <stdio.h>
+int main(void)
+{
+    char line[80];
+    FILE *f = fopen("/nowhere/to/be/found", "r");
+    while (fgets(line, sizeof line, f))
+        puts(line);
+    return 0;
+}
+--
+SIGSEGV: fgets, called by main (no_such_file.c:6), reads 4 bytes at address 0x0.
+  `fgets()` was given `f`, a null pointer.
+  `f` got what `fopen()` gave back in line 5.
+== taken_back.c
+#include <stdlib.h>
+struct node { struct node *next; int value; };
+int main(void)
+{
+    struct node *first = malloc(sizeof *first);
+    first->next = malloc(sizeof *first);
+    first->next->next = 0;
+    first->next->value = 7;
+    free(first->next);
+    free(first);
+    return first->next->value;
+}
+--
+SIGSEGV: main (taken_back.c:11) reads 4 bytes at address {addr}.
+  It's `first->next->value`, and `first->next` is {addr}.
+  The memory that `first->next` is in was given back with free().
+  `first` got what `malloc()` gave back in line 5.
+  No memory is there.
+== minus_one.c
+#include <sys/mman.h>
+#include <fcntl.h>
+int main(void)
+{
+    int f = open("/nowhere", O_RDONLY);
+    char *p = mmap(0, 4096, PROT_READ, MAP_PRIVATE, f, 0);
+    return p[0];
+}
+--
+SIGSEGV: main (minus_one.c:7) reads 1 byte at address 0xffffffffffffffff.
+  `p` is 0xffffffffffffffff.
+  That's -1, with which many functions say that they failed.
+  `p` got what `mmap()` gave back in line 6.
+  No memory has such an address.
+== end_of_a_list.c
+struct node { struct node *next; int value; };
+int main(void)
+{
+    struct node last = {0, 3}, first = {&last, 2};
+    struct node *at = &first;
+    int sum = 0;
+    while (sum < 100) {
+        sum += at->value;
+        at = at->next;
+    }
+    return sum;
+}
+--
+SIGSEGV: main (end_of_a_list.c:8) reads 4 bytes at address 0x8.
+  It's `at->value`, and `at` is a null pointer.
+  `at` got `at->next` in line 9.
+== wrong_element.c
+struct item { int id; const char *name; };
+static struct item items[4] = {{1, "a"}, {2, "b"}, {3, "c"}, {4, "d"}};
+static char letter(int k)
+{
+    return items[k].name[0];
+}
+int main(void)
+{
+    return letter(4);
+}
+--
+SIGSEGV: letter (wrong_element.c:5) reads 1 byte at address 0x0.
+  `items[k].name` is a null pointer.
+  `items` has 4 elements, and `k` is 4.
+== string_of_nothing.c
+#include <string.h>
+#include <stdio.h>
+static size_t count(const char *name)
+{
+    return strlen(name);
+}
+int main(void)
+{
+    printf("%zu\n", count(0));
+    return 0;
+}
+--
+SIGSEGV: strlen, called by count (string_of_nothing.c:5), reads {n} bytes at address 0x0.
+  `strlen()` was given `name`, a null pointer.
+  `name` got 0 from main (string_of_nothing.c:9).
+== copied_onto_a_constant.c
+#include <string.h>
+int main(void)
+{
+    char *to = "a text of some length";
+    strcpy(to, "another");
+    return to[0];
+}
+--
+SIGSEGV: main (copied_onto_a_constant.c:5) writes 8 bytes to address {addr}.
+  `to` is {addr}.
+  `to` got "a text of some length" in line 4.
+  That's in the text "a text of some length", a constant of copied_onto_a_constant, and nobody may write there.
+== wrong_format.c
+#include <stdio.h>
+int main(void)
+{
+    int age = 41;
+    char text[100];
+    sprintf(text, "%s is the age", age);
+    return text[0];
+}
+--
+SIGSEGV: sprintf, called by main (wrong_format.c:6), reads {n} bytes at address 0x29.
+  `sprintf()` was given `age`, which is 0x29.
+  `age` got 41 in line 4.
+== optimized_argument.c -O2
+#include <stddef.h>
+struct point { int x, y; };
+__attribute__((noinline)) int add(struct point *a, struct point *b) { return a->y + b->y; }
+int main(int argc, char **argv)
+{
+    struct point one = {argc, 2};
+    return add(&one, NULL);
+}
+--
+SIGSEGV: add (optimized_argument.c:3) reads 4 bytes at address 0x4.
+  It's `b->y`, and `b` is a null pointer.
+  `b` got 0 from main (optimized_argument.c:7).
+== kept_over_a_call.c clang
+static int *none;
+static int first(const int *all, int n) { return n; }
+static void put(int **all, int n)
+{
+    (*all)[first(*all, n)] = first(*all, 4);
+}
+int main(int argc, char **argv)
+{
+    put(&none, argc + 1);
+    return 0;
+}
+--
+SIGSEGV: put (kept_over_a_call.c:5) writes 4 bytes to address 0x8.
+  It's `(*all)[first()]`, and `*all` is a null pointer.
+  `all` got `&none` from main (kept_over_a_call.c:9).
+== filled_from_a_call.c clang
+struct pair { int a, b; };
+static struct pair made(int n) { struct pair p = {n, 2}; return p; }
+static void fill(struct pair *place, int n)
+{
+    place[n] = made(n);
+}
+int main(int argc, char **argv)
+{
+    fill(0, argc);
+    return 0;
+}
+--
+SIGSEGV: fill (filled_from_a_call.c:5) writes 8 bytes to address 0x8.
+  It's `place[n]`, and `place` is a null pointer.
+  `place` got 0 from main (filled_from_a_call.c:9).
+== counted_by_address.c -O2
+struct row { const char *key; int *count; };
+static int ones, twos;
+struct row rows[3] = {{"one", &ones}, {"two", &twos}, {"three", 0}};
+__attribute__((noipa)) static void add(int *n) { *n += 1; }
+int main(void)
+{
+    for (int i = 0; i < 3; i++)
+        add(rows[i].count);
+    return ones + twos;
+}
+--
+SIGSEGV: add (counted_by_address.c:4) writes 4 bytes to address 0x0.
+  `n` is a null pointer.
+  `n` got `rows[2].count` from main (counted_by_address.c:8).
+== counted_by_address_too.c clang -O2
+#include <stdlib.h>
+struct row { const char *key; int *count; };
+__attribute__((noinline)) void add(int *n) { *n += 1; }
+int main(int argc, char **argv)
+{
+    static struct row rows[40];
+    for (int i = 0; i < argc + 20; i++)
+        rows[i].count = malloc(sizeof(int));
+    for (int i = 0; i < argc + 38; i++)
+        add(rows[i].count);
+    return 0;
+}
+--
+SIGSEGV: add (counted_by_address_too.c:3) writes 4 bytes to address 0x0.
+  `n` is a null pointer.
+  `n` got `rows[21].count` from main (counted_by_address_too.c:10).

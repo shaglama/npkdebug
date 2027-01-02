@@ -1,0 +1,110 @@
+// What AddressSanitizer notes about a function's variables (plan doc 04 §5, WP-50).
+//
+// Functions that are made with it put a few words in front of their variables: a number that nobody else uses, where a text lies, and where
+// the function begins. The text says where each variable is: `1 32 12 6 name:4` is one of them, 32 bytes behind the number, with 12 bytes,
+// and its name has 6 letters with the line. When the function has come to its end, the number is another one, and the rest stays.
+
+mod:stack_notes;
+
+use "../contracts/handles.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../target/target.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+
+fixed uint64:IN_USE = 1102416563u64;             // 0x41b58ab3
+fixed uint64:IS_OVER = 1172321806u64;            // 0x45e0360e
+fixed uint64:MOST_FRAME = 65536u64;
+fixed int64:MOST_TEXT = 4096i64;
+
+pub struct:Noted = {
+    bool:good;
+    bool:over;                   // its function has come to its end
+    string:name;                 // of the variable that lies there, or the one that's closest
+    uint64:low;
+    uint64:high;
+    uint64:function;
+};
+func:nothing_noted = Noted() never fails { pass Noted{ good: false, over: false, name: "", low: 0u64, high: 0u64, function: 0u64 }; };
+struct:Reader_ = { Block:b; int64:at; int64:len; bool:good; };
+func:number_next = uint64(Reader_->:r) never fails {
+    uint64:n = 0u64;
+    int64:from_ = r.at;
+    while (r.at < r.len && r.at - from_ < 10i64) decreases r.len - r.at {
+        uint8:c = raw get8(r.b, r.at);
+        if (!(raw is_digit(c))) { break; }
+        n = (n * 10u64) + ((c - 48u8) => uint64);
+        r.at = r.at + 1i64;
+    }
+    if (r.at == from_ || r.at >= r.len) { r.good = false; pass 0u64; }
+    if ((raw get8(r.b, r.at)) == 32u8) { r.at = r.at + 1i64; }
+    pass n;
+};
+// The variables of one function, whose words begin at `base`. Each that's closer to the address than what was found is the one.
+func:read_notes = NIL(Desk->:d, uint64:base, uint64:text, uint64:address, Noted->:x) never fails {
+    Reader_:r = Reader_{ b: raw block_new(MOST_TEXT), at: 0i64, len: 0i64, good: true };
+    r.len = raw memory(d, text, r.b, 0i64, MOST_TEXT);
+    uint64:count = raw number_next(@r);
+    if (count == 0u64 || count > 1000u64) { r.good = false; }
+    uint64:best = ~0u64;
+    uint64:last = 32u64;
+    for (int64:i in 0i64...(count =>! int64)) {
+        if (!r.good) { continue; }
+        uint64:off = raw number_next(@r);
+        uint64:size = raw number_next(@r);
+        int64:len = (raw number_next(@r)) =>! int64;
+        if (!r.good || off < last || off >= MOST_FRAME * 16u64 || size > MOST_FRAME * 16u64 || len > r.len - r.at) { r.good = false; continue; }
+        last = off + size;
+        uint64:low = base +% off;
+        uint64:high = low +% size;
+        uint64:far = is (address < low) : low -% address : is (address >= high) : (address -% high) +% 1u64 : 0u64;
+        if (far < best) {
+            best = far;
+            string:name = raw copy_of(raw text_at(r.b, r.at, len));
+            int64:colon = raw find_byte(name, 58u8, 0i64);
+            x.name = is (colon > 0i64) : raw copy_of(raw part(name, 0i64, colon)) : raw copy_of(name);
+            x.low = low;
+            x.high = high;
+        }
+        r.at = r.at + len;
+        if (r.at < r.len) { if ((raw get8(r.b, r.at)) == 32u8) { r.at = r.at + 1i64; } }
+    }
+    // What's noted reaches as far as the last one, and a piece that nobody may use
+    x.good = r.good && best != ~0u64 && address < base +% ((last +% 63u64) & ~31u64);
+    drop block_free(@r.b);
+    pass NIL;
+};
+// The variable at an address, or the one that's closest to it, of a function whose words come before.
+pub func:noted_at = Noted(Desk->:d, uint64:address) never fails {
+    Noted:x = raw nothing_noted();
+    Block:b = raw block_new(4096i64);
+    uint64:from_ = address & ~31u64;
+    uint64:done = 0u64;
+    bool:found = false;
+    while (done < MOST_FRAME && from_ > 65536u64 && !found) decreases MOST_FRAME - done {
+        // A page at a time, for the one before may not be there
+        uint64:page = from_ & ~4095u64;
+        int64:n = ((from_ -% page) =>! int64) + 24i64;
+        if (n > 4096i64) { n = 4096i64; }
+        if ((raw memory(d, page, b, 0i64, n)) != n) { break; }
+        int64:k = ((from_ -% page) =>! int64) / 32i64;
+        while (k >= 0i64) decreases k + 1i64 {
+            uint64:word = raw get64(b, k * 32i64);
+            if (word == IN_USE || word == IS_OVER) {
+                uint64:text = raw get64(b, (k * 32i64) + 8i64);
+                x.over = word == IS_OVER;
+                x.function = raw get64(b, (k * 32i64) + 16i64);
+                drop read_notes(d, page +% ((k * 32i64) =>! uint64), text, address, @x);
+                found = true;
+                break;
+            }
+            k = k - 1i64;
+        }
+        done = done + (from_ -% page) + 32u64;
+        from_ = page -% 32u64;
+    }
+    drop block_free(@b);
+    pass x;
+};

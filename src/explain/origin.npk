@@ -1,0 +1,935 @@
+// Where the number in a register or an address comes from, in the words of the source (plan doc 04 §5, WP-50).
+//
+// The instructions in front of a place are read backwards, for as long as they can only have been done one after the other: up to where
+// some jump leads in. What they read is known by the debug information: a variable, a member of what it points to, an element. So
+// `mov 8(%rax),%rax` becomes `i->next`, if what was read into %rax before is `i`. Each name has the number with it that's there now, and
+// whoever asks compares the sum of them with the address that's really meant. What doesn't fit isn't said.
+
+mod:origin;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/index.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/placed.npk".*;
+use "../dwarf/places.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../dwarf/lines.npk".*;
+use "../insn/decode.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../source/spots.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../expr/scene.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "../target/target.npk".*;
+use "../lang/cpp_names.npk".*;
+use "./stack_notes.npk".*;
+
+// --- what's found -------------------------------------------------------------------------------------------------------------------------------
+
+// Something that was added up: a value, or the address of something.
+pub struct:Term = {
+    string:text;                 // as the source would say it, or empty if nothing is known but the number
+    bool:loose;                  // brackets are needed in front of `->`, `.` and `[`
+    bool:is_address;             // it's the address of what `text` names, and not its value
+    ValueId:object;              // what it was read from or is the address of, or NO_VALUE
+    TypeId:type;                 // of that
+    bool:known;
+    uint64:number;
+    DieRef:variable;             // what the text begins with, or NO_DIE
+    FrameId:frame;               // the frame that has it
+    bool:is_plain;               // it's that variable itself, and nothing that it leads to
+    uint64:behind_call;          // where a call came back to that gave it, or 0
+    uint64:callee;               // what was called
+};
+pub func:blank_term = Term() never fails {
+    pass Term{ text: "", loose: false, is_address: false, object: NO_VALUE, type: NO_TYPE, known: false, number: 0u64, variable: NO_DIE, frame: NO_FRAME, is_plain: false, behind_call: 0u64, callee: 0u64 };
+};
+fixed int64:MOST_TERMS = 4i64;
+// A number, and terms of Search.terms, each so many times. `anchor` is the place from which it's counted, if an instruction named one: where an
+// array lies, say, and not where its fifth element does. Or it's 0.
+#[derive(Copy)]
+pub struct:Sum = { bool:good; uint64:number; uint64:anchor; int64:count; int64[4]:terms; uint64[4]:times; };
+pub fixed Sum:NO_SUM = Sum{ good: false, number: 0u64, anchor: 0u64, count: 0i64, terms: [0i64, 0i64, 0i64, 0i64], times: [0u64, 0u64, 0u64, 0u64] };
+pub func:only_number = Sum(uint64:n) pure never fails { Sum:s = NO_SUM; s.good = true; s.number = n; pass s; };
+pub func:only_term = Sum(int64:term) pure never fails { Sum:s = NO_SUM; s.good = true; s.count = 1i64; s.terms[0i64] = term; s.times[0i64] = 1u64; pass s; };
+
+#[derive(Copy)]
+// Where an instruction begins in `code`, whether some jump leads there, and the rows of the first and the last of those jumps.
+pub struct:Step_ = { int64:at; bool:joined; int64:from_; int64:to_; };
+#[derive(Copy)]
+pub struct:Named_ = { DieRef:entry; FrameId:frame; };
+// An array, and which of its elements was meant.
+pub struct:Bound = { string:whole_; string:words; int64:len; int64:index; };
+pub struct:Search = {
+    FrameId:frame;
+    FrameId:registers;           // whose registers are those in front of `here_`: the same frame's, if nobody knows better
+    bool:good;
+    uint64:low;                  // where the code begins
+    uint64:bias;
+    Block:code;
+    int64:len;
+    List<Step_>:steps;
+    bool:jumps_about;            // somewhere it jumps to where a register says
+    int64:here_;                 // the row of `steps` in front of which the registers are those of the frame
+    int64:seen_from;             // the row whose address says where the variables are
+    List<Named_>:names;          // the variables that can be seen from there, the innermost first
+    List<Term>:terms;
+    List<Bound>:bounds;
+    bool:at_work;                // somebody works out where a variable lies
+};
+pub func:search_end = NIL(Search->:q) never fails { drop block_free(@q.code); pass NIL; };
+
+// --- the code of a function -----------------------------------------------------------------------------------------------------------------------
+
+fixed int64:MOST_CODE = 2097152i64;
+pub func:digit = int64(Insn->:n) never fails { pass n.reg & 7i64; };
+pub func:is_call = bool(Insn->:n) never fails { pass n.line == 0E8hexi64 || (n.line == 0FFhexi64 && (raw digit(n)) == 2i64); };
+func:is_jump_on_condition = bool(Insn->:n) never fails { pass (n.line >= 70hexi64 && n.line <= 7Fhexi64) || (n.line >= 180hexi64 && n.line <= 18Fhexi64) || (n.line >= 0E0hexi64 && n.line <= 0E3hexi64); };
+// Whether what stands behind it comes next.
+pub func:goes_on = bool(Insn->:n) never fails {
+    int64:o = n.line;
+    if (o == 0E9hexi64 || o == 0EBhexi64 || o == 0C2hexi64 || o == 0C3hexi64 || o == 0CAhexi64 || o == 0CBhexi64 || o == 0CFhexi64 || o == 10Bhexi64 || o == 0F4hexi64) { pass false; }
+    pass !(o == 0FFhexi64 && ((raw digit(n)) == 4i64 || (raw digit(n)) == 5i64));
+};
+pub func:insn_of = Insn(Search->:q, int64:k) never fails { pass raw decode(q.code, q.steps[k].at, q.len - q.steps[k].at); };
+pub func:address_of_step = uint64(Search->:q, int64:k) never fails { pass q.low +% (q.steps[k].at =>! uint64); };
+// The row of the instruction that has an address in it, or -1.
+pub func:row_of = int64(Search->:q, uint64:address) never fails {
+    if (address < q.low || address -% q.low >= (q.len =>! uint64)) { pass 0i64 - 1i64; }
+    int64:at = (address -% q.low) =>! int64;
+    int64:lo = 0i64;
+    int64:hi = q.steps.count;
+    while (lo < hi) decreases hi - lo { int64:mid = lo + ((hi - lo) / 2i64); if (q.steps[mid].at <= at) { lo = mid + 1i64; } else { hi = mid; } }
+    pass lo - 1i64;
+};
+func:names_around = NIL(Desk->:d, Search->:q, FrameId:f) never fails {
+    int64:row = f.i;
+    // A function that was folded in sees only its own, but the registers and the stack are those of the whole
+    while (row < d.s.frames.count) decreases d.s.frames.count - row {
+        if (d.frames[row].physical != d.frames[f.i].physical) { break; }
+        Scene:s = raw scene_of(d, FrameId{ i: row });
+        List<DieRef>:blocks = raw blocks_of(d, @s);
+        int64:b = blocks.count;
+        while (b > 0i64) decreases b {
+            b = b - 1i64;
+            DieRef:block = blocks[b];
+            List<DieRef>:own = raw list_init::<DieRef>(8i64);
+            drop names_of_block(d, block, @own);
+            for (int64:i in 0i64...own.count) { Named_:n = Named_{ entry: own[i], frame: FrameId{ i: row } }; drop list_push(@q.names, n); }
+        }
+        row = row + 1i64;
+    }
+    pass NIL;
+};
+
+// Reads the function that has `pc` in it, where a frame stands or makes a call.
+pub func:search_begin = Search(Desk->:d, FrameId:f, uint64:pc) never fails {
+    Search:q = Search{ frame: f, registers: f, good: false, low: 0u64, bias: 0u64, code: NO_BLOCK, len: 0i64, steps: raw list_init::<Step_>(64i64), jumps_about: false, here_: 0i64, seen_from: 0i64, names: raw list_init::<Named_>(16i64), terms: raw list_init::<Term>(16i64), bounds: raw list_init::<Bound>(4i64), at_work: false };
+    drop list_push(@q.terms, raw blank_term());
+    Here:h = raw here_at(d, pc);
+    FunctionRow:r = raw function_here(d, h);
+    q.bias = pc -% h.address;
+    uint64:high = 0u64;
+    if (r.entry.of.i != 0i64) { q.low = r.low +% q.bias; high = r.high +% q.bias; }
+    else {
+        Named:n = raw symbol_at(@d.s, @d.f, pc, true);
+        if (n.symbol.i == 0i64) { pass q; }
+        q.low = n.address;
+        high = n.address +% d.s.symbols[n.symbol.i].size;
+        if (pc >= high) { high = pc +% 16u64; }
+    }
+    if (high <= q.low || pc < q.low || pc >= high || high -% q.low > (MOST_CODE =>! uint64)) { pass q; }
+    q.len = (high -% q.low) =>! int64;
+    q.code = raw block_new(q.len + 16i64);
+    drop block_clear(q.code, 0i64, q.len + 16i64);
+    q.len = raw memory(d, q.low, q.code, 0i64, q.len);
+    List<int64>:goals = raw list_init::<int64>(32i64);
+    List<int64>:jumps = raw list_init::<int64>(32i64);          // which step each of them is from
+    int64:at = 0i64;
+    while (at < q.len) unbounded {                             // an instruction has one byte at least
+        Insn:n = raw decode(q.code, at, q.len - at);
+        drop list_push(@q.steps, Step_{ at: at, joined: false, from_: 0i64, to_: 0i64 });
+        if (n.good) {
+            if (!(raw is_call(@n)) && (raw has_target(@n))) {
+                uint64:to = raw target_of(@n, at =>! uint64);
+                if (to < (q.len =>! uint64)) { drop list_push(@goals, to =>! int64); drop list_push(@jumps, q.steps.count - 1i64); }
+            }
+            if (n.line == 0FFhexi64 && (raw digit(@n)) == 4i64) { q.jumps_about = true; }
+        }
+        at = at + (is (n.len > 0i64) : n.len : 1i64);
+    }
+    for (int64:i in 0i64...goals.count) {
+        int64:k = raw row_of(@q, q.low +% (goals[i] =>! uint64));
+        if (k < 0i64) { continue; }
+        int64:by = jumps[i];
+        // One that leads into an instruction isn't one that leads to it
+        if (q.steps[k].at != goals[i]) { by = MOST_CODE; }
+        if (!q.steps[k].joined || by < q.steps[k].from_) { q.steps[k].from_ = by; }
+        if (!q.steps[k].joined || by > q.steps[k].to_) { q.steps[k].to_ = by; }
+        q.steps[k].joined = true;
+    }
+    q.here_ = raw row_of(@q, pc);
+    if (q.here_ < 0i64) { pass q; }
+    q.seen_from = q.here_;
+    drop names_around(d, @q, f);
+    q.good = true;
+    pass q;
+};
+
+// The same for a frame that made a call: the registers are as they are when the call comes back. The call is the step in front of `here_`.
+pub func:search_at_call = Search(Desk->:d, FrameId:f) never fails {
+    Search:q = raw search_begin(d, f, d.s.frames[f.i].pc -% 1u64);
+    if (!q.good) { pass q; }
+    if (d.frames[f.i].interrupted) { q.good = false; pass q; }
+    Insn:n = raw insn_of(@q, q.here_);
+    if (!n.good || !(raw is_call(@n)) || (raw address_of_step(@q, q.here_)) +% (n.len =>! uint64) != d.s.frames[f.i].pc) { q.good = false; pass q; }
+    q.here_ = q.here_ + 1i64;
+    pass q;
+};
+
+// How many bytes an operand has, or 0 if it's some other number.
+fixed int64[14]:SIZE_BYTES = [0i64, 1i64, 2i64, 4i64, 8i64, 6i64, 10i64, 16i64, 16i64, 32i64, 64i64, 2i64, 4i64, 8i64];
+pub func:operand_bytes = int64(Insn->:n, int64:k) never fails { pass SIZE_BYTES[(raw cell(n, F_OPERANDS + (k * 2i64) + 1i64)) % SIZE_COUNT]; };
+
+// --- what an instruction does to a register ----------------------------------------------------------------------------------------------------------
+
+pub func:as_register = int64(int64:n) never fails { pass is (n >= 0i64 && n < 16i64) : raw reg_from_insn(n =>! uint64) : NO_REG; };
+pub func:is_kept_by_calls = bool(int64:reg) pure never fails { pass reg == RBX || reg == RBP || reg == RSP || (reg >= 12i64 && reg <= 15i64); };
+// Whether it only looks at its first operand.
+pub func:only_looks = bool(Insn->:n) never fails {
+    int64:o = n.line;
+    if (o < 100hexi64) {
+        if ((o >= 38hexi64 && o <= 3Dhexi64) || o == 84hexi64 || o == 85hexi64 || o == 0A8hexi64 || o == 0A9hexi64) { pass true; }
+        if (o == 80hexi64 || o == 81hexi64 || o == 83hexi64) { pass (raw digit(n)) == 7i64; }
+        if (o == 0F6hexi64 || o == 0F7hexi64) { pass (raw digit(n)) != 2i64 && (raw digit(n)) != 3i64; }
+        if (o == 0FFhexi64) { pass (raw digit(n)) >= 2i64; }
+        pass (o >= 50hexi64 && o <= 57hexi64) || o == 68hexi64 || o == 6Ahexi64 || o == 90hexi64 || (o >= 70hexi64 && o <= 7Fhexi64) || (o >= 0E0hexi64 && o <= 0E3hexi64) || o == 0E8hexi64 || o == 0E9hexi64 || o == 0EBhexi64;
+    }
+    pass (o >= 180hexi64 && o <= 18Fhexi64) || o == 11Fhexi64 || o == 11Ehexi64 || o == 1A3hexi64 || (o == 1BAhexi64 && (raw digit(n)) == 4i64) || o == 10Dhexi64 || o == 118hexi64;
+};
+// What's written without being named.
+func:writes_unsaid = bool(Insn->:n, int64:reg) never fails {
+    int64:o = n.line;
+    if (reg == RSP) { if ((o >= 50hexi64 && o <= 5Fhexi64) || o == 68hexi64 || o == 6Ahexi64 || o == 8Fhexi64 || o == 0C8hexi64 || o == 0C9hexi64 || (o == 0FFhexi64 && (raw digit(n)) == 6i64) || o == 9Chexi64 || o == 9Dhexi64) { pass true; } }
+    if (reg == RBP) { if (o == 0C8hexi64 || o == 0C9hexi64) { pass true; } }
+    bool:strings = (o >= 0A4hexi64 && o <= 0A7hexi64) || (o >= 0AAhexi64 && o <= 0AFhexi64) || (o >= 6Chexi64 && o <= 6Fhexi64);
+    if (strings && (reg == RSI || reg == RDI || reg == RCX || reg == RAX)) { pass true; }
+    if (reg == RCX) { if ((o >= 0E0hexi64 && o <= 0E3hexi64) || o == 105hexi64 || o == 1A2hexi64) { pass true; } }
+    if (reg == RBX) { if (o == 1A2hexi64) { pass true; } }
+    if (reg == 11i64) { if (o == 105hexi64) { pass true; } }
+    if (reg == RAX || reg == RDX) {
+        if ((o == 0F6hexi64 || o == 0F7hexi64) && (raw digit(n)) >= 4i64) { pass true; }
+        if (o == 99hexi64 || o == 98hexi64) { pass (reg == RDX) == (o == 99hexi64); }
+        if (o == 131hexi64 || o == 133hexi64 || o == 101hexi64 || o == 1A2hexi64 || o == 1C7hexi64 || o == 105hexi64) { pass true; }
+        if (reg == RAX && (o == 1B0hexi64 || o == 1B1hexi64 || o == 0D7hexi64 || o == 9Fhexi64 || (o >= 0E4hexi64 && o <= 0E7hexi64) || (o >= 0EChexi64 && o <= 0EFhexi64) || (o >= 91hexi64 && o <= 97hexi64) || o == 0A0hexi64 || o == 0A1hexi64)) { pass true; }
+    }
+    pass false;
+};
+pub func:writes = bool(Insn->:n, int64:reg) never fails {
+    if (!n.good) { pass true; }
+    if (raw is_call(n)) { pass !(raw is_kept_by_calls(reg)); }
+    if (raw writes_unsaid(n, reg)) { pass true; }
+    if (raw only_looks(n)) { pass false; }
+    int64:o = n.line;
+    // Two that write both of their operands, and one that has two to write
+    int64:count = is (o == 86hexi64 || o == 87hexi64 || o == 1C0hexi64 || o == 1C1hexi64 || o == (MAPS_VEX + 1i64) * 256i64 + 0F6hexi64) : 2i64 : 1i64;
+    for (int64:k in 0i64...(raw cell(n, F_COUNT))) {
+        if (k >= count) { break; }
+        int64:place = raw cell(n, F_OPERANDS + (k * 2i64));
+        int64:class_ = raw cell(n, F_OPERANDS + (k * 2i64) + 1i64);
+        if (class_ > CLASS_QWORD) { continue; }
+        int64:which = is (place == IN_REG) : n.reg : is (place == IN_RM && !n.memory) : n.rm : is (place == IN_LOW) : n.low : is (place == IN_VVVV) : n.vvvv : NO_REG;
+        if (place == IN_FIXED && reg == RAX) { pass true; }
+        if (which < 0i64) { continue; }
+        // The second halves of the first four: it's the same register
+        if (class_ == CLASS_BYTE && n.rex < 0i64 && n.rex2 < 0i64 && n.line < MAPS_VEX * 256i64 && which >= 4i64 && which < 8i64) { which = which - 4i64; }
+        if ((raw as_register(which)) == reg) { pass true; }
+    }
+    pass false;
+};
+
+// How much a step adds to a register, if that's all it does to it.
+func:adds = RegSaid(Insn->:n, int64:reg) never fails {
+    RegSaid:no = RegSaid{ good: false, value: 0u64 };
+    if (!n.good || !n.wide) { pass no; }
+    // The number of 32 bits that's in there is made one of 64
+    if (n.line == 63hexi64 && !n.memory && (raw as_register(n.rm)) == reg && (raw as_register(n.reg)) == reg) { pass RegSaid{ good: true, value: 0u64 }; }
+    if ((n.line == 81hexi64 || n.line == 83hexi64) && !n.memory && (raw as_register(n.rm)) == reg) {
+        if ((raw digit(n)) == 0i64) { pass RegSaid{ good: true, value: n.imms[0i64] }; }
+        if ((raw digit(n)) == 5i64) { pass RegSaid{ good: true, value: 0u64 -% n.imms[0i64] }; }
+    }
+    if (n.line == 8Dhexi64 && n.memory && !n.address32 && n.index < 0i64 && (raw as_register(n.reg)) == reg && (raw as_register(n.base)) == reg) { pass RegSaid{ good: true, value: n.disp =>! uint64 }; }
+    pass no;
+};
+// What a register of the frame had in front of a step. Nobody knows if something has changed it since, but for what was added to it: a loop
+// that goes through an array often does that before it uses what it took from there.
+pub func:number_at = RegSaid(Desk->:d, Search->:q, int64:k, int64:reg) never fails {
+    RegSaid:no = RegSaid{ good: false, value: 0u64 };
+    uint64:more = 0u64;
+    bool:changed = false;
+    // If they are those of a function that was called and has done nothing yet, the call didn't change them either
+    int64:to = is (q.registers.i != q.frame.i) : q.here_ - 1i64 : q.here_;
+    for (int64:i in k...to) {
+        Insn:n = raw insn_of(q, i);
+        if (!(raw writes(@n, reg))) { continue; }
+        RegSaid:by = raw adds(@n, reg);
+        if (!by.good) { pass no; }
+        more = more +% by.value;
+        changed = true;
+    }
+    // Only if there's one way from there to here
+    if (changed) { for (int64:i in (k + 1i64)...(q.here_ + 1i64)) { if (i < q.steps.count) { if (q.steps[i].joined) { pass no; } } } }
+    bool:was = d.failed;
+    RegSaid:r = raw frame_register(d, is (reg == RSP) : q.frame : q.registers, reg);
+    d.failed = was;
+    r.value = r.value -% more;
+    pass r;
+};
+
+// --- variables --------------------------------------------------------------------------------------------------------------------------------------------
+
+func:dwarf_number = uint64(int64:reg) never fails { for (int64:n in 0i64...16i64) { if ((raw reg_from_dwarf(n =>! uint64)) == reg) { pass n =>! uint64; } } pass 99u64; };
+// The bytes that say where a variable is when the program stands at an address of the file.
+pub func:place_words = Block(Desk->:d, Named_:v, uint64:at) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, v.entry);
+    Walk:w = p.walk;
+    Saying:where_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOCATION);
+    if (where_.what == Said.Nothing) { pass NO_BLOCK; }
+    if (where_.what == Said.Bytes) { pass raw said_bytes(where_); }
+    Asking:a = raw asking_at(d, w, v.frame);
+    pass raw listed_at(d, @a, (where_.number & 9223372036854775807u64) =>! int64, at);
+};
+pub func:add_term = int64(Search->:q, move Term:t) never fails { drop list_push(@q.terms, move(t)); pass q.terms.count - 1i64; };
+pub func:is_in_register = bool(Block:b, int64:reg) never fails {
+    if (b.len == 0i64) { pass false; }
+    uint64:first = (raw get8(b, 0i64)) => uint64;
+    uint64:n = raw dwarf_number(reg);
+    if (b.len == 1i64) { pass first == OP_REG0 + n; }
+    pass b.len == 3i64 && first == OP_BREG0 + n && (raw get8(b, 1i64)) == 0u8 && (raw get8(b, 2i64)) == (OP_STACK_VALUE =>! uint8);
+};
+// The term of a variable that a register holds in front of a step, or 0.
+func:variable_in = int64(Desk->:d, Search->:q, int64:k, int64:reg) never fails {
+    uint64:at = (raw address_of_step(q, k)) -% q.bias;
+    for (int64:i in 0i64...q.names.count) {
+        Named_:v = q.names[i];
+        if (!(raw is_in_register(raw place_words(d, v, at), reg))) { continue; }
+        Term:t = raw blank_term();
+        t.text = raw name_at(d, v.entry);
+        if (t.text.len == 0i64) { continue; }
+        t.type = raw type_of_entry(d, v.entry);
+        t.variable = v.entry;
+        t.frame = v.frame;
+        t.is_plain = true;
+        RegSaid:r = raw number_at(d, q, k, reg);
+        t.known = r.good;
+        t.number = r.value;
+        pass raw add_term(q, move(t));
+    }
+    pass 0i64;
+};
+
+// --- an object, and a part of it ------------------------------------------------------------------------------------------------------------------------------
+
+// On the way from an object to a part of it: its name so far, and how many bytes further in the part lies.
+pub struct:Spot_ = {
+    bool:good;
+    string:text;
+    bool:arrow;                  // `text` is a pointer, and the object is what it points to
+    bool:loose;
+    ValueId:object;
+    int64:rest;
+    DieRef:variable;
+    FrameId:frame;
+    bool:is_plain;
+};
+pub func:no_spot = Spot_() never fails { pass Spot_{ good: false, text: "", arrow: false, loose: false, object: NO_VALUE, rest: 0i64, variable: NO_DIE, frame: NO_FRAME, is_plain: false }; };
+pub func:in_brackets = string(string:t, bool:needed) never fails { if (!needed) { pass raw copy_of(t); } pass string_concat(string_concat("(", t), ")"); };
+
+// Where a variable lies that is found from a register which the function that was called may have used since. As gdb does, the debugger takes what's
+// in there now, and that may be anything. So it's worked out again from the code. Only functions that AddressSanitizer is in have their variables
+// like that, and compilers say so even for where the register is used for something else. So it counts only if the notes on the stack have the
+// variable there too. `applies` if it's such a variable.
+struct:ByRegister_ = { bool:applies; bool:good; uint64:value; };
+func:place_by_register = ByRegister_(Desk->:d, Search->:q, Named_:v) never fails {
+    ByRegister_:none = ByRegister_{ applies: false, good: false, value: 0u64 };
+    if (q.here_ <= 0i64) { pass none; }
+    Insn:n = raw insn_of(q, q.here_ - 1i64);
+    if (!n.good || !(raw is_call(@n))) { pass none; }
+    Block:b = raw place_words(d, v, (raw address_of_step(q, q.here_ - 1i64)) -% q.bias);
+    if (b.len < 2i64 || b.len > 5i64) { pass none; }
+    uint64:first = (raw get8(b, 0i64)) => uint64;
+    if (first < OP_BREG0 || first > OP_BREG0 + 15u64) { pass none; }
+    uint64:far = 0u64;
+    for (int64:i in 1i64...b.len) {
+        uint64:c = (raw get8(b, i)) => uint64;
+        uint64:by = ((i - 1i64) * 7i64) =>! uint64;
+        far = far | ((c & 127u64) << by);
+        if ((c >= 128u64) == (i + 1i64 == b.len)) { pass none; }           // the last one, and only that, has no bit that says that there's more
+        if (i + 1i64 == b.len && (c & 64u64) != 0u64) { far = far | (~0u64 << (by + 7u64)); }
+    }
+    int64:reg = raw reg_from_dwarf(first - OP_BREG0);
+    if (raw is_kept_by_calls(reg)) { pass none; }
+    if (q.at_work) { pass ByRegister_{ applies: true, good: false, value: 0u64 }; }
+    q.at_work = true;
+    Sum:s = raw register_before(d, q, q.here_ - 1i64, reg, 0i64);
+    q.at_work = false;
+    RegSaid:at = raw number_of_sum(q, s);
+    uint64:place = at.value +% far;
+    if (!at.good) { pass ByRegister_{ applies: true, good: false, value: 0u64 }; }
+    Noted:x = raw noted_at(d, place);
+    pass ByRegister_{ applies: true, good: x.good && x.low == place && (raw same(x.name, raw name_at(d, v.entry))), value: place };
+};
+// The variable that lies at an address, or around it.
+pub func:variable_at = Spot_(Desk->:d, Search->:q, uint64:address) never fails {
+    Spot_:s = raw no_spot();
+    bool:was = d.failed;
+    for (int64:i in 0i64...q.names.count) {
+        Named_:v = q.names[i];
+        d.failed = false;
+        ValueId:x = raw value_of_entry(d, v.entry, v.frame);
+        bool:bad = d.failed;
+        d.failed = was;
+        ByRegister_:by = raw place_by_register(d, q, v);
+        if (by.applies) {
+            if (!by.good) { continue; }
+            x = raw value_at(d, raw type_of_entry(d, v.entry), by.value);
+        }
+        else if (bad || x.i == NO_VALUE.i) { continue; }
+        Value:row = d.s.values[x.i];
+        int64:n = raw type_size(d, row.type);
+        if (row.whereabouts != Whereabouts.Memory || n <= 0i64 || address < row.address || address -% row.address >= (n =>! uint64)) { continue; }
+        s.text = raw name_at(d, v.entry);
+        if (s.text.len == 0i64) { continue; }
+        s.good = true;
+        s.object = x;
+        s.rest = (address -% row.address) =>! int64;
+        s.variable = v.entry;
+        s.frame = v.frame;
+        s.is_plain = true;
+        pass s;
+    }
+    Named:y = raw symbol_at(@d.s, @d.f, address, false);
+    if (y.symbol.i == 0i64) { pass s; }
+    string:name = raw symbol_name(@d.s, @d.f, y.image, y.symbol);
+    Scene:here_ = raw scene_of(d, q.frame);
+    d.failed = false;
+    Meaning:m = raw look_up_global(d, @here_, name);
+    if (!d.failed && m.kind == MeaningKind.Data) {
+        ValueId:x = raw value_of_entry(d, m.entry, q.frame);
+        if (!d.failed && x.i != NO_VALUE.i) {
+            Value:row = d.s.values[x.i];
+            int64:n = raw type_size(d, row.type);
+            if (row.whereabouts == Whereabouts.Memory && n > 0i64 && address >= row.address && address -% row.address < (n =>! uint64)) {
+                s.good = true;
+                s.text = raw copy_of(name);
+                s.object = x;
+                s.rest = (address -% row.address) =>! int64;
+                s.variable = m.entry;
+                s.frame = q.frame;
+                s.is_plain = true;
+            }
+        }
+    }
+    d.failed = was;
+    pass s;
+};
+
+func:floor_of = int64(int64:n, int64:by) pure never fails {
+    if (by <= 0i64) { pass 0i64; }
+    int64:q = n / by;
+    if (n % by < 0i64) { pass q - 1i64; }
+    pass q;
+};
+// Takes out of a sum what counts whole elements, and writes it as an index. `n` are the elements that lie in between anyway.
+func:index_of_terms = string(Search->:q, Sum->:left_, int64:each, int64:n, int64->:index, bool->:known) never fails {
+    Buf:o = raw buf_new();
+    (<-index) = n;
+    (<-known) = true;
+    int64:kept = 0i64;
+    for (int64:i in 0i64...left_.count) {
+        int64:m = left_.times[i] =>! int64;
+        int64:k = left_.terms[i];
+        if (m == 0i64 || m % each != 0i64) { left_.terms[kept] = k; left_.times[kept] = left_.times[i]; kept = kept + 1i64; continue; }
+        int64:times = m / each;
+        if (o.len > 0i64) { drop put(@o, is (times < 0i64) : " - " : " + "); } else if (times < 0i64) { drop put_byte(@o, 45u8); }
+        int64:much = is (times < 0i64) : 0i64 - times : times;
+        if (much != 1i64) { drop put_signed(@o, much); drop put(@o, " * "); }
+        string:t = raw copy_of(q.terms[k].text);
+        drop put(@o, raw in_brackets(t, q.terms[k].loose && (much != 1i64 || times < 0i64)));
+        if (!q.terms[k].known) { (<-known) = false; }
+        (<-index) = (<-index) +% ((q.terms[k].number =>! int64) *% times);
+    }
+    left_.count = kept;
+    if (o.len == 0i64) { drop put_signed(@o, n); }
+    else if (n != 0i64) { drop put(@o, is (n < 0i64) : " - " : " + "); drop put_signed(@o, is (n < 0i64) : 0i64 - n : n); }
+    pass raw buf_take(@o);
+};
+func:counts_elements = bool(Sum->:left_, int64:each) never fails {
+    for (int64:i in 0i64...left_.count) { int64:m = left_.times[i] =>! int64; if (each > 0i64 && m != 0i64 && m % each == 0i64) { pass true; } }
+    pass false;
+};
+
+// Goes into an object, up to the part where so many bytes are.
+func:go_in = NIL(Desk->:d, Search->:q, Spot_->:s, Sum->:left_, int64:size) never fails {
+    for (int64:turn in 0i64...40i64) {
+        if (!s.good) { pass NIL; }
+        TypeId:t = raw plain_type(d, d.s.values[s.object.i].type);
+        Type:x = d.s.types[t.i];
+        int64:n = raw type_size(d, t);
+        if (s.rest == 0i64 && left_.count == 0i64 && n > 0i64 && n <= size) { pass NIL; }
+        if (x.kind == TypeKind.Array && !d.types.more[t.i].vector) {
+            int64:each = raw type_size(d, x.target);
+            if (each <= 0i64) { s.good = false; pass NIL; }
+            int64:whole = raw floor_of(s.rest, each);
+            s.rest = s.rest - (whole * each);
+            int64:index = 0i64;
+            bool:known = false;
+            string:words = raw index_of_terms(q, left_, each, whole, @index, @known);
+            if (!known) { s.good = false; pass NIL; }
+            string:front = raw in_brackets(is (s.arrow) : string_concat("*", s.text) : raw copy_of(s.text), s.arrow);
+            // One without a length, and one element at the end of a structure, are ways to say that nobody knows how many there are
+            int64:len = raw array_len(d, t);
+            if (len > 1i64) { drop list_push(@q.bounds, Bound{ whole_: raw copy_of(front), words: raw copy_of(words), len: len, index: index }); }
+            s.text = string_concat(string_concat(front, "["), string_concat(words, "]"));
+            s.arrow = false;
+            s.object = raw value_at(d, x.target, d.s.values[s.object.i].address +% ((index *% each) =>! uint64));
+            s.is_plain = false;
+            continue;
+        }
+        if (x.kind == TypeKind.Structure || x.kind == TypeKind.Class || x.kind == TypeKind.Union) {
+            int64:count = raw part_count(d, t);
+            int64:found = 0i64 - 1i64;
+            for (int64:i in 0i64...count) {
+                TypePart:p = raw type_part(d, t, i);
+                if (p.shared || p.virtual_base || p.at > s.rest) { continue; }
+                int64:m = raw type_size(d, p.type);
+                // One with an open end at the end of the structure has no size
+                bool:is_open = m == 0i64 && (raw kind_of_type(d, raw plain_type(d, p.type))) == TypeKind.Array;
+                if (s.rest < p.at + m || is_open) { found = i; if (p.bit_len == 0i32) { break; } }
+            }
+            if (found < 0i64) { s.good = false; pass NIL; }
+            TypePart:p = raw type_part(d, t, found);
+            s.object = raw value_at(d, p.type, d.s.values[s.object.i].address +% (p.at =>! uint64));
+            s.rest = s.rest - p.at;
+            string:name = raw copy_of(raw name_text(@d.s, p.name));
+            // What a base class has counts as the object's own, and so does what has no name
+            if (p.base || name.len == 0i64) { continue; }
+            s.text = string_concat(raw in_brackets(s.text, s.loose), string_concat(is (s.arrow) : "->" : ".", name));
+            s.arrow = false;
+            s.loose = false;
+            s.is_plain = false;
+            continue;
+        }
+        // Less than the whole of it, or a part of a number
+        if (left_.count != 0i64) { s.good = false; }
+        pass NIL;
+    }
+    s.good = false;
+    pass NIL;
+};
+
+// What lies where a sum says: the row of a term that is the address of it, or 0. `pointer` is the term that led there, or 0.
+pub func:object_at = int64(Desk->:d, Search->:q, Sum:all_of_it, int64:size, int64->:pointer) never fails {
+    (<-pointer) = 0i64;
+    if (!all_of_it.good) { pass 0i64; }
+    // What has no name counts as a number if that's known
+    Sum:given = all_of_it;
+    given.count = 0i64;
+    for (int64:i in 0i64...all_of_it.count) {
+        int64:k = all_of_it.terms[i];
+        if (q.terms[k].text.len == 0i64 && q.terms[k].known) { given.number = given.number +% (q.terms[k].number *% all_of_it.times[i]); continue; }
+        given.terms[given.count] = k;
+        given.times[given.count] = all_of_it.times[i];
+        given.count = given.count + 1i64;
+    }
+    Sum:left_ = given;
+    Spot_:s = raw no_spot();
+    // A pointer or the address of something, once
+    int64:base = 0i64 - 1i64;
+    for (int64:i in 0i64...given.count) {
+        if (given.times[i] != 1u64 || q.terms[given.terms[i]].text.len == 0i64) { continue; }
+        TypeKind:k = raw kind_of_type(d, raw plain_type(d, q.terms[given.terms[i]].type));
+        if (q.terms[given.terms[i]].is_address || k == TypeKind.Pointer || (raw is_reference_kind(k))) { if (base >= 0i64) { pass 0i64; } base = i; }
+    }
+    if (base >= 0i64) {
+        int64:row = given.terms[base];
+        for (int64:i in base...given.count - 1i64) { left_.terms[i] = left_.terms[i + 1i64]; left_.times[i] = left_.times[i + 1i64]; }
+        left_.count = given.count - 1i64;
+        s.good = q.terms[row].known;
+        s.text = raw copy_of(q.terms[row].text);
+        s.loose = q.terms[row].loose;
+        s.rest = given.number =>! int64;
+        s.variable = q.terms[row].variable;
+        s.frame = q.terms[row].frame;
+        if (!s.good) { pass 0i64; }
+        if (q.terms[row].is_address) { s.object = q.terms[row].object; }
+        else {
+            TypeId:p = raw plain_type(d, q.terms[row].type);
+            TypeId:to = d.s.types[p.i].target;
+            int64:each = raw type_size(d, to);
+            TypeKind:k = raw kind_of_type(d, raw plain_type(d, to));
+            (<-pointer) = row;
+            if (each <= 0i64 || k == TypeKind.Void || k == TypeKind.Function) { pass 0i64; }
+            uint64:number = q.terms[row].number;
+            bool:refers = raw is_reference_kind(raw kind_of_type(d, p));
+            s.arrow = !refers;
+            if (!refers && (s.rest < 0i64 || s.rest >= each || (raw counts_elements(@left_, each)))) {
+                // An array begins there
+                int64:whole = raw floor_of(s.rest, each);
+                s.rest = s.rest - (whole * each);
+                int64:index = 0i64;
+                bool:known = false;
+                string:words = raw index_of_terms(q, @left_, each, whole, @index, @known);
+                if (!known) { pass 0i64; }
+                s.text = string_concat(raw in_brackets(s.text, s.loose), string_concat("[", string_concat(words, "]")));
+                s.loose = false;
+                s.arrow = false;
+                number = number +% ((index *% each) =>! uint64);
+            }
+            s.object = raw value_at(d, to, number);
+        }
+    }
+    else {
+        // No pointer: a variable, at a place that the code knows
+        if (all_of_it.anchor != 0u64) {
+            s = raw variable_at(d, q, all_of_it.anchor);
+            if (s.good) {
+                s.rest = s.rest + ((given.number -% all_of_it.anchor) =>! int64);
+                int64:size_ = raw type_size(d, d.s.values[s.object.i].type);
+                // Only an array can be left like that
+                if ((s.rest < 0i64 || s.rest >= size_) && (raw value_kind(d, s.object)) != TypeKind.Array) { s.good = false; }
+            }
+        }
+        if (!s.good) { s = raw variable_at(d, q, given.number); }
+        if (!s.good) { pass 0i64; }
+    }
+    drop go_in(d, q, @s, @left_, size);
+    if (!s.good) { pass 0i64; }
+    Term:t = raw blank_term();
+    if (s.arrow) { t.text = string_concat("*", raw in_brackets(s.text, s.loose)); t.loose = true; }
+    else { t.text = raw copy_of(s.text); t.loose = s.loose; }
+    t.is_address = true;
+    t.object = s.object;
+    t.type = d.s.values[s.object.i].type;
+    t.known = true;
+    t.number = d.s.values[s.object.i].address +% (s.rest =>! uint64);
+    t.variable = s.variable;
+    t.frame = s.frame;
+    t.is_plain = s.is_plain;
+    pass raw add_term(q, move(t));
+};
+
+// --- sums -----------------------------------------------------------------------------------------------------------------------------------------------------
+
+func:added = Sum(Sum:a, Sum:b, uint64:times) never fails {
+    if (!a.good || !b.good) { pass NO_SUM; }
+    Sum:s = a;
+    s.number = s.number +% (b.number *% times);
+    s.anchor = is (a.anchor != 0u64 && b.anchor != 0u64) : 0u64 : is (times == 1u64) : a.anchor +% b.anchor : a.anchor;
+    for (int64:i in 0i64...b.count) {
+        bool:there = false;
+        for (int64:k in 0i64...s.count) { if (s.terms[k] == b.terms[i]) { s.times[k] = s.times[k] +% (b.times[i] *% times); there = true; break; } }
+        if (there) { continue; }
+        if (s.count >= MOST_TERMS) { pass NO_SUM; }
+        s.terms[s.count] = b.terms[i];
+        s.times[s.count] = b.times[i] *% times;
+        s.count = s.count + 1i64;
+    }
+    pass s;
+};
+pub func:number_of_sum = RegSaid(Search->:q, Sum:s) never fails {
+    uint64:n = s.number;
+    if (!s.good) { pass RegSaid{ good: false, value: 0u64 }; }
+    for (int64:i in 0i64...s.count) { if (!q.terms[s.terms[i]].known) { pass RegSaid{ good: false, value: 0u64 }; } n = n +% (q.terms[s.terms[i]].number *% s.times[i]); }
+    pass RegSaid{ good: true, value: n };
+};
+
+// The address that an instruction names.
+pub func:sum_of_address = Sum(Desk->:d, Search->:q, int64:k, Insn->:n, int64:depth) never fails {
+    if (!n.memory || n.segment == 5i64 || (raw vector_index(n)) != 0i64 || n.address32) { pass NO_SUM; }
+    Sum:s = raw only_number(n.disp =>! uint64);
+    if (n.segment == 4i64) {
+        // Where the thread has its own variables
+        s.number = s.number +% (raw t_register(@d.s, @d.g, d.s.here_thread, FS_BASE)).first;
+    }
+    if (n.base == IS_RIP) { s.number = s.number +% (raw address_of_step(q, k)) +% (n.len =>! uint64); s.anchor = s.number; }
+    else if (n.base >= 0i64) {
+        int64:r = raw as_register(n.base);
+        if (r < 0i64) { pass NO_SUM; }
+        s = raw added(s, raw register_before(d, q, k, r, depth + 1i64), 1u64);
+        // Counted from a place that only a number leads to, such as the function's own part of the stack
+        if (s.good && s.anchor == 0u64) {
+            bool:has_names = false;
+            for (int64:i in 0i64...s.count) { if (q.terms[s.terms[i]].text.len > 0i64) { has_names = true; } }
+            RegSaid:all = raw number_of_sum(q, s);
+            if (!has_names && all.good) { s.anchor = all.value; }
+        }
+    }
+    if (n.index >= 0i64) { int64:r = raw as_register(n.index); if (r < 0i64) { pass NO_SUM; } s = raw added(s, raw register_before(d, q, k, r, depth + 1i64), n.scale =>! uint64); }
+    pass s;
+};
+// What was read from there.
+func:loaded = Sum(Desk->:d, Search->:q, Sum:from_, int64:size) never fails {
+    if (!from_.good) { pass NO_SUM; }
+    int64:pointer = 0i64;
+    int64:o = raw object_at(d, q, from_, size, @pointer);
+    Term:t = raw blank_term();
+    uint64:address = 0u64;
+    bool:placed = false;
+    if (o != 0i64) {
+        t.text = raw copy_of(q.terms[o].text);
+        t.loose = q.terms[o].loose;
+        t.object = q.terms[o].object;
+        t.type = q.terms[o].type;
+        t.variable = q.terms[o].variable;
+        t.frame = q.terms[o].frame;
+        t.is_plain = q.terms[o].is_plain;
+        address = q.terms[o].number;
+        placed = true;
+    }
+    else { RegSaid:r = raw number_of_sum(q, from_); placed = r.good; address = r.value; }
+    if (placed && size <= 8i64) {
+        Block:b = Block{ at: d.b.at + 64592i64, len: 8i64 };
+        drop put64(b, 0i64, 0u64);
+        if ((raw memory(d, address, b, 0i64, size)) == size) {
+            t.known = true;
+            t.number = raw get64(b, 0i64);
+            if (o != 0i64 && d.s.types[(raw plain_type(d, t.type)).i].has_sign) { t.number = raw extended(t.number, size, 8i64); }
+        }
+    }
+    pass raw only_term(raw add_term(q, move(t)));
+};
+// If all terms of a sum but one are known, and the sum is, so is that one.
+pub func:settle = NIL(Search->:q, Sum:s, uint64:sum) never fails {
+    int64:missing = 0i64 - 1i64;
+    int64:times = 1i64;
+    uint64:n = s.number;
+    for (int64:i in 0i64...s.count) {
+        if (q.terms[s.terms[i]].known) { n = n +% (q.terms[s.terms[i]].number *% s.times[i]); continue; }
+        if (missing >= 0i64 || s.times[i] == 0u64 || s.times[i] > 1048576u64) { pass NIL; }
+        missing = s.terms[i];
+        times = s.times[i] =>! int64;
+    }
+    if (missing < 0i64) { pass NIL; }
+    int64:rest = (sum -% n) =>! int64;
+    if (rest % times != 0i64) { pass NIL; }
+    q.terms[missing].known = true;
+    q.terms[missing].number = (rest / times) =>! uint64;
+    pass NIL;
+};
+// Compilers keep what they have no register for in nameless places of the frame's own part of the stack. What was put there last, if that's known.
+func:put_there = Sum(Desk->:d, Search->:q, int64:k, uint64:address, int64:size, int64:depth) never fails {
+    if (depth > 24i64 || !(raw is_frame_pointer(d, q, address))) { pass NO_SUM; }
+    int64:i = raw step_before(d, q, k);
+    while (i >= 0i64) unbounded {                              // each round goes to an earlier step
+        Insn:n = raw insn_of(q, i);
+        int64:base = raw as_register(n.base);
+        if (n.line == 89hexi64 && n.memory && n.index < 0i64 && (base == RBP || base == RSP)) {
+            RegSaid:to = raw number_of_sum(q, raw sum_of_address(d, q, i, @n, depth + 1i64));
+            if (to.good && to.value == address) {
+                int64:r = raw as_register(n.reg);
+                if (r < 0i64 || n.has_66 || size != (is (n.wide) : 8i64 : 4i64)) { pass NO_SUM; }
+                pass raw register_before(d, q, i, r, depth + 1i64);
+            }
+        }
+        i = raw step_before(d, q, i);
+    }
+    pass NO_SUM;
+};
+pub func:of_operand = Sum(Desk->:d, Search->:q, int64:k, Insn->:n, int64:size, int64:depth) never fails {
+    if (n.memory) {
+        Sum:at = raw sum_of_address(d, q, k, n, depth);
+        Sum:was = raw loaded(d, q, at, size);
+        if (!was.good || at.count != 0i64 || q.terms[was.terms[0i64]].text.len > 0i64 || !q.terms[was.terms[0i64]].known) { pass was; }
+        Sum:put = raw put_there(d, q, k, at.number, size, depth);
+        if (!put.good || (put.count == 1i64 && q.terms[put.terms[0i64]].text.len == 0i64)) { pass was; }
+        uint64:number = q.terms[was.terms[0i64]].number;
+        drop settle(q, put, number);
+        RegSaid:all = raw number_of_sum(q, put);
+        pass is (all.good && all.value == number) : put : was;
+    }
+    int64:r = raw as_register(n.rm);
+    if (r < 0i64 || (size == 1i64 && n.rex < 0i64 && n.rm >= 4i64)) { pass NO_SUM; }
+    pass raw register_before(d, q, k, r, depth + 1i64);
+};
+
+// What the source calls the function that a step calls, or an empty text.
+pub func:called_name = string(Desk->:d, Search->:q, int64:k, int64:depth) never fails {
+    Insn:n = raw insn_of(q, k);
+    if (n.line != 0E8hexi64) {
+        Sum:s = raw of_operand(d, q, k, @n, 8i64, depth);
+        if (s.good && s.count == 1i64 && s.number == 0u64 && s.times[0i64] == 1u64 && q.terms[s.terms[0i64]].behind_call == 0u64) { pass raw copy_of(q.terms[s.terms[0i64]].text); }
+        pass "";
+    }
+    uint64:to = raw target_of(@n, raw address_of_step(q, k));
+    Here:h = raw here_at(d, to);
+    FunctionRow:f = raw function_here(d, h);
+    if (f.entry.of.i != 0i64 && f.start == h.address) { pass raw function_name(d, f); }
+    Named:y = raw symbol_at(@d.s, @d.f, to, true);
+    if (y.symbol.i == 0i64) { pass ""; }
+    string:text = raw symbol_name(@d.s, @d.f, y.image, y.symbol);
+    int64:at = raw find(text, "@", 0i64);
+    if (at > 0i64) { text = raw copy_of(raw copy_of(raw part(raw copy_of(text), 0i64, at))); }
+    string:said = raw readable(d, text, false);
+    if (said.len == 0i64) { pass text; }
+    // Without what it takes
+    int64:open_ = raw find_byte(said, 40u8, 0i64);
+    pass is (open_ > 0i64) : raw copy_of(raw part(said, 0i64, open_)) : raw copy_of(said);
+};
+
+// What a call gave.
+func:given_back = Sum(Desk->:d, Search->:q, int64:k, Insn->:n, int64:depth) never fails {
+    Term:t = raw blank_term();
+    t.behind_call = (raw address_of_step(q, k)) +% (n.len =>! uint64);
+    if (n.line == 0E8hexi64) {
+        t.callee = raw target_of(n, raw address_of_step(q, k));
+        Here:h = raw here_at(d, t.callee);
+        FunctionRow:f = raw function_here(d, h);
+        if (f.entry.of.i != 0i64 && f.start == h.address) { t.type = d.s.types[(raw type_of(d, f.entry)).i].target; }
+    }
+    t.text = raw called_name(d, q, k, depth);
+    if (t.text.len > 0i64) { t.text = string_concat(t.text, "()"); }
+    RegSaid:r = raw number_at(d, q, k + 1i64, RAX);
+    t.known = r.good;
+    t.number = r.value;
+    pass raw only_term(raw add_term(q, move(t)));
+};
+
+#[derive(Copy)]
+pub enum:Did = { Nothing; Gave; Lost; };
+// What step `k` did to a register. If that's known, `out` is what the register has from it.
+pub func:what_it_did = Did(Desk->:d, Search->:q, int64:k, int64:reg, Sum->:out, int64:depth) never fails {
+    Insn:x = raw insn_of(q, k);
+    Insn->:n = @x;
+    if (!(raw writes(n, reg))) { pass Did.Nothing; }
+    if (!n.good || (n.has_66 && n.line < 100hexi64)) { pass Did.Lost; }
+    int64:o = n.line;
+    int64:size = is (n.wide) : 8i64 : 4i64;
+    bool:to_reg = (raw as_register(n.reg)) == reg;
+    bool:to_rm = !n.memory && (raw as_register(n.rm)) == reg;
+    if (raw is_call(n)) { if (reg != RAX) { pass Did.Lost; } (<-out) = raw given_back(d, q, k, n, depth); }
+    else if (o == 8Bhexi64 && to_reg) { (<-out) = raw of_operand(d, q, k, n, size, depth); }
+    else if (o == 89hexi64 && to_rm) { int64:r = raw as_register(n.reg); if (r < 0i64) { pass Did.Lost; } (<-out) = raw register_before(d, q, k, r, depth + 1i64); }
+    else if (o >= 0B8hexi64 && o <= 0BFhexi64) { (<-out) = raw only_number(n.imms[0i64]); }
+    else if (o == 0C7hexi64 && to_rm) { (<-out) = raw only_number(n.imms[0i64]); }
+    else if (o == 8Dhexi64 && to_reg) { (<-out) = raw sum_of_address(d, q, k, n, depth); }
+    else if ((o == 1B6hexi64 || o == 1BEhexi64) && to_reg) { (<-out) = raw of_operand(d, q, k, n, 1i64, depth); }
+    else if ((o == 1B7hexi64 || o == 1BFhexi64) && to_reg) { (<-out) = raw of_operand(d, q, k, n, 2i64, depth); }
+    else if (o == 63hexi64 && to_reg) { (<-out) = raw of_operand(d, q, k, n, 4i64, depth); }
+    else if (o == 98hexi64) { (<-out) = raw register_before(d, q, k, RAX, depth + 1i64); }
+    else if ((o == 01hexi64 || o == 29hexi64 || o == 31hexi64) && to_rm) {
+        int64:r = raw as_register(n.reg);
+        if (r < 0i64) { pass Did.Lost; }
+        if (r == reg && o != 01hexi64) { (<-out) = raw only_number(0u64); pass Did.Gave; }
+        if (o == 31hexi64) { pass Did.Lost; }
+        (<-out) = raw added(raw register_before(d, q, k, reg, depth + 1i64), raw register_before(d, q, k, r, depth + 1i64), is (o == 01hexi64) : 1u64 : ~0u64);
+    }
+    else if ((o == 03hexi64 || o == 2Bhexi64) && to_reg) { (<-out) = raw added(raw register_before(d, q, k, reg, depth + 1i64), raw of_operand(d, q, k, n, size, depth), is (o == 03hexi64) : 1u64 : ~0u64); }
+    else if ((o == 81hexi64 || o == 83hexi64) && to_rm && ((raw digit(n)) == 0i64 || (raw digit(n)) == 5i64)) { (<-out) = raw added(raw register_before(d, q, k, reg, depth + 1i64), raw only_number(n.imms[0i64]), is ((raw digit(n)) == 0i64) : 1u64 : ~0u64); }
+    else if (o == 05hexi64 || o == 2Dhexi64) { (<-out) = raw added(raw register_before(d, q, k, RAX, depth + 1i64), raw only_number(n.imms[0i64]), is (o == 05hexi64) : 1u64 : ~0u64); }
+    else if ((o == 0C1hexi64 || o == 0D1hexi64) && to_rm && (raw digit(n)) == 4i64) {
+        uint64:by = is (o == 0D1hexi64) : 1u64 : n.imms[0i64] & 63u64;
+        (<-out) = raw added(raw only_number(0u64), raw register_before(d, q, k, reg, depth + 1i64), 1u64 << by);
+    }
+    else if ((o == 69hexi64 || o == 6Bhexi64) && to_reg) { (<-out) = raw added(raw only_number(0u64), raw of_operand(d, q, k, n, size, depth), n.imms[0i64]); }
+    else { pass Did.Lost; }
+    pass is (out.good) : Did.Gave : Did.Lost;
+};
+
+// Whether a number in %rbp leads to the frame's own part of the stack.
+pub func:is_frame_pointer = bool(Desk->:d, Search->:q, uint64:n) never fails {
+    FrameMore:f = d.frames[d.frames[q.frame.i].physical];
+    RegSaid:sp = raw kept_value(d, @f, RSP);
+    pass sp.good && n +% 256u64 >= sp.value && (!f.has_cfa || n <= f.cfa);
+};
+
+// Calls that nothing comes back from, by how their names begin.
+fixed int64:NEVER_BACK_COUNT = 10i64;
+fixed string[10]:NEVER_BACK = ["__asan_report_", "__stack_chk_fail", "abort", "exit", "_exit", "__assert_fail", "__cxa_throw", "__cxa_rethrow", "_Unwind_Resume", "__ubsan_handle_"];
+func:comes_back = bool(Desk->:d, Search->:q, int64:k) never fails {
+    string:name = raw called_name(d, q, k, 24i64);
+    for (int64:i in 0i64...NEVER_BACK_COUNT) {
+        string:word = string_from_bytes(NEVER_BACK[i].ptr, NEVER_BACK[i].len);
+        if (!(raw begins(name, word))) { continue; }
+        if (i == 0i64) { pass (raw find(name, "_noabort", 0i64)) >= 0i64; }
+        if (i == NEVER_BACK_COUNT - 1i64) { pass (raw find(name, "_abort", 0i64)) < 0i64 && (raw find(name, "_unreachable", 0i64)) < 0i64; }
+        if (name.len == word.len) { pass false; }
+    }
+    pass true;
+};
+// The step that the program did just before another one, or -1 if there are several ways to get there.
+pub func:step_before = int64(Desk->:d, Search->:q, int64:k) never fails {
+    int64:none = 0i64 - 1i64;
+    if (k <= 0i64) { pass none; }
+    if (q.jumps_about) {
+        // It may come from anywhere then, but not into the middle of a line
+        if (q.steps[k].joined) { pass none; }
+        Here:h = raw here_at(d, raw address_of_step(q, k));
+        if (h.line.low == h.address) { pass none; }
+    }
+    Insn:n = raw insn_of(q, k - 1i64);
+    if (!q.steps[k].joined) { pass is (n.good && (raw goes_on(@n))) : k - 1i64 : none; }
+    // One jump leads there. If that's the only way, it's known where the program came from
+    int64:from_ = q.steps[k].from_;
+    if (from_ != q.steps[k].to_ || from_ >= k || !n.good) { pass none; }
+    if (!(raw goes_on(@n))) { pass from_; }
+    pass is ((raw is_call(@n)) && !(raw comes_back(d, q, k - 1i64))) : from_ : none;
+};
+
+// Where several ways come together, a register may still be the same on all of them: if they all begin at one step, and nothing behind that
+// one writes it. The answer is that step, or -1.
+func:same_since = int64(Desk->:d, Search->:q, int64:k, int64:reg) never fails {
+    int64:none = 0i64 - 1i64;
+    if (q.jumps_about || k <= 0i64 || !q.steps[k].joined || q.steps[k].to_ >= k) { pass none; }
+    int64:first = q.steps[k].from_;
+    if (k - first > 4096i64) { pass none; }
+    for (int64:i in (first + 1i64)...k) {
+        Insn:n = raw insn_of(q, i);
+        if (!n.good || (raw writes(@n, reg))) { pass none; }
+        if (q.steps[i].joined && (q.steps[i].from_ < first || q.steps[i].to_ >= k)) { pass none; }
+    }
+    pass first;
+};
+
+// What a register has in front of a step.
+pub func:register_before = Sum(Desk->:d, Search->:q, int64:k, int64:reg, int64:depth) never fails {
+    if (depth > 24i64) { pass NO_SUM; }
+    int64:i = k;
+    while (true) unbounded {                                   // each round goes to an earlier step
+        int64:named = raw variable_in(d, q, i, reg);
+        if (named != 0i64) { pass raw only_term(named); }
+        if (reg == RSP || reg == RBP) {
+            // They lead to the function's own part of the stack
+            RegSaid:r = raw number_at(d, q, i, reg);
+            if (r.good && (reg == RSP || (raw is_frame_pointer(d, q, r.value)))) { pass raw only_number(r.value); }
+        }
+        int64:before = raw step_before(d, q, i);
+        if (before < 0i64) { before = raw same_since(d, q, i, reg); if (before >= 0i64) { i = before; continue; } break; }
+        Sum:s = NO_SUM;
+        Did:what = raw what_it_did(d, q, before, reg, @s, depth);
+        if (what == Did.Gave) { pass s; }
+        if (what == Did.Lost) { pass NO_SUM; }
+        i = before;
+    }
+    RegSaid:r = raw number_at(d, q, i, reg);
+    Term:t = raw blank_term();
+    t.known = r.good;
+    t.number = r.value;
+    pass raw only_term(raw add_term(q, move(t)));
+};

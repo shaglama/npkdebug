@@ -1,0 +1,190 @@
+// Threads that wait for each other (plan doc 04 §5, WP-50).
+//
+// A thread that waits stands in the system call `futex`, with the address of what it waits for. The C library's mutex has the number of the
+// thread that has it in its third word. `pthread_join` waits for a word in the other thread's own block: up to glibc 2.42 that's the
+// thread's number, which the kernel clears when the thread ends, and from then on a word about its state.
+
+mod:locks;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../target/target.npk".*;
+use "../stack/frames.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "../cmd/threads.npk".*;
+use "./origin.npk".*;
+use "./before.npk".*;
+use "./fault.npk".*;
+use "../run/spaces.npk".*;
+use "../dwarf/places.npk".*;
+
+pub enum:WaitsFor = { Nothing; Mutual; Lock; End; };            // `Lock` is one for readers and a writer, `End` the end of a thread
+pub struct:Waiting_ = {
+    int64:row;                   // the thread
+    WaitsFor:what;
+    string:place;                // where it waits
+    string:name;                 // for what
+    int64:owner;                 // the row of the thread that has it, or 0
+    int64:task;                  // and its number, if it's none of the program's any more, or 0
+};
+fixed int64:SYS_FUTEX = 202i64;
+// What the system call is in which the chosen thread stands, or -1.
+pub func:system_call_here = int64(Desk->:d) never fails {
+    // The instruction in front of it is `syscall`
+    uint64:pc = d.s.frames[1i64].pc;
+    Block:b = Block{ at: d.b.at + 64592i64, len: 8i64 };
+    if (pc < 2u64 || (raw memory(d, pc -% 2u64, b, 0i64, 2i64)) != 2i64 || (raw get8(b, 0i64)) != 0Fhexu8 || (raw get8(b, 1i64)) != 5u8) { pass 0i64 - 1i64; }
+    pass (raw register_of_frame(d, ORIG_RAX)) =>! int64;
+};
+func:number_at_ = int64(Desk->:d, uint64:address) never fails {
+    Block:b = Block{ at: d.b.at + 64592i64, len: 8i64 };
+    if ((raw memory(d, address, b, 0i64, 4i64)) != 4i64) { pass 0i64; }
+    pass raw int32_at(b, 0i64);
+};
+func:row_of_task = int64(Desk->:d, List<int64>->:rows, int64:task) never fails {
+    for (int64:i in 0i64...rows.count) { int64:row = (<-rows)[i]; if (row > 0i64) { if (d.s.threads[row].task == task && task > 0i64) { pass row; } } }
+    pass 0i64;
+};
+// How the source calls a lock of so many bytes, by what it gave the function that waits.
+func:name_of_lock = string(Desk->:d, FrameId:f, uint64:at, int64:size) never fails {
+    string:name = "";
+    Search:q = raw search_at_call(d, f);
+    if (q.good) {
+        for (int64:i in 0i64...6i64) {
+            Sum:s = raw register_before(d, @q, q.here_ - 1i64, GIVEN_IN[i], 0i64);
+            RegSaid:r = raw number_of_sum(@q, s);
+            if (!r.good || r.value != at) { continue; }
+            int64:pointer = 0i64;
+            int64:o = raw object_at(d, @q, s, size, @pointer);
+            if (o != 0i64) { name = raw code_of(q.terms[o].text); break; }
+        }
+    }
+    drop search_end(@q);
+    if (name.len > 0i64) { pass name; }
+    Named:y = raw symbol_at(@d.s, @d.f, at, false);
+    if (y.symbol.i != 0i64 && y.address == at) { pass raw code_of(raw symbol_name(@d.s, @d.f, y.image, y.symbol)); }
+    pass string_concat("at ", raw hex_of(at));
+};
+// What the chosen thread waits for, if somebody can be named who has it.
+func:waiting_here = Waiting_(Desk->:d, List<int64>->:rows, int64:row) never fails {
+    Waiting_:w = Waiting_{ row: row, what: WaitsFor.Nothing, place: "", name: "", owner: 0i64, task: 0i64 };
+    if (!(raw has_frame(d, 0i64)) || (raw system_call_here(d)) != SYS_FUTEX) { pass w; }
+    uint64:at = raw register_of_frame(d, RDI);
+    FrameId:own = raw frame_with_source(d);
+    w.place = raw place_of_frame(d, is (own.i != 0i64) : own : FrameId{ i: 1i64 });
+    bool:mutex = false;
+    bool:lock = false;
+    bool:joins_ = false;
+    for (int64:level in 0i64...10i64) {
+        if (!(raw has_frame(d, level))) { break; }
+        // The functions in between, and the one that was called: it may have jumped to another one at its end
+        bool:last = level + 1i64 == own.i;
+        string:name = is (last) : raw name_of_called(d, own) : raw frame_function(d, FrameId{ i: level + 1i64 });
+        if ((raw find(name, "mutex_lock", 0i64)) >= 0i64 || (raw find(name, "mutex_timedlock", 0i64)) >= 0i64 || (raw find(name, "mutex_clocklock", 0i64)) >= 0i64 || (raw find(name, "mutex_cond_lock", 0i64)) >= 0i64) { mutex = true; }
+        if ((raw find(name, "rwlock_rdlock", 0i64)) >= 0i64 || (raw find(name, "rwlock_wrlock", 0i64)) >= 0i64) { lock = true; }
+        if ((raw find(name, "join", 0i64)) >= 0i64) { joins_ = true; }
+        if (last) { break; }
+    }
+    int64:task = 0i64;
+    if (mutex) { w.what = WaitsFor.Mutual; task = raw number_at_(d, at +% 8u64); w.name = raw name_of_lock(d, own, at, 40i64); }
+    else if (lock) {
+        // It waits for the word at 8 or at 12 of the lock, and who writes is at 24. Of those who only read nobody keeps a list
+        uint64:start = is (at % 8u64 == 0u64) : at -% 8u64 : at -% 12u64;
+        w.what = WaitsFor.Lock;
+        task = raw number_at_(d, start +% 24u64);
+        w.name = raw name_of_lock(d, own, start, 56i64);
+    }
+    else {
+        task = raw number_at_(d, at);
+        int64:other = 0i64;
+        for (int64:i in 0i64...rows.count) {
+            int64:k = (<-rows)[i];
+            if (k <= 0i64 || k == row) { continue; }
+            if (d.s.threads[k].process.i != d.s.threads[row].process.i) { continue; }
+            uint64:block = (raw t_register(@d.s, @d.g, ThreadId{ i: k }, FS_BASE)).first;
+            if (at >= block && at -% block < 4096u64 && (joins_ || task == d.s.threads[k].task)) { other = k; }
+        }
+        if (other == 0i64) { pass w; }
+        task = d.s.threads[other].task;
+        w.what = WaitsFor.End;
+    }
+    w.owner = raw row_of_task(d, rows, task);
+    if (w.owner == 0i64) { w.task = task; }
+    pass w;
+};
+func:add_waiting = NIL(List<Waiting_>->:out, move Waiting_:w) never fails { drop list_push(out, move(w)); pass NIL; };
+// All of them, for the program that's chosen. Afterwards the same thread and frame are chosen as before.
+pub func:all_waiting = List<Waiting_>(Desk->:d) never fails {
+    List<Waiting_>:out = raw list_init::<Waiting_>(8i64);
+    List<int64>:rows = raw all_threads(d);
+    ThreadId:here_ = d.s.here_thread;
+    ProcId:own = d.s.here_process;
+    int64:came_from = raw inferior_here(d);
+    int64:level = is (d.s.here_frame.i > 0i64) : d.s.here_frame.i - 1i64 : 0i64;
+    bool:was = d.failed;
+    for (int64:k in 0i64...rows.count) {
+        int64:row = rows[k];
+        if (row <= 0i64) { continue; }
+        if (d.s.threads[row].process.i != own.i || !(raw lives(d, row)) || d.s.threads[row].state != RunState.Stopped) { continue; }
+        drop stand_at(d, row);
+        d.s.here_frame = NO_FRAME;
+        d.failed = false;
+        Waiting_:w = raw waiting_here(d, @rows, row);
+        if (w.what != WaitsFor.Nothing) { drop add_waiting(@out, move(w)); }
+    }
+    drop go_back(d, came_from, here_);
+    d.s.here_frame = NO_FRAME;
+    drop back_to_level(d, level);
+    d.failed = was;
+    pass out;
+};
+func:number_of_thread = string(Desk->:d, int64:row) never fails { pass raw count_of(d.s.threads[row].number); };
+pub func:waiting_words = string(Desk->:d, List<Waiting_>->:all, int64:i) never fails {
+    int64:row = (<-all)[i].row;
+    int64:owner = (<-all)[i].owner;
+    int64:task = (<-all)[i].task;
+    string:name = raw copy_of((<-all)[i].name);
+    string:front = string_concat(raw joined3("Thread ", raw number_of_thread(d, row), " in "), raw copy_of((<-all)[i].place));
+    if ((<-all)[i].what == WaitsFor.End) { pass string_concat(front, raw joined3(" waits for the end of thread ", raw number_of_thread(d, owner), ".")); }
+    string:kind = is ((<-all)[i].what == WaitsFor.Mutual) : " waits for the mutex " : " waits for the lock ";
+    string:who = is (owner == row) : ", which it has itself." : is (owner != 0i64) : raw joined3(", which thread ", raw number_of_thread(d, owner), " has.") : is (task != 0i64) : raw joined3(", which a thread had that has ended since (LWP ", raw count_of(task), ").") : ".";
+    pass string_concat(front, raw joined3(kind, name, who));
+};
+func:waits_for_whom = int64(List<Waiting_>->:all, int64:row) never fails { for (int64:i in 0i64...all.count) { if ((<-all)[i].row == row) { pass (<-all)[i].owner; } } pass 0i64; };
+// A circle of threads that wait for each other, in words, or nothing.
+pub func:circle_words = string(Desk->:d, List<Waiting_>->:all) never fails {
+    Buf:o = raw buf_new();
+    List<int64>:told = raw list_init::<int64>(8i64);
+    for (int64:i in 0i64...all.count) {
+        int64:first = (<-all)[i].row;
+        List<int64>:way = raw list_init::<int64>(8i64);
+        int64:at = first;
+        bool:closed = false;
+        while (way.count <= all.count) unbounded {             // one more each round
+            drop list_push(@way, at);
+            at = raw waits_for_whom(all, at);
+            if (at == 0i64) { break; }
+            if (at == first) { closed = true; break; }
+        }
+        bool:again = false;
+        for (int64:k in 0i64...told.count) { if (told[k] == first) { again = true; } }
+        if (!closed || again) { continue; }
+        if (o.len > 0i64) { drop put(@o, " "); }
+        if (way.count == 1i64) { drop put(@o, "Thread "); drop put(@o, raw number_of_thread(d, first)); drop put(@o, " waits for itself, and can't go on."); }
+        else {
+            drop put(@o, "Threads ");
+            for (int64:k in 0i64...way.count) { if (k > 0i64) { drop put(@o, is (k == way.count - 1i64) : " and " : ", "); } drop put(@o, raw number_of_thread(d, way[k])); }
+            drop put(@o, is (way.count == 2i64) : " wait for each other, and neither can go on." : " wait for each other in a circle, and none can go on.");
+        }
+        for (int64:k in 0i64...way.count) { int64:n = way[k]; drop list_push(@told, n); }
+    }
+    pass raw buf_take(@o);
+};
