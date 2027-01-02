@@ -43,6 +43,7 @@ gates=(
     "talks|tests/diff_gdb.py|AT-15: random commands to random programs have gdb's answers"
     "suite|tests/suite.py|AT-15: programs of npkcee, npkasm and npkld can be debugged as well as GCC's"
     "stress|tests/stress.py|AT-16: threads, signals, processes, coming and going, all at once"
+    "tape|tests/tape.py|AT-21: a recording plays as it was made, forwards and backwards"
     "symbols|tests/symbols.py|AT-08: addresses in many programs have the names that gdb gives them"
     "plan|python3 tests/check_plan.py --self-test|AT-04: plan, ledger, cases, scripts and documents agree"
     "tracer|tests/at05_tracer.sh|AT-05: a program in Nitpick traces others"

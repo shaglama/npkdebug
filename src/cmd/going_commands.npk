@@ -18,6 +18,7 @@ use "../live/signals.npk".*;
 use "../live/libraries.npk".*;
 use "../live/signal_names.npk".*;
 use "../target/target.npk".*;
+use "../tape/task.npk".*;
 use "../source/spots.npk".*;
 use "../stack/frames.npk".*;
 use "../value/value.npk".*;
@@ -48,6 +49,8 @@ use "../front/events.npk".*;
 use "../run/forks.npk".*;
 use "../front/front_store.npk".*;
 use "../io/calls.npk".*;
+use "../run/back.npk".*;
+use "./tape_commands.npk".*;
 
 // --- what's said at a stop ---------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -59,7 +62,7 @@ func:note_met = NIL(Desk->:d) never fails {
         Stop:t = d.s.stops[i];
         if (t.number > 0i64 && t.enabled && t.kind == StopKind.WatchSteps && (raw watches_here(d, raw watched_by(d, i)))) { drop list_push(@d.run.met, i); }
     }
-    if (d.run.why == Why.Signal || d.run.why == Why.Back) { pass NIL; }
+    if (d.run.why == Why.Signal || d.run.why == Why.Back || d.run.why == Why.Tape) { pass NIL; }
     uint64:pc = raw register_of(d, d.s.here_thread, RIP);
     int64:own = raw inferior_number(d);
     for (int64:i in 1i64...d.s.locations.count) {
@@ -134,7 +137,8 @@ func:report_news = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
     }
     if (d.s.here_thread.i != before.i && before.i != 0i64) { drop say_switch(d); }
     if ((d.run.why == Why.Trap || d.run.why == Why.Back) && d.run.event_words.len > 0i64) { drop say(d, d.run.event_words); }
-    if (d.run.too_late) { d.run.too_late = false; d.run.no_reason = true; drop say_line(d, "\nProgram stopped."); drop show_stop(d); }
+    if (d.run.why == Why.Tape) { drop say_tape_news(d); if (in_line) { drop show_line_only(d); } else if (d.run.tape_news == TAPE_END || d.run.moved_on) { drop show_stop(d); } else { pass NIL; } }
+    else if (d.run.too_late) { d.run.too_late = false; d.run.no_reason = true; drop say_line(d, "\nProgram stopped."); drop show_stop(d); }
     else if (d.run.why == Why.Signal) { drop say_signal(d, d.s.here_thread); drop show_stop(d); }
     else if (d.run.why == Why.Place && d.run.hits.count == 0i64 && d.run.event_words.len > 0i64) { drop say(d, d.run.event_words); if (!d.run.library_event) { drop show_stop(d); } }
     else if (d.run.why == Why.Place && (raw say_watched(d, told))) { drop show_stop(d); }
@@ -199,6 +203,20 @@ func:report_news = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
     drop delete_hit(d);
     pass NIL;
 };
+// Why the recording has stopped the program.
+func:say_tape_news = NIL(Desk->:d) never fails {
+    if (d.run.tape_news == TAPE_END) {
+        drop say_line(d, "\nReached end of recorded history; stopping.");
+        drop say_line(d, is (d.run.history_ends) : "Backward execution from here not possible." : "Following forward execution will be added to history.");
+        pass NIL;
+    }
+    string:why = raw copy_of(string_from_bytes(d.g.tape.stopped_for.ptr, d.g.tape.stopped_for.len));
+    if (d.run.tape_news == TAPE_EXIT) { drop say_line(d, "Process record: inferior program stopped."); }
+    else if (d.run.tape_news == TAPE_STOPS) { drop say(d, "The program wants "); drop say(d, why); drop say_line(d, ", and that can't be recorded. \"record stop\" lets it go on without a recording."); }
+    else { drop say(d, "The recording doesn't play as it was made: "); drop say(d, why); drop say_line(d, "."); }
+    if (d.run.moved_on) { drop say_line(d, "\nProgram stopped."); }
+    pass NIL;
+};
 // Which of the stops that were hit is a breakpoint: the first one that isn't silent, by its number. -1 if there's none.
 func:first_break = int64(Desk->:d) never fails {
     int64:best = 0i64 - 1i64;
@@ -231,6 +249,7 @@ func:delete_hit = NIL(Desk->:d) never fails {
 
 // Goes on, and tells why the program stopped again.
 pub func:go_on = NIL(Desk->:d) never fails {
+    if (d.run.backwards && (raw is_recording(d))) { drop goes_on_backwards(d); pass NIL; }
     ThreadId:before = d.s.here_thread;
     drop list_clear(@d.run.inside);
     drop let_run(d, false, false);
@@ -296,11 +315,11 @@ func:run = NIL(Desk->:d, string:words, StartHow:how) never fails {
     pass NIL;
 };
 
-func:continue_ = NIL(Desk->:d, string:words) never fails {
-    if (!(raw needs_process(d))) { pass NIL; }
+// Says that the program goes on, and does what the number behind `continue` asks for. False if there's no such number.
+pub func:says_continuing = bool(Desk->:d, string:words) never fails {
     if (words.len > 0i64) {
         ValueId:v = raw value_of_words(d, words);
-        if (d.failed) { pass NIL; }
+        if (d.failed) { pass false; }
         int64:n = (raw number_in(d, v)) =>! int64;
         // That's for all breakpoints that stood here, also those that weren't the reason to stop
         bool:told = false;
@@ -318,10 +337,15 @@ func:continue_ = NIL(Desk->:d, string:words) never fails {
             drop say_ignored(d, t.ignore, t.number);
             told = true;
         }
-        if (told) { drop say_line(d, "  Continuing."); }
+        if (told) { drop say_line(d, "  Continuing."); pass true; }
+        if (d.by_hand) { drop say_line(d, "Not stopped at any breakpoint; argument ignored."); }
     }
-    else if (d.by_hand) { drop say_line(d, "Continuing."); }
-    drop go_on(d);
+    if (d.by_hand) { drop say_line(d, "Continuing."); }
+    pass true;
+};
+func:continue_ = NIL(Desk->:d, string:words) never fails {
+    if (!(raw needs_process(d))) { pass NIL; }
+    if (raw says_continuing(d, words)) { drop go_on(d); }
     pass NIL;
 };
 

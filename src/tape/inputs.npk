@@ -1,0 +1,297 @@
+// What comes into a program without a system call, and is made to come with one or to stay the same while there's a tape (plan doc 04 §3,
+// WP-46): the time by the kernel's own functions, `rdtsc` and `cpuid`, the number of the processor, and memory that no copy would have.
+
+mod:inputs;
+
+use "../contracts/linux_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../live/memory.npk".*;
+use "./tape_store.npk".*;
+use "./task.npk".*;
+
+// --- the functions for the time -----------------------------------------------------------------------------------------------------------------
+
+fixed int64:VDSO_ROOM = 16384i64;
+// What takes the place of a function: `mov N, %eax; syscall; ret`. The one for random numbers is also asked how large its memory has to
+// be, which the system call doesn't know: then there's no such function.
+func:put_call = NIL(Block:b, int64:at, int64:number) never fails {
+    int64:k = at;
+    if (number == 318i64) {
+        drop put32(b, k, 4294476617u32);                         // 49 83 f8 ff: cmp $-1, %r8
+        drop put16(b, k + 4i64, 2164u16);                        // 74 08: je
+        k = k + 6i64;
+    }
+    drop put8(b, k, 184u8);                                      // b8
+    drop put32(b, k + 1i64, number =>! uint32);
+    drop put16(b, k + 5i64, 1295u16);                            // 0f 05
+    drop put8(b, k + 7i64, 195u8);                               // c3
+    if (number == 318i64) {
+        drop put32(b, k + 8i64, 3670067016u32);                  // 48 c7 c0 da ff ff ff: mov $-38, %rax
+        drop put32(b, k + 12i64, 3288334335u32);                 // c3: ret
+    }
+    pass NIL;
+};
+func:call_for = int64(string:name) never fails {
+    if (raw same(name, "__vdso_clock_gettime")) { pass 228i64; }
+    if (raw same(name, "__vdso_gettimeofday")) { pass 96i64; }
+    if (raw same(name, "__vdso_time")) { pass 201i64; }
+    if (raw same(name, "__vdso_clock_getres")) { pass 229i64; }
+    if (raw same(name, "__vdso_getcpu")) { pass 309i64; }
+    if (raw same(name, "__vdso_getrandom")) { pass 318i64; }
+    pass 0i64;
+};
+func:text_in = string(Block:b, int64:at) never fails {
+    if (at < 0i64 || at >= b.len) { pass ""; }
+    int64:n = 0i64;
+    while (at + n < b.len && n < 64i64) decreases 64i64 - n { if ((raw get8(b, at + n)) == 0u8) { break; } n = n + 1i64; }
+    pass raw text_at(b, at, n);
+};
+pub func:time_by_calls = NIL(Live->:l, Tape->:x, uint64:at) never fails {
+    x.vdso_len = 0i64;
+    if (at == 0u64) { pass NIL; }
+    Block:b = raw block_new(VDSO_ROOM);
+    int64:have = raw read_memory(l, x.task, at, b, 0i64, VDSO_ROOM);
+    defer { drop block_free(@b); }
+    if (have < 4096i64) { have = raw read_memory(l, x.task, at, b, 0i64, 8192i64); }
+    if (have < 64i64) { pass NIL; }
+    int64:heads = raw int64_at(b, 32i64);
+    int64:count = ((raw get32(b, 56i64)) & 65535u32) => int64;
+    int64:symbols = 0i64;
+    int64:names = 0i64;
+    for (int64:i in 0i64...(is (count > 16i64) : 16i64 : count)) {
+        int64:h = heads + (i * 56i64);
+        if (h < 0i64 || h > VDSO_ROOM - 56i64) { continue; }
+        if ((raw get32(b, h)) != 2u32) { continue; }             // PT_DYNAMIC
+        int64:d = (raw int64_at(b, h + 16i64));
+        for (int64:k in 0i64...64i64) {
+            int64:e = d + (k * 16i64);
+            if (e < 0i64 || e > VDSO_ROOM - 16i64) { continue; }
+            int64:tag = raw int64_at(b, e);
+            if (tag == 0i64) { break; }
+            if (tag == 6i64) { symbols = raw int64_at(b, e + 8i64); }
+            if (tag == 5i64) { names = raw int64_at(b, e + 8i64); }
+        }
+    }
+    if (symbols <= 0i64 || names <= symbols || names >= have) { pass NIL; }
+    Block:was = raw tape_room(x, have);
+    drop block_copy(was, 0i64, b, 0i64, have);
+    x.vdso_at = at;
+    x.vdso_len = have;
+    x.vdso_was = was.at;
+    for (int64:i in 0i64...((names - symbols) / 24i64)) {
+        int64:s = symbols + (i * 24i64);
+        string:name = raw text_in(was, names + ((raw get32(was, s)) => int64));
+        int64:number = raw call_for(name);
+        int64:to = raw int64_at(was, s + 8i64);
+        if (number == 0i64 || to <= 0i64 || to > have - 32i64) { continue; }
+        Block:code = Block{ at: x.work.at + 46080i64, len: 32i64 };
+        drop put_call(code, 0i64, number);
+        discard(raw write_memory(l, x.task, at +% (to =>! uint64), code, 0i64, is (number == 318i64) : 22i64 : 8i64));
+    }
+    pass NIL;
+};
+func:time_as_before = NIL(Live->:l, Tape->:x, int64:task) never fails {
+    if (x.vdso_len == 0i64) { pass NIL; }
+    discard(raw write_memory(l, task, x.vdso_at, Block{ at: x.vdso_was, len: x.vdso_len }, 0i64, x.vdso_len));
+    pass NIL;
+};
+
+// --- rdtsc and rseq -----------------------------------------------------------------------------------------------------------------------------------
+
+fixed int64:NR_RSEQ = 334i64;
+fixed int64:NR_PRCTL_HERE = 157i64;
+fixed int64:PTRACE_GET_RSEQ = 16911i64;
+// What `rdtsc` says to the program just now.
+func:ticks_there = uint64(Live->:l, Tape->:x) never fails {
+    Block:regs = Block{ at: x.work.at + 41216i64, len: REGS_LEN };
+    Block:code = Block{ at: x.work.at + 41472i64, len: 16i64 };
+    if (!(raw get_regs(x.task, regs))) { pass 0u64; }
+    uint64:pc = raw get64(regs, U_RIP);
+    if ((raw read_memory(l, x.task, pc, code, 0i64, 2i64)) != 2i64) { pass 0u64; }
+    drop put16(code, 8i64, 12559u16);                            // 0f 31
+    discard(raw write_memory(l, x.task, pc, code, 8i64, 2i64));
+    int64:w = raw one_for_us(l, x, x.task);
+    Block:after = Block{ at: x.work.at + 41728i64, len: REGS_LEN };
+    uint64:v = 0u64;
+    if (w >= 0i64 && (raw get_regs(x.task, after))) { if ((raw get64(after, U_RIP)) == pc +% 2u64) { v = ((raw get64(after, U_RAX)) & 4294967295u64) | ((raw get64(after, U_RDX)) << 32u64); } }
+    discard(raw write_memory(l, x.task, pc, code, 0i64, 2i64));
+    discard(raw set_regs(x.task, regs));
+    pass v;
+};
+pub func:now = int64(Tape->:x) never fails { pass raw k_nanoseconds(Block{ at: x.work.at + 32784i64, len: 16i64 }); };
+pub func:watch_the_clock = NIL(Live->:l, Tape->:x) never fails {
+    int64:made = 0i64;
+    uint64:one = raw ticks_there(l, x);
+    int64:began = raw now(x);
+    // ends after two milliseconds
+    while ((raw now(x)) - began < 2000000i64) unbounded { }
+    uint64:two = raw ticks_there(l, x);
+    int64:ended = raw now(x);
+    x.ticks = two;
+    x.nanoseconds = ended;
+    x.ticks_per_ms = is (two > one) : (((two -% one) =>! int64) * 1000i64) / ((ended - began) / 1000i64) : 1000000i64;
+    uint64[6]:args = [PR_SET_TSC =>! uint64, PR_TSC_SIGSEGV =>! uint64, 0u64, 0u64, 0u64, 0u64];
+    discard(raw call_here(l, x, x.task, NR_PRCTL_HERE, args, @made));
+    pass NIL;
+};
+pub func:no_numbers_of_processors = NIL(Live->:l, Tape->:x) never fails {
+    Block:b = Block{ at: x.work.at + 46208i64, len: 32i64 };
+    drop block_clear(b, 0i64, 32i64);
+    x.rseq_at = 0u64;
+    if ((raw k_ptrace(PTRACE_GET_RSEQ, x.task, 24i64, b.at)) <= 0i64) { pass NIL; }
+    x.rseq_at = raw get64(b, 0i64);
+    x.rseq_len = (raw get32(b, 8i64)) => uint64;
+    x.rseq_sign = (raw get32(b, 12i64)) => uint64;
+    if (x.rseq_at == 0u64) { pass NIL; }
+    int64:made = 0i64;
+    uint64[6]:args = [x.rseq_at, x.rseq_len, 1u64, x.rseq_sign, 0u64, 0u64];
+    if ((raw call_here(l, x, x.task, NR_RSEQ, args, @made)) != 0i64) { x.rseq_at = 0u64; }
+    pass NIL;
+};
+pub func:as_before = NIL(Live->:l, Tape->:x, int64:task) never fails {
+    int64:made = 0i64;
+    uint64[6]:args = [PR_SET_TSC =>! uint64, PR_TSC_ENABLE =>! uint64, 0u64, 0u64, 0u64, 0u64];
+    discard(raw call_here(l, x, task, NR_PRCTL_HERE, args, @made));
+    if (x.rseq_at != 0u64) {
+        uint64[6]:again_ = [x.rseq_at, x.rseq_len, 0u64, x.rseq_sign, 0u64, 0u64];
+        discard(raw call_here(l, x, task, NR_RSEQ, again_, @made));
+    }
+    drop time_as_before(l, x, task);
+    if (x.traps_cpuid) { discard(raw cpuid_goes(l, x, task, true)); }
+    drop may_run_anywhere(x, task);
+    pass NIL;
+};
+
+// --- cpuid --------------------------------------------------------------------------------------------------------------------------------------------
+
+fixed int64:NR_ARCH_PRCTL = 158i64;
+fixed uint64:ARCH_CPUID_SET = 4114u64;
+pub func:cpuid_goes = bool(Live->:l, Tape->:x, int64:task, bool:goes) never fails {
+    int64:made = 0i64;
+    uint64[6]:args = [ARCH_CPUID_SET, is (goes) : 1u64 : 0u64, 0u64, 0u64, 0u64, 0u64];
+    pass (raw call_here(l, x, task, NR_ARCH_PRCTL, args, @made)) == 0i64;
+};
+// The thread stands at a `cpuid` that it may not do. It does it now, and is told that there's no `rdrand` and no `rdseed`.
+pub func:cpuid_into = NIL(Live->:l, Tape->:x, int64:task, Block:regs) never fails {
+    uint64:leaf = (raw get64(regs, U_RAX)) & 4294967295u64;
+    uint64:more = (raw get64(regs, U_RCX)) & 4294967295u64;
+    discard(raw cpuid_goes(l, x, task, true));
+    discard(raw one_for_us(l, x, task));
+    discard(raw get_regs(task, regs));
+    if (leaf == 1u64) { drop put64(regs, U_RCX, (raw get64(regs, U_RCX)) & ~1073741824u64); }
+    if (leaf == 7u64 && more == 0u64) { drop put64(regs, U_RBX, (raw get64(regs, U_RBX)) & ~262144u64); }
+    drop put64(regs, U_FLAGS, (raw get64(regs, U_FLAGS)) & ~256u64);
+    drop put_int(regs, U_ORIG, 0i64 - 1i64);
+    discard(raw set_regs(task, regs));
+    discard(raw cpuid_goes(l, x, task, false));
+    pass NIL;
+};
+
+// --- processors ---------------------------------------------------------------------------------------------------------------------------------------
+
+// The number of the processor is in what `cpuid`, `rdpid` and others say. So the program and its copies stay on one, and the program is
+// told of all those that it had.
+pub func:stays_on_one = NIL(Live->:l, Tape->:x, int64:task) never fails {
+    if (x.processors.len == 0i64) { x.processors = raw block_new(1024i64); }
+    x.processors_len = raw k_processors_of(task, x.processors);
+    if (x.processors_len <= 0i64) { pass NIL; }
+    Block:one = raw block_new(1024i64);
+    int64:here = raw k_processor_now(one);
+    drop block_clear(one, 0i64, 1024i64);
+    // Where we are it's next to us, if it may be there
+    if (here < 0i64 || here >= 8192i64 || ((raw get8(x.processors, here / 8i64)) >> ((here % 8i64) =>! uint8) & 1u8) == 0u8) {
+        here = 0i64 - 1i64;
+        for (int64:i in 0i64...(x.processors_len * 8i64)) { if (here < 0i64 && ((raw get8(x.processors, i / 8i64)) >> ((i % 8i64) =>! uint8) & 1u8) == 1u8) { here = i; } }
+    }
+    if (here >= 0i64) { drop put8(one, here / 8i64, 1u8 << ((here % 8i64) =>! uint8)); discard(raw k_let_run_on(task, one, x.processors_len)); }
+    drop block_free(@one);
+    pass NIL;
+};
+pub func:may_run_anywhere = NIL(Tape->:x, int64:task) never fails { if (x.processors_len > 0i64) { discard(raw k_let_run_on(task, x.processors, x.processors_len)); } pass NIL; };
+
+// --- memory that copies wouldn't have ------------------------------------------------------------------------------------------------------------------
+
+fixed int64:NR_MADVISE_HERE = 28i64;
+fixed int64:NR_MMAP_HERE = 9i64;
+// A program can ask that some of its memory is empty in a child, or isn't there. The kernel does so by itself with the memory for random
+// numbers. Copies are children, so nobody may ask for that while there's a tape.
+pub func:copies_have_all = NIL(Live->:l, Tape->:x, int64:task) never fails {
+    drop list_clear(@x.uncopied);
+    Buf:p = raw buf_new();
+    drop put(@p, "/proc/");
+    drop put_signed(@p, task);
+    drop put(@p, "/smaps");
+    int64:f = raw k_open(raw buf_take(@p), 0i64);
+    if (f < 0i64) { pass NIL; }
+    Block:b = raw block_new(65536i64);
+    int64:have = 0i64;
+    HiddenPiece:h = HiddenPiece{ at: 0u64, len: 0i64, how: 0i64, writes_: false };
+    // ends with the file
+    while (true) unbounded {
+        int64:n = raw k_read(f, b.at + have, 65536i64 - have);
+        if (n <= 0i64) { break; }
+        have = have + n;
+        string:t = raw text_at(b, 0i64, have);
+        int64:at = 0i64;
+        while (at < have) decreases have - at {
+            int64:ends = raw find_byte(t, 10u8, at);
+            if (ends < 0i64) { break; }
+            string:line = raw part(t, at, ends);
+            at = ends + 1i64;
+            Number:from_ = raw digits(line, 0i64, 16u64);
+            int64:dash = raw find_byte(line, 45u8, 0i64);
+            if (from_.good && dash == from_.len) {
+                Number:to = raw digits(line, dash + 1i64, 16u64);
+                if (to.good) { h = HiddenPiece{ at: from_.value, len: (to.value -% from_.value) =>! int64, how: 0i64, writes_: (raw find(line, " rw", 0i64)) > 0i64 }; }
+                continue;
+            }
+            if (!(raw begins(line, "VmFlags:")) || (raw find(line, " io", 0i64)) > 0i64) { continue; }
+            if ((raw find(line, " dp", 0i64)) > 0i64) { h.how = MAPS_ANEW; drop list_push(@x.uncopied, h); continue; }
+            if ((raw find(line, " wf", 0i64)) > 0i64) { h.how = WIPED; drop list_push(@x.uncopied, h); }
+            if ((raw find(line, " dc", 0i64)) > 0i64) { h.how = NOT_COPIED; drop list_push(@x.uncopied, h); }
+        }
+        drop block_copy(b, 0i64, b, at, have - at);
+        have = have - at;
+        if (have >= 65536i64) { break; }
+    }
+    drop k_close(f);
+    drop block_free(@b);
+    for (int64:i in 0i64...x.uncopied.count) {
+        HiddenPiece:own = x.uncopied[i];
+        int64:made = 0i64;
+        if (own.how != MAPS_ANEW) { uint64[6]:args = [own.at, own.len =>! uint64, (own.how + 1i64) =>! uint64, 0u64, 0u64, 0u64]; discard(raw call_here(l, x, task, NR_MADVISE_HERE, args, @made)); continue; }
+        // That can't be taken back from it. So there's other memory in its place, with the same in it
+        if (own.len <= 0i64 || own.len > 67108864i64) { continue; }
+        Block:was = raw block_new(own.len);
+        int64:got = raw read_memory(l, task, own.at, was, 0i64, own.len);
+        uint64[6]:args = [own.at, own.len =>! uint64, is (own.writes_) : 3u64 : 1u64, 50u64, ~0u64, 0u64];          // MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS
+        if (got == own.len) { if ((raw call_here(l, x, task, NR_MMAP_HERE, args, @made)) == (own.at =>! int64)) { discard(raw write_memory(l, task, own.at, was, 0i64, own.len)); } }
+        drop block_free(@was);
+    }
+    pass NIL;
+};
+pub func:copies_have_less = NIL(Live->:l, Tape->:x, int64:task) never fails {
+    for (int64:i in 0i64...x.uncopied.count) {
+        HiddenPiece:own = x.uncopied[i];
+        int64:made = 0i64;
+        uint64[6]:args = [own.at, own.len =>! uint64, own.how =>! uint64, 0u64, 0u64, 0u64];
+        if (own.how != MAPS_ANEW) { discard(raw call_here(l, x, task, NR_MADVISE_HERE, args, @made)); }
+    }
+    pass NIL;
+};
+
+// A process that the recorded program has made isn't recorded, and gets back what was taken from the program.
+pub func:child_leaves = NIL(Live->:l, Tape->:x, int64:id, bool:shares) never fails {
+    if (!shares) { drop as_before(l, x, id); pass NIL; }
+    int64:made = 0i64;
+    uint64[6]:args = [PR_SET_TSC =>! uint64, PR_TSC_ENABLE =>! uint64, 0u64, 0u64, 0u64, 0u64];
+    discard(raw call_here(l, x, id, NR_PRCTL_HERE, args, @made));
+    if (x.traps_cpuid) { discard(raw cpuid_goes(l, x, id, true)); }
+    drop may_run_anywhere(x, id);
+    pass NIL;
+};
+

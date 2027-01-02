@@ -143,7 +143,782 @@ Backward execution from here not possible.
 spot () at bare.S:20
 20	    pcmpeqd %xmm1, %xmm1
 
+== a_change_is_undone_too
+program: calls
+differs: A gdb takes back what was changed in memory, and leaves the register as it is
+>> break leaf
+>> run
+> record
+> stepi 4
+{addr}	9	    total += doubled;
+> set $rax = 5
+> reverse-stepi
+{addr}	9	    total += doubled;
+> print $rax
+$1 = 0
+> reverse-stepi
+9	    total += doubled;
+> print $rax
+$2 = 0
+
+== a_number_of_steps_ends_with_the_recording
+program: calls
+differs: A gdb says for each step that's left over that the recording is at its end, and forwards it goes on into what wasn't recorded
+>> break leaf
+>> run
+> record
+> stepi 3
+9	    total += doubled;
+> reverse-stepi 9
 Reached end of recorded history; stopping.
 Backward execution from here not possible.
-spot () at bare.S:20
-20	    pcmpeqd %xmm1, %xmm1
+8	    int doubled = n * 2;
+> stepi 9
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+9	    total += doubled;
+> info registers rip
+rip            {addr}            {addr} <leaf+19>
+
+== places_in_a_recording
+program: calls
+>> break leaf
+>> run
+> record
+> bookmark
+Saved bookmark 1 at {addr}
+> next
+9	    total += doubled;
+> bookmark
+Saved bookmark 2 at {addr}
+> info bookmarks
+   1       {addr}    '0'
+   2       {addr}    '3'
+> next
+10	    return doubled;
+> goto-bookmark 1
+Go backward to insn number 0
+#0  leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> record goto 5
+Go forward to insn number 5
+#0  {addr} in leaf (n=0) at calls.c:9
+9	    total += doubled;
+> record goto end
+Go forward to insn number 7
+#0  leaf (n=0) at calls.c:10
+10	    return doubled;
+> goto-bookmark 2
+Go backward to insn number 3
+#0  leaf (n=0) at calls.c:9
+9	    total += doubled;
+> record goto 1000
+! Target insn not found.
+> delete bookmark 1
+> goto-bookmark 1
+! goto-bookmark: no bookmark found for '1'.
+> info bookmarks
+   2       {addr}    '3'
+
+== the_first_and_the_last_place
+program: calls
+differs: A gdb takes these words for variables of the program
+>> break leaf
+>> run
+> record
+> next 2
+10	    return doubled;
+> goto-bookmark start
+Go backward to insn number 0
+#0  leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> goto-bookmark end
+Go forward to insn number 7
+#0  leaf (n=0) at calls.c:10
+10	    return doubled;
+
+== the_other_direction
+program: calls
+>> break leaf
+>> run
+> record
+> next 3
+11	}
+> set exec-direction reverse
+> next
+10	    return doubled;
+> step
+9	    total += doubled;
+> stepi
+{addr}	8	    int doubled = n * 2;
+> reverse-next
+! Already in reverse mode.  Use 'next' or 'set exec-dir forward'.
+> finish
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> show exec-direction
+Reverse.
+> set exec-direction forward
+> next
+9	    total += doubled;
+
+== another_past
+program: calls
+>> break leaf
+>> run
+> record
+> next 2
+10	    return doubled;
+> reverse-next
+9	    total += doubled;
+> set var doubled = 7
+> next
+10	    return doubled;
+> print total
+$1 = 7
+> reverse-next
+9	    total += doubled;
+> print doubled
+$2 = 7
+> info record
+Active record target: record-full
+Replay mode:
+Lowest recorded instruction number is 1.
+Current instruction number is 4.
+Highest recorded instruction number is 8.
+Log contains 8 instructions.
+Max logged instructions is 200000.
+
+== chance_is_the_same_again
+program: outside chance
+differs: D at times: its recorder doesn't know the vector instructions that the C library uses
+>> break place
+>> run
+> record
+>> continue 5
+>> set var $then = known
+> print places
+$1 = 5
+>> reverse-continue
+>> reverse-continue
+> print places
+$2 = 3
+>> continue
+>> continue
+> print known == $then
+$3 = 1
+>> record goto begin
+> print places
+$4 = 0
+
+== back_through_a_signal
+program: signals
+differs: D at times: its recorder doesn't know the vector instructions that the C library uses
+>> break main
+>> run
+> record
+>> handle SIGUSR1 nostop noprint pass
+> watch seen
+Hardware watchpoint 2: seen
+> continue
+Hardware watchpoint 2: seen
+
+Old value = 0
+New value = 10
+handler (n=10) at signals.c:7
+7	void handler(int n) { seen = n; }
+> bt
+#0  handler (n=10) at signals.c:7
+#1  <signal handler called>
+#2  {addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+#3  {addr} in send (n=10) at signals.c:9
+#4  {addr} in main (argc=1, argv={addr}) at signals.c:15
+> reverse-continue
+Hardware watchpoint 2: seen
+
+Old value = 10
+New value = 0
+{addr} in handler (n=10) at signals.c:7
+7	void handler(int n) { seen = n; }
+> reverse-finish
+{addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> bt
+#0  {addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+#1  {addr} in send (n=10) at signals.c:9
+#2  {addr} in main (argc=1, argv={addr}) at signals.c:15
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+handler (n=10) at signals.c:7
+7	void handler(int n) { seen = n; }
+
+== back_from_a_crash
+program: signals crash
+differs: D at times: its recorder doesn't know the vector instructions that the C library uses
+>> handle SIGUSR1 nostop noprint pass
+>> break main
+>> run
+> record
+> continue
+Program received signal SIGUSR2, User defined signal 2.
+{addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> reverse-step
+Single stepping until exit from function kill,
+which has no line number information.
+main (argc=2, argv={addr}) at signals.c:16
+16	    send(SIGUSR2);
+> up
+! Initial frame selected; you cannot go up.
+> reverse-next
+15	    send(SIGUSR1);
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+{addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> continue
+Program received signal SIGSEGV, Segmentation fault.
+follow (i={addr}) at signals.c:8
+8	static int follow(struct item *i) { return i->next->size; }
+
+== back_from_the_end
+program: signals
+differs: D at times: its recorder doesn't know the vector instructions that the C library uses
+>> handle SIGUSR1 nostop noprint pass
+>> break main
+>> run
+> record
+> continue
+Program received signal SIGUSR2, User defined signal 2.
+{addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> reverse-step
+Single stepping until exit from function kill,
+which has no line number information.
+main (argc=1, argv={addr}) at signals.c:16
+16	    send(SIGUSR2);
+> watch seen
+Hardware watchpoint 2: seen
+> reverse-continue
+Hardware watchpoint 2: seen
+
+Old value = 10
+New value = 0
+{addr} in handler (n=10) at signals.c:7
+7	void handler(int n) { seen = n; }
+
+== a_line_back_over_a_handler
+program: signals
+differs: C gdb stops behind the system call that the signal came in, amid a function without lines
+>> handle SIGUSR1 nostop noprint pass
+>> tbreak main
+>> run
+> record
+> next 5
+16	    send(SIGUSR2);
+> reverse-step
+send (n=10) at signals.c:9
+9	static void send(int n) { kill(getpid(), n); }
+> bt
+#0  send (n=10) at signals.c:9
+#1  {addr} in main (argc=1, argv={addr}) at signals.c:15
+> reverse-step
+main (argc=1, argv={addr}) at signals.c:15
+15	    send(SIGUSR1);
+> next
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+main (argc=1, argv={addr}) at signals.c:16
+16	    send(SIGUSR2);
+> reverse-next
+15	    send(SIGUSR1);
+> tbreak handler
+Temporary breakpoint 2 at {addr}: file signals.c, line 7.
+> continue
+Temporary breakpoint 2, handler (n=10) at signals.c:7
+7	void handler(int n) { seen = n; }
+> reverse-step
+{addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> reverse-next
+Single stepping until exit from function kill,
+which has no line number information.
+main (argc=1, argv={addr}) at signals.c:15
+15	    send(SIGUSR1);
+
+== each_signal_stops_the_way_back_too
+program: signals
+differs: A from a signal gdb goes back to the same instruction once more, as if it came before it
+>> tbreak main
+>> run
+> record
+>> tbreak 17
+>> continue
+>> continue
+>> continue
+> reverse-next
+Program received signal SIGUSR2, User defined signal 2.
+{addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+>> set $at = $pc
+> print $_siginfo.si_signo
+$1 = 12
+>> reverse-stepi
+> print $at - $pc
+$2 = 2
+> reverse-continue
+Program received signal SIGUSR1, User defined signal 1.
+{addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> continue
+Program received signal SIGUSR2, User defined signal 2.
+{addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+
+== a_signal_comes_amid_a_line
+program: sudden
+differs: C gdb goes back into the handler, and a step forwards over it never ends
+>> handle SIGUSR1 nostop noprint pass
+>> break main
+>> run
+> record
+>> tbreak 25
+>> continue
+> reverse-next
+24	    __asm__ volatile("syscall" : "=a"(gave) : "0"(62L), "D"(me), "S"((long)SIGUSR1) : "rcx", "r11", "memory");
+> reverse-next
+23	    int before = 1;
+> next 2
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+main (argc=1, argv={addr}) at sudden.c:25
+25	    before += seen;
+> reverse-step 2
+23	    int before = 1;
+> step 2
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+main (argc=1, argv={addr}) at sudden.c:25
+25	    before += seen;
+
+== back_to_a_call_from_before
+program: backs
+>> break calls
+>> run
+> record
+> next 2
+15	    twice(4);
+> reverse-finish
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+calls () at backs.c:13
+13	    total = 1;
+> next 2
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+calls () at backs.c:15
+15	    twice(4);
+> reverse-step
+add (x=3) at backs.c:6
+6	}
+> reverse-step
+5	    total += x;
+> up
+#1  {addr} in calls () at backs.c:14
+14	    add(1); add(2); total++; add(3);
+> reverse-next
+calls () at backs.c:14
+14	    add(1); add(2); total++; add(3);
+
+== a_line_back_into_a_folded_function
+program: folded
+differs: A gdb stops at the last instruction of a folded function, amid its line, and at the beginning of the line in any other
+>> break again if depth == 0
+>> run
+> record
+> next 2
+33	}
+> reverse-step
+31	        return middle(depth);
+> reverse-step
+middle (a=0) at folded.c:15
+15	    return q;
+> reverse-step
+14	    sink = inner(q);
+> reverse-step
+inner (a=1) at folded.c:9
+9	    return a * 3;
+> bt
+#0  inner (a=1) at folded.c:9
+#1  middle (a=0) at folded.c:14
+#2  again (depth=0) at folded.c:31
+#3  {addr} in again (depth=1) at folded.c:32
+#4  {addr} in again (depth=2) at folded.c:32
+#5  {addr} in again (depth=3) at folded.c:32
+#6  {addr} in main (c=1, v={addr}) at folded.c:38
+> reverse-step
+middle (a=0) at folded.c:14
+14	    sink = inner(q);
+> reverse-step
+again (depth=0) at folded.c:31
+31	        return middle(depth);
+> reverse-step
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+again (depth=0) at folded.c:30
+30	    if (depth == 0)
+> next
+31	        return middle(depth);
+
+== a_called_function_is_no_part_of_the_recording
+program: calls
+differs: A for gdb it's a part, so there the program goes back into a function that only the debugger has called
+>> break main
+>> run
+> record
+> next 2
+33	    for (i = 0; i < 5; i++)
+> print leaf(3)
+$1 = 6
+> info record
+Active record target: record-full
+Record mode:
+Lowest recorded instruction number is 1.
+Highest recorded instruction number is 5.
+Log contains 5 instructions.
+Max logged instructions is 200000.
+> reverse-stepi
+33	    for (i = 0; i < 5; i++)
+> reverse-next
+32	    int i, sum = 0;
+> next
+33	    for (i = 0; i < 5; i++)
+
+== a_recording_has_no_limit
+program: calls
+differs: D gdb throws away what's older than the last 200,000 instructions, or as many as it's told to
+>> break leaf
+>> run
+> set record full insn-number-max 5
+> record
+> next 2
+10	    return doubled;
+> info record
+Active record target: record-full
+Record mode:
+Lowest recorded instruction number is 1.
+Highest recorded instruction number is 7.
+Log contains 7 instructions.
+Max logged instructions is 5.
+> reverse-continue
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+
+== a_signal_comes_in_the_same_round_again
+program: rounds
+>> handle SIGALRM stop print
+>> break setitimer
+>> run
+>> record
+> continue
+Program received signal SIGALRM, Alarm clock.
+{addr} in main () at rounds.c:15
+15	    __asm__ volatile("mov $0, %%ebx\n1: .rept 3000\n\tpause\n\t.endr\n\tinc %0\n\tcmpl $0, %1\n\tje 1b" : "+r"(rounds) : "m"(rang) : "cc");
+>> set $was = $rbx
+>> set $at = $pc
+>> tbreak rings
+>> continue
+> reverse-continue
+Program received signal SIGALRM, Alarm clock.
+{addr} in main () at rounds.c:15
+15	    __asm__ volatile("mov $0, %%ebx\n1: .rept 3000\n\tpause\n\t.endr\n\tinc %0\n\tcmpl $0, %1\n\tje 1b" : "+r"(rounds) : "m"(rang) : "cc");
+> print $rbx == $was && $pc == $at
+$1 = 1
+>> reverse-continue
+>> continue
+> print $rbx == $was && $pc == $at
+$2 = 1
+
+== what_the_stack_had_once_says_nothing
+program: leftovers
+>> break main
+>> run
+>> record
+>> tbreak 25
+>> continue
+> reverse-continue
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+main (argc=1, argv={addr}) at leftovers.c:23
+23	    for (int i = 0; i < 5; i++)
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+main (argc=1, argv={addr}) at leftovers.c:25
+25	    rounds *= 2;
+
+== the_end_is_known_by_its_system_call
+program: leftovers
+>> break main
+>> run more
+>> record
+>> continue
+>> reverse-continue
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+{...}
+> print rounds
+$1 = 10
+
+== what_was_never_recorded_is_named
+program: leftovers
+differs: D its recorder keeps what each instruction has written
+>> break main
+>> run even more
+>> record
+>> continue
+> reverse-continue
+! The recording doesn't play as it was made: system call 231 where the tape has its end, with another {*}
+> continue
+Process record: inferior program stopped.
+
+== what_came_out_otherwise_in_memory_is_named
+program: leftovers
+differs: D its recorder keeps what each instruction has written
+>> break main
+>> run more
+>> record
+>> tbreak 25
+>> continue
+> reverse-continue
+! The recording doesn't play as it was made: system call 231 where the tape has its end, with other memory at {addr}
+
+== a_recording_leaves_no_trap_flag
+program: flags
+>> break 6
+>> run
+>> record
+>> stepi
+> print $eflags & 256
+$1 = 0
+>> stepi
+> print $eflags & 256
+$2 = 0
+>> reverse-stepi
+>> stepi
+> print $eflags & 256
+$3 = 0
+
+== a_place_is_found_where_the_processor_leaves_other_bits
+program: flickering
+>> break 23
+>> run
+>> delete
+>> record
+>> tbreak *comes_by if times == 3
+>> continue
+> reverse-continue
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+main () at flickering.c:23
+23	    saves();
+> print times
+$1 = 0
+>> break *comes_by
+>> continue
+> print times
+$2 = 0
+>> continue 2
+> print times
+$3 = 2
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+{...}
+> print times
+$4 = 3
+
+== a_signal_is_found_where_the_processor_leaves_other_bits
+program: flickering
+>> handle SIGALRM nostop noprint pass
+>> break 26
+>> run
+>> delete
+>> record
+>> tbreak rings
+>> continue
+> reverse-continue
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+main () at flickering.c:26
+26	    setitimer(ITIMER_REAL, &once, 0);
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+rings (s=14) at flickering.c:9
+9	static void rings(int s) { rang = s; }
+
+== a_breakpoint_comes_before_the_signal_that_found_it_there
+program: rounds
+>> handle SIGALRM nostop noprint pass
+>> tbreak 14
+>> run
+>> set var once.it_value.tv_usec = 400000
+>> break setitimer
+>> continue
+>> record
+>> break 15
+>> break rings
+> continue
+Breakpoint 3, main () at rounds.c:15
+15	    __asm__ volatile("mov $0, %%ebx\n1: .rept 3000\n\tpause\n\t.endr\n\tinc %0\n\tcmpl $0, %1\n\tje 1b" : "+r"(rounds) : "m"(rang) : "cc");
+>> shell sleep 0.6
+> continue
+Breakpoint 4, rings (s=14) at rounds.c:8
+8	static void rings(int s) { rang = s; }
+> reverse-continue
+Breakpoint 3, main () at rounds.c:15
+15	    __asm__ volatile("mov $0, %%ebx\n1: .rept 3000\n\tpause\n\t.endr\n\tinc %0\n\tcmpl $0, %1\n\tje 1b" : "+r"(rounds) : "m"(rang) : "cc");
+>> reverse-continue
+> continue
+Breakpoint 3, main () at rounds.c:15
+15	    __asm__ volatile("mov $0, %%ebx\n1: .rept 3000\n\tpause\n\t.endr\n\tinc %0\n\tcmpl $0, %1\n\tje 1b" : "+r"(rounds) : "m"(rang) : "cc");
+
+== a_breakpoint_comes_before_all_the_signals_that_found_it_there
+program: crowded
+>> handle SIGUSR1 SIGUSR2 SIG35 nostop noprint pass
+>> tbreak *asks
+>> run
+>> record
+>> break *lets_in
+>> continue
+> print order
+$1 = 0
+>> tbreak 34
+>> continue
+> print order
+$2 = 3321
+> print words
+$3 = 45
+>> reverse-continue
+> print order
+$4 = 3321
+>> reverse-continue
+> print order
+$5 = 0
+>> reverse-continue
+>> continue
+> print order
+$6 = 0
+>> delete
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+main () at crowded.c:34
+34	    return gave != 0 || order == 0;
+> print order * 100 + words
+$7 = 332145
+
+== without_a_recording_signals_still_have_what_they_came_with
+program: crowded
+>> handle SIGUSR1 SIGUSR2 SIG35 nostop noprint pass
+>> break *asks
+>> run
+>> record
+>> break *lets_in
+>> continue
+> print order
+$1 = 0
+> record stop
+Process record is stopped and all execution logs are deleted.
+>> tbreak 34
+>> continue
+> print order * 100 + words
+$2 = 332145
+
+== a_breakpoint_right_behind_another_comes_before_the_signals
+program: crowded
+>> handle SIGUSR1 SIGUSR2 SIG35 nostop noprint pass
+>> break *asks
+>> run
+>> break *lets_in
+>> continue
+> print order
+$1 = 0
+> print $_hit_bpnum
+$2 = 2
+
+== signals_of_one_number_keep_their_order
+program: queued
+>> handle SIG35 nostop noprint pass
+>> break 18
+>> run
+>> record
+>> break 24
+> continue
+Breakpoint 2, main () at queued.c:24
+24	    return words != 12345;
+> print words
+$1 = 12345
+>> reverse-continue
+> print words
+$2 = 0
+>> continue
+> print words
+$3 = 12345
+
+== a_breakpoint_where_a_handler_comes_back_to_is_passed_once
+program: rounds
+>> handle SIGALRM stop print
+>> break setitimer
+>> run
+>> record
+>> continue
+>> set $at = $pc
+>> handle SIGALRM nostop noprint
+>> tbreak 16
+>> continue
+>> break *$at if rang != 0
+> reverse-continue
+Breakpoint 3, {addr} in main () at rounds.c:15
+15	    __asm__ volatile("mov $0, %%ebx\n1: .rept 3000\n\tpause\n\t.endr\n\tinc %0\n\tcmpl $0, %1\n\tje 1b" : "+r"(rounds) : "m"(rang) : "cc");
+> print rang
+$1 = 14
+>> reverse-continue
+> print rang
+$2 = 0
+
+== a_signal_waits_while_somebody_looks_back
+program: rounds
+differs: C gdb forgets the signal that the program was still to be given
+>> handle SIGALRM stop print
+>> break main
+>> run
+>> record
+> continue
+Program received signal SIGALRM, Alarm clock.
+{addr} in main () at rounds.c:15
+15	    __asm__ volatile("mov $0, %%ebx\n1: .rept 3000\n\tpause\n\t.endr\n\tinc %0\n\tcmpl $0, %1\n\tje 1b" : "+r"(rounds) : "m"(rang) : "cc");
+>> reverse-continue
+>> continue
+>> stepi
+> print (long)$pc == (long)&rings
+$1 = 1
+
+== until_goes_back_out_of_a_loop
+program: calls
+differs: A gdb looks for a line behind this one, as it does forwards, and comes to the beginning of the recording
+>> start
+>> break 35
+> record
+> continue
+Breakpoint 2, main (argc=1, argv={addr}) at calls.c:35
+35	    sum += down(3, "because");
+> set exec-direction reverse
+> next
+33	    for (i = 0; i < 5; i++)
+> next
+34	        sum += leaf(i);
+> print sum
+$1 = 12
+> until
+32	    int i, sum = 0;

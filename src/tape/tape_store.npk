@@ -1,0 +1,222 @@
+// What a tape has on it, and what's kept while it's made or played (plan doc 04 §3, WP-46 and WP-47).
+//
+// A program with the same memory, the same registers and the same input does the same. So the tape is a list of events, each of which
+// changes something from outside: what a system call gave back, a signal, or an instruction whose answer is never the same twice.
+
+mod:tape_store;
+
+use "../contracts/handles.npk".*;
+use "../io/block.npk".*;
+
+#[derive(Copy)]
+pub enum:EventKind = {
+    Call;                        // a system call, and what it left behind
+    Signal;                      // one that came at a place that nobody can foresee, or during a system call
+    Fault;                       // one that the program's own instruction brought about: it comes again by itself
+    Asked;                       // `rdtsc` or `cpuid`, which are caught
+};
+// Registers are as PTRACE_GETREGS has them. `at` is a place in the pool, or 0 for nothing.
+#[derive(Copy)]
+pub struct:TapeEvent = {
+    EventKind:kind;
+    int64:number;                // of the call or the signal
+    bool:in_call;                // a signal that came while a call was waiting. The call begins anew behind it, or not
+    bool:handled;                // the program has a handler for it, where it goes on
+    bool:stood;                  // somebody stood there when it came
+    int64:before;                // the registers in front of it, for a signal: that's how its place is known
+    int64:first_place;           // and some memory there: rows of Tape.writes too
+    int64:place_count;
+    int64:after;                 // the registers behind it
+    int64:wide;                  // and the area of XSAVE, if that's different
+    int64:wide_len;
+    int64:first_write;           // what was written into memory: rows of Tape.writes
+    int64:write_count;
+    int64:info;                  // siginfo of a signal
+    uint64:a; uint64:b; uint64:c; uint64:e;      // the first four arguments of a call
+};
+#[derive(Copy)]
+pub struct:TapeWrite = { uint64:to; int64:len; int64:at; };
+
+// Somebody may stand where a signal has come that has had no effect yet, or in the middle of a system call. Whoever goes on from a copy
+// has to know that.
+pub fixed int64:AT_SIGNAL = 1i64;
+pub fixed int64:IN_CALL = 2i64;
+
+// A copy of the program that stands still, to play from. They're in the order of the tape.
+#[derive(Copy)]
+pub struct:TapeCopy = { int64:process; int64:section; int64:next; int64:state; };      // the event that comes next there. The one before is done just now
+
+// A place in the program's life: a process that stands there, and the event that comes next. `exact`: right behind the one before.
+#[derive(Copy)]
+pub struct:Stand = { int64:process; int64:section; int64:next; bool:exact; int64:state; };
+pub fixed Stand:NOWHERE = Stand{ process: 0i64, section: 0i64, next: 0i64, exact: false, state: 0i64 };
+
+// Where the program was before each of the instructions that led to some place, and its stack pointer. The last row is that place.
+pub struct:Trail = {
+    Stand:from_;                 // who stands at the first row: one of Tape.near
+    List<uint64>:pcs;
+    List<uint64>:sps;
+};
+// Copies that are known to stand before the player, in this order, without any event in between that could tell. So they're not among the
+// others. `row`: of the trail, or -1.
+#[derive(Copy)]
+pub struct:Near = { Stand:stand; int64:row; };
+
+// The tape has as many parts as the debugger has changed the program itself, and one more. Each begins with a copy. All but the last one
+// have another copy that stands at their end, for that's how the end is known.
+#[derive(Copy)]
+pub struct:TapeSection = { int64:first; int64:last; int64:end_process; int64:end_state; };      // events `first` up to, not including, `last`; -1 for what's still going on
+
+#[derive(Copy)]
+pub enum:TapeMode = { Off; Records; Plays; };
+
+// Memory that a child of the program wouldn't have as it is, and the advice that made it so.
+pub fixed int64:NOT_COPIED = 10i64;      // MADV_DONTFORK. One more takes it back, and so it is with the next one
+pub fixed int64:WIPED = 18i64;           // MADV_WIPEONFORK
+pub fixed int64:MAPS_ANEW = 0i64;        // it was born so
+#[derive(Copy)]
+pub struct:HiddenPiece = { uint64:at; int64:len; int64:how; bool:writes_; };
+
+// A signal that came at a bad time, the place in the pool where there's what it came with, and whether it was sent once more.
+#[derive(Copy)]
+pub struct:HeldSignal = { int64:signal; int64:info; bool:sent; };
+// A word of memory that's different at a place, what it was the last time, and how often in a row it has changed.
+#[derive(Copy)]
+pub struct:Apart = { uint64:at; uint64:last_; int64:changes; };
+
+pub struct:Tape = {
+    TapeMode:mode;
+    bool:paused;                 // what's done now is our own doing, and belongs on no tape
+    int64:task;                  // the thread that's recorded, which is all of its process
+    List<TapeEvent>:events;
+    List<TapeWrite>:writes;
+    List<Block>:chunks;          // the pool
+    int64:used;                  // of the last one
+    int64:held;                  // bytes in all
+    List<TapeSection>:sections;
+    List<TapeCopy>:copies;
+    // Who plays, and how far it is
+    int64:player;                // its process, or 0
+    int64:section;
+    int64:next;                  // the event that comes next for it
+    int64:spare;                 // a copy of the player as it was before a function was called in it, or 0
+    int64:spare_state;           // whether it stood at a signal, 1, or at a system call, 2
+    int64:keeps;                 // a player that stays although another one takes its place, or 0
+    int64:goal;                  // a process that stands where it's to stop, or 0: then it's the end of the section
+    int64:goal_section;
+    int64:goal_next;
+    int64:copied_at;             // when the last copy was made, in nanoseconds
+    int64:stop_at;               // an event behind which it stops, or -1
+    bool:stood;                  // it was there already when it was to go on
+    List<Near>:near;
+    int64:near_for;              // the process that they stand before, or 0 if only the events tell
+    Trail:trail;                 // stays from one command to the next, for who goes back goes back again
+    int64:trail_row;             // where the player stands on it, if it hasn't gone on since
+    int64:trail_goes;
+    int64:goes;                  // how often a player has gone on
+    // What's on the way
+    bool:in_call;                // between the beginning and the end of a system call
+    bool:interrupted;            // a signal has ended it, and it may begin anew
+    bool:call_waits;             // the program stands at its beginning
+    bool:live_in_call;           // the same of the program itself, while a copy plays
+    bool:live_interrupted;
+    int64:live_signal;           // what the program itself is still to be given, as long as `live_waits`
+    bool:live_waits;
+    bool:told;                   // somebody was told of the signal that the program is given next
+    int64:call_regs;             // the registers at its beginning
+    bool:at_signal;              // the player stands where event `next`, a signal, comes, and somebody has been told
+    bool:over;                   // it's getting over a trap of the tape's own
+    bool:steps;                  // one instruction was asked for
+    bool:wants_calls;            // somebody above wants to hear of system calls too
+    bool:signals_wait;           // one may be held back up to the next system call
+    List<HeldSignal>:held_signals;   // they have been, and come again
+    int64:kept_news;             // a word of waitpid that nobody has asked for yet, or -1
+    uint64:arrival;              // where a trap of the tape's own stands, or 0
+    uint8:arrival_byte;
+    bool:arrival_shared;         // somebody else has a trap there too
+    uint64:differs_at;           // where two states were different the last time
+    bool:notes_apart;            // the next comparison notes the first words that are different in `apart`
+    List<Apart>:apart;
+    bool:comes;                  // a look ahead has found the place exactly, further on
+    int64:comes_to;              // the goal that's known to come exactly, or 0
+    int64:comes_with;            // the same of an event, a signal, or -1
+    int64:missed;                // what made the difference when the player stood at its goal's address: a register's place, MISSED_MEMORY or -1
+    // How rdtsc is answered: what it was when the tape began, by both clocks
+    uint64:ticks;
+    int64:nanoseconds;
+    int64:ticks_per_ms;
+    uint64:rseq_at;              // what the kernel wrote into now and then, with its length and its sign
+    uint64:rseq_len;
+    uint64:rseq_sign;
+    uint64:vdso_at;              // the program's functions for the time, which are system calls while there's a tape
+    int64:vdso_len;
+    int64:vdso_was;              // what stood there
+    bool:traps_cpuid;            // `cpuid` is caught, as `rdtsc` is
+    Block:processors;            // those that the program may run on by its own account
+    int64:processors_len;
+    List<HiddenPiece>:uncopied;
+    string:stopped_for;          // why the tape came to its end before anybody asked for that
+    Block:work;                  // room for registers and the like
+    Block:asked;                 // says whether somebody has pressed Ctrl-C: src/live/interrupts.npk
+};
+
+pub fixed int64:CHUNK = 1048576i64;
+pub func:tape_new = Tape() never fails {
+    pass Tape{ mode: TapeMode.Off, paused: false, task: 0i64, events: raw list_init::<TapeEvent>(64i64), writes: raw list_init::<TapeWrite>(64i64), chunks: raw list_init::<Block>(4i64), used: 0i64, held: 0i64,
+               sections: raw list_init::<TapeSection>(2i64), copies: raw list_init::<TapeCopy>(4i64), player: 0i64, section: 0i64, next: 0i64, spare: 0i64, spare_state: 0i64, keeps: 0i64, goal: 0i64, goal_section: 0i64, goal_next: 0i64, copied_at: 0i64, stop_at: 0i64 - 1i64, stood: false,
+               near: raw list_init::<Near>(8i64), near_for: 0i64, trail: Trail{ from_: NOWHERE, pcs: raw list_init::<uint64>(256i64), sps: raw list_init::<uint64>(256i64) }, trail_row: 0i64, trail_goes: 0i64, goes: 0i64,
+               in_call: false, interrupted: false, call_waits: false, live_in_call: false, live_interrupted: false, live_signal: 0i64, live_waits: false, told: false, call_regs: 0i64, at_signal: false, over: false, steps: false, wants_calls: false, signals_wait: false, held_signals: raw list_init::<HeldSignal>(2i64), kept_news: 0i64 - 1i64,
+               arrival: 0u64, arrival_byte: 0u8, arrival_shared: false, differs_at: 0u64, notes_apart: false, apart: raw list_init::<Apart>(4i64), comes: false, comes_to: 0i64, comes_with: 0i64 - 1i64, missed: 0i64 - 1i64, ticks: 0u64, nanoseconds: 0i64, ticks_per_ms: 0i64, rseq_at: 0u64, rseq_len: 0u64, rseq_sign: 0u64, vdso_at: 0u64, vdso_len: 0i64, vdso_was: 0i64,
+               traps_cpuid: false, processors: NO_BLOCK, processors_len: 0i64, uncopied: raw list_init::<HiddenPiece>(2i64),
+               stopped_for: "", work: NO_BLOCK, asked: NO_BLOCK };
+};
+// Room in the pool. It stays where it is as long as there's a tape.
+pub func:tape_room = Block(Tape->:x, int64:n) never fails {
+    int64:want = (n + 15i64) & ~15i64;
+    if (x.chunks.count == 0i64 || want > (x.chunks[x.chunks.count - 1i64].len - x.used)) {
+        drop list_push(@x.chunks, raw block_new(is (want > CHUNK) : want : CHUNK));
+        x.used = 0i64;
+    }
+    Block:b = Block{ at: x.chunks[x.chunks.count - 1i64].at + x.used, len: n };
+    x.used = x.used + want;
+    x.held = x.held + want;
+    pass b;
+};
+// Nothing is on it any more. The processes that belong to it are gone already.
+pub func:tape_clear = NIL(Tape->:x) never fails {
+    drop list_clear(@x.events);
+    drop list_clear(@x.writes);
+    drop list_clear(@x.sections);
+    drop list_clear(@x.copies);
+    drop list_clear(@x.near);
+    drop list_clear(@x.trail.pcs);
+    drop list_clear(@x.trail.sps);
+    x.near_for = 0i64;
+    for (int64:i in 0i64...x.chunks.count) { Block:b = x.chunks[i]; drop block_free(@b); }
+    drop list_clear(@x.chunks);
+    x.mode = TapeMode.Off;
+    x.used = 0i64;
+    x.held = 0i64;
+    x.player = 0i64;
+    x.section = 0i64;
+    x.next = 0i64;
+    x.goal = 0i64;
+    x.keeps = 0i64;
+    x.spare = 0i64;
+    x.paused = false;
+    x.stop_at = 0i64 - 1i64;
+    x.in_call = false;
+    x.call_waits = false;
+    x.interrupted = false;
+    x.live_in_call = false;
+    x.live_interrupted = false;
+    x.at_signal = false;
+    x.over = false;
+    x.call_regs = 0i64;
+    x.steps = false;
+    drop list_clear(@x.held_signals);
+    x.kept_news = 0i64 - 1i64;
+    x.arrival = 0u64;
+    x.stopped_for = "";
+    pass NIL;
+};

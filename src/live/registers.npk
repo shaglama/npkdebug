@@ -24,7 +24,7 @@ pub fixed RegBytes:NO_BYTES = RegBytes{ len: 0i64, first: 0u64, second: 0u64, th
 func:set_of = int64(Live->:l, int64:request, int64:task, uint64:which, int64:at, int64:len) never fails {
     drop put_int(l.words, W_VECTOR, at);
     drop put_int(l.words, W_VECTOR + 8i64, len);
-    int64:r = raw k_ptrace(request, task, which =>! int64, l.words.at + W_VECTOR);
+    int64:r = raw k_ptrace(request, raw actor_of(l, task), which =>! int64, l.words.at + W_VECTOR);
     if (r < 0i64) { pass r; }
     pass raw int64_at(l.words, W_VECTOR + 8i64);
 };
@@ -192,4 +192,15 @@ pub func:settle_registers = int64(Live->:l, ThreadId:t, int64:task) never fails 
 pub func:program_counter = uint64(Live->:l, ThreadId:t, int64:task) never fails { pass (raw read_register(l, t, task, RIP)).first; };
 pub func:set_program_counter = bool(Live->:l, ThreadId:t, int64:task, uint64:at) never fails {
     pass raw write_register(l, t, task, RIP, RegBytes{ len: 8i64, first: at, second: 0u64, third: 0u64, fourth: 0u64 });
+};
+// What was read of a thread's registers isn't good any more, and what was changed of them isn't wanted.
+pub func:forget_registers = NIL(Live->:l, ThreadId:t) never fails {
+    if (t.i >= l.stores.count) { pass NIL; }
+    RegStore:s = l.stores[t.i];
+    s.has_general = false;
+    s.has_wide = false;
+    s.changed_general = false;
+    s.changed_wide = false;
+    l.stores[t.i] = s;
+    pass NIL;
 };

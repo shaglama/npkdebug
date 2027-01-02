@@ -36,6 +36,7 @@ use "../contracts/x64_spec.npk".*;
 use "./events.npk".*;
 use "../run/watched.npk".*;
 use "../cmd/running.npk".*;
+use "../tape/task.npk".*;
 
 fixed string:ARCHITECTURE = "i386:x86-64";
 
@@ -343,6 +344,11 @@ pub func:put_stop_reason = NIL(Desk->:d, Buf->:o) never fails {
             if (t.location_count > 1i64 && d.front.version > 2i64) { drop field_number(o, "locno", d.run.hit_places[i]); }
             break;
         }
+    }
+    else if (d.run.why == Why.Tape) {
+        // gdb takes what can't be recorded for a signal without a number
+        if (d.run.tape_news == TAPE_EXIT || d.run.tape_news == TAPE_STOPS) { drop put(o, ",reason=\"signal-received\",signal-name=\"0\",signal-meaning=\"Signal 0\""); }
+        else { drop field(o, "reason", "no-history"); }
     }
     else if (d.run.why == Why.Signal) { drop put_signal(o, "signal-received", d.run.signal); }
     else if (!d.run.no_reason) { drop field(o, "reason", is (d.front.goal.len > 0i64) : string_concat(d.front.goal, "") : "end-stepping-range"); }

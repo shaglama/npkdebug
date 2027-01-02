@@ -1,0 +1,79 @@
+// Signals that come at a bad moment (plan doc 04 §3, WP-46). The program doesn't get them then. They're sent to it once more, and come
+// again with what they brought the first time.
+//
+// The kernel keeps those of one number in the order in which they were sent, and puts one that's sent once more behind all the others. So
+// which one of them it is that arrives is said by this list: always the first that has come. Of the numbers up to 31 there's only one of
+// a kind, as in the kernel.
+
+mod:held;
+
+use "../contracts/linux_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../live/trace.npk".*;
+use "./tape_store.npk".*;
+
+fixed int64:FIRST_OF_MANY = 32i64;       // from this number on each one counts
+
+func:first_of = int64(Tape->:x, int64:signal) never fails { for (int64:i in 0i64...x.held_signals.count) { if (x.held_signals[i].signal == signal) { pass i; } } pass 0i64 - 1i64; };
+// Whether the signal that was just read is one that we have sent once more.
+func:is_sent_by_us = bool(Live->:l, Tape->:x, int64:signal) never fails {
+    if ((raw signal_code(l)) == SI_TKILL && (raw int32_at(l.words, W_SIGNAL + 16i64)) == (raw k_getpid())) { pass true; }
+    for (int64:i in 0i64...x.held_signals.count) {
+        HeldSignal:h = x.held_signals[i];
+        if (h.signal != signal || !h.sent) { continue; }
+        bool:same_ = true;
+        for (int64:k in 0i64...16i64) { if ((raw get64(Block{ at: h.info, len: 128i64 }, k * 8i64)) != (raw get64(l.words, W_SIGNAL + (k * 8i64)))) { same_ = false; } }
+        if (same_) { pass true; }
+    }
+    pass false;
+};
+func:is_new = NIL(Live->:l, Tape->:x, int64:signal, bool:sent) never fails {
+    Block:b = raw tape_room(x, 128i64);
+    drop block_copy(b, 0i64, l.words, W_SIGNAL, 128i64);
+    drop list_push(@x.held_signals, HeldSignal{ signal: signal, info: b.at, sent: sent });
+    pass NIL;
+};
+// The program has stopped for a signal, and `read_signal` has said what came with it. Whether it's one that was held back, or comes behind
+// one of those. Then the first of them is what has arrived. So many of them as have arrived aren't under way any more, and that's always
+// the first ones.
+pub func:was_held = bool(Live->:l, Tape->:x, int64:signal) never fails {
+    if ((raw first_of(x, signal)) < 0i64) { pass false; }
+    int64:under_way = 0i64 - 1i64;
+    for (int64:i in 0i64...x.held_signals.count) { if (under_way < 0i64 && x.held_signals[i].signal == signal && x.held_signals[i].sent) { under_way = i; } }
+    if (signal >= FIRST_OF_MANY && !(raw is_sent_by_us(l, x, signal))) { drop is_new(l, x, signal, under_way >= 0i64); }
+    if (under_way >= 0i64) { x.held_signals[under_way].sent = false; }
+    pass true;
+};
+// The program gets it now, with what it came with.
+pub func:gives_held = NIL(Live->:l, Tape->:x, int64:signal) never fails {
+    int64:i = raw first_of(x, signal);
+    if (i < 0i64) { pass NIL; }
+    drop block_copy(l.words, W_SIGNAL, Block{ at: x.held_signals[i].info, len: 128i64 }, 0i64, 128i64);
+    discard(raw list_remove(@x.held_signals, i));
+    discard(raw write_signal(l, x.task));
+    pass NIL;
+};
+// The program doesn't get it yet.
+pub func:holds = NIL(Live->:l, Tape->:x, int64:signal) never fails {
+    if (!(raw was_held(l, x, signal))) { drop is_new(l, x, signal, false); }
+    pass NIL;
+};
+// The same for a thread that has stopped for it while it does something for us. A copy of the program has no signals of its own.
+pub func:puts_off = NIL(Live->:l, Tape->:x, int64:task, int64:signal) never fails {
+    if (task != x.task || !(raw read_signal(l, task))) { pass NIL; }
+    drop holds(l, x, signal);
+    pass NIL;
+};
+// All that were put off are sent once more. Where the kernel lets us, each has what it came with, for there may be no tape when it arrives.
+pub func:send_again = NIL(Tape->:x) never fails {
+    for (int64:i in 0i64...x.held_signals.count) {
+        HeldSignal:h = x.held_signals[i];
+        if (h.sent) { continue; }
+        x.held_signals[i].sent = true;
+        int64:code = raw int32_at(Block{ at: h.info, len: 128i64 }, 8i64);
+        if (code < 0i64 && code != SI_TKILL) { if ((raw k_tgqueue(x.task, x.task, h.signal, h.info)) >= 0i64) { continue; } }
+        discard(raw k_tgkill(x.task, x.task, h.signal));
+    }
+    pass NIL;
+};

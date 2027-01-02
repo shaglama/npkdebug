@@ -52,6 +52,21 @@ pub func:yes_or_else = bool(Desk->:d, string:question, string:otherwise) never f
     if (!answer && otherwise.len > 0i64) { drop wrong(d, Code.CliWords, otherwise); }
     pass answer;
 };
+// The same with an answer that's given by Return too. `set confirm off` means yes.
+pub func:yes_unless_typed = bool(Desk->:d, string:question) never fails {
+    if (!(raw is_on(d, S_CONFIRM))) { pass true; }
+    drop say(d, question);
+    drop say(d, "([y] or n) ");
+    if (!(raw somebody_answers(d))) { drop say(d, "[answered Y; input not from terminal]\n"); pass true; }
+    drop write_out(d);
+    Buf:line = raw buf_new();
+    defer { drop buf_free(@line); }
+    bool:some = raw read_line(@d.input, @line);
+    d.unfinished = "";                                         // the line of the question has its end
+    if (!some) { drop say(d, "EOF [assumed Y]\n"); pass true; }
+    uint8:c = raw byte_at(raw trim(raw buf_view(@line)), 0i64);
+    pass c != 110u8 && c != 78u8;
+};
 // The other way round: without somebody to answer, it's no.
 pub func:no_unless_typed = bool(Desk->:d, string:question) never fails {
     if (!(raw is_on(d, S_CONFIRM))) { pass false; }

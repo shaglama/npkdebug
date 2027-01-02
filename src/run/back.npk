@@ -1,0 +1,822 @@
+// Goes back in a recording (plan doc 04 §3, WP-48).
+//
+// To go back is to play again from an earlier copy, up to where the program stands now. `reverse-continue` does that with all
+// breakpoints and watched expressions, counts how often it would have stopped, and then plays once more up to the last time. Steps go
+// along the trail of single instructions that led here, and where that comes out of a function it's played up to the call.
+//
+// Where a step back by lines stops, as gdb was seen to do it:
+//   - in the function where it is, at the beginning of the line in front of this one, and only where a statement begins. Pieces of code
+//     side by side that belong to one line are one line, so that it doesn't stop for each of several statements
+//   - amid a line, at the line in front of it and not at its own beginning
+//   - in a function that it enters from behind, at the beginning of the last piece of code, statement or not
+//   - not at a function's first instruction, but at the call. So a function on a single line is passed over
+//   - not in what only leads to a function of a library, and not in a signal's handler
+
+mod:back;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../live/interrupts.npk".*;
+use "../image/symbols.npk".*;
+use "../insn/decode.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/lines.npk".*;
+use "../source/spots.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../target/target.npk".*;
+use "../tape/tape_store.npk".*;
+use "../tape/task.npk".*;
+use "../tape/place.npk".*;
+use "../tape/handling.npk".*;
+use "../tape/trail.npk".*;
+use "../tape/changes.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/framing.npk".*;
+use "../cmd/running.npk".*;
+use "./run_store.npk".*;
+use "./stops.npk".*;
+use "./going.npk".*;
+use "./steps.npk".*;
+use "./watched.npk".*;
+use "../image/image.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/gdb_names.npk".*;
+
+pub func:is_recording = bool(Desk->:d) never fails { pass d.g.tape.mode != TapeMode.Off && d.s.processes[d.s.here_process.i].id == d.g.tape.task; };
+pub func:is_playing = bool(Desk->:d) never fails { pass d.g.tape.mode == TapeMode.Plays && (raw is_recording(d)); };
+
+// --- where it goes back along ------------------------------------------------------------------------------------------------------------------
+
+pub struct:Way = {
+    Stand:here;                  // where the program stood when this began. It stays until the end
+    int64:end_;                  // the process that stands where the trail ends, if it's only here for that, or 0
+    int64:row;                   // of the trail, which is the tape's
+    int64:depth;                 // how many calls it went out of since the last step began, or into below 0
+    bool:elsewhere;              // the last step went into a function, or out of one
+    bool:moved;
+    int64:taken;                 // how many instructions the last step went back, those in called functions aside
+    bool:by_hand;                // the last step was over a change that the debugger has made
+    bool:good;
+};
+func:way_ends = NIL(Desk->:d, Way->:w) never fails {
+    if (w.end_ != w.here.process) { drop end_copy(@d.g.live, w.end_); }
+    w.end_ = 0i64;
+    pass NIL;
+};
+// The trail that leads to a place. That may be the beginning of the trail before, which is gone then, or where it stood first.
+func:trail_before = bool(Desk->:d, Way->:w, Stand:to) never fails {
+    Tape->:x = @d.g.tape;
+    if (to.exact && to.section == 0i64 && to.next == x.sections[0i64].first) { pass false; }
+    Stand:end_ = to;
+    int64:known = raw known_before(x, to);
+    int64:own = 0i64;
+    if (known < x.near.count) {
+        if (x.near[known].stand.process == to.process) {
+            // It's needed until the next trail is there
+            own = to.process;
+            drop near_goes(@d.g.live, x, known + 1i64);
+            drop list_truncate(@x.near, known);
+        }
+    }
+    bool:by_hand = false;
+    bool:good = false;
+    // ends with a trail that has something on it, or at the beginning of everything
+    for (int64:turn in 0i64...4i64) {
+        if (end_.next == x.sections[end_.section].first && end_.exact) {
+            // In front of this the debugger has changed the program, and another part of the tape ends
+            if (end_.section == 0i64) { break; }
+            end_ = raw end_of_part(x, end_.section - 1i64);
+            known = raw known_before(x, end_);
+            by_hand = true;
+        }
+        if (!(raw trail_to(@d.g.live, x, end_, known, end_.exact))) { w.good = false; break; }
+        // A change is a step of its own, which leads to the end of the trail
+        if (x.trail.pcs.count > 1i64 || by_hand) {
+            w.row = is (by_hand) : x.trail.pcs.count : x.trail.pcs.count - 1i64;
+            good = true;
+            break;
+        }
+        // It stands right behind an event, so the instruction in front of that is the system call itself
+        end_.exact = true;
+        known = is (x.near.count > 0i64) : x.near.count - 1i64 : 0i64;
+    }
+    drop way_ends(d, w);
+    if (good) { w.end_ = own; } else { drop end_copy(@d.g.live, own); drop near_goes(@d.g.live, x, 0i64); }
+    pass good;
+};
+// Where the program stands. What we've changed of its registers, such as the place of a trap, the kernel has to know first.
+pub func:stand_here = Stand(Desk->:d) never fails {
+    drop settle_all(d);
+    drop tape_goes_on(d);                                        // a change by hand begins another part
+    // Its debug registers would go on without us, and somebody else plays from now on
+    int64:t = d.s.here_thread.i;
+    if (d.g.tape.mode == TapeMode.Records && t < d.run.armed.count) { if (d.run.armed[t] != 0u64) { discard(raw t_set_debug(@d.s, @d.g, d.s.here_thread, 7i64, 0u64)); d.run.armed[t] = 0u64; } }
+    pass raw stand_now(@d.g.tape);
+};
+func:way_from_here = Way(Desk->:d) never fails {
+    Way:w = Way{ here: raw stand_here(d), end_: 0i64, row: 0i64, depth: 0i64, elsewhere: false, moved: false, taken: 0i64, by_hand: false, good: true };
+    drop thin_out(@d.g.live, @d.g.tape);
+    d.g.tape.keeps = w.here.process;
+    d.run.tape_news = 0i64;
+    // Where the last command has led to, its trail goes on to the beginning
+    if (w.here.process != 0i64 && (raw is_on_trail(@d.g.tape))) { w.row = d.g.tape.trail_row; } else { drop list_clear(@d.g.tape.trail.pcs); drop list_clear(@d.g.tape.trail.sps); }
+    pass w;
+};
+func:rows_of = int64(Desk->:d) never fails { pass d.g.tape.trail.pcs.count; };
+func:row_of = int64(Desk->:d, Way->:w) never fails { pass is (w.row < (raw rows_of(d))) : w.row : (raw rows_of(d)) - 1i64; };
+func:pc_of = uint64(Desk->:d, Way->:w) never fails { pass d.g.tape.trail.pcs[raw row_of(d, w)]; };
+func:sp_of = uint64(Desk->:d, Way->:w) never fails { pass d.g.tape.trail.sps[raw row_of(d, w)]; };
+// One instruction back. False at the beginning of the tape.
+func:one_back = bool(Desk->:d, Way->:w) never fails {
+    uint64:pc = raw pc_here(d, w);
+    uint64:sp = raw sp_here(d, w);
+    if (!(raw row_back(d, w))) { pass false; }
+    if (w.by_hand) { pass true; }
+    if ((raw sp_of(d, w)) < sp && (raw is_return(d, raw pc_of(d, w)))) { w.depth = w.depth - 1i64; }
+    else if ((raw sp_of(d, w)) > sp && (raw call_goes_to(d, raw pc_of(d, w), pc))) { w.depth = w.depth + 1i64; }
+    pass true;
+};
+func:pc_here = uint64(Desk->:d, Way->:w) never fails { pass is ((raw rows_of(d)) > 0i64) : raw pc_of(d, w) : raw register_of(d, d.s.here_thread, RIP); };
+func:sp_here = uint64(Desk->:d, Way->:w) never fails { pass is ((raw rows_of(d)) > 0i64) : raw sp_of(d, w) : raw register_of(d, d.s.here_thread, RSP); };
+// Whether an instruction is a call, when the next one is somewhere else.
+func:call_goes_to = bool(Desk->:d, uint64:at, uint64:to) never fails {
+    Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+    if ((raw code_at(d, at, b)) < 1i64) { pass false; }
+    Insn:x = raw decode(b, 0i64, 16i64);
+    pass x.good && (raw is_call_in(b, x.len)) && at +% (x.len =>! uint64) != to;
+};
+func:row_back = bool(Desk->:d, Way->:w) never fails {
+    if ((raw rows_of(d)) == 0i64) { if (!(raw trail_before(d, w, w.here))) { pass false; } }
+    if (w.row == 0i64) { Stand:from_ = d.g.tape.trail.from_; if (!(raw trail_before(d, w, from_))) { pass false; } }
+    w.by_hand = w.row == (raw rows_of(d));
+    w.row = w.row - 1i64;
+    w.moved = true;
+    w.taken = w.taken + 1i64;
+    pass true;
+};
+// The player goes to where the way has led to.
+func:go_there = bool(Desk->:d, Way->:w) never fails {
+    if (!w.moved) { pass true; }
+    if (!(raw stand_on_trail(@d.g.live, @d.g.tape, w.here, w.row))) { pass false; }
+    pass true;
+};
+// Where it stood before is given up, unless that's the program itself.
+func:leave_here = NIL(Desk->:d, Stand:here, bool:good) never fails {
+    if (!good) {
+        // That didn't work, and it stands where it stood
+        d.g.tape.keeps = 0i64;
+        if (here.process == d.g.tape.task) { drop back_to_the_program(@d.g.live, @d.g.tape); }
+        else if (here.process != d.g.tape.player) { drop end_copy(@d.g.live, d.g.tape.player); drop plays_now(@d.g.live, @d.g.tape, here.process, here.section, here.next); drop takes_state(@d.g.live, @d.g.tape, here.state); d.g.tape.goal = 0i64; }
+        drop another_plays(d);
+        pass NIL;
+    }
+    if (here.process != d.g.tape.task && here.process != d.g.tape.player) { drop end_copy(@d.g.live, here.process); }
+    d.g.tape.goal = 0i64;
+    d.g.tape.keeps = 0i64;
+    drop another_plays(d);
+    pass NIL;
+};
+
+// --- instructions ----------------------------------------------------------------------------------------------------------------------------------------------
+
+func:code_at = int64(Desk->:d, uint64:at, Block:b) never fails { drop block_clear(b, 0i64, 16i64); pass raw memory(d, at, b, 0i64, 16i64); };
+func:is_return = bool(Desk->:d, uint64:at) never fails {
+    Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+    if ((raw code_at(d, at, b)) < 1i64) { pass false; }
+    uint8:c = raw get8(b, 0i64);
+    if (c == 243u8 || c == 242u8) { c = raw get8(b, 1i64); }     // rep, bnd
+    pass c == 195u8 || c == 194u8;
+};
+// Whether an instruction is the system call with which a handler gives the registers back.
+func:ends_handler = bool(Desk->:d, uint64:at) never fails {
+    Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+    if ((raw memory(d, at -% 7u64, b, 0i64, 9i64)) != 9i64) { pass false; }
+    pass (raw get64(b, 0i64)) == 1080863910833211208u64 && (raw get8(b, 8i64)) == 5u8;              // mov $15, %rax; syscall
+};
+func:is_call_in = bool(Block:b, int64:len) never fails {
+    int64:i = 0i64;
+    while (i < len) decreases len - i { uint8:c = raw get8(b, i); if ((c >= 64u8 && c < 80u8) || c == 102u8 || c == 62u8 || c == 242u8) { i = i + 1i64; continue; } break; }
+    if (i >= len) { pass false; }
+    uint8:c = raw get8(b, i);
+    if (c == 232u8) { pass true; }                               // e8
+    if (c != 255u8 || i + 1i64 >= len) { pass false; }           // ff /2
+    pass (((raw get8(b, i + 1i64)) >> 3u8) & 7u8) == 2u8;
+};
+// Where the call is that comes back to an address, or 0. From the beginning of its function on nobody has to guess.
+func:call_before = uint64(Desk->:d, uint64:back) never fails {
+    uint64:at = 0u64;
+    Here:h = raw here_at(d, back -% 1u64);
+    FunctionRow:f = raw function_here(d, h);
+    if (f.entry.of.i != 0i64) { at = f.low +% ((back -% 1u64) -% h.address); }
+    else { Named:n = raw symbol_at(@d.s, @d.f, back -% 1u64, true); if (n.symbol.i != 0i64) { at = n.address; } }
+    Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+    if (at != 0u64 && at < back && back -% at < 16777216u64) {
+        while (at < back) decreases back -% at {
+            if ((raw code_at(d, at, b)) < 1i64) { break; }
+            Insn:x = raw decode(b, 0i64, 16i64);
+            if (!x.good || x.len <= 0i64) { break; }
+            if (at +% (x.len =>! uint64) == back) { pass is (raw is_call_in(b, x.len)) : at : 0u64; }
+            at = at +% (x.len =>! uint64);
+        }
+    }
+    int64[6]:lengths = [5i64, 2i64, 3i64, 6i64, 4i64, 7i64];
+    for (int64:i in 0i64...6i64) {
+        uint64:from_ = back -% (lengths[i] =>! uint64);
+        if ((raw code_at(d, from_, b)) < lengths[i]) { continue; }
+        Insn:x = raw decode(b, 0i64, 16i64);
+        if (x.good && x.len == lengths[i] && (raw is_call_in(b, x.len))) { pass from_; }
+    }
+    pass 0u64;
+};
+// The way goes from behind a call to the call itself. `sp` is what the stack pointer was behind it, and in front of it.
+func:over_the_call = bool(Desk->:d, Way->:w, uint64:back, uint64:sp) never fails {
+    uint64:call = raw call_before(d, back);
+    // It may be on the trail still
+    int64:i = raw row_of(d, w);
+    while (i >= 0i64) decreases i + 1i64 {
+        if (d.g.tape.trail.sps[i] == sp && (call == 0u64 || d.g.tape.trail.pcs[i] == call)) { w.row = i; pass true; }
+        i = i - 1i64;
+    }
+    if (call == 0u64) {
+        // Then step by step, as far as that leads
+        while (raw row_back(d, w)) unbounded { if ((raw sp_of(d, w)) >= sp) { pass true; } }          // the tape has a beginning
+        pass false;
+    }
+    Stand:to = d.g.tape.trail.from_;
+    // A part of the tape may begin in between
+    while (true) unbounded {
+        if (raw last_time_at(@d.g.live, @d.g.tape, to, call, sp)) { break; }
+        if (to.section == 0i64) { pass false; }
+        to = raw end_of_part(@d.g.tape, to.section - 1i64);
+    }
+    drop way_ends(d, w);
+    if (!(raw trail_of_one(@d.g.live, @d.g.tape))) { w.good = false; pass false; }
+    w.row = 0i64;
+    w.moved = true;
+    pass true;
+};
+// The way goes from behind the handler of a signal to where the signal came. `frame` is the stack pointer where the handler ends.
+func:over_the_handler = bool(Desk->:d, Way->:w, uint64:frame) never fails {
+    Stand:to = w.here;
+    if (w.moved) {
+        // Somebody who stands there: the handler may have run since the trail began
+        if (!(raw stand_on_trail(@d.g.live, @d.g.tape, w.here, w.row))) { w.good = false; pass false; }
+        to = Stand{ process: w.here.process, section: d.g.tape.section, next: d.g.tape.next, exact: false, state: w.here.state };
+    }
+    if (!(raw back_to_signal(@d.g.live, @d.g.tape, to, frame))) { pass false; }
+    drop way_ends(d, w);
+    if (!(raw trail_of_one(@d.g.live, @d.g.tape))) { w.good = false; pass false; }
+    w.row = 0i64;
+    w.moved = true;
+    pass true;
+};
+// One instruction back, and over the function that it comes out of.
+func:one_back_over = bool(Desk->:d, Way->:w) never fails {
+    uint64:pc = raw pc_here(d, w);
+    uint64:sp = raw sp_here(d, w);
+    if (!(raw one_back(d, w))) { pass false; }
+    if (!w.by_hand && (raw sp_of(d, w)) < sp && (raw is_return(d, raw pc_of(d, w)))) { w.depth = w.depth + 1i64; pass raw over_the_call(d, w, pc, sp); }
+    pass true;
+};
+
+// --- lines -------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+struct:Around = { uint64:low; uint64:high; uint64:start; bool:known; bool:statement; int64:file; int64:line; };      // the code of a line, or of a function without lines, and where the function begins
+func:around = Around(Desk->:d, uint64:pc) never fails {
+    Here:h = raw here_at(d, pc);
+    uint64:bias = pc -% h.address;
+    Around:a = Around{ low: pc, high: pc +% 1u64, start: 0u64, known: false, statement: false, file: 0i64, line: 0i64 };
+    FunctionRow:f = raw function_here(d, h);
+    if (f.entry.of.i != 0i64) { a.start = f.start +% bias; }
+    Named:n = raw symbol_at(@d.s, @d.f, pc, true);
+    if (a.start == 0u64 && n.symbol.i != 0i64) { a.start = n.address; }
+    if (h.line.good && h.line.line > 0i64) { a.low = h.line.low +% bias; a.high = h.line.high +% bias; a.known = true; a.statement = h.line.statement; a.file = h.line.file; a.line = h.line.line; }
+    else if (n.symbol.i != 0i64) { a.low = n.address; a.high = n.address +% d.s.symbols[n.symbol.i].size; }
+    pass a;
+};
+// The code in front of a line may belong to the same line: a second statement on it begins there, or the function does, or what's here
+// is no statement of its own but goes on with the one in front.
+func:with_what_is_in_front = Around(Desk->:d, Around:a) never fails {
+    Around:x = a;
+    while (x.known && x.low != x.start) unbounded {                // each round goes down, and a function has a beginning
+        Around:b = raw around(d, x.low -% 1u64);
+        if (!b.known || b.line != x.line || b.file != x.file || b.start != x.start) { break; }
+        x.low = b.low;
+        x.statement = b.statement;
+    }
+    pass x;
+};
+// What only leads to a function of a library, a stub or the dynamic linker at the first call: nobody steps to that from elsewhere.
+func:is_linking = bool(Desk->:d, uint64:at) never fails {
+    int64:c = raw section_at(@d.s, @d.f, at);
+    if (c == 0i64) { pass false; }
+    if (d.f.sections[c].image.i == d.run.linker.i) { pass true; }
+    string:name = raw section_name(@d.s, @d.f, c);
+    pass (raw begins(name, ".plt")) || (raw begins(name, ".iplt"));
+};
+// To the beginning of the line that came before this one, also if the program stands amid it. False at the beginning of the tape.
+func:line_back = bool(Desk->:d, Way->:w, bool:over) never fails {
+    Around:a = raw around(d, raw register_of(d, d.s.here_thread, RIP));
+    if ((raw rows_of(d)) > 0i64) { a = raw around(d, raw pc_of(d, w)); }
+    bool:lines = a.known;
+    bool:links = raw is_linking(d, a.low);
+    bool:left_ = false;                                          // it has come out of the line where it began
+    // ends at the beginning of a line, or of the tape
+    while (true) unbounded {
+        uint64:pc = raw pc_here(d, w);
+        uint64:sp = raw sp_here(d, w);
+        if (!(raw one_back(d, w))) { pass false; }
+        uint64:now = raw pc_of(d, w);
+        if (!w.by_hand && now +% 2u64 != pc && (raw ends_handler(d, now))) {
+            // A signal came here, and its handler has come back
+            if (raw over_the_handler(d, w, raw sp_of(d, w))) { now = raw pc_of(d, w); } else if (!w.good) { pass false; }
+        }
+        else if (!w.by_hand && (raw sp_of(d, w)) < sp && (raw is_return(d, now))) {
+            // Out of a function that has come back here
+            Around:b = raw around(d, now);
+            bool:enters = !over && b.known;
+            if (enters && b.start != 0u64) { enters = !(raw is_skipped(d, b.start)) && (links || !(raw is_linking(d, now))); }
+            if (enters) { a = b; a.statement = true; left_ = true; w.elsewhere = true; if (now == a.low && now != a.start) { pass true; } continue; }
+            w.depth = w.depth + 1i64;
+            if (!(raw over_the_call(d, w, pc, sp))) { pass false; }
+            now = raw pc_of(d, w);
+        }
+        if (now < a.low || now >= a.high) {
+            // A line may have several pieces of code. Who comes into the midst of one goes to its beginning, statement or not, also if it's
+            // the same line again. A piece of the same line that's only one instruction, like the jump at the head of a loop, is passed over
+            Around:b = raw around(d, now);
+            bool:same_line = b.known && a.known && b.line == a.line && b.file == a.file && b.start == a.start;
+            bool:amid = now != b.low;
+            if (!same_line || amid) {
+                if (!links && (raw is_linking(d, now))) { a = b; a.low = now; a.high = now; left_ = false; continue; }
+                a = raw with_what_is_in_front(d, b);
+                if (amid) { a.statement = true; }
+                left_ = true;
+                if (lines && !a.known) { pass true; }
+            }
+        }
+        if (left_ && a.statement && now == a.low && now != a.start) { pass true; }
+    }
+    pass true;
+};
+
+// --- breakpoints on the way -----------------------------------------------------------------------------------------------------------------------------------------------
+
+func:has_stops = bool(Desk->:d) never fails { for (int64:i in 1i64...d.s.stops.count) { Stop:t = d.s.stops[i]; if (t.number > 0i64 && t.enabled) { pass true; } } pass false; };
+// Whether a single instruction back can have come to a breakpoint, or have crossed a change of something watched.
+func:may_stop_at = bool(Desk->:d, uint64:pc) never fails {
+    for (int64:i in 1i64...d.s.stops.count) { Stop:t = d.s.stops[i]; if (t.number > 0i64 && t.enabled && (raw is_watch(t.kind))) { pass true; } }
+    pass raw wants_trap(d, d.s.here_thread, pc);
+};
+struct:Counts = { List<Stop>:rows; };
+func:counts_now = Counts(Desk->:d) never fails { Counts:c = Counts{ rows: raw list_init::<Stop>(8i64) }; for (int64:i in 0i64...d.s.stops.count) { drop list_push(@c.rows, d.s.stops[i]); } pass c; };
+// How often each was hit, and whether that has switched it off, isn't what it was while the tape was only looked through.
+func:counts_back = NIL(Desk->:d, Counts->:c, bool:with_hits) never fails {
+    for (int64:i in 0i64...c.rows.count) {
+        if (i >= d.s.stops.count) { break; }
+        Stop:was = c.rows[i];
+        Stop:t = d.s.stops[i];
+        if (t.number != was.number) { continue; }
+        t.hits = was.hits;
+        t.ignore = was.ignore;
+        t.enable_count = was.enable_count;
+        t.enabled = was.enabled;
+        d.s.stops[i] = t;
+    }
+    if (!with_hits) { pass NIL; }
+    for (int64:k in 0i64...d.run.hits.count) { int64:i = d.run.hits[k]; Stop:t = d.s.stops[i]; t.hits = t.hits + 1i64; d.s.stops[i] = t; }
+    pass NIL;
+};
+
+#[derive(Copy)]
+struct:Passed = { int64:stops; bool:crossed; bool:at_end; bool:good; int64:copy_; int64:since; };      // `since`: how many stops there were behind the last copy, a process
+// Plays from one place to another and counts where the program would stop. With `most` it stops there for the n-th time.
+func:play_through = Passed(Desk->:d, Stand:from_, Stand:to, bool:starts_too, bool:ends_too, int64:most) never fails {
+    Passed:p = Passed{ stops: 0i64, crossed: false, at_end: false, good: false, copy_: 0i64, since: 0i64 };
+    if (!(raw play_from(@d.g.live, @d.g.tape, from_, to))) { pass p; }
+    drop another_plays(d);
+    d.run.fresh = starts_too;
+    int64:said = d.out.len;
+    d.held = d.held + 1i64;
+    d.run.looks_back = true;
+    // ends at the other place, or where it was to stop
+    while (true) unbounded {
+        d.run.crossed = false;
+        drop let_run(d, false, false);
+        if (d.failed || d.run.why == Why.Ended || d.run.tape_news == TAPE_QUIT || (raw asked_for(d.asked)) != 0i64) { break; }
+        if (d.run.why == Why.Tape) { p.good = d.run.tape_news == TAPE_END; p.crossed = d.run.crossed;
+            if (ends_too && p.good && !p.crossed) {
+                uint64:pc = raw register_of(d, d.s.here_thread, RIP);
+                if (raw wants_trap(d, d.s.here_thread, pc)) { p.at_end = raw hit_at(d, pc); }
+            }
+            break;
+        }
+        if (d.run.why != Why.Place || d.run.hits.count == 0i64) { continue; }
+        p.stops = p.stops + 1i64;
+        if (p.stops == most) { p.good = true; drop settle_all(d); break; }
+        int64:row = raw copy_before(@d.g.tape, d.g.tape.section, d.g.tape.next);
+        int64:copy_ = d.g.tape.copies[row].process;
+        if (copy_ != p.copy_) { p.copy_ = copy_; p.since = 0i64; }
+        p.since = p.since + 1i64;
+    }
+    d.held = d.held - 1i64;
+    d.run.looks_back = false;
+    drop buf_truncate(@d.out, said);
+    pass p;
+};
+func:copy_row = int64(Desk->:d, int64:process) never fails { for (int64:i in 0i64...d.g.tape.copies.count) { if (d.g.tape.copies[i].process == process) { pass i; } } pass 0i64 - 1i64; };
+
+// The program goes to the last place between two others where a breakpoint or something watched would have stopped it. False if there's
+// none. `w.good` says whether the tape could be played at all.
+func:last_stop = bool(Desk->:d, Way->:w, Stand:from_, bool:starts_too, Stand:to, bool:ends_too) never fails {
+    Counts:c = raw counts_now(d);
+    Passed:p = raw play_through(d, from_, to, starts_too, ends_too, 0i64);
+    drop counts_back(d, @c, false);
+    if (!p.good) { w.good = false; pass false; }
+    if (p.crossed) {
+        // The instruction that led here has changed what's watched. So it's in front of that
+        drop keep_words(d);
+        drop way_to(d, w, to);
+        if (!(raw one_back(d, w)) || !(raw go_there(d, w))) { w.good = false; pass false; }
+        drop another_plays(d);
+        drop tell_backwards(d);
+        drop counts_back(d, @c, true);
+        pass true;
+    }
+    if (p.at_end) { drop counts_back(d, @c, true); d.run.why = Why.Place; pass true; }
+    if (p.stops == 0i64) { pass false; }
+    // From the last copy before it, if one was made on the way
+    Stand:close_ = from_;
+    int64:n = p.stops;
+    bool:too = starts_too;
+    int64:row = raw copy_row(d, p.copy_);
+    if (row >= 0i64) {
+        TapeCopy:k = d.g.tape.copies[row];
+        if (k.section == from_.section && k.next > from_.next) { close_ = raw stand_of_copy(@d.g.tape, row); n = p.since; too = true; }
+    }
+    p = raw play_through(d, close_, to, too, false, n);
+    if (!p.good || p.stops != n) { w.good = false; pass false; }
+    drop counts_back(d, @c, true);
+    bool:at_break = false;
+    bool:watched = false;
+    for (int64:i in 0i64...d.run.hits.count) { if (raw is_watch(d.s.stops[d.run.hits[i]].kind)) { watched = true; } else { at_break = true; } }
+    if (!watched) { pass true; }
+    if (at_break) { drop only_breaks(d); pass true; }
+    drop keep_words(d);
+    Stand:there = raw stand_here(d);
+    drop way_to(d, w, there);
+    bool:good = (raw one_back(d, w)) && (raw go_there(d, w));
+    drop end_copy(@d.g.live, there.process);
+    if (!good) { w.good = false; pass false; }
+    drop another_plays(d);
+    drop tell_backwards(d);
+    pass true;
+};
+// A change by hand is a step of its own, so a breakpoint where it was made stops behind it as well as in front of it. False if there's
+// none, or if the program hasn't come any further than that.
+func:stops_behind_change = bool(Desk->:d, Way->:w, int64:section) never fails {
+    if (section == 0i64) { pass false; }
+    Stand:from_ = raw first_of_part(d, section);
+    if (from_.section != section) { pass false; }
+    if (w.here.section == section && w.here.next == from_.next) { if (raw same_state(@d.g.live, @d.g.tape, from_.process, w.here.process)) { pass false; } }
+    if (!(raw play_from(@d.g.live, @d.g.tape, from_, w.here))) { w.good = false; pass false; }
+    drop another_plays(d);
+    uint64:pc = raw register_of(d, d.s.here_thread, RIP);
+    if (!(raw wants_trap(d, d.s.here_thread, pc))) { pass false; }
+    if (!(raw hit_at(d, pc))) { pass false; }
+    d.run.why = Why.Place;
+    pass true;
+};
+// The trail begins anew and leads to another place.
+func:way_to = NIL(Desk->:d, Way->:w, Stand:to) never fails {
+    drop way_ends(d, w);
+    drop list_clear(@d.g.tape.trail.pcs);
+    drop list_clear(@d.g.tape.trail.sps);
+    w.row = 0i64;
+    w.moved = false;
+    if (!(raw trail_before(d, w, to))) { w.good = false; }
+    pass NIL;
+};
+// Something watched and a breakpoint at one place: going back, the breakpoint comes first.
+func:only_breaks = NIL(Desk->:d) never fails {
+    int64:n = 0i64;
+    for (int64:i in 0i64...d.run.hits.count) {
+        if (raw is_watch(d.s.stops[d.run.hits[i]].kind)) { int64:row = d.run.hits[i]; d.s.stops[row].hits = d.s.stops[row].hits - 1i64; continue; }
+        d.run.hits[n] = d.run.hits[i];
+        d.run.hit_places[n] = d.run.hit_places[i];
+        if (i < d.run.hit_words.count && n < d.run.hit_words.count) { d.run.hit_words[n] = raw copy_of(string_from_bytes(d.run.hit_words[i].ptr, d.run.hit_words[i].len)); }
+        n = n + 1i64;
+    }
+    drop list_truncate(@d.run.hits, n);
+    drop list_truncate(@d.run.hit_places, n);
+    while (d.run.hit_words.count > n) decreases d.run.hit_words.count - n { discard(raw list_pop(@d.run.hit_words)); }
+    pass NIL;
+};
+func:keep_words = NIL(Desk->:d) never fails { d.run.why = Why.Place; pass NIL; };
+// What was the new value is the old one for whoever comes from there.
+func:tell_backwards = NIL(Desk->:d) never fails {
+    for (int64:i in 0i64...d.run.hit_words.count) {
+        string:t = raw copy_of(string_from_bytes(d.run.hit_words[i].ptr, d.run.hit_words[i].len));
+        int64:a = raw find(t, "\nOld value = ", 0i64);
+        int64:b = raw find(t, "\nNew value = ", 0i64);
+        if (a < 0i64 || b < a) { continue; }
+        Buf:o = raw buf_new();
+        drop put(@o, raw part(t, 0i64, a + 13i64));
+        drop put(@o, raw trim(raw part(t, b + 13i64, t.len)));
+        drop put(@o, "\nNew value = ");
+        drop put(@o, raw part(t, a + 13i64, b));
+        drop put_byte(@o, 10u8);
+        d.run.hit_words[i] = raw buf_take(@o);
+    }
+    d.run.why = Why.Place;
+    pass NIL;
+};
+
+// --- signals on the way ------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// gdb tells of each signal once more that it's to stop for, as soon as the way back comes to where that one reached the program.
+// Here's the last of them in front of where the program stood and not in front of where it stands now: the row of its event, or -1.
+func:signal_between = int64(Desk->:d, int64:first, int64:behind) never fails {
+    for (int64:k in 0i64...(behind - first)) {
+        int64:i = behind - 1i64 - k;
+        TapeEvent:e = d.g.tape.events[i];
+        if (e.kind == EventKind.Signal || e.kind == EventKind.Fault) { SignalWay:w = raw way_of(d, e.number); if (w.stops) { pass i; } }
+    }
+    pass 0i64 - 1i64;
+};
+// Whether that comes before the place to which the way has led, seen from behind.
+// Where the way has led to, if no instruction lies between a signal without a handler and that place, comes the signal first.
+func:first_to_pass = int64(Desk->:d) never fails {
+    Tape->:x = @d.g.tape;
+    if (x.next <= x.sections[x.section].first || x.at_signal || x.in_call) { pass x.next; }
+    TapeEvent:e = x.events[x.next - 1i64];
+    pass is (e.kind == EventKind.Signal && !e.handled && (raw stands_behind(x, e))) : x.next - 1i64 : x.next;
+};
+func:is_signal_first = bool(Desk->:d, int64:event) never fails { pass event > d.g.tape.next || (event == d.g.tape.next && !d.g.tape.at_signal); };
+// The program goes there, and is given the signal when it goes on. But if there's a breakpoint, only that is told, and the signal comes
+// when the program goes on: then it's -1.
+func:to_the_signal = int64(Desk->:d, Way->:w, int64:event) never fails {
+    Stand:to = w.here;
+    while (to.section > 0i64 && event < d.g.tape.sections[to.section].first) decreases to.section { to = raw end_of_part(@d.g.tape, to.section - 1i64); }
+    w.good = raw play_to_signal(@d.g.live, @d.g.tape, event, to);
+    d.run.why = Why.Signal;
+    d.run.signal = d.g.tape.events[event].number;
+    d.run.history_ends = false;
+    d.run.in_line = false;
+    drop forget_hits(d);
+    if (!w.good || d.g.tape.events[event].in_call) { pass event; }
+    drop another_plays(d);
+    uint64:pc = raw register_of(d, d.s.here_thread, RIP);
+    if (!(raw wants_trap(d, d.s.here_thread, pc))) { pass event; }
+    if (!(raw hit_at(d, pc))) { pass event; }
+    d.g.tape.at_signal = false;
+    d.g.live.said_signal = 0i64;
+    d.run.signal = 0i64;
+    d.run.why = Why.Place;
+    pass 0i64 - 1i64;
+};
+// The way has ended there, and the program is given the signal when it goes on, as it was.
+func:takes_it_again = NIL(Desk->:d, Way->:w, int64:event, int64:behind) never fails {
+    if (!w.good) { pass NIL; }
+    // Those that are only told of were passed on the way
+    int64:now = d.run.signal;
+    for (int64:k in 0i64...(behind - d.g.tape.next)) {
+        int64:i = behind - 1i64 - k;
+        TapeEvent:e = d.g.tape.events[i];
+        if (e.kind != EventKind.Signal && e.kind != EventKind.Fault) { continue; }
+        // Where it came is a breakpoint, and that's what's told
+        if (i == d.g.tape.next && d.run.why == Why.Place && (raw stands_in_front(@d.g.tape, e))) { continue; }
+        SignalWay:s = raw way_of(d, e.number);
+        if (s.said && !s.stops) { d.run.signal = e.number; drop say_signal(d, d.s.here_thread); }
+    }
+    d.run.signal = now;
+    if (event < 0i64) { pass NIL; }
+    SignalWay:s = raw way_of(d, d.run.signal);
+    drop give_signal(d, d.s.here_thread, is (s.passed) : d.run.signal : 0i64);
+    pass NIL;
+};
+
+// --- what the commands do ------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// To the beginning of the tape.
+pub func:to_the_beginning = bool(Desk->:d) never fails {
+    Stand:here = raw stand_here(d);
+    bool:good = raw play_from(@d.g.live, @d.g.tape, raw stand_of_copy(@d.g.tape, 0i64), NOWHERE);
+    drop leave_here(d, here, good);
+    pass good;
+};
+// Looks for the last stop from one copy to the next, the last ones first, and at the beginning there's nothing left.
+pub func:continue_back = bool(Desk->:d) never fails {
+    Way:w = raw way_from_here(d);
+    Stand:to = w.here;
+    if (!(raw has_past(d, @w)) && w.good) { drop stays_here(d, @w); pass true; }
+    bool:found = false;
+    int64:signal_ = raw signal_between(d, 0i64, w.here.next);
+    Counts:c = raw counts_now(d);
+    if (raw has_stops(d)) {
+        int64:row = raw copy_before(@d.g.tape, to.section, to.next);
+        // ends with the first copy, or the last in front of a signal
+        while (row >= 0i64 && w.good) decreases row + 1i64 {
+            Stand:from_ = raw stand_of_copy(@d.g.tape, row);
+            bool:part_ends = from_.section != to.section;
+            if (part_ends) { to = raw end_of_part(@d.g.tape, from_.section); }
+            // At the beginning of the tape it ends, and doesn't stop
+            if (part_ends && from_.section == 0i64 && from_.next == to.next) { if (raw same_state(@d.g.live, @d.g.tape, from_.process, to.process)) { break; } }
+            // A copy may have been made right here, and then there's nothing in between
+            bool:is_here = !part_ends && from_.next == to.next && (raw same_state(@d.g.live, @d.g.tape, from_.process, to.process));
+            if (!is_here) { found = raw last_stop(d, @w, from_, from_.next > d.g.tape.sections[from_.section].first, to, part_ends); }
+            if (!found && w.good && from_.next > signal_ && from_.next == d.g.tape.sections[from_.section].first) { found = raw stops_behind_change(d, @w, from_.section); }
+            if (found || from_.next <= signal_) { break; }
+            to = from_;
+            // More copies may have been made behind this one
+            row = (raw copy_row(d, from_.process)) - 1i64;
+        }
+    }
+    if (found) { if (raw is_signal_first(d, signal_)) { drop counts_back(d, @c, false); found = false; } else { signal_ = 0i64 - 1i64; } }
+    if (!found && w.good && signal_ >= 0i64) { signal_ = raw to_the_signal(d, @w, signal_); }
+    else if (!found && w.good) { w.good = raw play_from(@d.g.live, @d.g.tape, raw stand_of_copy(@d.g.tape, 0i64), NOWHERE); d.run.why = Why.Tape; d.run.tape_news = TAPE_END; d.run.history_ends = true; drop forget_hits(d); }
+    drop way_ends(d, @w);
+    drop leave_here(d, w.here, w.good);
+    drop takes_it_again(d, @w, signal_, w.here.next);
+    pass w.good;
+};
+
+#[derive(Copy)]
+pub enum:BackBy = { Line; LineOver; LineUntil; Insn; InsnOver; Function; Place; };      // Place: to the last time at an address, in any frame or in one
+pub func:is_by_lines = bool(BackBy:how) never fails { pass how == BackBy.Line || how == BackBy.LineOver || how == BackBy.LineUntil; };
+// To a line that begins in front of this one, so that it comes out of a loop at once. gdb looks for one behind it, as if it went forwards.
+func:line_until = bool(Desk->:d, Way->:w) never fails {
+    uint64:low = (raw with_what_is_in_front(d, raw around(d, raw pc_here(d, w)))).low;
+    // ends in front of the line, where the function was called, or with the tape
+    while (true) unbounded {
+        if (!(raw line_back(d, w, true))) { pass false; }
+        if (w.depth != 0i64 || w.elsewhere || (raw pc_of(d, w)) < low) { pass true; }
+    }
+    pass true;
+};
+// What the line that a step back shows is compared with: where the step began.
+func:begins_back_at = NIL(Desk->:d, uint64:pc, bool:lines) never fails {
+    Here:h = raw here_at(d, pc);
+    FunctionRow:f = raw function_here(d, h);
+    d.run.from_file = is (lines && h.line.good) : h.line.file : 0i64;
+    d.run.from_within = is (f.entry.of.i == 0i64) : NO_DIE : raw folded_function_at(d, f.entry, h.address);
+    pass NIL;
+};
+// Goes back by lines, instructions or to the call of a function. Breakpoints in between are where it ends, too.
+pub func:go_back_by = bool(Desk->:d, BackBy:how, int64:count, uint64:function, uint64:cfa) never fails {
+    Way:w = raw way_from_here(d);
+    bool:ends_ = false;
+    bool:is_alone = false;                                       // the recording ended with a single instruction, and not in the first step
+    uint64:began = 0u64;
+    d.run.in_line = false;
+    for (int64:i in 0i64...count) {
+        bool:more = true;
+        w.depth = 0i64;
+        w.elsewhere = false;
+        w.taken = 0i64;
+        began = (raw around(d, raw pc_here(d, @w))).start;
+        if (i > 0i64) { drop begins_back_at(d, raw pc_here(d, @w), raw is_by_lines(how)); }
+        BackBy:by = how;
+        if (raw is_by_lines(how)) {
+            // Without lines it goes back to where the function was called, or by one instruction if that's wanted
+            uint64:pc = raw pc_here(d, @w);
+            if (!(raw here_at(d, pc)).line.good) {
+                if (raw is_on(d, S_STEP_MODE)) { by = is (how == BackBy.Line) : BackBy.Insn : BackBy.InsnOver; }
+                else { Named:n = raw symbol_at(@d.s, @d.f, pc, true); if (n.symbol.i != 0i64) { drop say_without_lines(d, n); } }
+            }
+        }
+        pick (by) {
+            (BackBy.Line) { more = raw line_back(d, @w, false); },
+            (BackBy.LineOver) { more = raw line_back(d, @w, true); },
+            (BackBy.LineUntil) { more = raw line_until(d, @w); },
+            (BackBy.Insn) { more = raw one_back(d, @w); },
+            (BackBy.InsnOver) { more = raw one_back_over(d, @w); },
+            (BackBy.Function) { more = raw call_of_function(d, @w, function, cfa); },
+            (BackBy.Place) { more = raw last_at_place(d, @w, function, cfa); }
+        }
+        if (!more || !w.good || (raw at_the_beginning(d, @w))) { ends_ = true; is_alone = i > 0i64 && w.taken < 2i64; break; }
+    }
+    if (ends_ && w.good && !w.moved && w.here.process == d.g.tape.task) { drop stays_here(d, @w); pass true; }
+    d.run.in_line = w.depth == 0i64 && !w.elsewhere && how != BackBy.Function && how != BackBy.Place;
+    if (ends_ && !is_alone) { d.run.in_line = false; }
+    if (d.run.in_line) { d.run.in_line = (raw around(d, raw pc_here(d, @w))).start == began; }
+    if (w.good && ends_) { w.good = raw play_from(@d.g.live, @d.g.tape, raw stand_of_copy(@d.g.tape, 0i64), w.here); }
+    else if (w.good) { w.good = raw go_there(d, @w); }
+    d.run.why = is (ends_) : Why.Tape : Why.Step;
+    d.run.tape_news = TAPE_END;
+    d.run.history_ends = ends_;
+    int64:signal_ = is (w.good) : raw signal_between(d, raw first_to_pass(d), w.here.next) : 0i64 - 1i64;
+    if (signal_ >= d.g.tape.next) { if (!(raw is_signal_first(d, signal_))) { signal_ = 0i64 - 1i64; } }
+    Counts:c = raw counts_now(d);
+    if (w.good && (raw has_stops(d)) && (how != BackBy.Insn || count > 1i64 || (raw may_stop_at(d, raw pc_here(d, @w))))) {
+        // Whoever stops between there and here comes first, and then whoever stops there, unless the tape begins there
+        bool:on_trail = raw is_on_trail(@d.g.tape);
+        Stand:there = raw stand_here(d);
+        Stand:from_ = there;
+        from_.process = raw copy_of_task(@d.g.live, @d.g.tape, there.process);
+        if (from_.process != 0i64) {
+            Stand:to = w.here;
+            bool:found = false;
+            while (w.good) unbounded {                           // each round looks at one part of the tape, from the last one on
+                bool:first_part = to.section == from_.section;
+                Stand:begins = is (first_part) : from_ : raw first_of_part(d, to.section);
+                found = raw last_stop(d, @w, begins, first_part && !ends_, to, to.process != w.here.process);
+                if (!found && w.good && !first_part && begins.next > signal_) { found = raw stops_behind_change(d, @w, to.section); }
+                if (found || first_part || begins.next <= signal_) { break; }
+                to = raw end_of_part(@d.g.tape, to.section - 1i64);
+            }
+            if (found) { if (raw is_signal_first(d, signal_)) { drop counts_back(d, @c, false); } else { signal_ = 0i64 - 1i64; } }
+            if (found) { d.run.history_ends = false; }
+            else if (w.good && signal_ < 0i64) {
+                w.good = raw play_from(@d.g.live, @d.g.tape, from_, w.here);
+                if (w.good && on_trail) { drop rests_on_trail(@d.g.live, @d.g.tape, d.g.tape.trail_row); }
+                d.run.why = is (ends_) : Why.Tape : Why.Step;
+                d.run.tape_news = TAPE_END;
+            }
+            if (from_.process != d.g.tape.player) { drop end_copy(@d.g.live, from_.process); }
+        }
+    }
+    if (w.good && signal_ >= 0i64) { signal_ = raw to_the_signal(d, @w, signal_); }
+    drop way_ends(d, @w);
+    drop leave_here(d, w.here, w.good);
+    drop takes_it_again(d, @w, signal_, w.here.next);
+    pass w.good;
+};
+// Whether anything lies in front of the live program: no event may have come, and then it takes a single instruction to know.
+func:has_past = bool(Desk->:d, Way->:w) never fails {
+    if (w.here.process != d.g.tape.task || w.here.section != 0i64 || w.here.next != d.g.tape.sections[0i64].first) { pass true; }
+    pass raw one_back(d, w);
+};
+// Nothing has happened since the tape began, so the end is where it begins, and there the program stays.
+func:stays_here = NIL(Desk->:d, Way->:w) never fails {
+    d.run.why = Why.Tape;
+    d.run.tape_news = TAPE_END;
+    d.run.history_ends = true;
+    drop way_ends(d, w);
+    drop leave_here(d, w.here, false);
+    pass NIL;
+};
+// Whether the way has led to the first instruction of all.
+func:at_the_beginning = bool(Desk->:d, Way->:w) never fails {
+    Stand:f = d.g.tape.trail.from_;
+    pass w.moved && w.row == 0i64 && f.exact && f.section == 0i64 && f.next == d.g.tape.sections[0i64].first;
+};
+func:first_of_part = Stand(Desk->:d, int64:section) never fails {
+    for (int64:i in 0i64...d.g.tape.copies.count) { if (d.g.tape.copies[i].section == section) { pass raw stand_of_copy(@d.g.tape, i); } }
+    pass raw stand_of_copy(@d.g.tape, 0i64);
+};
+// To the last time at an address, with a stack pointer or with any for 0.
+func:last_at_place = bool(Desk->:d, Way->:w, uint64:at, uint64:sp) never fails {
+    Stand:to = w.here;
+    // each round looks at one part of the tape
+    while (true) unbounded {
+        if (raw last_time_at(@d.g.live, @d.g.tape, to, at, sp)) { break; }
+        if (to.section == 0i64) { w.moved = raw has_past(d, w); pass false; }
+        to = raw end_of_part(@d.g.tape, to.section - 1i64);
+    }
+    // That may be the beginning of everything
+    Stand:first_ = raw stand_of_copy(@d.g.tape, 0i64);
+    if (d.g.tape.section == first_.section && d.g.tape.next == first_.next) { if (raw same_state(@d.g.live, @d.g.tape, first_.process, d.g.tape.player)) { w.moved = true; pass false; } }
+    drop settle_all(d);
+    drop way_ends(d, w);
+    if (!(raw trail_of_one(@d.g.live, @d.g.tape))) { w.good = false; pass false; }
+    w.row = 0i64;
+    w.moved = true;
+    pass true;
+};
+// To the call of the function that began at an address, with this frame.
+func:call_of_function = bool(Desk->:d, Way->:w, uint64:function, uint64:cfa) never fails {
+    uint64:sp = cfa -% 8u64;                                     // that's where the address to come back to is
+    uint64:home = 0u64;
+    // It may stand there already
+    if ((raw pc_here(d, w)) == function && (raw sp_here(d, w)) == sp) { home = raw word_at(d, sp); }
+    else {
+        Stand:to = w.here;
+        // each round looks at one part of the tape
+        while (true) unbounded {
+            if (raw last_time_at(@d.g.live, @d.g.tape, to, function, sp)) { break; }
+            if (to.section == 0i64) { w.moved = raw has_past(d, w); pass false; }
+            to = raw end_of_part(@d.g.tape, to.section - 1i64);
+        }
+        home = raw word_at(d, sp);
+        Stand:there = raw stand_here(d);
+        there.process = raw copy_of_task(@d.g.live, @d.g.tape, d.g.tape.player);
+        if (there.process == 0i64) { w.good = false; pass false; }
+        bool:good = raw trail_before(d, w, there);
+        if (!good) { drop end_copy(@d.g.live, there.process); pass false; }
+        w.end_ = there.process;
+    }
+    if (!(raw one_back(d, w))) { pass false; }
+    // A stub may stand between the call and a function of a library
+    if (!(raw is_linking(d, function)) && (raw is_linking(d, raw pc_of(d, w)))) { pass raw over_the_call(d, w, home, sp +% 8u64); }
+    pass true;
+};

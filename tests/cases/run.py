@@ -13,7 +13,7 @@ the case, npkdebug is asked.
     tests/cases/run.py --record FILE.talk
 
 has them with gdb and prints the file with gdb's answers put in, for somebody who writes new cases and then reads
-every answer. Answers that are there already stay.
+every answer. Answers that are there already stay. --tool has another debugger answer, for what gdb does in another way.
 """
 import argparse
 import concurrent.futures
@@ -39,11 +39,11 @@ def holes(line):
     return re.sub(r"\b(process|LWP) \d+", r"\1 {n}", line)
 
 
-def record(path):
+def record(path, tool):
     cases = {case.name: case for case in harness.parse(pathlib.Path(path))}
     harness.build_all({p for case in cases.values() for p in (case.program, case.beside) if p} | {"plugin.so", "plain.so"})
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        said = dict(zip(cases, pool.map(lambda case: harness.try_case(GDB, case)[1], cases.values())))
+        said = dict(zip(cases, pool.map(lambda case: harness.try_case(tool, case)[1], cases.values())))
     case = None
     lines = pathlib.Path(path).read_text().splitlines()
     for i, line in enumerate(lines):
@@ -77,8 +77,9 @@ def main():
     ask.add_argument("--dirty", action="store_true")
     ask.add_argument("words", nargs="*")
     want = ask.parse_args()
+    tool = {"gdb": GDB, "npkdebug": OURS}.get(want.tool) or [os.path.abspath(want.tool) if "/" in want.tool else want.tool, *(OURS[1:] if "npkdebug" in want.tool.rsplit("/", 1)[-1] else [])]       # each talk has a folder of its own
     if want.record:
-        return record(want.record)
+        return record(want.record, tool if "--tool" in sys.argv else GDB)
     cases = {n: c for n, c in harness.load().items() if not want.words or any(w in n or w in c.file for w in want.words)}
     if want.list:
         for name, case in cases.items():
@@ -87,7 +88,6 @@ def main():
     if not cases:
         print("no case has such a name")
         return 2
-    tool = {"gdb": GDB, "npkdebug": OURS}.get(want.tool) or [os.path.abspath(want.tool) if "/" in want.tool else want.tool, *(OURS[1:] if "npkdebug" in want.tool.rsplit("/", 1)[-1] else [])]       # each talk has a folder of its own
     if not shutil.which(tool[0]):
         print(f"there's no {tool[0]}")
         return 2

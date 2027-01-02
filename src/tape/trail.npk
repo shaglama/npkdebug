@@ -1,0 +1,453 @@
+// Each instruction up to some place (plan doc 04 §3, WP-48).
+//
+// Nobody can run a program backwards. But from a copy that stands a little earlier it can be run again, one instruction at a time, and
+// then it's known what came last. The copy has to be close: where there's none, and no event either, a trap is put where the program
+// comes by, and the last time it does so before the place is where the next copy is made.
+
+mod:trail;
+
+use "../contracts/linux_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../live/memory.npk".*;
+use "./tape_store.npk".*;
+use "./task.npk".*;
+use "./player.npk".*;
+use "./handling.npk".*;
+use "../live/interrupts.npk".*;
+
+func:regs_now = Block(Tape->:x) never fails { Block:b = Block{ at: x.work.at + 46336i64, len: REGS_LEN }; discard(raw get_regs(x.player, b)); pass b; };
+// Whether the player has come to where a signal is to come.
+pub func:stands_in_front = bool(Tape->:x, TapeEvent:e) never fails { pass x.player != 0i64 && e.before != 0i64 && (raw same_regs(raw regs_now(x), raw regs_in(e.before))); };
+// Whether it has done nothing since an event.
+pub func:stands_behind = bool(Tape->:x, TapeEvent:e) never fails { pass x.player != 0i64 && (raw same_regs(raw regs_now(x), raw regs_in(e.after))); };
+// Lets the player go on for one instruction or up to some news, below everybody who listens otherwise.
+pub func:advance = Status(Live->:l, Tape->:x, bool:steps) never fails {
+    if ((raw play_go(l, x, steps, false)) < 0i64) { pass GONE; }
+    if (x.kept_news >= 0i64) { int64:word = x.kept_news; x.kept_news = 0i64 - 1i64; pass raw status_of(word); }
+    pass raw hears_on(l, x, raw next_word(l, x));
+};
+fixed Status:GONE = Status{ told: Told.Event, code: SIGTRAP, event: TAPE_WRONG };
+// What waitpid says of the player, or -1.
+func:next_word = int64(Live->:l, Tape->:x) never fails {
+    int64:who = raw k_wait(x.player, l.words, WALL);
+    while (who == 0i64 - EINTR) unbounded { who = raw k_wait(x.player, l.words, WALL); }          // signals to us don't end it
+    pass is (who > 0i64) : raw wait_word(l.words) : 0i64 - 1i64;
+};
+func:hears_on = Status(Live->:l, Tape->:x, int64:first) never fails {
+    int64:word = first;
+    // ends with something that isn't for the tape alone
+    while (word >= 0i64) unbounded {
+        News:n = News{ task: x.task, status: raw status_of(word), message: 0i64 };
+        if (!(raw play_hears(l, x, @n))) { pass n.status; }
+        if (x.kept_news >= 0i64) { word = x.kept_news; x.kept_news = 0i64 - 1i64; pass raw status_of(word); }
+        word = raw next_word(l, x);
+    }
+    pass GONE;
+};
+// Lets it go on for so many millionths of a second at most. Its own alarm stops it then wherever it is: we could be too late, for we have to
+// be woken first. Nothing of that is seen, for what it asks the kernel for isn't done, and its memory is as before when it goes on.
+func:advance_for = Status(Live->:l, Tape->:x, int64:time) never fails {
+    Block:b = Block{ at: x.work.at + 46976i64, len: 96i64 };
+    uint64:at = (raw get64(raw regs_now(x), U_RSP)) & ~4095u64;
+    if ((raw read_memory(l, x.player, at, b, 0i64, 32i64)) != 32i64) { pass raw advance(l, x, false); }
+    drop block_clear(b, 32i64, 40i64);
+    drop put_int(b, 48i64, time / 1000000i64);
+    drop put_int(b, 56i64, time % 1000000i64);
+    discard(raw k_ptrace(PTRACE_SETSIGMASK, x.player, 8i64, b.at + 64i64));
+    discard(raw write_memory(l, x.player, at, b, 32i64, 32i64));
+    int64:made = 0i64;
+    uint64[6]:args = [0u64, at, 0u64, 0u64, 0u64, 0u64];
+    discard(raw call_here(l, x, x.player, 38i64, args, @made));                                  // setitimer(ITIMER_REAL, …)
+    discard(raw write_memory(l, x.player, at, b, 0i64, 32i64));
+    pass raw advance(l, x, false);
+};
+func:is_news = bool(Status:s, int64:event) pure never fails { pass s.told == Told.Event && (s.event == event || (event == TAPE_WRONG && s.event == TAPE_QUIT)); };
+func:is_step = bool(Status:s) pure never fails { pass s.told == Told.Stopped && s.code == SIGTRAP; };
+
+// Plays up to the place, and counts how often it comes by an address, with a certain stack pointer or with any for 0. It stops when that
+// was `most` times. -1 if something went wrong.
+pub func:passes = int64(Live->:l, Tape->:x, uint64:at, uint64:sp, int64:most) never fails {
+    int64:player = x.player;
+    // That may be many times, so the processor itself watches for it if it can: then nothing has to be put there and taken away
+    bool:by_register = (raw k_ptrace(PTRACE_POKEUSER, player, DEBUG_REGISTERS, at =>! int64)) >= 0i64;
+    if (by_register) { by_register = (raw k_ptrace(PTRACE_POKEUSER, player, DEBUG_REGISTERS + 56i64, 1i64)) >= 0i64; }
+    int64:n = raw passes_counted(l, x, at, sp, most, by_register);
+    if (by_register) { discard(raw k_ptrace(PTRACE_POKEUSER, player, DEBUG_REGISTERS + 56i64, 0i64)); }
+    pass n;
+};
+fixed int64:DEBUG_REGISTERS = 848i64;    // where they are for PTRACE_POKEUSER
+func:passes_counted = int64(Live->:l, Tape->:x, uint64:at, uint64:sp, int64:most, bool:by_register) never fails {
+    int64:n = 0i64;
+    Block:c = Block{ at: x.work.at + 46592i64, len: 16i64 };
+    // ends at the place that it's played up to
+    while (true) unbounded {
+        Block:b = raw regs_now(x);
+        Status:s = Status{ told: Told.Continued, code: 0i64, event: 0i64 };
+        bool:is_here = false;
+        if ((raw get64(b, U_RIP)) == at) {
+            s = raw advance(l, x, true);
+            is_here = raw is_step(s);
+        } else if (by_register) {
+            if ((raw play_go(l, x, false, false)) < 0i64) { pass 0i64 - 1i64; }
+            if (x.kept_news >= 0i64) { s = raw status_of(x.kept_news); x.kept_news = 0i64 - 1i64; }
+            else {
+                int64:word = raw next_word(l, x);
+                // Nobody else has to hear of it, unless the tape has something of its own on the way
+                bool:is_other = x.over || x.arrival == at || x.arrival +% 1u64 == at;
+                while (!is_other && word == STEP_DONE) unbounded {          // and it has an end, as above
+                    b = raw regs_now(x);
+                    if ((raw get64(b, U_RIP)) != at) { break; }
+                    if (sp == 0u64 || (raw get64(b, U_RSP)) == sp) { n = n + 1i64; if (n == most) { drop take_arrival(l, x); drop forget_memory(l); pass n; } }
+                    if ((raw k_ptrace(PTRACE_SYSEMU, x.player, 0i64, 0i64)) < 0i64) { pass 0i64 - 1i64; }
+                    word = raw next_word(l, x);
+                }
+                s = raw hears_on(l, x, word);
+                is_here = raw is_step(s);
+            }
+        } else {
+            if ((raw read_memory(l, x.player, at, c, 0i64, 1i64)) != 1i64) { pass 0i64 - 1i64; }
+            drop put8(c, 8i64, 204u8);
+            discard(raw write_memory(l, x.player, at, c, 8i64, 1i64));
+            s = raw advance(l, x, false);
+            discard(raw write_memory(l, x.player, at, c, 0i64, 1i64));
+            b = raw regs_now(x);
+            if ((raw is_step(s)) && (raw get64(b, U_RIP)) == at +% 1u64) { drop put64(b, U_RIP, at); discard(raw set_regs(x.player, b)); is_here = true; }
+        }
+        if (is_here) {
+            b = raw regs_now(x);
+            if ((raw get64(b, U_RIP)) == at && (sp == 0u64 || (raw get64(b, U_RSP)) == sp)) { n = n + 1i64; if (n == most) { pass n; } }
+            continue;
+        }
+        if (raw is_news(s, TAPE_END)) { pass n; }
+        if (raw is_news(s, TAPE_COPY)) { drop copy_now(l, x); continue; }
+        if (raw is_news(s, TAPE_WRONG)) { pass 0i64 - 1i64; }
+    }
+    pass 0i64 - 1i64;
+};
+// The player goes to the last time that the program was at an address with a certain stack pointer, before `to`. False if it never was.
+pub func:last_time_at = bool(Live->:l, Tape->:x, Stand:to, uint64:at, uint64:sp) never fails {
+    int64:row = raw copy_before(x, to.section, to.next);
+    // ends with the first copy of this part
+    while (row >= 0i64) decreases row + 1i64 {
+        Stand:from_ = raw stand_of_copy(x, row);
+        if (from_.section != to.section) { break; }
+        if (!(raw play_from(l, x, from_, to))) { break; }
+        // Where it's played from counts too
+        Block:b = raw regs_now(x);
+        bool:there = (raw get64(b, U_RIP)) == at && (sp == 0u64 || (raw get64(b, U_RSP)) == sp);
+        int64:n = raw passes(l, x, at, sp, 0i64);
+        if (n < 0i64) { break; }
+        if (n > 0i64 || there) {
+            if (!(raw play_from(l, x, from_, to))) { break; }
+            if (n > 0i64) { pass (raw passes(l, x, at, sp, n)) == n; }
+            pass true;
+        }
+        row = row - 1i64;
+    }
+    pass false;
+};
+
+// The player goes back to where a signal came whose handler ends before `to`. `frame` is the stack pointer that the handler has left
+// behind: behind the address that it was to go back to. False if there's no such signal.
+pub func:back_to_signal = bool(Live->:l, Tape->:x, Stand:to, uint64:frame) never fails {
+    int64:event = to.next - 1i64;
+    // ends with the first event of this part
+    while (event >= x.sections[to.section].first) unbounded {
+        TapeEvent:e = x.events[event];
+        if (e.kind != EventKind.Call && e.handled && (raw get64(raw regs_in(e.after), U_RSP)) +% 8u64 == frame) { break; }
+        event = event - 1i64;
+    }
+    if (event < x.sections[to.section].first) { pass false; }
+    pass raw play_to_signal(l, x, event, to);
+};
+// The player goes to where a signal came that's on the tape before `to`, in the same part. It has had no effect yet.
+pub func:play_to_signal = bool(Live->:l, Tape->:x, int64:event, Stand:to) never fails {
+    if (!(raw play_from(l, x, raw stand_of_copy(x, raw copy_before(x, to.section, event)), to))) { pass false; }
+    // ends there, for the event is on the tape
+    while (x.next <= event) unbounded {
+        if (x.next == event && x.at_signal) { pass true; }
+        Status:s = raw advance(l, x, false);
+        if (raw is_news(s, TAPE_COPY)) { drop copy_now(l, x); continue; }
+        if (raw is_news(s, TAPE_WRONG) || (raw is_news(s, TAPE_END))) { pass false; }
+    }
+    pass false;
+};
+
+func:note_row = NIL(Tape->:x) never fails { Block:b = raw regs_now(x); drop list_push(@x.trail.pcs, raw get64(b, U_RIP)); drop list_push(@x.trail.sps, raw get64(b, U_RSP)); pass NIL; };
+
+// How single instructions went: all were done, or it came to its goal, with the last of them or because it stood there, or it's wrong.
+#[derive(Copy)]
+enum:Went = { Done; ThereByStep; There; Astray; };
+// So many single instructions, which are noted as rows of the trail if that's wanted. `done` is how many there were.
+func:many_steps = Went(Live->:l, Tape->:x, int64:most, bool:notes, int64->:done) never fails {
+    (<-done) = 0i64;
+    int64:n = 0i64;
+    Block:b = Block{ at: x.work.at + 46336i64, len: REGS_LEN };
+    while (n < most) unbounded {                                 // each round is an instruction, or what comes in between
+        int64:word = 0i64 - 1i64;
+        if (!x.at_signal && !x.in_call && x.kept_news < 0i64) {
+            if (x.asked.len > 0i64) { if ((raw asked_for(x.asked)) != 0i64) { pass Went.Astray; } }
+            // Nearly all of them have nothing to do with the tape. Those are done here
+            uint64:at = raw awaited(x);
+            drop forget_memory(l);
+            l.said_signal = 0i64;
+            x.steps = true;
+            x.wants_calls = false;
+            x.stood = false;
+            x.goes = x.goes + 1i64;
+            bool:more = raw get_regs(x.player, b);
+            int64:until = is (most - n < 1024i64) : most : n + 1024i64;
+            while (more && n < until && (raw get64(b, U_RIP)) != at) unbounded {
+                if ((raw k_ptrace(PTRACE_SYSEMU_SINGLESTEP, x.player, 0i64, 0i64)) < 0i64) { pass Went.Astray; }
+                word = raw next_word(l, x);
+                if (word != STEP_DONE) { more = false; break; }
+                more = raw get_regs(x.player, b);
+                if (more && (raw get64(b, U_RIP)) == at) { break; }
+                word = 0i64 - 1i64;
+                n = n + 1i64;
+                (<-done) = n;
+                if (notes) { drop list_push(@x.trail.pcs, raw get64(b, U_RIP)); drop list_push(@x.trail.sps, raw get64(b, U_RSP)); }
+            }
+            if (n >= most) { pass Went.Done; }
+        }
+        Status:s = is (word >= 0i64) : raw hears_on(l, x, word) : raw advance(l, x, true);
+        if (raw is_step(s)) { n = n + 1i64; (<-done) = n; if (notes) { drop note_row(x); } continue; }
+        if (raw is_news(s, TAPE_COPY)) { drop copy_now(l, x); continue; }
+        if (raw is_news(s, TAPE_WRONG)) { pass Went.Astray; }
+        if (!(raw is_news(s, TAPE_END))) { continue; }           // a signal, which is given with the next step
+        if (x.stood) { pass Went.There; }
+        n = n + 1i64;
+        (<-done) = n;
+        if (notes) { drop note_row(x); }
+        pass Went.ThereByStep;
+    }
+    pass Went.Done;
+};
+
+// --- who's near ----------------------------------------------------------------------------------------------------------------------------------
+
+fixed int64:MOST_NEAR = 40i64;
+// The player stands behind all those that are near, and a copy of it becomes one of them.
+func:comes_near = bool(Live->:l, Tape->:x, bool:exact, int64:row) never fails {
+    int64:made = raw copy_of_task(l, x, x.player);
+    if (made == 0i64) { pass false; }
+    drop list_push(@x.near, Near{ stand: Stand{ process: made, section: x.section, next: x.next, exact: exact, state: raw state_now(x) }, row: row });
+    if (x.near.count <= MOST_NEAR) { pass true; }
+    // Of those that are far every second one is enough. The trail's own first one stays
+    int64:kept = 0i64;
+    for (int64:i in 0i64...x.near.count) {
+        Near:c = x.near[i];
+        if (i % 2i64 == 1i64 && i < MOST_NEAR / 2i64 && c.row != 0i64) { drop end_copy(l, c.stand.process); continue; }
+        x.near[kept] = c;
+        kept = kept + 1i64;
+    }
+    drop list_truncate(@x.near, kept);
+    pass true;
+};
+// How many of them stand before a place. Those of the same event are only known to if it's the one that they're near to, or one of them.
+pub func:known_before = int64(Tape->:x, Stand:to) never fails {
+    int64:n = x.near.count;
+    if (to.process == 0i64) { pass 0i64; }
+    for (int64:i in 0i64...n) { if (x.near[i].stand.process == to.process) { pass i; } }
+    if (to.process == x.near_for) {
+        // One that stands at the same row isn't before it
+        if (raw is_on_trail(x)) { while (n > 0i64) decreases n { if (x.near[n - 1i64].row < x.trail_row) { break; } n = n - 1i64; } }
+        pass n;
+    }
+    while (n > 0i64) decreases n { Stand:c = x.near[n - 1i64].stand; if (c.section < to.section || (c.section == to.section && c.next < to.next)) { break; } n = n - 1i64; }
+    pass n;
+};
+// Whether the player stands where the last command has left it, on the trail that led there.
+pub func:is_on_trail = bool(Tape->:x) never fails { pass x.near_for != 0i64 && x.near_for == x.player && x.trail_goes == x.goes && x.trail_row < x.trail.pcs.count; };
+// The player stands on a row of the trail, and what's behind that isn't near any more.
+pub func:rests_on_trail = NIL(Live->:l, Tape->:x, int64:row) never fails {
+    int64:n = x.near.count;
+    while (n > 0i64) decreases n { if (x.near[n - 1i64].row <= row) { break; } n = n - 1i64; }
+    drop near_goes(l, x, n);
+    x.near_for = x.player;
+    x.trail_row = row;
+    x.trail_goes = x.goes;
+    pass NIL;
+};
+func:trail_is_new = NIL(Tape->:x) never fails {
+    drop list_clear(@x.trail.pcs);
+    drop list_clear(@x.trail.sps);
+    for (int64:i in 0i64...x.near.count) { if (x.near[i].row >= 0i64) { Near:c = x.near[i]; x.near[i] = Near{ stand: c.stand, row: 0i64 - 1i64 }; } }
+    pass NIL;
+};
+// The trail begins with the last of those that are near.
+func:trail_begins = NIL(Tape->:x) never fails {
+    drop trail_is_new(x);
+    int64:i = x.near.count - 1i64;
+    Stand:s = x.near[i].stand;
+    x.near[i] = Near{ stand: s, row: 0i64 };
+    x.trail.from_ = s;
+    drop note_row(x);
+    pass NIL;
+};
+// A trail with nothing on it but the place where the player stands. Of those that are near, only the events tell.
+pub func:trail_of_one = bool(Live->:l, Tape->:x) never fails {
+    Stand:here = Stand{ process: x.player, section: x.section, next: x.next, exact: false, state: raw state_now(x) };
+    drop near_goes(l, x, raw known_before(x, here));
+    drop trail_is_new(x);
+    if (!(raw comes_near(l, x, false, 0i64))) { pass false; }
+    drop trail_begins(x);
+    pass true;
+};
+
+fixed int64:MARK_EVERY = 1000i64;
+fixed int64:SHORTEST_TIME = 20i64;
+// The place is far away, and there are no events on the way. So it's played up to there with a copy every now and then, and once more from
+// the last one of them with shorter times in between, until there's no time in between any more.
+func:closer = bool(Live->:l, Tape->:x, Stand:to) never fails {
+    int64:time = 1000i64;
+    Block:was = Block{ at: x.work.at + 47104i64, len: REGS_LEN };
+    for (int64:round_ in 0i64...24i64) {
+        if (!(raw play_from(l, x, x.near[x.near.count - 1i64].stand, to))) { pass false; }
+        int64:n = 0i64;
+        drop block_copy(was, 0i64, raw regs_now(x), 0i64, REGS_LEN);
+        // ends at the place
+        while (true) unbounded {
+            Status:s = raw advance_for(l, x, time);
+            if (raw is_news(s, TAPE_END)) { break; }
+            if (raw is_news(s, TAPE_COPY)) { drop copy_now(l, x); continue; }
+            if (raw is_news(s, TAPE_WRONG)) { pass false; }
+            if (s.told != Told.Stopped || s.code != SIGALRM) { continue; }
+            // So short a time may be over before it has done anything
+            Block:b = raw regs_now(x);
+            if (raw same_regs(was, b)) { time = time * 2i64; continue; }
+            n = n + 1i64;
+            drop block_copy(was, 0i64, b, 0i64, REGS_LEN);
+            if (!(raw comes_near(l, x, false, 0i64 - 1i64))) { pass false; }
+            if (n % 16i64 == 0i64) { time = time * 2i64; }
+        }
+        if (n == 0i64 && time <= SHORTEST_TIME * 4i64) { break; }
+        time = is (time / 8i64 > SHORTEST_TIME) : time / 8i64 : SHORTEST_TIME;
+    }
+    pass true;
+};
+// Of the instructions on the trail, one that it has come by several times but not often, or 0. If it's in a loop, its last time before some
+// place is easier to find than the place itself.
+func:landmark = uint64(Tape->:x) never fails {
+    int64:n = x.trail.pcs.count;
+    int64:first = is (n > MARK_EVERY) : n - MARK_EVERY : 0i64;
+    // A table of how often, by address
+    Block:t = raw block_new(65536i64);
+    drop block_clear(t, 0i64, 65536i64);
+    uint64:best = 0u64;
+    int64:best_far = 0i64;
+    for (int64:i in first...n) {
+        uint64:pc = x.trail.pcs[i];
+        int64:k = (((pc *% 7046029254386353131u64) >> 52u64) =>! int64) * 16i64;
+        for (int64:turn in 0i64...4096i64) { if ((raw get64(t, k)) == 0u64 || (raw get64(t, k)) == pc) { break; } k = (k + 16i64) % 65536i64; }
+        drop put64(t, k, pc);
+        drop put64(t, k + 8i64, (raw get64(t, k + 8i64)) + 1u64);
+    }
+    for (int64:k in 0i64...4096i64) {
+        int64:times = raw int64_at(t, (k * 16i64) + 8i64);
+        if (times < 2i64) { continue; }
+        int64:far = is (times > 6i64) : times - 6i64 : (6i64 - times) * 4i64;
+        if (best == 0u64 || far < best_far) { best = raw get64(t, k * 16i64); best_far = far; }
+    }
+    drop block_free(@t);
+    pass best;
+};
+// Goes up to `to` from a place shortly before it, by single instructions. `known`: so many of those that are near come before it. Without
+// `before_event` that's behind the last event at the earliest. False if that can't be.
+pub func:trail_to = bool(Live->:l, Tape->:x, Stand:to, int64:known, bool:before_event) never fails {
+    int64:first = x.sections[to.section].first;
+    int64:event = is (before_event && to.next > first) : to.next - 1i64 : to.next;
+    int64:n = known;
+    while (n > 0i64) decreases n { if (x.near[n - 1i64].stand.next <= event) { break; } n = n - 1i64; }
+    drop near_goes(l, x, n);
+    drop trail_is_new(x);
+    Stand:from_ = raw stand_of_copy(x, raw copy_before(x, to.section, event));
+    bool:is_near = false;
+    if (n > 0i64) { Stand:c = x.near[n - 1i64].stand; if (c.section == to.section && c.next >= from_.next) { from_ = c; is_near = true; } }
+    if (!(raw play_from(l, x, from_, to))) { pass false; }
+    if (x.next < event) { is_near = false; }
+    x.stop_at = event;
+    // ends behind the event
+    while (x.next < event) unbounded {
+        Status:s = raw advance(l, x, false);
+        if (raw is_news(s, TAPE_COPY)) { drop copy_now(l, x); continue; }
+        if ((raw is_news(s, TAPE_END)) && x.next >= event) { break; }          // `to` is right behind the event
+        if (raw is_news(s, TAPE_WRONG) || (raw is_news(s, TAPE_END))) { x.stop_at = 0i64 - 1i64; pass false; }
+    }
+    x.stop_at = 0i64 - 1i64;
+    if (!is_near) { if (!(raw comes_near(l, x, true, 0i64))) { pass false; } }
+    drop trail_begins(x);
+    int64:done = 0i64;
+    bool:is_close = false;
+    int64:most = MARK_EVERY;
+    // ends at `to`: each round goes on with the trail, or begins it again closer to there
+    while (true) unbounded {
+        pick (raw many_steps(l, x, MARK_EVERY, true, @done)) {
+            (Went.Done) { },
+            (Went.Astray) { pass false; },
+            (*) { pass true; }
+        }
+        if (x.trail.pcs.count <= most) { discard(raw comes_near(l, x, false, x.trail.pcs.count - 1i64)); continue; }
+        if (!is_close) {
+            is_close = true;
+            if (!(raw closer(l, x, to)) || !(raw play_from(l, x, x.near[x.near.count - 1i64].stand, to))) { pass false; }
+            drop trail_begins(x);
+            continue;
+        }
+        // Still too far. Where does it come by again and again, and how often will it still?
+        if (!(raw comes_near(l, x, false, x.trail.pcs.count - 1i64))) { pass false; }
+        uint64:at = raw landmark(x);
+        if (at == 0u64) { most = most + MARK_EVERY; continue; }
+        Stand:here = x.near[x.near.count - 1i64].stand;
+        int64:times = raw passes(l, x, at, 0u64, 0i64);
+        if (times < 0i64) { pass false; }
+        if (!(raw play_from(l, x, here, to))) { pass false; }
+        if (times == 0i64) { most = most + MARK_EVERY; continue; }                               // the trail goes on
+        if ((raw passes(l, x, at, 0u64, times)) != times || !(raw comes_near(l, x, false, 0i64 - 1i64))) { pass false; }
+        drop trail_begins(x);
+        most = MARK_EVERY;
+    }
+    pass false;
+};
+// The player goes to row `k` of the trail.
+pub func:stand_on_trail = bool(Live->:l, Tape->:x, Stand:to, int64:k) never fails {
+    int64:i = x.near.count - 1i64;
+    while (i >= 0i64) decreases i + 1i64 { if (x.near[i].row >= 0i64 && x.near[i].row <= k) { break; } i = i - 1i64; }
+    if (i < 0i64) { pass false; }
+    int64:left_ = k - x.near[i].row;
+    if (!(raw play_from(l, x, x.near[i].stand, to))) { pass false; }
+    int64:done = 0i64;
+    Went:w = raw many_steps(l, x, left_, false, @done);
+    if (w == Went.Astray || done != left_) { pass false; }
+    drop rests_on_trail(l, x, k);
+    pass true;
+};
+// Plays from the beginning of the tape by single instructions, and counts them: up to a place, or to the instruction `want`, where the
+// player stays. -1 if it can't be done, and -2 if there are more than `most`.
+pub func:count_to = int64(Live->:l, Tape->:x, Stand:here, Stand:to, int64:want, int64:most) never fails {
+    int64:n = 0i64;
+    int64:section = 0i64;
+    Stand:part = is (to.section == 0i64) : to : raw end_of_part(x, 0i64);
+    if (!(raw play_from(l, x, raw stand_of_copy(x, 0i64), part))) { pass 0i64 - 1i64; }
+    // ends at the place, or with the count
+    while (n != want) unbounded {
+        if (n > most) { pass 0i64 - 2i64; }
+        int64:done = 0i64;
+        Went:w = raw many_steps(l, x, is (want > n && want - n < most + 1i64 - n) : want - n : most + 1i64 - n, false, @done);
+        n = n + done;
+        if (w == Went.Astray) { pass 0i64 - 1i64; }
+        if (w == Went.Done) { continue; }
+        if (section == to.section || n == want) { break; }
+        // The next part begins where the debugger has changed something
+        n = n + 1i64;
+        section = section + 1i64;
+        part = is (to.section == section) : to : raw end_of_part(x, section);
+        bool:found = false;
+        for (int64:i in 0i64...x.copies.count) { if (!found && x.copies[i].section == section) { found = true; if (!(raw play_from(l, x, raw stand_of_copy(x, i), part))) { pass 0i64 - 1i64; } } }
+        if (!found) { pass 0i64 - 1i64; }
+    }
+    pass n;
+};

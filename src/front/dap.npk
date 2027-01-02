@@ -192,6 +192,8 @@ func:do_request = NIL(Desk->:d, Json->:j, int64:a, Buf->:o) never fails {
     if (raw is_now(d, "next")) { drop go(d, j, a, is (instruction) : "nexti" : "next"); pass NIL; }
     if (raw is_now(d, "stepIn")) { drop go(d, j, a, is (instruction) : "stepi" : "step"); pass NIL; }
     if (raw is_now(d, "stepOut")) { d.dap.why = "step"; drop go(d, j, a, "finish"); if (d.failed) { d.dap.why = ""; } pass NIL; }
+    if (raw is_now(d, "stepBack")) { drop go(d, j, a, is (instruction) : "reverse-nexti" : "reverse-next"); pass NIL; }
+    if (raw is_now(d, "reverseContinue")) { drop go(d, j, a, "reverse-continue"); pass NIL; }
     if (raw is_now(d, "pause")) { drop pause(d); pass NIL; }
     if (raw is_now(d, "threads")) { drop put_threads_told(d, o); pass NIL; }
     if (raw is_now(d, "stackTrace")) { if ((raw needs_rest(d)) && (raw choose_thread(d, j, a))) { drop put_stack(d, j, a, o); } pass NIL; }
@@ -366,7 +368,15 @@ func:begin_program = NIL(Desk->:d) never fails {
 // Where it stands at once, in a word, or nothing if it has gone on.
 func:launch_it = string(Desk->:d, Json->:j, int64:a) never fails {
     if (!(raw make_terminal(d))) { drop wrong(d, Code.RunStart, "There's no terminal for the program."); pass ""; }
-    if (raw is_yes(j, a, "stopOnEntry")) { drop have_done(d, "starti", false); pass "entry"; }
+    bool:records = raw is_yes(j, a, "record");
+    if (records || (raw is_yes(j, a, "stopOnEntry"))) { drop have_done(d, "starti", false); }
+    if (records && !d.failed) { drop have_done(d, "record", false); }
+    if (d.failed || (raw is_yes(j, a, "stopOnEntry"))) { pass "entry"; }
+    if (records) {
+        if (raw is_yes(j, a, "stopAtBeginningOfMainSubprogram")) { drop have_done(d, "tbreak main", false); }
+        if (!d.failed) { drop have_done(d, "continue", false); }
+        pass "";
+    }
     drop have_done(d, is (raw is_yes(j, a, "stopAtBeginningOfMainSubprogram")) : "start" : "run", false);
     pass "";
 };

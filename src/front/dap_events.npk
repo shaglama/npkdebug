@@ -29,6 +29,8 @@ use "../run/watched.npk".*;
 use "../lang/exceptions.npk".*;
 use "../cmd/breaks.npk".*;
 use "../cmd/running.npk".*;
+use "../tape/task.npk".*;
+use "../tape/tape_store.npk".*;
 
 // --- messages ---------------------------------------------------------------------------------------------------------------------------------
 
@@ -188,11 +190,23 @@ pub func:note_stops_told = NIL(Desk->:d) never fails {
 };
 pub func:adapter_tells_begun = NIL(Desk->:d) never fails {
     if (!d.dap.begun) { pass NIL; }
+    bool:goes_back = d.g.tape.mode != TapeMode.Off;
+    if (goes_back != d.dap.told_back) {
+        // Only what's recorded can go back
+        Buf:o = raw buf_new();
+        drop begin_event(@o, "capabilities");
+        drop json_open(@o, "capabilities");
+        drop json_yes(@o, "supportsStepBack", goes_back);
+        drop json_close(@o);
+        drop end_event(d, @o);
+        drop buf_free(@o);
+        d.dap.told_back = goes_back;
+    }
     drop tell_image(d, d.program.i);
     if (raw is_present(d)) { drop tell_image(d, raw kernel_image(d)); }
     for (int64:i in 1i64...d.s.stops.count) {
         int64:number = d.s.stops[i].number;
-        if (number <= 0i64) { continue; }
+        if (number <= 0i64 || d.run.looks_back) { continue; }
         int64:k = 0i64 - 1i64;
         for (int64:n in 0i64...d.front.stops.count) { if (d.front.stops[n] == number) { k = n; } }
         Buf:now = raw buf_new();
@@ -341,7 +355,15 @@ func:reason_now = string(Desk->:d) never fails {
         // The function has ended whose variable was watched
         pass "data breakpoint";
     }
+    if (d.run.why == Why.Tape) { pass "pause"; }
     pass "step";
+};
+// What it says besides, where a recording ends.
+func:tape_words = string(Desk->:d) never fails {
+    if (d.run.why != Why.Tape) { pass ""; }
+    if (d.run.tape_news == TAPE_EXIT) { pass "The program is about to end"; }
+    if (d.run.tape_news == TAPE_STOPS) { pass string_concat("The program wants ", string_concat(string_from_bytes(d.g.tape.stopped_for.ptr, d.g.tape.stopped_for.len), ", and that can't be recorded")); }
+    pass is (d.run.history_ends) : "The recording begins here" : "The recording ends here";
 };
 // The desk knows why it has stopped. This is asked before breakpoints go that were hit.
 pub func:adapter_notes_stopped = NIL(Desk->:d) never fails {
@@ -351,6 +373,7 @@ pub func:adapter_notes_stopped = NIL(Desk->:d) never fails {
     Buf:o = raw buf_new();
     drop json_text(@o, "reason", raw reason_now(d));
     string:more = raw exception_words(d);
+    if (more.len == 0i64) { more = raw tape_words(d); }
     if (more.len > 0i64) { drop json_text(@o, "description", more); drop json_text(@o, "text", more); }
     if (d.run.why == Why.Place && d.run.hits.count > 0i64) {
         drop json_list(@o, "hitBreakpointIds");

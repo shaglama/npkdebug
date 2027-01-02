@@ -27,6 +27,7 @@ use "./plain.npk".*;
 use "./files.npk".*;
 use "../front/colours.npk".*;
 use "../front/events.npk".*;
+use "../tape/tape_store.npk".*;
 
 pub fixed int64:NO_LIMIT = 0i64 - 1i64;
 
@@ -141,6 +142,7 @@ func:after_setting = NIL(Desk->:d, int64:id) never fails {
     else if ((id == S_CASE_SENSITIVE && (raw same(raw text_value(d, id), "off"))) || (id == S_CHECK_RANGE && ((raw same(raw text_value(d, id), "on")) || (raw same(raw text_value(d, id), "warn"))))) {
         drop warn(d, is (id == S_CASE_SENSITIVE) : "the current case sensitivity setting does not match the language." : "the current range check setting does not match the language.");
     }
+    else if (id == S_EXEC_DIRECTION) { d.run.backwards = raw same(raw text_value(d, id), "reverse"); }
     else if (id == S_ARCHITECTURE && d.values.count == SETTING_COUNT) { drop say_sentence(d, id); }
     else if (id == S_DPRINTF_STYLE || id == S_DPRINTF_FUNCTION || id == S_DPRINTF_CHANNEL) { drop renew_dprintfs(d); }
     else if (id == S_OBSERVER) {
@@ -589,6 +591,7 @@ pub func:change_setting = bool(Desk->:d, string:words) never fails {
         drop put(@d.said, "\".");
         pass true;
     }
+    if (s.id == S_EXEC_DIRECTION && (d.g.tape.mode == TapeMode.Off || d.g.tape.task != d.s.processes[d.s.here_process.i].id)) { drop wrong(d, Code.TapeNone, "Target does not support this operation."); pass true; }
     if ((raw is_for_a_start(s.id)) && (raw is_alive(d))) { drop wrong(d, Code.CliWords, "Cannot change this setting while the inferior is running."); pass true; }
     string:value = raw trim(raw from(words, s.taken));
     if (s.id == S_RADIX && value.len == 0i64) { drop keep(d, s.id, "10", 10i64); } else { drop set_by_hand(d, s.id, raw from(words, s.taken)); }

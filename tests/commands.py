@@ -235,6 +235,17 @@ QUESTION = r"\[y/n\]: |field number of choice: |you want to explore in '.*?': |P
 WRITES = re.compile("files of memory|logging")
 
 
+CUT = []            # talks that gdb couldn't have to their end
+
+
+def up_to(name, theirs):
+    """How many answers count. Where gdb's recorder meets an instruction that it doesn't know, which the C library may have for newer processors, gdb stands elsewhere from there on."""
+    n = next((i for i, t in enumerate(theirs) if re.search(r"Process\s+record\s+does\s+not\s+support\s+(VEX\s+)?instruction", t)), len(theirs))
+    if n < len(theirs):
+        CUT.append(name)
+    return n
+
+
 def talks(ours):
     def one(name):
         program, talk = talks_.TALKS[name]
@@ -247,7 +258,7 @@ def talks(ours):
 
         allowed = [p for p, _ in [*talks_.ALLOWED, *talks_.ALLOWED_IN.get(name, [])]]
         def differ():
-            return [i for i, c in enumerate(commands) if talks_.even(name, theirs[i]) != talks_.even(name, mine[i]) and not any(re.fullmatch(p, c) for p in allowed)]
+            return [i for i, c in enumerate(commands[:up_to(name, theirs)]) if talks_.even(name, theirs[i]) != talks_.even(name, mine[i]) and not any(re.fullmatch(p, c) for p in allowed)]
 
         theirs, mine = told(run.GDB), told(ours)
         bad = differ()
@@ -392,6 +403,7 @@ def typed(ours):
         (theirs, their_colours), (mine, our_colours) = told(run.GDB), told(ours)
         if theirs != mine:
             theirs, their_colours = told(run.GDB)              # it may have fallen silent, as in the talks
+        commands = commands[:up_to(name, theirs)]
         bad = [(f"{name}: {c}", x, y) for c, x, y in zip(commands, theirs, mine) if x != y and not any(re.fullmatch(p, c) for p in allowed)]
         # The colours count where the texts are the same letter by letter
         if OWN_COLOURS.match(program):
@@ -1022,6 +1034,8 @@ def main():
                 x, y = apart(theirs, ours)
                 print(f"{part}: {command}\n  gdb:      {x}\n  npkdebug: {y}")
             print(f"{part}: {asked - len(wrong)} of {asked} have gdb's answer")
+    if CUT:
+        print(f"gdb can't record to the end, for this machine's libraries have instructions that it doesn't know: {', '.join(sorted(set(CUT)))}")
     return 1 if bad else 0
 
 

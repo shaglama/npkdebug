@@ -584,14 +584,18 @@ def questions(name):
 made = harness.build                                      # tests/suite.py has another one for the program that a talk is about
 
 
-def alone(name, program, file):
-    """The parts of tests/questions/FILE.txt, each in a run of its own: what they leave behind isn't easily put away."""
+# The dynamic linker may have instructions that gdb can't record. So it finds all functions before the program begins
+AT_ONCE = "set environment LD_BIND_NOW 1"
+
+
+def alone(name, program, file, *first):
+    """The parts of tests/questions/FILE.txt, each in a run of its own: what they leave behind isn't easily put away. `first` comes before each."""
     def other(m):
         """A program that's named in the talk has to be there."""
         return str(made(m[1]) if m[1] in harness.PROGRAMS else harness.BUILT / m[1])
 
     def talk(part):
-        return lambda: re.sub(r"PROGRAMS/([\w.+-]+)", other, part.strip()).split("\n")
+        return lambda: [*first, *re.sub(r"PROGRAMS/([\w.+-]+)", other, part.strip()).split("\n")]
     parts = (harness.ROOT / "tests/questions" / f"{file}.txt").read_text().split("---\n")
     return {f"{name} {i + 1}": (program, talk(p)) for i, p in enumerate(parts)}
 
@@ -689,7 +693,8 @@ TALKS = {
     **{name: row for p in ("family", "forks", "lends", "calls", "watched", "reads") for name, row in alone(f"programs {p}", p, f"programs-{p}").items()},
     **{f"casts {part}": ("casts", questions(f"casts-{part}")) for part in ("table", "arrays", "lists", "operators")}, "placeless": ("placeless", questions("placeless-values")),
     **alone("numbers", "scopes", "numbers"), "displays scopes": ("scopes", questions("displays")), **alone("stopped", "scopes", "stopped"),
-    "signals": ("signals", questions("signals")), "system calls": ("watched", questions("system-calls")),
+    "signals": ("signals", questions("signals")), **alone("arriving", "rounds", "arriving"), "system calls": ("watched", questions("system-calls")),
+    **alone("tape", "calls", "tape", AT_ONCE), **alone("tape asked", "calls", "tape-asked", AT_ONCE), **alone("tape back", "backs", "back", AT_ONCE), **alone("tape signals", "signals", "back-signals", AT_ONCE), **alone("tape library", "twins", "back-library"), **alone("tape sudden", "sudden", "back-sudden", AT_ONCE), **alone("tape stops", "calls", "back-stops", AT_ONCE), **alone("tape arriving", "rounds", "back-arriving", AT_ONCE),
     # C++
     **{f"objects {w}": ("objects", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names", "demangled", "completion")}, "completion": ("values", questions("completion")), "languages": ("objects", questions("languages")),
     **{p: (p, questions(p.split("-")[0])) for p in ("shapes", "shapes-types", "members", "tables", "tables-clang", "thrown", "given", "overloads", "references-fast")},
@@ -787,6 +792,12 @@ ALLOWED_IN = {
     "views damaged": [(r"print (text|ages|chain|numbers|no_queue|anything)", "npkdebug says that a length can't be right, and that a list comes back to itself, where gdb shows what lies there")],
     "views names": [(r"print &std::_Function_handler<.*", "gdb can't read the name that it says itself")],
     "views inside": [(r"print d", "gdb's printer for std::any fails for a pair")],
+    **{f"tape {n}": [(r"print \$rax", "gdb takes back a change of memory, and leaves one of a register")] for n in (1, 2, 5)},
+    "tape 6": [(r"info record", "what the debugger changes is a step of its own here, and so is a jump")],
+    "tape 8": [(r"reverse-stepi|info registers rip", "what the debugger changes is a step of its own here, and so is another `$pc`")],
+    "tape asked 1": [(r"info record", "nothing is thrown away here, however much it is")],
+    "tape asked 2": [(r"info record|reverse-continue|print leaf\(5\)", "what a called function does isn't part of the recording here")],
+    "tape asked 4": [(r"info record|reverse-continue", "what a called function does isn't part of the recording here")],
     "constness": [(r"print d\.get\(\)", "gdb takes the method for constant objects, and this one isn't"), (r"print s\.(two|S::get)\(\)", "C++ takes the one that isn't constant, and gdb the other one or none")],
     "named": [(r"(print|whatis) ?(b ?\+ ?b|b<<b|5>>b)", "in C these are numbers"), (r"print sizeof\(\*\(long\)&l\)", "gdb knows its type, and not its size")],
 }

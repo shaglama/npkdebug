@@ -1,0 +1,257 @@
+// Whether two processes stand at the same place of the tape (plan doc 04 §3, "A place", WP-47).
+//
+// They do if they have the same registers and the same memory, but for what lies below the stack. But where a program saves its wide
+// registers, as the dynamic linker does at the first call of a function, some processors leave other bits each time for those that nobody
+// has used. Such leftovers may lie on another stack, or where somebody else has room now. So if nothing else is different, a copy goes on
+// up to the next event. If it comes by once more with less that's different, the place is still to come. Else it's here. It doesn't go on
+// for long, for it may be in a loop that only a signal ends. But what changes each time that it comes by is no leftover.
+
+mod:place;
+
+use "../contracts/linux_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../live/memory.npk".*;
+use "../live/interrupts.npk".*;
+use "./tape_store.npk".*;
+use "./task.npk".*;
+
+fixed int64:COMPARE_AT = 65536i64;       // bytes at once
+fixed uint64:RED_ZONE = 128u64;          // so much below the stack pointer is still in use
+fixed uint64:MOST_DEAD = 67108864u64;
+func:has_call_at = bool(int64:process, uint64:pc, Block:small, Block:pair) never fails {
+    drop put64(small, 0i64, 0u64);
+    pass (raw k_peek(process, pc, small.at, 2i64, pair)) == 2i64 && (raw get64(small, 0i64)) == 1295u64;            // 0f 05
+};
+func:live_from = uint64(Block:regs) never fails { uint64:sp = raw get64(regs, U_RSP); pass is (sp > RED_ZONE) : (sp -% RED_ZONE) & ~7u64 : 0u64; };
+func:pair_of = Block(Tape->:x) never fails { pass Block{ at: x.work.at + 42240i64, len: 64i64 }; };
+
+pub fixed int64:SAME = 0i64 - 1i64;
+pub fixed int64:MISSED_MEMORY = 1000i64;
+// Somebody who stands at a place: a process, or the program when the signal of an event came, with what the tape knows of its memory.
+#[derive(Copy)]
+pub struct:Standing = { int64:process; int64:event; };
+pub func:stands_as = Standing(int64:process) pure never fails { pass Standing{ process: process, event: 0i64 }; };
+pub func:at_signal_of = Standing(int64:event) pure never fails { pass Standing{ process: 0i64, event: event }; };
+
+// --- memory ---------------------------------------------------------------------------------------------------------------------------------
+
+// Whether two words are different only because the processor has saved its wide registers once with and once without some that nobody has
+// used. In front of them stands a word with a bit for each part that's there. A part that isn't there has what was there before, and one
+// that is but was never used has zeros.
+fixed uint64:PARTS = 524516u64;          // 2: the upper halves of YMM, 5 to 7: what AVX-512 has, 19: what APX has
+func:are_leftovers = bool(uint64:u, uint64:v) pure never fails { pass u == 0u64 || v == 0u64 || ((u ^ v) & ~PARTS) == 0u64; };
+
+// How many words of two blocks are different, up to `most`: then the last one of these is noted in `differs_at`. With `leftovers` those
+// that are something else count as `most` at once.
+func:words_apart = int64(Tape->:x, int64:one, int64:two, int64:n, uint64:at, int64:had, int64:most, bool:leftovers) never fails {
+    int64:r = had;
+    for (int64:k in 0i64...(n / 8i64)) {
+        uint64:u = <-(#wild_ptr<uint64>(one + (k * 8i64)));
+        uint64:v = <-(#wild_ptr<uint64>(two + (k * 8i64)));
+        if (u == v) { continue; }
+        r = is (leftovers && !(raw are_leftovers(u, v))) : most : r + 1i64;
+        if (x.notes_apart && x.apart.count < MOST_NOTED) { drop list_push(@x.apart, Apart{ at: at +% ((k * 8i64) =>! uint64), last_: u, changes: 0i64 }); }
+        if (r >= most) { x.differs_at = at +% ((k * 8i64) =>! uint64); pass r; }
+    }
+    pass r;
+};
+// The same of all memory that counts.
+func:memory_apart = int64(Tape->:x, int64:a, Standing:b, uint64:lives_from, int64:most, bool:leftovers) never fails {
+    Block:pair = raw pair_of(x);
+    Block:one = raw block_new(COMPARE_AT);
+    Block:two = raw block_new(COMPARE_AT);
+    int64:r = 0i64;
+    if (b.process == 0i64) {
+        TapeEvent:e = x.events[b.event];
+        for (int64:i in e.first_place...(e.first_place + e.place_count)) {
+            TapeWrite:w = x.writes[i];
+            int64:n = is (w.len < COMPARE_AT) : w.len : COMPARE_AT;
+            if (r >= most || (raw k_peek(a, w.to, one.at, n, pair)) != n) { continue; }
+            r = raw words_apart(x, one.at, w.at, n, w.to, r, most, leftovers);
+        }
+    } else {
+        List<Piece>:all = raw pieces_of(b.process);
+        for (int64:i in 0i64...all.count) {
+            Piece:p = all[i];
+            if (r >= most || !p.writes_ || p.runs_ || p.shared_) { continue; }
+            uint64:at = is (lives_from > p.from_ && lives_from < p.to) : lives_from : p.from_;
+            while (at < p.to && r < most) decreases p.to -% at {
+                int64:n = is (p.to -% at < (COMPARE_AT =>! uint64)) : (p.to -% at) =>! int64 : COMPARE_AT;
+                int64:got = raw k_peek(a, at, one.at, n, pair);
+                if (got != (raw k_peek(b.process, at, two.at, n, pair))) { x.differs_at = at; r = most; break; }
+                if (got > 0i64) { r = raw words_apart(x, one.at, two.at, got, at, r, most, leftovers); }
+                at = at +% (n =>! uint64);
+            }
+        }
+    }
+    drop block_free(@one);
+    drop block_free(@two);
+    pass r;
+};
+// What made the difference the last time does so again, more often than not.
+func:differs_again = bool(Tape->:x, int64:a, Standing:b, uint64:lives_from) never fails {
+    Block:pair = raw pair_of(x);
+    Block:small = Block{ at: x.work.at + 42304i64, len: 16i64 };
+    uint64:at = x.differs_at;
+    if (at == 0u64 || (raw k_peek(a, at, small.at, 8i64, pair)) != 8i64) { pass false; }
+    if (b.process != 0i64) {
+        if (at < lives_from && lives_from -% at <= MOST_DEAD) { pass false; }
+        pass (raw k_peek(b.process, at, small.at + 8i64, 8i64, pair)) == 8i64 && (raw get64(small, 0i64)) != (raw get64(small, 8i64));
+    }
+    TapeEvent:e = x.events[b.event];
+    for (int64:i in e.first_place...(e.first_place + e.place_count)) {
+        TapeWrite:w = x.writes[i];
+        if (at >= w.to && at -% w.to < (w.len =>! uint64) -% 7u64) { if ((raw get64(small, 0i64)) != (raw get64(Block{ at: w.at, len: w.len }, (at -% w.to) =>! int64))) { pass true; } }
+    }
+    pass false;
+};
+
+// --- places ---------------------------------------------------------------------------------------------------------------------------------
+
+// The first thing that's different: a register, MISSED_MEMORY with the address in `differs_at`, or SAME. `in_call`: both have begun a system
+// call.
+pub func:difference = int64(Live->:l, Tape->:x, int64:a, Standing:b, bool:in_call) never fails {
+    Block:u = Block{ at: x.work.at + 41728i64, len: REGS_LEN };
+    Block:v = Block{ at: x.work.at + 41984i64, len: REGS_LEN };
+    if (b.process == 0i64) { v = raw regs_in(x.events[b.event].before); }
+    if (!(raw get_regs(a, u)) || (b.process != 0i64 && !(raw get_regs(b.process, v)))) { pass U_RIP; }
+    uint64:pc = raw get64(u, U_RIP);
+    if (pc != (raw get64(v, U_RIP))) { pass U_RIP; }
+    // Nobody comes by a system call twice without an event in between. So that's the place, and memory says nothing more
+    Block:small = Block{ at: x.work.at + 42304i64, len: 16i64 };
+    bool:calls = in_call;
+    if (!calls && b.process != 0i64) { calls = (raw has_call_at(a, pc, small, raw pair_of(x))) || (raw has_call_at(b.process, pc, small, raw pair_of(x))); }
+    int64:other = raw other_register(u, v, calls);
+    if (other >= 0i64 || calls) { pass other; }
+    uint64:lives_from = raw live_from(u);
+    if (raw differs_again(x, a, b, lives_from)) { pass MISSED_MEMORY; }
+    pass is ((raw memory_apart(x, a, b, lives_from, 1i64, false)) == 0i64) : SAME : MISSED_MEMORY;
+};
+// In words.
+pub func:difference_said = string(Tape->:x, int64:what) never fails {
+    Buf:b = raw buf_new();
+    if (what == MISSED_MEMORY) { drop put(@b, "other memory at "); drop put_hex(@b, x.differs_at); pass raw buf_take(@b); }
+    drop put(@b, "another ");
+    string[27]:names = ["r15", "r14", "r13", "r12", "rbp", "rbx", "r11", "r10", "r9", "r8", "rax", "rcx", "rdx", "rsi", "rdi", "orig_rax", "rip", "cs", "eflags", "rsp", "ss", "fs_base", "gs_base", "ds", "es", "fs", "gs"];
+    drop put(@b, names[what / 8i64]);
+    pass raw buf_take(@b);
+};
+// Whether two processes that have the same event before them stand at the same place. `a` isn't behind `b`.
+pub func:same_state = bool(Live->:l, Tape->:x, int64:a, int64:b) never fails {
+    int64:what = raw difference(l, x, a, raw stands_as(b), false);
+    pass what == SAME || (what == MISSED_MEMORY && (raw is_closest(l, x, a, raw stands_as(b))));
+};
+
+// --- a look ahead ---------------------------------------------------------------------------------------------------------------------------
+
+fixed int64:MOST_APART = 65536i64;       // words: no processor leaves as many
+fixed int64:MOST_NOTED = 16i64;
+fixed int64:OFTEN_ENOUGH = 8i64;
+// Whether one of the words that were different at the first look changes each time that the copy comes by. Then it's no leftover but in use,
+// such as a counter, and the value that it has at the place is still to come.
+func:is_in_use = bool(Tape->:x, int64:copy) never fails {
+    Block:small = Block{ at: x.work.at + 42304i64, len: 16i64 };
+    for (int64:i in 0i64...x.apart.count) {
+        Apart:w = x.apart[i];
+        if ((raw k_peek(copy, w.at, small.at, 8i64, raw pair_of(x))) != 8i64) { continue; }
+        uint64:now = raw get64(small, 0i64);
+        x.apart[i] = Apart{ at: w.at, last_: now, changes: is (now == w.last_) : 0i64 : w.changes + 1i64 };
+        if (x.apart[i].changes >= OFTEN_ENOUGH) { pass true; }
+    }
+    pass false;
+};
+fixed int64:LONG_ENOUGH = 250000000i64;     // nanoseconds: what comes later than that isn't this place any more
+// `a` is at the address of `b` with the same registers, and has other memory. Whether that's as close as it gets before the next event.
+// `comes` in the tape says afterwards whether it's known to come exactly.
+pub func:is_closest = bool(Live->:l, Tape->:x, int64:a, Standing:b) never fails {
+    x.comes = false;
+    Block:regs = Block{ at: x.work.at + 43008i64, len: REGS_LEN };
+    if (!(raw get_regs(a, regs))) { pass false; }
+    drop list_clear(@x.apart);
+    x.notes_apart = true;
+    int64:least = raw memory_apart(x, a, b, raw live_from(regs), MOST_APART, true);
+    x.notes_apart = false;
+    if (least >= MOST_APART) { pass false; }
+    // Whoever has stopped it may still be asked for, and a call of ours takes its place
+    Block:news = Block{ at: x.work.at + 43264i64, len: 128i64 };
+    bool:has_news = (raw k_ptrace(PTRACE_GETSIGINFO, a, 0i64, news.at)) >= 0i64;
+    int64:copy = raw copy_of_task(l, x, a);
+    if (has_news) { discard(raw k_ptrace(PTRACE_SETSIGINFO, a, 0i64, news.at)); }
+    if (copy == 0i64) { pass false; }
+    bool:closer = raw comes_closer(l, x, copy, b, least);
+    drop end_copy(l, copy);
+    drop forget_memory(l);
+    pass !closer;
+};
+// What the program itself has at an address, where the copy may have a trap.
+func:own_byte = uint8(Tape->:x, Standing:b, uint64:at, Block:c) never fails {
+    // Who plays may have traps in its code. The program itself and those that stand somewhere have none
+    int64:process = is (b.process != 0i64) : b.process : x.task;
+    drop put8(c, 0i64, 204u8);
+    discard(raw k_peek(process, at, c.at, 1i64, raw pair_of(x)));
+    pass raw get8(c, 0i64);
+};
+func:time_now = int64(Tape->:x) never fails { pass raw k_nanoseconds(Block{ at: x.work.at + 32784i64, len: 16i64 }); };
+// Lets the copy go on. The word of waitpid, 0 if it's still at it when the time is over, or -1 if it's gone or nobody wants to wait.
+func:word_of_copy = int64(Live->:l, Tape->:x, int64:copy, int64:request, int64:until) never fails {
+    if ((raw k_ptrace(request, copy, 0i64, 0i64)) < 0i64) { pass 0i64 - 1i64; }
+    // Most of the time it has news at once
+    for (int64:turn in 0i64...200i64) { int64:who = raw k_wait(copy, l.words, WALL | WNOHANG); if (who == copy) { pass raw wait_word(l.words); } if (who < 0i64 && who != 0i64 - EINTR) { pass who; } }
+    while ((raw time_now(x)) < until) unbounded {                // ends with the time at the latest
+        if (x.asked.len > 0i64) { if ((raw asked_for(x.asked)) != 0i64) { pass 0i64 - 1i64; } }
+        int64:who = raw k_wait(copy, l.words, WALL | WNOHANG);
+        if (who == copy) { pass raw wait_word(l.words); }
+        if (who < 0i64 && who != 0i64 - EINTR) { pass who; }
+        discard(raw wait_for_any(l, 0i64 - 1i64, 1i64));
+    }
+    pass 0i64;
+};
+// Whether the copy comes by once more with the same registers before the next event, and has less that's different from `b` then.
+func:comes_closer = bool(Live->:l, Tape->:x, int64:copy, Standing:b, int64:least) never fails {
+    Block:regs = Block{ at: x.work.at + 43008i64, len: REGS_LEN };
+    Block:there = Block{ at: x.work.at + 43392i64, len: REGS_LEN };
+    Block:c = Block{ at: x.work.at + 43648i64, len: 16i64 };
+    Block:trap = Block{ at: x.work.at + 43664i64, len: 16i64 };
+    if (!(raw get_regs(copy, there))) { pass true; }
+    uint64:at = raw get64(there, U_RIP);
+    drop put8(trap, 0i64, 204u8);
+    int64:until = (raw time_now(x)) + LONG_ENOUGH;
+    while ((raw time_now(x)) < until) unbounded {                // ends with the time at the latest
+        uint8:own = raw own_byte(x, b, at, c);
+        discard(raw write_memory(l, copy, at, c, 0i64, 1i64));
+        int64:word = raw word_of_copy(l, x, copy, PTRACE_SYSEMU_SINGLESTEP, until);
+        if (word == STEP_DONE) {
+            discard(raw write_memory(l, copy, at, trap, 0i64, 1i64));
+            word = raw word_of_copy(l, x, copy, PTRACE_SYSEMU, until);
+            // Traps of others are taken away: they're nothing to the copy. Each round has one less
+            while (word == STEP_DONE) unbounded {
+                if (!(raw get_regs(copy, regs))) { pass true; }
+                uint64:pc = (raw get64(regs, U_RIP)) -% 1u64;
+                if (pc == at || (raw own_byte(x, b, pc, c)) == 204u8) { break; }
+                discard(raw write_memory(l, copy, pc, c, 0i64, 1i64));
+                drop put64(regs, U_RIP, pc);
+                discard(raw set_regs(copy, regs));
+                word = raw word_of_copy(l, x, copy, PTRACE_SYSEMU, until);
+            }
+            if (word == STEP_DONE && (raw get64(regs, U_RIP)) == at +% 1u64) {
+                drop put64(regs, U_RIP, at);
+                discard(raw set_regs(copy, regs));
+                if (!(raw same_regs(regs, there))) { continue; }
+                int64:n = raw memory_apart(x, copy, b, raw live_from(regs), least, true);
+                if (n < least) { x.comes = n == 0i64; pass true; }
+                if (raw is_in_use(x, copy)) { pass true; }
+                continue;
+            }
+        }
+        if (word == 0i64) { pass false; }
+        // The next event: a system call, or a signal that an instruction of its own brings about
+        Status:s = raw status_of(word);
+        if (word < 0i64 || s.told == Told.Exited || s.told == Told.Killed) { pass true; }
+        pass !(s.told == Told.SystemCall || (s.told == Told.Stopped && ((raw may_be_a_fault(s.code)) || own == 204u8)));
+    }
+    pass false;
+};

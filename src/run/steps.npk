@@ -73,6 +73,12 @@ func:is_outermost = bool(Desk->:d) never fails {
     if (!(raw step_out(d, d.frames[1i64].physical, @up))) { pass false; }
     pass up.regs[RIP].how == Kept.Unknown;
 };
+pub func:say_without_lines = NIL(Desk->:d, Named:function) never fails {
+    drop say(d, "Single stepping until exit from function ");
+    drop say(d, raw symbol_name(@d.s, @d.f, function.image, function.symbol));
+    drop say_line(d, ",\nwhich has no line number information.");
+    pass NIL;
+};
 pub func:begin_step = Begun_(Desk->:d) never fails {
     discard(raw has_frame(d, 0i64));
     int64:row = d.frames[1i64].physical;
@@ -166,7 +172,7 @@ func:has_called = bool(Desk->:d, uint64:pc_before, uint64:sp_before) never fails
     uint64:back = raw word_at(d, sp);
     pass back > pc_before && back -% pc_before <= 15u64;
 };
-func:word_at = uint64(Desk->:d, uint64:at) never fails {
+pub func:word_at = uint64(Desk->:d, uint64:at) never fails {
     Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
     if ((raw memory(d, at, b, 0i64, 8i64)) != 8i64) { pass 0u64; }
     pass raw get64(b, 0i64);
@@ -235,6 +241,7 @@ func:leave_handler = bool(Desk->:d) never fails {
 };
 // Whether one of the stops that were hit is a breakpoint. For who goes by instructions, what's watched shows where its own has led to.
 func:is_break_hit = bool(Desk->:d) never fails { for (int64:i in 0i64...d.run.hits.count) { if (raw is_break(d.s.stops[d.run.hits[i]].kind)) { pass true; } } pass false; };
+func:only_breaks_hit = bool(Desk->:d) never fails { for (int64:i in 0i64...d.run.hits.count) { if (!(raw is_break(d.s.stops[d.run.hits[i]].kind))) { pass false; } } pass true; };
 // One instruction. A signal that isn't worth a stop has all of its handler done in between; one that was there when the command
 // began, `goes_in`, leads into it.
 func:one_insn = bool(Desk->:d, bool:goes_in, bool:by_line) never fails {
@@ -251,7 +258,12 @@ func:one_insn = bool(Desk->:d, bool:goes_in, bool:by_line) never fails {
         drop list_push(@d.run.goals, raw goal_behind(home, sp +% 8u64));
         drop let_run(d, false, false);
         if (d.run.why != Why.Trap || (raw rip(d)) != home) { pass false; }
-        if (!(raw leave_handler(d))) { pass false; }
+        if (!(raw leave_handler(d))) {
+            // Back where the step began, its breakpoint counts once more and is no news
+            if (d.run.why != Why.Place || (raw rip(d)) != pc || !(raw only_breaks_hit(d))) { pass false; }
+            drop forget_hits(d);
+            d.run.why = Why.Step;
+        }
         // It came behind the instruction, or the handler says where to go on
         if ((raw rip(d)) != pc) { pass true; }
     }
@@ -337,11 +349,7 @@ pub func:step_line = bool(Desk->:d, StepKind:kind, Begun_->:b, bool:until_) neve
         b.low = n.address;
         b.high = n.address +% ((is (size <= 0i64) : 1i64 : size) =>! uint64);
         if (until_) { b.high = (raw rip(d)) +% 1u64; }
-        else {
-            drop say(d, "Single stepping until exit from function ");
-            drop say(d, raw symbol_name(@d.s, @d.f, n.image, n.symbol));
-            drop say_line(d, ",\nwhich has no line number information.");
-        }
+        else { drop say_without_lines(d, n); }
     }
     bool:goes_in = raw has_signal(d);
     bool:back = false;                                          // the last thing done was to come back from where a stub led to

@@ -38,6 +38,7 @@ use "./regions.npk".*;
 use "./printing.npk".*;
 use "./going_commands.npk".*;
 use "./stepping.npk".*;
+use "./tape_commands.npk".*;
 use "../live/libraries.npk".*;
 use "./script.npk".*;
 use "./threads.npk".*;
@@ -63,10 +64,12 @@ use "../front/mi.npk".*;
 use "../front/dap.npk".*;
 use "../live/wait.npk".*;
 use "../run/spaces.npk".*;
+use "../tape/changes.npk".*;
+use "../run/back.npk".*;
 
 // Commands that have parts, but mean something with other words behind them too.
 func:takes_words = bool(int64:id) pure never fails {
-    pass id == C_THREAD || id == C_FRAME || id == C_DELETE || id == C_ENABLE || id == C_ENABLE_BREAKPOINTS || id == C_DISABLE || id == C_SKIP || id == C_RECORD
+    pass id == C_THREAD || id == C_FRAME || id == C_RECORD_GOTO || id == C_RECORD_BTRACE || id == C_DELETE || id == C_ENABLE || id == C_ENABLE_BREAKPOINTS || id == C_DISABLE || id == C_SKIP || id == C_RECORD
         || id == C_SET || id == C_SHOW || id == C_INFO_FRAME || id == C_INFO_PROC || id == C_SELECT_FRAME || id == C_RECORD_FULL
         || id == C_EXPLORE || id == C_THREAD_APPLY || id == C_FRAME_APPLY || id == C_MAINTENANCE_WITH;
 };
@@ -342,6 +345,8 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
         if (first.len >= 3i64 && (raw begins("values", first))) { drop show_values(d, raw copy_of(raw from(words, at))); pass NIL; }
         if (first.len >= 4i64 && (raw begins("convenience", first))) { drop show_convenience(d); pass NIL; }
     }
+    drop tape_recovers(d);
+    if (d.run.backwards && (raw is_recording(d))) { if (raw backwards_command(d, m.id, words)) { pass NIL; } }
     if (raw script_command(d, m.id, words, l)) { pass NIL; }
     if (raw value_command(d, m.id, words)) { pass NIL; }
     if (raw stack_command(d, m.id, words)) { pass NIL; }
@@ -360,6 +365,7 @@ func:execute = NIL(Desk->:d, Line->:l) never fails {
     if (raw region_command(d, m.id, words)) { pass NIL; }
     if (raw going_command(d, m.id, words)) { pass NIL; }
     if (raw stepping_command(d, m.id, words)) { pass NIL; }
+    if (raw tape_command(d, m.id, words)) { pass NIL; }
     if (raw library_command(d, m.id, words)) { pass NIL; }
     if (raw probe_command(d, m.id, words)) { pass NIL; }
     if (m.id == C_CATCH_LOAD || m.id == C_TCATCH_LOAD) { drop catch_library(d, words, true, m.id == C_TCATCH_LOAD); pass NIL; }

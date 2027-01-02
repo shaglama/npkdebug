@@ -51,6 +51,7 @@ fixed int64:NR_PRCTL       = 157i64;
 fixed int64:NR_GETDENTS64  = 217i64;
 fixed int64:NR_FTRUNCATE   = 77i64;
 fixed int64:NR_TGKILL      = 234i64;
+fixed int64:NR_TGSIGQUEUE  = 297i64;
 fixed int64:NR_OPENAT      = 257i64;
 fixed int64:NR_ACCEPT4     = 288i64;
 fixed int64:NR_SIGNALFD4   = 289i64;
@@ -200,6 +201,8 @@ pub func:k_nanoseconds = int64(Block:b) never fails {
 pub func:k_alarm = int64(int64:seconds) never fails { pass raw ask(NR_ALARM, seconds, 0i64, 0i64, 0i64, 0i64); };
 pub func:k_kill = int64(int64:process, int64:signal) never fails { pass raw ask(NR_KILL, process, signal, 0i64, 0i64, 0i64); };
 pub func:k_tgkill = int64(int64:process, int64:task, int64:signal) never fails { pass raw ask(NR_TGKILL, process, task, signal, 0i64, 0i64); };
+// With a whole siginfo at `info`. The kernel refuses one that only it may say, and one of `kill`.
+pub func:k_tgqueue = int64(int64:process, int64:task, int64:signal, int64:info) never fails { pass raw ask(NR_TGSIGQUEUE, process, task, signal, info, 0i64); };
 
 // --- ourselves, and what we become -----------------------------------------------------------------------------------
 
@@ -270,6 +273,14 @@ pub func:k_processors = int64(Block:b) never fails {
     for (int64:i in 0i64...1024i64) { if (((raw get8(b, i / 8i64)) >> ((i % 8i64) =>! uint8) & 1u8) == 1u8) { n = n + 1i64; } }
     pass is (n < 1i64) : 1i64 : n;
 };
+// Those that a thread may run on, a bit for each. The answer is how many bytes the kernel has for that.
+pub func:k_processors_of = int64(int64:task, Block:b) never fails { pass raw ask(204i64, task, b.len, b.at, 0i64, 0i64); };
+pub func:k_let_run_on = int64(int64:task, Block:b, int64:len) never fails { pass raw ask(203i64, task, len, b.at, 0i64, 0i64); };                // sched_setaffinity
+// The one where we are.
+pub func:k_processor_now = int64(Block:b) never fails {
+    if ((raw ask(309i64, b.at, 0i64, 0i64, 0i64, 0i64)) < 0i64) { pass 0i64 - 1i64; }
+    pass (raw get32(b, 0i64)) => int64;
+};
 pub func:k_sleep = NIL(int64:ms, Block:b) never fails {
     drop put_int(b, 0i64, ms / 1000i64);
     drop put_int(b, 8i64, (ms % 1000i64) * 1000000i64);
@@ -277,7 +288,6 @@ pub func:k_sleep = NIL(int64:ms, Block:b) never fails {
     if (r.is_error) { }
     pass NIL;
 };
-
 // Two ends in the first two words of `b`: read, write.
 pub func:k_pipe = int64(Block:b) never fails { pass raw ask(NR_PIPE2, b.at, 524288i64, 0i64, 0i64, 0i64); };
 // Two ends that both can read and write, in the first two words of `b`.
