@@ -34,6 +34,7 @@ use "../cmd/proc.npk".*;
 use "./run_store.npk".*;
 use "./going.npk".*;
 use "./forks.npk".*;
+use "./amid.npk".*;
 use "./spaces.npk".*;
 use "../io/names.npk".*;
 use "../expr/eval.npk".*;
@@ -82,13 +83,15 @@ func:call_untaped = Done_(Desk->:d, int64:number, int64[6]:args) never fails {
     Done_:none = Done_{ good: false, value: 0i64, made: 0i64 };
     ThreadId:t = d.s.here_thread;
     int64:task = d.s.threads[t.i].task;
+    Amid:amid_ = raw out_of_call(d);
+    if (!amid_.good) { pass none; }
     List<RegBytes>:kept = raw keep_all(d, t);
     uint64:pc = kept[RIP].first;
     Block:room = raw block_new(16i64);
     defer { drop block_free(@room); }
-    if ((raw t_read(@d.s, @d.g, d.s.here_process, pc, room, 0i64, 2i64)) != 2i64) { pass none; }
+    if ((raw t_read(@d.s, @d.g, d.s.here_process, pc, room, 0i64, 2i64)) != 2i64) { if (amid_.again) { drop into_call_again(d, t); } pass none; }
     drop put16(room, 8i64, 1295u16);                             // 0f 05
-    if ((raw t_write(@d.s, @d.g, d.s.here_process, pc, room, 8i64, 2i64)) != 2i64) { pass none; }
+    if ((raw t_write(@d.s, @d.g, d.s.here_process, pc, room, 8i64, 2i64)) != 2i64) { if (amid_.again) { drop into_call_again(d, t); } pass none; }
     drop put_register(d, t, RAX, number);
     drop put_register(d, t, ORIG_RAX, 0i64 - 1i64);
     int64[6]:places = [RDI, RSI, RDX, R8 + 2i64, R8, R8 + 1i64];
@@ -113,6 +116,7 @@ func:call_untaped = Done_(Desk->:d, int64:number, int64[6]:args) never fails {
     discard(raw t_write(@d.s, @d.g, d.s.here_process, pc, room, 0i64, 2i64));
     drop put_back(d, t, @kept);
     if (wait_) { drop signals_come(@d.g.live, task, blocked); }
+    if (amid_.again) { drop into_call_again(d, t); }
     d.s.threads[t.i].signal = signal;
     if (r.made != 0i64) {
         // The copy has our instruction too, and the registers of the call
@@ -129,6 +133,7 @@ func:call_untaped = Done_(Desk->:d, int64:number, int64[6]:args) never fails {
         d.s.threads[o.i].signal = 0i64;
         discard(raw t_write(@d.s, @d.g, p, pc, room, 0i64, 2i64));
         drop put_back(d, o, @kept);
+        if (amid_.again) { drop into_call_again(d, o); }
         drop memory_is_new(@d.g.live);
         r.made = p.i;
     }
@@ -259,9 +264,11 @@ func:checkpoint = NIL(Desk->:d) never fails {
     if (raw is_from_file(d)) { drop wrong(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass NIL; }
     if ((raw memory_is_shut(d, raw register_of(d, d.s.here_thread, RIP), 2i64)) || (raw register_is_shut(d, RIP))) { pass NIL; }
     if ((raw threads_alive(d)) > 1i64) { drop wrong(d, Code.RunCall, "checkpoint: can't checkpoint multiple threads."); pass NIL; }
+    if (raw is_sworn(d.s.processes[d.s.here_process.i].id)) { drop wrong(d, Code.RunCall, "checkpoint: the program has given up system calls (seccomp), and to make a copy of itself could end it."); pass NIL; }
     int64:number = raw inferior_number(d);
     int64[6]:args = [COPY_OF_US, 0i64, 0i64, 0i64, 0i64, 0i64];
     Done_:r = raw call_there(d, NR_CLONE_, args);
+    if (d.failed) { pass NIL; }
     if (r.made == 0i64) { drop wrong(d, Code.RunCall, "checkpoint: the program can't make a copy of itself."); pass NIL; }
     ProcId:p = ProcId{ i: r.made };
     int64:id = 0i64;

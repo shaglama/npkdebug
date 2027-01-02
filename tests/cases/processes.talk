@@ -143,6 +143,88 @@ Catchpoint 1 (vfork)
 Num     Type           Disp Enb Address    What
 1       catchpoint     keep y              vfork
 
+== a_function_called_at_a_fork
+program: family
+differs: C the result of the program's own fork gets lost
+>> catch fork
+>> run
+> print child(1)
+[Detaching after fork from child process {n}]
+$1 = 4
+> print $rax > 0
+$2 = 1
+> continue
+6 10
+[Inferior 1 (process {n}) exited normally]
+
+== a_function_called_at_a_vfork
+program: lends
+differs: C the child runs on the same stack, and overwrites the function's part of it
+>> catch vfork
+>> run
+> print second(1)
+! The program waits for its child (vfork), and can do nothing else till then.
+> checkpoint
+! The program waits for its child (vfork), and can do nothing else till then.
+>> continue
+> continue
+[Detaching after vfork from child process {n}]
+3 8 2
+[Inferior 1 (process {n}) exited normally]
+
+== a_function_called_at_a_system_call
+program: family
+differs: C the program's own system call isn't done any more
+>> catch syscall write
+>> run
+> print parent(1)
+$1 = -12
+> print $rax
+$2 = -38
+> continue
+-3 10
+
+Catchpoint 1 (returned from syscall write), {addr} in ?? () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> continue
+[Inferior 1 (process {n}) exited normally]
+
+== a_checkpoint_at_a_system_call
+program: family
+differs: C the program's own system call isn't done any more
+>> catch syscall write
+>> run
+> checkpoint
+> continue
+-3 10
+
+Catchpoint 1 (returned from syscall write), {addr} in ?? () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> delete
+> continue
+[Inferior 1 (process {n}) exited normally]
+[Switching to process {n}]
+
+== a_program_that_may_do_nothing_else
+program: sworn
+differs: C gdb has the program do what ends it
+>> catch syscall write
+>> run
+> print twice(4)
+! The program is about to do a system call, and has given up others (seccomp). So it can do nothing else here.
+> checkpoint
+! checkpoint: the program has given up system calls (seccomp), and to make a copy of itself could end it.
+> continue
+one
+
+Catchpoint 1 (returned from syscall write), {addr} in ?? () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> print twice(4)
+$1 = 8
+> checkpoint
+! checkpoint: the program has given up system calls (seccomp), and to make a copy of itself could end it.
+> delete
+> continue
+two
+[Inferior 1 (process {n}) exited normally]
+
 == kill_ends_it
 program: calls
 >> break leaf

@@ -730,6 +730,11 @@ PLANTED = [
     ("src/dwarf/types.npk", "    if (d.s.types[plain.i].kind == TypeKind.Enumeration) { drop read_parts(d, plain); }\n    pass d.s.types[plain.i].has_sign;", "    pass d.s.types[plain.i].has_sign;", "talks enums"),
     ("src/cmd/going_commands.npk", "        if (t.afterwards == Afterwards.Delete) { continue; }\n", "", "gates"),
     ("src/run/going.npk", "OFTEN_ENOUGH = 3i64", "OFTEN_ENOUGH = 3000000000i64", "stress storm"),
+    # WP-19: amid a system call
+    ("src/run/amid.npk", "        drop set_register(d, t, RIP, pc -% CALL_LEN);\n", "", "cases"),
+    ("src/run/amid.npk", "if (raw is_sworn(id)) {", "if (false) {", "cases"),
+    ("src/run/amid.npk", "if (event == PTRACE_EVENT_VFORK) {", "if (false) {", "cases"),
+    ("src/run/amid.npk", "drop set_register(d, t, RAX, number =>! uint64);", "", "cases"),
 ]
 
 

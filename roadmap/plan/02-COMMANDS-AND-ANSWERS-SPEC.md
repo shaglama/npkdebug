@@ -152,6 +152,11 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:who_works_a_condition_out` | D | `info conditions`: who works each condition out, and if it isn't the program, why not. |
 | `case:the_breakpoint_that_was_hit` | A | `$_hit_bpnum` is the number of a breakpoint at the same place whose condition was false, if that one comes first. |
 | `case:what_does_not_count_is_not_asked` | A | `0 && w == 1` is an error if `w` was optimized out, though C doesn't look at the right side then. A breakpoint with such a condition stops each time. `sizeof` of a member fails in the same way. |
+| `case:a_function_called_at_a_fork` | C | After `catch fork`, gdb calls the function while the program is still on its way back from `fork`. The number of the child gets lost, and the program takes -38 for it. `npkdebug` has the program come back first. |
+| `case:a_function_called_at_a_vfork` | C | The child of `vfork` runs on the same stack, and its parent waits. gdb puts the function there all the same, and the program crashes. `npkdebug` says that it has to wait. |
+| `case:a_function_called_at_a_system_call` | C | After `catch syscall`, the program is about to do a system call. gdb calls the function, and that system call is never done. `npkdebug` has it begin once more afterwards. |
+| `case:a_checkpoint_at_a_system_call` | C | The same with `checkpoint`. |
+| `case:a_program_that_may_do_nothing_else` | C | The program has given up system calls (seccomp), and one of ours would be its end. `npkdebug` refuses. |
 | `case:a_recording_is_kept_in_a_file` | C | `continue` and steps at the end of a recording that comes from a file: gdb ends with a fault of its own (17.1). `npkdebug` says that this is the end. |
 | `case:a_recording_from_a_file_does_nothing_for_real` | D | In both, a recording from a file can only be looked at. `npkdebug` says so when somebody changes a variable or calls a function. |
 | `case:a_recording_opens_without_its_program` | D | The file is npkdebug's own. It has the program's name and its memory, libraries included, so nothing else has to be given. gdb needs the program, and keeps a core file with what each instruction changed. |
