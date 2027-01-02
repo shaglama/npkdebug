@@ -221,3 +221,104 @@ $1 = 0
 > info signals SIG32
 Signal        Stop	Print	Pass to program	Description
 SIG32         No	No	Yes		Real-time event 32
+
+== steps_leave_no_trap_flag_in_what_the_program_has_pushed
+program: flagged
+differs: A the program is stopped by gdb's trap flag, for it has put back what it found among its flags
+>> break 14
+>> run
+> stepi 4
+{addr}	14	        __asm__ volatile("pushfq\n\tpopq %0\n\tpushq %0\n\tpopfq\n\tnop" : "=r"(flags) : : "cc");
+>> delete
+> tbreak 20
+Temporary breakpoint 2 at {addr}: file flagged.c, line 20.
+> continue
+the flag was clear
+
+Temporary breakpoint 2, main () at flagged.c:20
+20	    __asm__ volatile("pushfq\n\torl $0x100, (%%rsp)\n\tpopfq\n\tnop\n\tnop\n\tnop\n\tpushfq\n\tandl $~0x100, (%%rsp)\n\tpopfq" : : : "cc", "memory");
+> print seen & 0x100
+$1 = 0
+
+== a_program_sets_its_trap_flag_itself
+program: flagged
+differs: A the trap ends the program, for gdb has cost it its handler
+>> handle SIGTRAP nostop noprint pass
+>> break 20
+>> run
+> stepi 3
+{addr}	20	    __asm__ volatile("pushfq\n\torl $0x100, (%%rsp)\n\tpopfq\n\tnop\n\tnop\n\tnop\n\tpushfq\n\tandl $~0x100, (%%rsp)\n\tpopfq" : : : "cc", "memory");
+> print $eflags & 0x100
+$1 = 256
+> stepi 2
+trapped (s={*}) at flagged.c:8
+8	static void trapped(int s) { traps++; }
+> print $eflags & 0x100
+$2 = 0
+> bt 1
+#0  trapped (s={*}) at flagged.c:8
+> finish
+<signal handler called>
+> print $eflags & 0x100
+$3 = 0
+> print traps
+$4 = 1
+> advance 21
+{addr} in main () at flagged.c:20
+20	    __asm__ volatile("pushfq\n\torl $0x100, (%%rsp)\n\tpopfq\n\tnop\n\tnop\n\tnop\n\tpushfq\n\tandl $~0x100, (%%rsp)\n\tpopfq" : : : "cc", "memory");
+> print traps
+$5 = 1
+> print $eflags & 0x100
+$6 = 256
+> continue
+6 traps, and then 8
+[Inferior 1 (process {n}) exited normally]
+
+== a_trap_in_the_code_is_a_signal_for_the_program
+program: flagged
+differs: A the trap ends the program
+>> handle SIGTRAP nostop noprint pass
+>> break 22
+>> break 24
+>> run
+> print traps
+$1 = 6
+> stepi
+23	    __asm__ volatile("int3");
+> print traps
+$2 = 7
+> break 23
+Breakpoint 3 at {addr}: file flagged.c, line 23.
+> next
+Breakpoint 2, main () at flagged.c:24
+24	    printf("%d traps, and then %d\n", first, traps);
+> print traps
+$3 = 8
+> continue
+6 traps, and then 8
+[Inferior 1 (process {n}) exited normally]
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in main at flagged.c:22
+	breakpoint already hit 1 time
+2       breakpoint     keep y   {addr} in main at flagged.c:24
+	breakpoint already hit 1 time
+3       breakpoint     keep y   {addr} in main at flagged.c:23
+
+== a_breakpoint_lies_on_a_trap_of_the_program
+program: flagged
+differs: A the trap ends the program
+>> handle SIGTRAP nostop noprint pass
+>> break 22
+>> break 23
+>> run
+> print traps
+$1 = 6
+> continue
+Breakpoint 2, main () at flagged.c:23
+23	    __asm__ volatile("int3");
+> print traps
+$2 = 7
+> continue
+6 traps, and then 8
+[Inferior 1 (process {n}) exited normally]

@@ -171,7 +171,7 @@ pub func:hash_of_text = uint64(string:n) never fails {
 // --- going over units ------------------------------------------------------------------------------------------------------------------
 
 #[derive(Copy)]
-struct:Later = { int64:row; int64:target; };                   // a definition whose name is said by another entry
+struct:Later = { int64:row; int64:target; bool:no_place; };   // a definition whose name is said by another entry, and a variable that has no place
 #[derive(Copy)]
 struct:Inside = { int64:from_; int64:to; int64:row; };         // what lies in a namespace or a class
 #[derive(Copy)]
@@ -212,7 +212,7 @@ func:add_row = NIL(Scan->:c, uint64:hash, NameKind:kind, uint64:flags, int64:at,
 };
 
 #[derive(Copy)]
-enum:What = { Other; Function; Variable; Type; Tag; Enum; Constant; Space; Member; };
+enum:What = { Other; Function; Variable; Type; Tag; Enum; Constant; Space; Member; Alias; };
 
 func:what_is = What(int64:tag) pure never fails {
     uint64:t = tag =>! uint64;
@@ -224,6 +224,7 @@ func:what_is = What(int64:tag) pure never fails {
     if (t == TAG_ENUMERATOR) { pass What.Constant; }
     if (t == TAG_NAMESPACE || t == TAG_MODULE) { pass What.Space; }
     if (t == TAG_MEMBER) { pass What.Member; }
+    if (t == TAG_IMPORTED_DECLARATION) { pass What.Alias; }
     pass What.Other;
 };
 
@@ -241,9 +242,10 @@ func:is_nowhere_at_all = bool(Dwarf->:d, Unit->:u, Saying:place) never fails {
     uint64:i = raw r_uleb(x, @r);
     pass r.at == x.len && !r.bad && (raw is_dropped(raw indexed_address(d, u, i)));
 };
+pub func:is_assembler = bool(uint64:language) pure never fails { pass language == LANG_MIPS_ASSEMBLER || language == LANG_ASSEMBLY; };
 pub func:is_c = bool(uint64:language) pure never fails {
     pass language == LANG_C || language == LANG_C89 || language == LANG_C99 || language == LANG_C11 || language == LANG_C17
-        || language == LANG_MIPS_ASSEMBLER || language == LANG_ASSEMBLY || language == 0u64;
+        || (raw is_assembler(language)) || language == 0u64;
 };
 
 // Goes over the units from `first` up to in front of `ends`. It reads and changes nothing but `c`.
@@ -311,6 +313,7 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
                 else if (x == AT_DECLARATION) { declared = (raw read_said(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
                 else if (x == AT_EXTERNAL) { is_global = (raw read_said(d, @u, b, section, @r, form, p.constant)).number != 0u64; }
                 else if (x == AT_SPECIFICATION || x == AT_ABSTRACT_ORIGIN) { Saying:v = raw read_said(d, @u, b, section, @r, form, p.constant); if (v.what == Said.Entry && v.number < (section.len =>! uint64)) { target = v.number =>! int64; } }
+                else if (x == AT_IMPORT && what == What.Alias) { Saying:v = raw read_said(d, @u, b, section, @r, form, p.constant); if (v.what == Said.Entry && v.number < (section.len =>! uint64)) { target = v.number =>! int64; } }
                 else if (x == AT_SIBLING) { Saying:v = raw read_said(d, @u, b, section, @r, form, p.constant); if (v.what == Said.Entry && v.number <= (u.ends =>! uint64)) { next = v.number =>! int64; } }
                 else if (x == AT_LOW_PC) { if (!(raw is_dropped((raw read_said(d, @u, b, section, @r, form, p.constant)).number))) { has_code = true; } }
                 else if (x == AT_LOCATION) { if (raw is_nowhere_at_all(d, @u, raw read_said(d, @u, b, section, @r, form, p.constant))) { dropped = true; } else { has_place = true; } }
@@ -323,6 +326,12 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
                 }
             }
             if (r.bad) { break; }
+            // Clang's way to say that a variable has another name. A namespace can have one too, and that's looked up elsewhere
+            if (what == What.Alias) {
+                if (name.what == Said.Text && name.len > 0i64 && (raw is_variable_at(@c.kinds, t, b, @u, target))) { drop add_row(c, raw hash_of_name(raw said_bytes(name)), NameKind.Variable, base_flags | NAME_GLOBAL, at, here_.row, i); }
+                if (a.children) { drop skip_children(b, @r, @c.kinds, t, @u); }
+                continue;
+            }
             // In C, what goes by another name for the linker goes by that one
             if (for_linker.what == Said.Text && for_linker.len > 0i64) { name = for_linker; }
             NameKind:kind = NameKind.Function;
@@ -348,7 +357,7 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
                 row = c.count;
                 drop add_row(c, raw hash_of_name(raw said_bytes(name)), kind, flags, at, in_row, i);
                 // `struct Outer::Inner { ... };` stands outside, and is declared inside
-                if (kind == NameKind.Tag && target >= 0i64) { drop list_push(@c.later, Later{ row: row, target: target }); }
+                if (kind == NameKind.Tag && target >= 0i64) { drop list_push(@c.later, Later{ row: row, target: target, no_place: false }); }
             }
             else if (what == What.Space && name.what == Said.Nothing) {
                 // An unnamed namespace, whose names stand for themselves in their own file
@@ -358,7 +367,7 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
             else if (counts && target >= 0i64 && name.what == Said.Nothing) {
                 row = c.count;
                 drop add_row(c, 0u64, kind, flags, at, in_row, i);
-                drop list_push(@c.later, Later{ row: row, target: target });
+                drop list_push(@c.later, Later{ row: row, target: target, no_place: what == What.Variable && !has_place });
             }
             if (!a.children) { continue; }
             if (goes_in) {
@@ -375,6 +384,13 @@ pub func:scan_units = NIL(List<Unit>->:units, int64:base, Dwarf->:d, int64:first
     pass NIL;
 };
 
+func:is_variable_at = bool(Abbrevs->:kinds, AbbrevTable:t, uint8[]:b, Unit->:u, int64:at) never fails {
+    if (at < u.first_entry || at >= u.ends) { pass false; }
+    Cur:r = raw cur_of(b, at, u.ends);
+    int64:n = raw abbrev_row(kinds, t, raw r_uleb(b, @r));
+    if (n < 0i64) { pass false; }
+    pass (raw what_is(kinds.rows[n].tag => int64)) == What.Variable;
+};
 func:skip_parts = NIL(uint8[]:b, Cur->:r, Abbrevs->:kinds, Abbrev:a, int64:o, int64:version) never fails {
     if (a.len >= 0i32) { drop skip(r, a.len => int64); pass NIL; }
     int64:first = a.first => int64;
@@ -432,6 +448,7 @@ func:name_later = NIL(Dwarf->:d, Unit->:u, Block:section, uint8[]:b, AbbrevTable
         // Which of its names counts
         uint64:named_by = AT_NAME;
         if (raw is_c(u.language)) { for (int64:k in first...(first + (a.count => int64))) { if ((c.kinds.parts[k].attribute => int64) =>! uint64 == AT_LINKAGE_NAME) { named_by = AT_LINKAGE_NAME; } } }
+        bool:named = false;
         for (int64:k in first...(first + (a.count => int64))) {
             AbbrevPart:p = c.kinds.parts[k];
             Saying:v = raw read_said(d, u, b, section, @r, (p.form => int64) =>! uint64, p.constant);
@@ -443,12 +460,17 @@ func:name_later = NIL(Dwarf->:d, Unit->:u, Block:section, uint8[]:b, AbbrevTable
                 int64:to = l.row * ROW_LEN;
                 drop put64(c.rows, to, raw hash_of_name(raw said_bytes(v)));
                 drop put64(c.rows, to + 16i64, ((in_row + 1i64) =>! uint64) << 32u64 | ((raw get64(c.rows, to + 16i64)) & 4294967295u64));
-                pass NIL;
+                named = true;
             }
             uint64:x = (p.attribute => int64) =>! uint64;
+            // One that everybody sees lies where another one does: `extern int x; extern int x __attribute__((alias("y")));`
+            if (x == AT_EXTERNAL && l.no_place && v.number != 0u64) {
+                int64:flags_at = (l.row * ROW_LEN) + 8i64;
+                drop put64(c.rows, flags_at, (raw get64(c.rows, flags_at)) | ((NAME_GLOBAL | NAME_DECLARED) << 51u64));
+            }
             if ((x == AT_SPECIFICATION || x == AT_ABSTRACT_ORIGIN) && v.what == Said.Entry && v.number < (section.len =>! uint64)) { next = v.number =>! int64; }
         }
-        if (next < 0i64) { pass NIL; }
+        if (named || next < 0i64) { pass NIL; }
         target = next;
     }
     pass NIL;

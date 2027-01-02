@@ -43,6 +43,7 @@ use "../lang/language.npk".*;
 use "../io/calls.npk".*;
 use "../live/interrupts.npk".*;
 use "../run/forks.npk".*;
+use "../run/amid.npk".*;
 use "../run/spaces.npk".*;
 use "../tape/changes.npk".*;
 
@@ -71,10 +72,12 @@ func:ready_argument = ValueId(Desk->:d, ValueId:given, TypeId:wanted) never fail
 
 fixed int64[6]:WHOLE_REGS = [RDI, RSI, RDX, RCX, 8i64, 9i64];
 
-// Keeps all registers, and says where: the number of the call.
+// Keeps all registers, and says where: the number of the call. -1, with an error, if the program can't call anything now.
 func:keep_registers = int64(Desk->:d) never fails {
+    Amid:a = raw out_of_call(d);
+    if (!a.good) { pass 0i64 - 1i64; }
     for (int64:i in 0i64...REG_COUNT) { drop list_push(@d.run.call_regs, raw t_register(@d.s, @d.g, d.s.here_thread, i)); }
-    drop list_push(@d.run.calls, OpenCall{ home: 0u64, sp: 0u64, by: d.s.here_thread, type: NO_TYPE, memory_at: 0u64, told_at: d.s.threads[d.s.here_thread.i].told_at, signal: d.s.threads[d.s.here_thread.i].signal });
+    drop list_push(@d.run.calls, OpenCall{ home: 0u64, sp: 0u64, by: d.s.here_thread, type: NO_TYPE, memory_at: 0u64, told_at: d.s.threads[d.s.here_thread.i].told_at, signal: d.s.threads[d.s.here_thread.i].signal, again: a.again });
     pass d.run.calls.count - 1i64;
 };
 // Puts everything back to what it was in front of a call, and forgets it with those inside of it.
@@ -89,6 +92,7 @@ pub func:end_call = NIL(Desk->:d, int64:k) never fails {
         if (now.first == was.first && now.second == was.second && now.third == was.third && now.fourth == was.fourth) { continue; }
         discard(raw t_set_register(@d.s, @d.g, d.s.here_thread, i, was));
     }
+    if (d.run.calls[k].again) { drop into_call_again(d, d.s.here_thread); }
     d.s.threads[d.s.here_thread.i].signal = d.run.calls[k].signal;
     // The breakpoint whose condition this was doesn't count once more
     d.s.threads[d.s.here_thread.i].told_at = d.run.calls[k].told_at;
@@ -108,7 +112,7 @@ func:set_reg = NIL(Desk->:d, int64:reg, uint64:v) never fails {
 // The result of a function that has just returned, or that's about to. `memory_at` is where a large one was put.
 pub func:returned_value = ValueId(Desk->:d, TypeId:t, uint64:memory_at) never fails {
     TypeId:p = raw plain_type(d, t);
-    if (d.s.types[p.i].kind == TypeKind.Void) { pass raw nothing_value(d); }
+    if (d.s.types[p.i].kind == TypeKind.Void) { pass raw zero_value(d, t); }
     int64:size = raw type_size(d, t);
     Classes:c = raw classes_of(d, t);
     if (c.first == Class.Memory) { ValueId:v = raw value_at(d, t, memory_at); if (!(raw fetched(d, v))) { pass NO_VALUE; } d.vals.more[v.i].returned = true; pass v; }
@@ -229,7 +233,7 @@ pub func:placed_object = ValueId(Desk->:d, ValueId:v) never fails {
 // A call that takes objects by their places gets copies of them, made and ended by their classes, as the program itself would do it.
 func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<ValueId>->:given) never fails {
     TypeId:ft = raw plain_type(d, raw value_type(d, f));
-    bool:unknown = (raw is_bare_code(d, ft)) || d.types.more[ft.i].no_words;
+    bool:unknown = (raw gives_unknown(d, ft)) || d.types.more[ft.i].no_words;
     int64:count = is (unknown) : 0i64 : raw part_count(d, ft);
     bool:some = false;
     for (int64:i in 0i64...(is (count < (<-given).count) : count : (<-given).count)) { if (raw goes_by_place(d, (raw type_part(d, ft, i)).type, 0i64)) { some = true; } }
@@ -310,7 +314,7 @@ func:called_untaped = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, 
     if (!(raw can_call(d))) { drop no_look(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass NO_VALUE; }
     if (!(raw is_on(d, S_MAY_CALL_FUNCTIONS))) { drop wrong(d, Code.RunCall, "Cannot call functions in the program: may-call-functions is off."); pass NO_VALUE; }
     TypeId:ft = raw plain_type(d, raw value_type(d, f));
-    bool:unknown = (raw is_bare_code(d, ft)) || d.types.more[ft.i].no_words;
+    bool:unknown = (raw gives_unknown(d, ft)) || d.types.more[ft.i].no_words;
     int64:count = is (unknown) : 0i64 : raw part_count(d, ft);
     if ((<-given).count < count) { drop wrong(d, Code.ExprTypes, "Too few arguments in function call."); pass NO_VALUE; }
     // Values of this command stay: whatever the program does on the way has others
@@ -326,6 +330,7 @@ func:called_untaped = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, 
     // Its arguments and where it comes back to are written before it begins
     if ((raw memory_is_shut(d, (raw register_of(d, d.s.here_thread, RSP)) -% 8u64, 8i64)) || (raw register_is_shut(d, RSP))) { pass NO_VALUE; }
     int64:own = raw keep_registers(d);
+    if (own < 0i64) { pass NO_VALUE; }
     uint64:sp = (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first;
     sp = raw free_below(d, sp);
     // Where the function comes back to: a place on the stack that's nobody's. Coming there stops the program, whether it may run
@@ -414,7 +419,7 @@ func:called_untaped = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, 
     drop set_pc(d, d.s.here_thread, target);
     drop forget_frames(d);
     ThreadId:who = d.s.here_thread;
-    d.run.calls[own] = OpenCall{ home: home, sp: sp, by: who, type: back_, memory_at: memory_at, told_at: d.run.calls[own].told_at, signal: d.s.threads[who.i].signal };
+    d.run.calls[own] = OpenCall{ home: home, sp: sp, by: who, type: back_, memory_at: memory_at, told_at: d.run.calls[own].told_at, signal: d.s.threads[who.i].signal, again: d.run.calls[own].again };
     d.s.threads[who.i].signal = 0i64;
     // A condition may call a function while the program runs for something else, and that goes on afterwards
     Going_:outer = raw keep_going(d);

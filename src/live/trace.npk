@@ -118,14 +118,19 @@ pub func:read_signal = bool(Live->:l, int64:task) never fails {
     if (l.said_signal != 0i64 && task == l.said_for) { drop block_copy(l.words, W_SIGNAL, Block{ at: l.said_signal, len: 128i64 }, 0i64, 128i64); pass true; }
     pass (raw k_ptrace(PTRACE_GETSIGINFO, raw actor_of(l, task), 0i64, l.words.at + W_SIGNAL)) >= 0i64;
 };
-// For a few instructions of a stopped thread no signal comes in between, but for those that an instruction brings about: the kernel
-// would end the program for these. `had` is what it blocks itself, for `signals_come`. False if that can't be said.
-fixed int64:BROUGHT_ABOUT = 1073743064i64;                    // ILL, TRAP, BUS, FPE, SEGV, SYS
-pub func:signals_wait = bool(Live->:l, int64:task, uint64->:had) never fails {
+// Which signals a stopped thread has blocked, the first one in the lowest bit. False if that can't be said.
+pub func:blocked_signals = bool(Live->:l, int64:task, uint64->:had) never fails {
     Block:b = raw block_new(8i64);
     defer { drop block_free(@b); }
     if ((raw k_ptrace(PTRACE_GETSIGMASK, task, 8i64, b.at)) < 0i64) { pass false; }
     (<-had) = raw get64(b, 0i64);
+    pass true;
+};
+// For a few instructions of a stopped thread no signal comes in between, but for those that an instruction brings about: the kernel
+// would end the program for these. `had` is what it blocks itself, for `signals_come`. False if that can't be said.
+fixed int64:BROUGHT_ABOUT = 1073743064i64;                    // ILL, TRAP, BUS, FPE, SEGV, SYS
+pub func:signals_wait = bool(Live->:l, int64:task, uint64->:had) never fails {
+    if (!(raw blocked_signals(l, task, had))) { pass false; }
     drop signals_come(l, task, ~(BROUGHT_ABOUT =>! uint64));
     pass true;
 };

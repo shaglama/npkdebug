@@ -202,7 +202,11 @@ pub func:stop_places = List<Spot>(Desk->:d, List<Spot>->:spots, int64:line) neve
         if (x.by_address) { drop add_place(d, @out, x, x.address, NO_DIE); continue; }
         if (!x.by_line) {
             if (x.folded) { drop add_place(d, @out, x, x.address, x.entry); continue; }
-            if (x.address != 0u64) { drop add_place(d, @out, x, raw after_prologue(d, x.address), (raw function_here(d, raw here_at(d, x.address))).entry); }
+            if (x.address == 0u64) { continue; }
+            DieRef:named = (raw function_here(d, raw here_at(d, x.address))).entry;
+            // In assembly a place may have several names, and each is a function of its own. Then it's the one that was said
+            if (x.entry.of.i != 0i64 && (x.entry.of.i != named.of.i || x.entry.at != named.at)) { if ((raw spot_of_entry(d, x.debug, x.entry)).address == x.address) { named = x.entry; } }
+            drop add_place(d, @out, x, raw after_prologue(d, x.address), named);
             continue;
         }
         if (x.address == 0u64) { continue; }                    // only its text is known

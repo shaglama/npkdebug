@@ -730,6 +730,28 @@ PLANTED = [
     ("src/dwarf/types.npk", "    if (d.s.types[plain.i].kind == TypeKind.Enumeration) { drop read_parts(d, plain); }\n    pass d.s.types[plain.i].has_sign;", "    pass d.s.types[plain.i].has_sign;", "talks enums"),
     ("src/cmd/going_commands.npk", "        if (t.afterwards == Afterwards.Delete) { continue; }\n", "", "gates"),
     ("src/run/going.npk", "OFTEN_ENOUGH = 3i64", "OFTEN_ENOUGH = 3000000000i64", "stress storm"),
+    # WP-19 and WP-25: amid a system call, the program's own trap flag, and functions of an assembler
+    ("src/run/amid.npk", "        drop set_register(d, t, RIP, pc -% CALL_LEN);\n", "", "cases"),
+    ("src/run/amid.npk", "if (raw is_sworn(id)) {", "if (false) {", "cases"),
+    ("src/run/amid.npk", "if (event == PTRACE_EVENT_VFORK) {", "if (false) {", "cases"),
+    ("src/run/amid.npk", "drop set_register(d, t, RAX, number =>! uint64);", "", "cases"),
+    ("src/run/going.npk", "if (kind == PUSHES_FLAGS && sp != now", "if (false && sp != now", "cases"),
+    ("src/run/going.npk", "if (back && !has_now) { drop set_trap_flag(d, t, true); }", "", "cases"),
+    ("src/run/going.npk", "{ drop clear_trap_flag_at(d, t, (raw register_of(d, t, RSP)) +% 8u64 +% FLAGS_IN_FRAME); pass NIL; }", "{ pass NIL; }", "cases"),
+    ("src/run/going.npk", "        if (!stepping && !is_own && (raw wants_trap(d, t, pc -% 1u64))) {", "        if (!is_own && (raw wants_trap(d, t, pc -% 1u64))) {", "cases"),
+    ("src/run/going.npk", "&& d.g.tape.mode != TapeMode.Records)) { pass NIL; }", ")) { pass NIL; }", "cases"),
+    ("src/run/going.npk", "is (stepping) : code == SI_KERNEL :", "is (stepping) : false :", "cases"),
+    ("src/tape/player.npk", "if (!over && (raw traps_by_itself(l, x, b))) {", "if (false) {", "cases"),
+    ("src/tape/trail.npk", "            if (raw trap_comes_next(x)) { at = raw get64(raw regs_in(x.events[x.next].before), U_RIP); }\n", "", "cases"),
+    ("src/dwarf/types.npk", "t.size = 0i64; m.unsaid = true;", "t.size = 1i64; m.unsaid = true;", "talks assembled"),
+    ("src/expr/eval.npk", "if (all.count == 1i64 && (raw gives_unknown(d, all[0i64].type))) { pass NO_VALUE; }", "", "talks assembled"),
+    ("src/expr/eval.npk", "if (d.s.types[ft.i].size == 1i64) { pass raw trouble(d, \"Attempt", "if (false) { pass raw trouble(d, \"Attempt", "talks assembled"),
+    ("src/run/stops.npk", "if ((raw spot_of_entry(d, x.debug, x.entry)).address == x.address) { named = x.entry; }", "", "talks assembled"),
+    ("src/dwarf/index.npk", "if (x == AT_EXTERNAL && l.no_place && v.number != 0u64) {", "if (false) {", "talks assembled"),
+    ("src/cmd/names.npk", "else if (h.in_unit.i != 0i64) { drop list_push(@blocks", "else if (false) { drop list_push(@blocks", "suite assembled"),
+    ("src/expr/eval.npk", "if (who.len == 0i64 && d.s.values[f.i].whereabouts == Whereabouts.Memory) { who", "if (!bare) { who", "suite assembled"),
+    ("src/dwarf/index.npk", "    if (t == TAG_IMPORTED_DECLARATION) { pass What.Alias; }\n", "", "talks renamed"),
+    ("src/cmd/names.npk", "            if (r.kind == NameKind.Variable && (raw tag_at(d, r.entry)) == TAG_IMPORTED_DECLARATION) { continue; }\n", "", "talks renamed"),
 ]
 
 

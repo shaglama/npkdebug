@@ -337,28 +337,6 @@ pub func:look_up_symbol = Meaning(Desk->:d, string:name) never fails {
     m.symbol = n;
     pass m;
 };
-// The variable that stands where a symbol does, under another name of its own: `alias` and the like. NO_DIE if nobody knows one.
-pub func:data_by_another_name = DieRef(Desk->:d, ImageId:i, SymbolId:y) never fails {
-    Image:m = d.s.images[i.i];
-    uint64:at = d.s.symbols[y.i].address;
-    List<Found>:found = raw list_init::<Found>(2i64);
-    for (int64:way in 0i64...2i64) {
-        int64:k = y.i;
-        while (true) unbounded {                               // it ends with the image's symbols
-            k = is (way == 0i64) : k - 1i64 : k + 1i64;
-            if (k < m.first_symbol || k >= m.first_symbol + m.symbol_count) { break; }
-            if (d.s.symbols[k].address != at) { break; }
-            string:name = raw symbol_name(@d.s, @d.f, i, SymbolId{ i: k });
-            for (int64:f in 1i64...d.dw.files.count) {
-                if (d.dw.files[f].unit_count == 0i64 || (d.dw.files[f].about.i != i.i && d.dw.files[f].image.i != i.i)) { continue; }
-                drop list_clear(@found);
-                drop find_names_in(@d.s, @d.dw, f, name, true, @found);
-                for (int64:n in 0i64...found.count) { if (found[n].kind == NameKind.Variable && (found[n].flags & NAME_DECLARED) == 0u64) { pass found[n].entry; } }
-            }
-        }
-    }
-    pass NO_DIE;
-};
 // `set case-sensitive off`: the name that's really there, if one is the same but for small and capital letters.
 pub func:any_case = bool(Desk->:d) never fails { pass raw same(raw text_value(d, S_CASE_SENSITIVE), "off"); };
 pub func:in_its_case = string(Desk->:d, Scene->:s, string:name) never fails {
@@ -541,9 +519,16 @@ func:value_of_constant = ValueId(Desk->:d, TypeId:t, Saying:v) never fails {
     pass raw value_of(d, t, (v.number => uint128) =>! int128);
 };
 
+// The variable that a name of clang's stands for, which says of `__attribute__((alias))` that it's imported. Any other entry itself.
+pub func:variable_named = DieRef(Desk->:d, DieRef:e) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    if (p.entry.tag != TAG_IMPORTED_DECLARATION) { pass e; }
+    Walk:w = p.walk;
+    pass raw led_to(@d.s, @d.dw, @w, raw said_by(@d.dw.abbrevs, @w, p.entry, AT_IMPORT));
+};
 // The type of a variable, a parameter, a function or a constant.
 pub func:type_of_entry = TypeId(Desk->:d, DieRef:e) never fails {
-    Place:q = raw place_of(@d.s, @d.dw, e);
+    Place:q = raw place_of(@d.s, @d.dw, raw variable_named(d, e));
     if (q.entry.tag == TAG_ENUMERATOR) { pass raw type_of(d, raw parent_of(d, e)); }
     if (q.entry.tag == TAG_SUBPROGRAM) { pass raw type_of(d, e); }
     for (int64:turn in 0i64...6i64) {
@@ -605,7 +590,7 @@ pub func:is_written_down = bool(Desk->:d, DieRef:e) never fails {
     pass v.what != Said.Nothing;
 };
 pub func:value_of_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
-    Place:p = raw place_of(@d.s, @d.dw, e);
+    Place:p = raw place_of(@d.s, @d.dw, raw variable_named(d, e));
     Walk:w = p.walk;
     uint64:bias = d.s.images[w.dwarf.about.i].bias;
     if (p.entry.tag == TAG_ENUMERATOR) {
@@ -624,11 +609,18 @@ pub func:value_of_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
     }
     TypeId:t = raw type_of_entry(d, e);
     t = raw settled(d, t, f, 0i64);
+    if (d.types.more[(raw plain_type(d, t)).i].unsaid) { drop wrong(d, Code.ExprTypes, "Attempt to dereference a generic pointer."); pass NO_VALUE; }
     Saying:fixed_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CONST_VALUE);
     if (fixed_.what != Said.Nothing) { pass raw value_of_constant(d, t, fixed_); }
     Saying:where_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOCATION);
     if (where_.what == Said.Nothing) {
-        if ((raw is_so(@d.dw.abbrevs, @w, p.entry, AT_DECLARATION)) || (raw is_so(@d.dw.abbrevs, @w, p.entry, AT_EXTERNAL))) {
+        bool:elsewhere = (raw is_so(@d.dw.abbrevs, @w, p.entry, AT_DECLARATION)) || (raw is_so(@d.dw.abbrevs, @w, p.entry, AT_EXTERNAL));
+        if (!elsewhere) {
+            // Another entry may say that: `extern int x; extern int x __attribute__((alias("y")));`
+            DieRef:first = raw led_to(@d.s, @d.dw, @w, raw said_by(@d.dw.abbrevs, @w, p.entry, AT_SPECIFICATION));
+            if (first.of.i != 0i64) { Place:q = raw place_of(@d.s, @d.dw, first); Walk:z = q.walk; elsewhere = raw is_so(@d.dw.abbrevs, @z, q.entry, AT_EXTERNAL); }
+        }
+        if (elsewhere) {
             // It's defined somewhere else
             string:name = raw name_at(d, e);
             Scene:s = NO_SCENE;

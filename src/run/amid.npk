@@ -1,0 +1,102 @@
+// A program that stands amid a system call and is to do something else first: a function that somebody calls, or a system call of ours
+// (plan doc 03 §12, WP-19).
+//
+// The kernel has still to come back from the call, and writes its result into a register then: over what we've put there, or we put the
+// old one back over the result. So the call is done with first. One that's only about to begin is taken back: the program stands in
+// front of it, and begins it once more when all the rest is over. One that has made a process has only to come back, and does so now.
+
+mod:amid;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../live/registers.npk".*;
+use "../target/target.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/proc.npk".*;
+use "./run_store.npk".*;
+use "./going.npk".*;
+use "../tape/tape_store.npk".*;
+
+fixed uint64:CALL_LEN = 2u64;                                  // of `syscall`, and of `int $0x80`
+
+#[derive(Copy)]
+pub struct:Amid = {
+    bool:good;                   // the program can do something else now
+    bool:again;                  // afterwards it has to begin its own call once more: into_call_again
+};
+
+// Whether the program has taken a vow about its system calls. One that it doesn't allow could end it.
+pub func:is_sworn = bool(int64:id) never fails {
+    string:all = raw whole(raw in_proc(id, "/status"));
+    int64:at = raw find(all, "\nSeccomp:\t", 0i64);
+    if (at < 0i64) { pass false; }
+    pass (raw byte_at(all, at + 10i64)) != 48u8;
+};
+func:set_register = NIL(Desk->:d, ThreadId:t, int64:reg, uint64:v) never fails { discard(raw t_set_register(@d.s, @d.g, t, reg, RegBytes{ len: 8i64, first: v, second: 0u64, third: 0u64, fourth: 0u64 })); pass NIL; };
+
+// Lets a thread go on to where its system call begins or ends, which is the next thing that happens to it. False if it was something
+// else, and that's its news then.
+func:goes_to_end = bool(Desk->:d, ThreadId:t) never fails {
+    int64:task = d.s.threads[t.i].task;
+    int64:signal = d.s.threads[t.i].signal;
+    uint64:blocked = 0u64;
+    bool:wait_ = raw signals_wait(@d.g.live, task, @blocked);
+    bool:there = false;
+    for (int64:round in 0i64...16i64) {
+        if ((raw t_go(@d.s, @d.g, t, Going.ToCall, 0i64)) < 0i64) { break; }
+        News:n = raw t_news(@d.g, task);
+        if (n.task <= 0i64) { d.s.threads[t.i].state = RunState.Leaving; break; }
+        if (n.status.told == Told.Exited || n.status.told == Told.Killed) { d.s.threads[t.i].status = raw word_of(n.status); pass false; }
+        d.s.threads[t.i].state = RunState.Stopped;
+        if (n.status.told == Told.SystemCall) { there = true; break; }
+        if (n.status.told == Told.Event && n.status.event == PTRACE_EVENT_STOP) { d.s.threads[t.i].asked_to_stop = false; continue; }
+        d.s.threads[t.i].status = raw word_of(n.status);
+        break;
+    }
+    if (wait_) { drop signals_come(@d.g.live, task, blocked); }
+    d.s.threads[t.i].signal = signal;
+    pass there;
+};
+
+// Has the chosen thread leave the system call that it stands amid of.
+pub func:out_of_call = Amid(Desk->:d) never fails {
+    Amid:a = Amid{ good: true, again: false };
+    ThreadId:t = d.s.here_thread;
+    int64:task = d.s.threads[t.i].task;
+    if (d.g.kind != TargetKind.Living) { pass a; }
+    // What plays is a copy, and that's in no call of its own. A recording is paused meanwhile
+    if (d.g.tape.mode != TapeMode.Off && !(d.g.tape.mode == TapeMode.Records && d.g.tape.paused)) { pass a; }
+    int64:id = d.s.processes[d.s.threads[t.i].process.i].id;
+    bool:begins = false;
+    int64:number = raw call_stopped_at(@d.g.live, task, @begins);
+    if (begins) {
+        if (raw is_sworn(id)) { a.good = false; drop wrong(d, Code.RunCall, "The program is about to do a system call, and has given up others (seccomp). So it can do nothing else here."); pass a; }
+        uint64:pc = raw register_of(d, t, RIP);
+        drop set_register(d, t, ORIG_RAX, ~0u64);
+        if (!(raw goes_to_end(d, t))) { a.good = false; drop wrong(d, Code.RunCall, "The program can do nothing else here, for something has happened to it."); pass a; }
+        drop set_register(d, t, RIP, pc -% CALL_LEN);
+        drop set_register(d, t, RAX, number =>! uint64);
+        a.again = true;
+        pass a;
+    }
+    if (!(raw is_amid_call(@d.g.live, task))) { pass a; }
+    int64:event = (raw signal_code(@d.g.live)) >> 8i64;
+    if (event == 0i64) { pass a; }                               // at its end, when the result is there already
+    if (event == PTRACE_EVENT_VFORK) {
+        // Its child has to run first, and does so on the same stack
+        a.good = false;
+        drop wrong(d, Code.RunCall, "The program waits for its child (vfork), and can do nothing else till then.");
+        pass a;
+    }
+    if (!(raw goes_to_end(d, t))) { a.good = false; drop wrong(d, Code.RunCall, "The program can do nothing else here, for something has happened to it."); }
+    pass a;
+};
+// A thread stands in front of its system call again, with all registers as they were. Now it begins the call once more.
+pub func:into_call_again = NIL(Desk->:d, ThreadId:t) never fails { discard(raw goes_to_end(d, t)); pass NIL; };

@@ -158,6 +158,13 @@ pub func:known_type = TypeId(Desk->:d, int64:n) never fails {
 // Whether a type is that of code without debug information.
 pub func:is_bare_code = bool(Desk->:d, TypeId:t) never fails { pass t.i != 0i64 && (t.i == (raw known_type(d, T_TEXT)).i || t.i == (raw known_type(d, T_RESOLVER)).i); };
 
+// Whether nobody has said what a function gives back: then a cast around the call has to.
+pub func:gives_unknown = bool(Desk->:d, TypeId:f) never fails {
+    if (raw is_bare_code(d, f)) { pass true; }
+    TypeId:to = d.s.types[f.i].target;
+    pass d.s.types[f.i].kind == TypeKind.Function && to.i != 0i64 && d.types.more[to.i].unsaid;
+};
+
 pub func:pointer_to = TypeId(Desk->:d, TypeId:t) never fails {
     if (d.types.more[t.i].pointer.i != 0i64) { pass d.types.more[t.i].pointer; }
     Type:p = raw blank_type(TypeKind.Pointer);
@@ -403,7 +410,7 @@ pub func:type_of = TypeId(Desk->:d, DieRef:e) never fails {
         m.parts_ready = true;
         if (t.kind == TypeKind.Complex) { t.target = raw known_type(d, is (t.size <= 8i64) : T_FLOAT : is (t.size == 16i64) : T_DOUBLE : is ((raw find(n, "128", 0i64)) >= 0i64) : T_QUAD : T_LDOUBLE); }
     }
-    else if (tag == TAG_UNSPECIFIED_TYPE) { t.kind = TypeKind.Void; has_target = false; t.size = 1i64; }
+    else if (tag == TAG_UNSPECIFIED_TYPE) { t.kind = TypeKind.Void; has_target = false; t.size = 0i64; m.unsaid = true; }
     else if (tag == TAG_POINTER_TYPE) { t.kind = TypeKind.Pointer; t.size = 8i64; }
     else if (tag == TAG_REFERENCE_TYPE) { t.kind = TypeKind.Reference; t.size = 8i64; }
     else if (tag == TAG_RVALUE_REFERENCE_TYPE) { t.kind = TypeKind.RvalueReference; t.size = 8i64; }
@@ -421,7 +428,7 @@ pub func:type_of = TypeId(Desk->:d, DieRef:e) never fails {
         t.kind = TypeKind.Function;
         t.size = 1i64;
         t.name = NO_NAME;
-        m.no_words = !(raw is_so(@d.dw.abbrevs, @w, x, AT_PROTOTYPED)) && (raw is_c(w.head.language));
+        m.no_words = !(raw is_so(@d.dw.abbrevs, @w, x, AT_PROTOTYPED)) && (raw is_c(w.head.language)) && !(raw is_assembler(w.head.language));
     }
     else { has_target = false; }
     if (has_target && t.kind == TypeKind.Enumeration) { has_target = raw says(@d.dw.abbrevs, @w, x, AT_TYPE); }

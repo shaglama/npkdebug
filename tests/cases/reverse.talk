@@ -968,3 +968,101 @@ Old value = 1
 New value = 5
 {addr} in main () at taken.c:14
 14	    __asm__ volatile("syscall\n.globl once\nonce: nop" : "=a"(n) : "0"(0L), "D"((long)ends[0]), "S"(&value), "d"(4L) : "rcx", "r11", "memory");
+
+== the_programs_own_traps_come_again
+program: flagged
+differs: A the trap ends the program
+>> handle SIGTRAP nostop noprint pass
+>> break 20
+>> run
+> record
+> tbreak 24
+Temporary breakpoint 2 at {addr}: file flagged.c, line 24.
+> continue
+Temporary breakpoint 2, main () at flagged.c:24
+24	    printf("%d traps, and then %d\n", first, traps);
+> print traps
+$1 = 8
+> watch traps
+Hardware watchpoint 3: traps
+> reverse-continue
+Hardware watchpoint 3: traps
+
+Old value = 8
+New value = 7
+{addr} in trapped (s=5) at flagged.c:8
+8	static void trapped(int s) { traps++; }
+> reverse-next
+main () at flagged.c:24
+24	    printf("%d traps, and then %d\n", first, traps);
+> reverse-next
+23	    __asm__ volatile("int3");
+> reverse-next
+Hardware watchpoint 3: traps
+
+Old value = 7
+New value = 6
+{addr} in trapped (s=5) at flagged.c:8
+8	static void trapped(int s) { traps++; }
+> print traps
+$2 = 6
+> stepi 30
+Hardware watchpoint 3: traps
+
+Old value = 6
+New value = 7
+trapped (s=5) at flagged.c:8
+8	static void trapped(int s) { traps++; }
+> print traps
+$3 = 7
+> reverse-stepi 30
+Hardware watchpoint 3: traps
+
+Old value = 7
+New value = 6
+{addr} in trapped (s=5) at flagged.c:8
+8	static void trapped(int s) { traps++; }
+> print traps
+$4 = 6
+> delete
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+main () at flagged.c:24
+24	    printf("%d traps, and then %d\n", first, traps);
+> print traps
+$5 = 8
+
+== a_step_over_the_programs_own_trap_is_recorded
+program: flagged
+differs: A the trap ends the program
+>> handle SIGTRAP nostop noprint pass
+>> break 20
+>> run
+> record
+> stepi 40
+8	static void trapped(int s) { traps++; }
+> print traps
+$1 = 3
+> reverse-stepi 20
+{addr}	8	static void trapped(int s) { traps++; }
+> print traps
+$2 = 1
+> reverse-continue
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+main () at flagged.c:20
+20	    __asm__ volatile("pushfq\n\torl $0x100, (%%rsp)\n\tpopfq\n\tnop\n\tnop\n\tnop\n\tpushfq\n\tandl $~0x100, (%%rsp)\n\tpopfq" : : : "cc", "memory");
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+trapped (s=5) at flagged.c:8
+8	static void trapped(int s) { traps++; }
+> print traps
+$3 = 3
+> continue
+6 traps, and then 8
+Process record: inferior program stopped.
+
+Program stopped.
+{addr} in _exit () from /usr/lib/x86_64-linux-gnu/libc.so.6

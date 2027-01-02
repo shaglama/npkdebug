@@ -211,6 +211,19 @@ func:goes_wrong = bool(Tape->:x, News->:n, int64:number) never fails {
     n.status = raw event_status(TAPE_WRONG);
     pass false;
 };
+// Whether the next thing on the tape is a trap of the program's own, such as an `int3` that its handler is to get.
+pub func:trap_comes_next = bool(Tape->:x) never fails {
+    if (x.next >= (raw goal_event(x))) { pass false; }
+    TapeEvent:e = x.events[x.next];
+    pass e.kind == EventKind.Fault && e.number == SIGTRAP;
+};
+// Whether that has just come. It looks like a trap of ours, but for the registers and the reason that the kernel gives.
+func:traps_by_itself = bool(Live->:l, Tape->:x, Block:regs) never fails {
+    if (!(raw trap_comes_next(x))) { pass false; }
+    TapeEvent:e = x.events[x.next];
+    if (!(raw same_regs(regs, raw regs_in(e.before))) || !(raw read_signal(l, x.task))) { pass false; }
+    pass (raw signal_code(l)) == (raw int32_at(Block{ at: e.info, len: 128i64 }, 8i64));
+};
 // Hears what the player has to say. True if that was only for the tape, and it goes on. Else `n` is for others.
 pub func:play_hears = bool(Live->:l, Tape->:x, News->:n) never fails {
     drop take_arrival(l, x);
@@ -256,6 +269,7 @@ pub func:play_hears = bool(Live->:l, Tape->:x, News->:n) never fails {
     if (!(raw get_regs(x.player, b))) { pass false; }
     uint64:pc = raw get64(b, U_RIP);
     if (s.code == SIGTRAP) {
+        if (!over && (raw traps_by_itself(l, x, b))) { x.at_signal = true; pass false; }
         uint64:at = raw awaited(x);
         // The one that the tape wanted to get over may have been what somebody watches for
         if (was_over) { was_over = ((raw debug_register(l, x.task, 6i64)) & 15u64) == 0u64; }
