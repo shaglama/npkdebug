@@ -157,6 +157,7 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:a_change_by_hand_is_found_too` | D | The same. |
 | `case:all_values_of_something_are_listed` | D | `values` is a command of `npkdebug`'s own. |
 | `case:a_variable_of_a_function_counts_for_its_call` | D | The same commands, about a local variable. |
+| `case:what_the_stack_had_before_a_call_doesnt_count` | D | `first if` about a parameter whose place on the stack had such a value before the call. |
 | `case:the_first_and_the_last_time_at_a_place` | D | `first` and `last` are commands of `npkdebug`'s own. |
 | `case:where_something_held` | D | The same. |
 | `case:all_calls_of_a_function_are_listed` | D | `calls` is a command of `npkdebug`'s own. |

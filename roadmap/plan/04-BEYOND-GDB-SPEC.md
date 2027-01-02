@@ -92,7 +92,7 @@ They work on any tape, also with `-batch` and with one from a file. Whoever asks
 
 **What's asked for.** Something with an address is the memory there, now: `values *p` is about what `p` points to where the program stands. Where that can't be read, and for anything without an address, such as `*p + 0`, the expression is worked out anew each time (`case:all_values_of_something_are_listed`).
 
-**Variables of a function** belong to one call of it, that of the chosen frame. So the questions about them begin with that call and end where the program stands (`case:a_variable_of_a_function_counts_for_its_call`). Conditions of `first if` and `last if` count from where `break` would stop in the function, for before that its parameters aren't in their places yet.
+**Variables of a function** belong to one call of it, that of the chosen frame. So the questions about them begin with that call and end where the program stands (`case:a_variable_of_a_function_counts_for_its_call`). Conditions of `first if` and `last if` count from where `break` would stop in the function, for before that its parameters aren't in their places yet (`case:what_the_stack_had_before_a_call_doesnt_count`).
 
 **By hand.** A value that the debugger has changed is found like any other, and it's said that nobody else did it (`case:a_change_by_hand_is_found_too`). If the kernel did, as `read` does, the place is the system call (`case:whoever_wrote_a_value_last_is_found`). In a library without its source, the line of the program that led there is named too.
 

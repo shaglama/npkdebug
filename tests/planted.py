@@ -637,7 +637,7 @@ PLANTED = [
     ("src/tape/questions.npk", "                if (c.cfa > sp) { break; }\n", "                if (c.cfa >= sp) { break; }\n", "questions"),
     ("src/tape/questions.npk", "    if (!a.is_local) { pass false; }\n    uint64:pc", "    if (true) { pass false; }\n    uint64:pc", "questions"),
     ("src/tape/questions.npk", "        if (behind > a.from_.at) { discard(raw own_break(d, behind)); }\n", "", "questions", FEW),
-    ("src/tape/questions.npk", "    if (found) { drop hide_folded(d); }\n", "", "questions"),
+    ("src/tape/questions.npk", "    drop show_place_within(d, unseen);\n    pass NIL;", "    drop show_place_within(d, 0i64);\n    pass NIL;", "questions"),
     ("src/tape/questions.npk", "            if (!same_) { pass Change.ByHand; }\n", "", "questions"),
     ("src/tape/questions.npk", "    for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { d.s.stops[i].enabled = false; } }\n    d.run.asks", "    d.run.asks", "questions"),
     ("src/tape/questions.npk", "    pass (raw get8(b, 0i64)) == 15u8 && (raw get8(b, 1i64)) == 5u8;", "    pass false;", "questions"),
