@@ -123,7 +123,7 @@ def names(ours):
 # Set in this test, or gdb's words depend on where it runs or on what belongs to a later package
 NOT_ASKED = re.compile(r"(args|language|environment|prompt|extended-prompt|logging .*|style enabled|width|height|debug-file-directory|history .*|cwd|sysroot|data-directory|interactive-mode"
                        r"|remote .*|radix|.*charset|architecture|osabi|agent|directories|exec-direction|range-stepping|substitute-path"
-                       r"|trace-.*|record .*|auto-load .*|tui .*)$")
+                       r"|trace-.*|record .*|auto-load .*|tui .*|breakpoint condition-evaluation)$")
 VALUES = {
     "Switch": ["on", "off", "1", "0", "yes", "no", "enable", "disable", "", "x", "o"], "Tri": ["on", "off", "auto", "1", "0", "-1", "a", "au", "yes", "nosuch", ""],
     "Count": ["5", "1", "0", "unlimited", "-1", "-7", "x", "u", "3000000000", ""], "Number": ["5", "0", "-1", "-3", "x", ""], "Text": ["abc"],

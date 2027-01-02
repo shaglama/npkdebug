@@ -1,0 +1,163 @@
+// A page of ours in a program that runs (plan doc 04 §2, WP-43).
+//
+// The stopped program asks the kernel for it itself. It lies below the file whose code it's for, as near as a jump can reach, and away
+// from where the heap and other memory of the program grow, so that nothing of the program's own comes to lie elsewhere.
+
+mod:page;
+
+use "../contracts/handles.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../target/target.npk".*;
+use "../tape/tape_store.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/proc.npk".*;
+use "../cmd/running.npk".*;
+use "../run/run_store.npk".*;
+use "../run/checkpoints.npk".*;
+use "../run/forks.npk".*;
+use "../io/calls.npk".*;
+use "./made_store.npk".*;
+
+fixed int64:PAGE_ROOM = 65536i64;
+fixed int64:CELL_ROOM = 4096i64;
+fixed int64:NR_MMAP_ = 9i64;
+fixed int64:NR_MUNMAP_ = 11i64;
+fixed int64:READ_AND_RUN = 5i64;
+fixed int64:READ_AND_WRITE = 3i64;
+fixed int64:NR_MADVISE_ = 28i64;
+fixed int64:NR_MEMFD_ = 319i64;
+fixed int64:NR_CLOSE_ = 3i64;
+fixed int64:DONT_FORK = 10i64;                                 // MADV_DONTFORK
+fixed int64:ONLY_OURS = 34i64;                                 // MAP_PRIVATE | MAP_ANONYMOUS
+fixed int64:SHARED_ = 1i64;
+fixed int64:PLACE_IS_FREE = 1048576i64;                        // MAP_FIXED_NOREPLACE
+fixed int64:READ_WRITE_CLOSED_ON_EXEC = 524290i64;
+fixed int64:FIRST_CODE = 64i64;
+// A jump reaches 2 GB. Some of it is left for what the program's instructions speak of
+fixed uint64:REACH = 1879048192u64;
+fixed uint64:AWAY = 536870912u64;
+fixed uint64:SMALL_GAP = 262144u64;
+
+struct:Gap = { uint64:low; uint64:high; };
+pub func:is_near = bool(uint64:a, uint64:b) pure never fails { pass is (a > b) : a - b < REACH : b - a < REACH; };
+
+// Where there's room near an address, or 0. `text` is /proc/PID/maps.
+pub func:free_place = uint64(string:text, uint64:near, uint64:room) never fails {
+    List<Gap>:gaps = raw list_init::<Gap>(64i64);
+    uint64:ends = 65536u64;                                    // below that nobody may have memory
+    int64:at = 0i64;
+    while (at < text.len) unbounded {                          // next_line goes on
+        string:line = raw next_line(text, @at);
+        Number:a = raw digits(line, 0i64, 16u64);
+        Number:b = raw digits(line, a.len + 1i64, 16u64);
+        if (!a.good || !b.good) { continue; }
+        if (a.value > ends) { drop list_push(@gaps, Gap{ low: ends, high: a.value }); }
+        if (b.value > ends) { ends = b.value; }
+    }
+    // The nearest large one below comes first
+    int64:i = gaps.count - 1i64;
+    while (i >= 0i64) decreases i + 1i64 {
+        Gap:g = gaps[i];
+        i = i - 1i64;
+        if (g.low >= near || g.high - g.low < SMALL_GAP) { continue; }
+        uint64:half = (g.high - g.low) / 2u64;
+        uint64:place = (g.high - (is (half < AWAY) : half : AWAY)) & ~65535u64;
+        if (place <= g.low || g.high - place < room || !(raw is_near(place, near))) { continue; }
+        pass place;
+    }
+    // Then one above. What's in front of it may grow, as the heap does
+    for (int64:k in 0i64...gaps.count) {
+        Gap:g = gaps[k];
+        if (g.high <= near || g.high - g.low < SMALL_GAP) { continue; }
+        uint64:half = (g.high - g.low) / 2u64;
+        uint64:place = (g.low + (is (half < AWAY) : half : AWAY)) & ~65535u64;
+        if (place <= g.low || g.high - place < room || !(raw is_near(place, near))) { continue; }
+        pass place;
+    }
+    pass 0u64;
+};
+// Whether the program has taken a vow about its system calls. One that it doesn't allow could end it.
+func:is_sworn = bool(int64:id) never fails {
+    string:all = raw whole(raw in_proc(id, "/status"));
+    int64:at = raw find(all, "\nSeccomp:\t", 0i64);
+    if (at < 0i64) { pass false; }
+    pass (raw byte_at(all, at + 10i64)) != 48u8;
+};
+func:went_wrong = bool(Done_:r) pure never fails { pass !r.good || (r.value < 0i64 && r.value > 0i64 - 4096i64); };
+func:asks_for = Done_(Desk->:d, int64:number, int64:a, int64:b, int64:c, int64:e, int64:f) never fails { int64[6]:args = [a, b, c, e, f, 0i64]; pass raw call_there(d, number, args); };
+func:asked_for_memory = bool(Desk->:d, uint64:at, int64:len, int64:how, int64:kind, int64:file) never fails {
+    Done_:r = raw asks_for(d, NR_MMAP_, at =>! int64, len, how, kind | PLACE_IS_FREE, file);
+    if (raw went_wrong(r)) { pass false; }
+    if (r.value != (at =>! int64)) {
+        // An old kernel takes the place for a wish
+        discard(raw asks_for(d, NR_MUNMAP_, r.value, len, 0i64, 0i64, 0i64));
+        pass false;
+    }
+    // A process that it makes needs nothing of this
+    discard(raw asks_for(d, NR_MADVISE_, at =>! int64, len, DONT_FORK, 0i64, 0i64));
+    pass true;
+};
+
+// The row of a page for `room` bytes of code near an address in the chosen program, or -1. No trap may be in the program.
+pub func:page_near = int64(Desk->:d, uint64:near, int64:room, string->:why) never fails {
+    ProcId:p = d.s.here_process;
+    for (int64:i in 0i64...d.run.made_there.pages.count) {
+        MadePage:x = d.run.made_there.pages[i];
+        if (x.process.i == p.i && x.len - x.used >= room && (raw is_near(x.at, near))) { pass i; }
+    }
+    int64:id = d.s.processes[p.i].id;
+    if (raw is_sworn(id)) { (<-why) = "the program has given up system calls (seccomp)"; pass 0i64 - 1i64; }
+    uint64:at = raw free_place(raw whole(raw in_proc(id, "/maps")), near, ((PAGE_ROOM + CELL_ROOM) =>! uint64) + 65536u64);
+    if (at == 0u64) { (<-why) = "there's no room near it in the program"; pass 0i64 - 1i64; }
+    if (!(raw asked_for_memory(d, at, PAGE_ROOM, READ_AND_RUN, ONLY_OURS, 0i64 - 1i64))) { (<-why) = "the program gets no memory for it"; pass 0i64 - 1i64; }
+    // It begins with a name for the file of its cells
+    Block:b = raw block_new(FIRST_CODE);
+    discard(raw put_text(b, 0i64, "npkdebug"));
+    discard(raw t_write(@d.s, @d.g, p, at, b, 0i64, FIRST_CODE));
+    drop block_free(@b);
+    MadePage:x = MadePage{ process: p, at: at, len: PAGE_ROOM, used: FIRST_CODE, cells: at +% (PAGE_ROOM =>! uint64), cells_len: 0i64, cells_used: 0i64, file: 0i64 - 1i64 };
+    drop list_push(@d.run.made_there.pages, x);
+    pass d.run.made_there.pages.count - 1i64;
+};
+// The program makes a file without a name, and both have it in the end.
+func:cells_begin = bool(Desk->:d, MadePage->:x) never fails {
+    int64:id = d.s.processes[x.process.i].id;
+    Done_:r = raw asks_for(d, NR_MEMFD_, x.at =>! int64, 1i64, 0i64, 0i64, 0i64);
+    if (raw went_wrong(r)) { pass false; }
+    x.file = raw k_open(raw numbered(raw in_proc(id, "/fd/"), r.value), READ_WRITE_CLOSED_ON_EXEC);
+    bool:good = x.file >= 0i64;
+    if (good) { good = (raw k_truncate(x.file, CELL_ROOM)) >= 0i64; }
+    if (good) { good = raw asked_for_memory(d, x.cells, CELL_ROOM, READ_AND_WRITE, SHARED_, r.value); }
+    discard(raw asks_for(d, NR_CLOSE_, r.value, 0i64, 0i64, 0i64, 0i64));
+    if (good) { x.cells_len = CELL_ROOM; pass true; }
+    if (x.file >= 0i64) { drop k_close(x.file); x.file = 0i64 - 1i64; }
+    pass false;
+};
+// Eight bytes that the program can write to, near the code of a page, or 0.
+pub func:cell_in = uint64(Desk->:d, int64:page) never fails {
+    MadePage:x = d.run.made_there.pages[page];
+    if (x.cells_len == 0i64) { if (!(raw cells_begin(d, @x))) { pass 0u64; } }
+    // So many that the first ones are long done with
+    if (x.cells_used + 8i64 > x.cells_len) { x.cells_used = 0i64; }
+    uint64:at = x.cells +% (x.cells_used =>! uint64);
+    x.cells_used = x.cells_used + 8i64;
+    d.run.made_there.pages[page] = x;
+    pass at;
+};
+// The row of the page that has an address, or -1.
+pub func:page_with = int64(Desk->:d, ProcId:p, uint64:at) never fails {
+    for (int64:i in 0i64...d.run.made_there.pages.count) { MadePage:x = d.run.made_there.pages[i]; if (x.process.i == p.i && at -% x.at < (x.len =>! uint64)) { pass i; } }
+    pass 0i64 - 1i64;
+};
+// Gives the pages of the chosen program back. Its chosen thread has to be one that nothing more is to be heard of.
+pub func:give_pages_back = NIL(Desk->:d) never fails {
+    for (int64:i in 0i64...d.run.made_there.pages.count) {
+        MadePage:x = d.run.made_there.pages[i];
+        if (x.process.i != d.s.here_process.i || x.len == 0i64) { continue; }
+        discard(raw asks_for(d, NR_MUNMAP_, x.at =>! int64, x.len + x.cells_len, 0i64, 0i64, 0i64));
+    }
+    pass NIL;
+};

@@ -37,6 +37,7 @@ use "../live/interrupts.npk".*;
 use "../front/events.npk".*;
 use "../image/symbols.npk".*;
 use "../run/forks.npk".*;
+use "../made/gates.npk".*;
 use "../tape/changes.npk".*;
 use "../tape/format.npk".*;
 use "../live/memory.npk".*;
@@ -59,6 +60,9 @@ func:record = NIL(Desk->:d) never fails {
     for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].process.i == d.s.here_process.i && d.s.threads[i].state != RunState.Gone) { n = n + 1i64; } }
     int64:id = d.s.processes[d.s.here_process.i].id;
     if (n > 1i64) { drop wrong(d, Code.TapeRefused, "A program with several threads can't be recorded yet."); pass NIL; }
+    // The recording begins with the program as it would be without us
+    drop put_traps(d, false, 0u64);
+    drop gates_given_back(d, d.s.here_process);
     if (raw shares_memory(id)) { drop wrong(d, Code.TapeRefused, "The program shares memory with others, and what they write there can't be recorded."); pass NIL; }
     ThreadId:t = d.s.here_thread;
     discard(raw settle_registers_of(d, t));

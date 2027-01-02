@@ -1,0 +1,77 @@
+// Where a function catches exceptions, or clears up when one passes through (plan doc 04 §2, WP-44).
+//
+// Nothing in the code says so: the unwinder goes there by a table of .gcc_except_table, which the row of .eh_frame names.
+
+mod:landing;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../image/image.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "./rules_store.npk".*;
+use "./rules.npk".*;
+
+fixed int64:HEADER_LEN = 64i64;
+fixed int64:LONGEST_SITES = 1048576i64;
+
+// The places of the code around an address, where it's loaded, are added to a list. False if there's a table that can't be read.
+pub func:landings_of = bool(Desk->:d, uint64:address, List<uint64>->:to) never fails {
+    ImageId:i = raw image_at(@d.s, address);
+    if (i.i == 0i64) { pass true; }
+    uint64:bias = d.s.images[i.i].bias;
+    RuleRow:row = raw rule_row(d, i, address -% bias);
+    if (row.at < 0i64 || row.old_way) { pass true; }
+    Section_:s = raw frame_section(d, i, false);
+    Common:c = raw read_common(@s, row.common);
+    if (!c.good) { pass false; }
+    if (!c.has_length || c.how_landing == EH_PE_OMIT) { pass true; }
+    uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(s.bytes.at), s.bytes.len);
+    Cur:r = raw cur_of(b, row.at, b.len);
+    bool:wide = (raw r32(b, @r)) == 4294967295u32;
+    if (wide) { drop skip(@r, 8i64); }
+    drop skip(@r, is (wide) : 8i64 : 4i64);
+    uint64:low = raw encoded(b, @r, c.how, s.address +% (r.at =>! uint64), 0u64);
+    discard(raw encoded(b, @r, c.how & 15u64, 0u64, 0u64));
+    discard(raw r_uleb(b, @r));
+    int64:was_at = r.at;
+    uint64:plain = raw encoded(b, @r, c.how_landing & 15u64, 0u64, 0u64);
+    if (r.bad || (c.how_landing & EH_PE_INDIRECT) != 0u64) { pass false; }
+    if (plain == 0u64) { pass true; }
+    r.at = was_at;
+    uint64:table = (raw encoded(b, @r, c.how_landing, s.address +% (was_at =>! uint64), 0u64)) +% bias;
+    pass raw read_landings(d, table, low +% bias, to);
+};
+func:read_landings = bool(Desk->:d, uint64:table, uint64:function, List<uint64>->:to) never fails {
+    Block:h = raw block_new(HEADER_LEN);
+    defer { drop block_free(@h); }
+    int64:have = raw memory(d, table, h, 0i64, HEADER_LEN);
+    if (have <= 0i64) { pass false; }
+    uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(h.at), have);
+    Cur:r = raw cur_of(b, 0i64, have);
+    uint64:how = (raw r8(b, @r)) => uint64;
+    uint64:base = is (how == EH_PE_OMIT) : function : raw encoded(b, @r, how, table +% 1u64, 0u64);
+    if (((raw r8(b, @r)) => uint64) != EH_PE_OMIT) { discard(raw r_uleb(b, @r)); }
+    how = (raw r8(b, @r)) => uint64;
+    uint64:len = raw r_uleb(b, @r);
+    if (r.bad || len > (LONGEST_SITES =>! uint64)) { pass false; }
+    if (len == 0u64) { pass true; }
+    int64:n = len =>! int64;
+    Block:k = raw block_new(n);
+    defer { drop block_free(@k); }
+    if ((raw memory(d, table +% (r.at =>! uint64), k, 0i64, n)) != n) { pass false; }
+    uint8[]:sites = #wild_slice<uint8>(#wild_ptr<uint8>(k.at), n);
+    Cur:q = raw cur_of(sites, 0i64, n);
+    while (q.at < n && !q.bad) decreases n - q.at {
+        discard(raw encoded(sites, @q, how & 15u64, 0u64, 0u64));                                                    // the calls from here
+        discard(raw encoded(sites, @q, how & 15u64, 0u64, 0u64));                                                    // so many bytes
+        uint64:at = raw encoded(sites, @q, how & 15u64, 0u64, 0u64);
+        discard(raw r_uleb(sites, @q));                                                                              // what it catches
+        if (!q.bad && at != 0u64) { drop list_push(to, base +% at); }
+    }
+    pass !q.bad;
+};

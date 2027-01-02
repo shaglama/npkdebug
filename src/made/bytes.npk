@@ -1,0 +1,113 @@
+// Machine code, one instruction at a time (plan doc 04 §2, WP-43): the few instructions that made code is of.
+//
+// Registers have their numbers of x64_spec.npk.
+
+mod:bytes;
+
+use "../contracts/x64_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+
+pub struct:Code = {
+    Block:held;
+    int64:len;
+    uint64:address;              // where it will lie in the program
+    bool:good;                   // as long as everything had room and could be reached
+};
+
+pub func:code_new = Code(int64:room, uint64:address) never fails requires (room > 0i64 && room <= 1048576i64) {
+    Block:b = raw block_new(room);
+    pass Code{ held: b, len: 0i64, address: address, good: true };
+};
+pub func:code_free = NIL(Code->:c) never fails { Block:b = c.held; drop block_free(@b); c.held = NO_BLOCK; c.len = 0i64; pass NIL; };
+// Where the next byte will lie.
+pub func:code_at = uint64(Code->:c) never fails { pass c.address +% (c.len =>! uint64); };
+
+pub func:add_byte = NIL(Code->:c, int64:v) never fails {
+    if (c.len >= c.held.len) { c.good = false; pass NIL; }
+    drop put8(c.held, c.len, (v & 255i64) =>! uint8);
+    c.len = c.len + 1i64;
+    pass NIL;
+};
+// Bytes written as in a manual: "48 0F AF C1".
+pub func:add = NIL(Code->:c, string:hex) never fails {
+    int64:i = 0i64;
+    while (i + 1i64 < hex.len) decreases hex.len - i {
+        drop add_byte(c, ((raw digits(raw part(hex, i, i + 2i64), 0i64, 16u64)).value) =>! int64);
+        i = i + 3i64;
+    }
+    pass NIL;
+};
+pub func:add_word = NIL(Code->:c, uint64:v, int64:bytes) never fails { for (int64:i in 0i64...bytes) { drop add_byte(c, ((v >> ((i * 8i64) =>! uint64)) & 255u64) =>! int64); } pass NIL; };
+
+pub func:fits_32 = bool(int64:v) pure never fails { pass v >= (0i64 - 2147483648i64) && v <= 2147483647i64; };
+// Four bytes that say how far it is from behind them to `to`.
+pub func:add_way = NIL(Code->:c, uint64:to) never fails {
+    int64:way = (to -% ((raw code_at(c)) +% 4u64)) =>! int64;
+    if (!(raw fits_32(way))) { c.good = false; }
+    drop add_word(c, way =>! uint64, 4i64);
+    pass NIL;
+};
+
+// --- registers and memory -----------------------------------------------------------------------------------------------------------------
+
+// How an instruction counts the first sixteen.
+fixed int64[16]:AS_INSN = [0i64, 3i64, 1i64, 2i64, 6i64, 7i64, 5i64, 4i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64];
+pub func:as_insn = int64(int64:reg) never fails { pass is (reg >= 0i64 && reg < 16i64) : AS_INSN[reg] : 0i64; };
+
+// REX, if it says something, and the opcode, which has one byte or 0F in front of it.
+func:add_front = NIL(Code->:c, bool:wide, bool:always, int64:op, int64:r, int64:b) never fails {
+    int64:rex = (is (wide) : 8i64 : 0i64) + (is (r >= 8i64) : 4i64 : 0i64) + (is (b >= 8i64) : 1i64 : 0i64);
+    if (rex != 0i64 || always) { drop add_byte(c, 64i64 + rex); }
+    if (op >= 256i64) { drop add_byte(c, op >> 8i64); }
+    drop add_byte(c, op);
+    pass NIL;
+};
+// An instruction with a register and memory at another one. `op` is its opcode, as 8Bh or 0FB6h.
+pub func:with_memory = NIL(Code->:c, bool:wide, int64:op, int64:reg, int64:base, int64:disp) never fails {
+    int64:r = raw as_insn(reg);
+    int64:b = raw as_insn(base);
+    if (!(raw fits_32(disp))) { c.good = false; pass NIL; }
+    drop add_front(c, wide, false, op, r, b);
+    bool:short = disp >= (0i64 - 128i64) && disp <= 127i64;
+    drop add_byte(c, (is (short) : 64i64 : 128i64) + ((r & 7i64) * 8i64) + (b & 7i64));
+    if ((b & 7i64) == 4i64) { drop add_byte(c, 36i64); }          // rsp and r12 as a base need a byte more
+    drop add_word(c, disp =>! uint64, is (short) : 1i64 : 4i64);
+    pass NIL;
+};
+// The same with two registers, where `of_` is the one that memory would stand for. Of one byte each, all are the low ones.
+pub func:with_register = NIL(Code->:c, bool:wide, int64:op, int64:reg, int64:of_) never fails {
+    int64:r = raw as_insn(reg);
+    int64:b = raw as_insn(of_);
+    drop add_front(c, wide, true, op, r, b);
+    drop add_byte(c, 192i64 + ((r & 7i64) * 8i64) + (b & 7i64));
+    pass NIL;
+};
+// A number for a register, in as few bytes as it takes.
+pub func:set_number = NIL(Code->:c, int64:reg, uint64:v) never fails {
+    int64:r = raw as_insn(reg);
+    if (v < 4294967296u64) { if (r >= 8i64) { drop add_byte(c, 65i64); } drop add_byte(c, 184i64 + (r & 7i64)); drop add_word(c, v, 4i64); pass NIL; }
+    drop add_byte(c, 72i64 + (is (r >= 8i64) : 1i64 : 0i64));
+    if (raw fits_32(v =>! int64)) { drop add_byte(c, 199i64); drop add_byte(c, 192i64 + (r & 7i64)); drop add_word(c, v, 4i64); pass NIL; }
+    drop add_byte(c, 184i64 + (r & 7i64));
+    drop add_word(c, v, 8i64);
+    pass NIL;
+};
+
+// --- jumps --------------------------------------------------------------------------------------------------------------------------------
+
+pub fixed int64:IF_ABOVE_OR_SAME = 3i64;
+pub fixed int64:IF_ZERO = 4i64;
+pub fixed int64:IF_NOT_ZERO = 5i64;
+pub fixed int64:IF_MINUS = 8i64;
+
+pub func:jump_to = NIL(Code->:c, uint64:to) never fails { drop add_byte(c, 233i64); drop add_way(c, to); pass NIL; };
+// A jump to a place that comes later. The answer is what `land` needs to know.
+pub func:jump_on = int64(Code->:c) never fails { drop add_byte(c, 233i64); drop add_word(c, 0u64, 4i64); pass c.len; };
+pub func:jump_on_if = int64(Code->:c, int64:condition) never fails { drop add_byte(c, 15i64); drop add_byte(c, 128i64 + condition); drop add_word(c, 0u64, 4i64); pass c.len; };
+// Has such a jump lead here.
+pub func:land = NIL(Code->:c, int64:jump) never fails {
+    if (jump < 4i64 || jump > c.len || !c.good) { pass NIL; }
+    drop put32(c.held, jump - 4i64, (c.len - jump) =>! uint32);
+    pass NIL;
+};

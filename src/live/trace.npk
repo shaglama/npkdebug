@@ -31,6 +31,7 @@ pub struct:RegStore = {
     bool:has_wide;
     bool:changed_general;        // and to be written before it goes on
     bool:changed_wide;
+    bool:changed_upper;          // and there's more of that than the x87 and the xmm of old
 };
 
 pub struct:Live = {
@@ -82,7 +83,7 @@ pub func:forget_memory = NIL(Live->:l) never fails {
 pub func:store_of = RegStore(Live->:l, ThreadId:t) never fails requires t.i >= 0i64 {
     while (l.stores.count <= t.i) decreases (t.i - l.stores.count) + 1i64 {
         drop list_push(@l.stores, RegStore{ held: NO_BLOCK, wide_len: 0i64, has_general: false, has_wide: false,
-                                            changed_general: false, changed_wide: false });
+                                            changed_general: false, changed_wide: false, changed_upper: false });
     }
     RegStore:s = l.stores[t.i];
     if (s.held.len == 0i64) {
@@ -117,6 +118,24 @@ pub func:read_signal = bool(Live->:l, int64:task) never fails {
     if (l.said_signal != 0i64 && task == l.said_for) { drop block_copy(l.words, W_SIGNAL, Block{ at: l.said_signal, len: 128i64 }, 0i64, 128i64); pass true; }
     pass (raw k_ptrace(PTRACE_GETSIGINFO, raw actor_of(l, task), 0i64, l.words.at + W_SIGNAL)) >= 0i64;
 };
+// For a few instructions of a stopped thread no signal comes in between, but for those that an instruction brings about: the kernel
+// would end the program for these. `had` is what it blocks itself, for `signals_come`. False if that can't be said.
+fixed int64:BROUGHT_ABOUT = 1073743064i64;                    // ILL, TRAP, BUS, FPE, SEGV, SYS
+pub func:signals_wait = bool(Live->:l, int64:task, uint64->:had) never fails {
+    Block:b = raw block_new(8i64);
+    defer { drop block_free(@b); }
+    if ((raw k_ptrace(PTRACE_GETSIGMASK, task, 8i64, b.at)) < 0i64) { pass false; }
+    (<-had) = raw get64(b, 0i64);
+    drop signals_come(l, task, ~(BROUGHT_ABOUT =>! uint64));
+    pass true;
+};
+pub func:signals_come = NIL(Live->:l, int64:task, uint64:but_for) never fails {
+    Block:b = raw block_new(8i64);
+    drop put64(b, 0i64, but_for);
+    discard(raw k_ptrace(PTRACE_SETSIGMASK, task, 8i64, b.at));
+    drop block_free(@b);
+    pass NIL;
+};
 // Whether a signal waits for this very thread, which it hasn't stopped for yet.
 pub func:has_waiting = bool(Live->:l, int64:task, int64:signal) never fails {
     Block:b = raw block_new(24i64 + (128i64 * 16i64));
@@ -133,6 +152,14 @@ pub func:stands_at_signal = bool(Live->:l, int64:task) never fails {
     if (!(raw read_signal(l, task))) { pass false; }
     int64:code = raw signal_code(l);
     pass !((raw int32_at(l.words, W_SIGNAL)) == SIGTRAP && code > 128i64);
+};
+// Whether a thread has stopped within a system call, which isn't done yet: at its beginning or its end, or because of something that it
+// has brought about, such as a new process.
+pub func:is_amid_call = bool(Live->:l, int64:task) never fails {
+    if (!(raw read_signal(l, task))) { pass false; }
+    int64:code = raw signal_code(l);
+    if ((raw int32_at(l.words, W_SIGNAL)) != SIGTRAP || (code & 127i64) != SIGTRAP) { pass false; }
+    pass code == (SIGTRAP | 128i64) || (code >> 8i64 >= PTRACE_EVENT_FORK && code >> 8i64 <= PTRACE_EVENT_SECCOMP);
 };
 pub func:signal_code = int64(Live->:l) never fails { pass raw int32_at(l.words, W_SIGNAL + 8i64); };
 pub func:signal_address = uint64(Live->:l) never fails { pass raw get64(l.words, W_SIGNAL + 16i64); };

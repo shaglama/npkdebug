@@ -1,0 +1,711 @@
+// Breakpoints that the program looks at itself (plan doc 04 §2, WP-44).
+//
+// A gate is a jump of five bytes at the place of a breakpoint, and the code that it leads to: it keeps what it uses, works the
+// condition out, and either runs into a trap or does the instructions that the jump covers and goes back. So a condition that's false
+// costs no stop at all.
+//
+// Nobody else has to know of it. A thread that stops amid made code is led out of it before anybody looks at it: either it has just
+// run into the trap of the breakpoint, or it stands in front of one of the covered instructions, or it hasn't come to the breakpoint
+// yet. A fault while a condition is worked out counts as the trap, and the condition is worked out once more, by eval.npk, which says
+// what's wrong with it.
+
+mod:gates;
+
+use "../contracts/handles.npk".*;
+use "../contracts/linux_spec.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../target/target.npk".*;
+use "../tape/tape_store.npk".*;
+use "../insn/decode.npk".*;
+use "../lang/language.npk".*;
+use "../source/spots.npk".*;
+use "../stack/frames.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/running.npk".*;
+use "../run/run_store.npk".*;
+use "../run/stops.npk".*;
+use "../run/going.npk".*;
+use "../run/spaces.npk".*;
+use "../run/watched.npk".*;
+use "./made_store.npk".*;
+use "./bytes.npk".*;
+use "./moved.npk".*;
+use "./page.npk".*;
+use "./places.npk".*;
+use "./condition.npk".*;
+use "../live/registers.npk".*;
+use "../run/forks.npk".*;
+
+fixed string:BY_HANDLER = "a handler goes back to an instruction behind it";
+fixed int64:TRIES = 3i64;                                      // so often a breakpoint is passed by for nothing before it's worth a gate
+fixed int64:SLOT = 256i64;                                     // code begins at multiples of this
+fixed int64:POP_LEN = 9i64;                                    // popfq and the `lea` behind it, the last ones in front of the moved instructions
+fixed int64:LEA_LEN = 8i64;
+
+// --- what a gate would be for ----------------------------------------------------------------------------------------------------------------
+
+struct:Looked = {
+    bool:may;                    // none of the stops holds the program each time
+    int64:count;
+    int64:only;                  // the row of the stop, if there's only one
+    bool:counts;                 // it's one that leaves something out, and the program can count that
+    uint64:key;                  // changes with all that the code is made of
+};
+func:look_at_stops = Looked(Desk->:d, uint64:address, int64:inferior) never fails {
+    Looked:l = Looked{ may: true, count: 0i64, only: 0i64, counts: false, key: (d.run.reloaded =>! uint64) +% 7u64 };
+    string:language = raw text_value(d, S_LANGUAGE);
+    for (int64:i in 0i64...language.len) { l.key = (l.key *% 31u64) +% ((raw byte_at(language, i)) => uint64); }
+    for (int64:i in 1i64...d.s.locations.count) {
+        Location:x = d.s.locations[i];
+        if (x.address != address || x.inferior != inferior || !(raw counts(d, x))) { continue; }
+        Stop:t = d.s.stops[x.stop.i];
+        bool:is_plain = t.number > 0i64 && (t.kind == StopKind.Break || t.kind == StopKind.Print) && !x.resolver;
+        if (!is_plain || (t.condition.i == 0i64 && t.only_thread == 0i64 && t.ignore <= 0i64)) { l.may = false; }
+        l.count = l.count + 1i64;
+        l.only = x.stop.i;
+        l.key = (((l.key *% 1000003u64) +% (x.stop.i =>! uint64)) *% 1000003u64) +% (t.condition.i =>! uint64) +% ((t.only_thread =>! uint64) *% 65537u64) +% ((x.function.at =>! uint64) *% 257u64);
+    }
+    if (l.count == 0i64) { l.may = false; }
+    if (l.count == 1i64) { l.counts = d.s.stops[l.only].ignore > 0i64; }
+    else if (l.may) {
+        // Several count each for itself, and that's done here
+        for (int64:i in 1i64...d.s.locations.count) {
+            Location:x = d.s.locations[i];
+            if (x.address == address && x.inferior == inferior && (raw counts(d, x)) && d.s.stops[x.stop.i].condition.i == 0i64 && d.s.stops[x.stop.i].only_thread == 0i64) { l.may = false; }
+        }
+    }
+    pass l;
+};
+// Whether programs may look at breakpoints themselves now.
+pub func:may_gate = bool(Desk->:d) never fails {
+    if (d.g.kind != TargetKind.Living || d.g.tape.mode != TapeMode.Off || d.run.slots.count > 0i64 || d.run.lent || d.run.borrower.i != 0i64) { pass false; }
+    if (raw same(raw text_value(d, S_BREAKPOINT_CONDITION_EVALUATION), "host")) { pass false; }
+    pass !(raw needs_steps(d));
+};
+pub func:insists = bool(Desk->:d) never fails { pass raw same(raw text_value(d, S_BREAKPOINT_CONDITION_EVALUATION), "target"); };
+
+func:tried_at = int64(Desk->:d, ProcId:p, uint64:address) never fails {
+    for (int64:i in 0i64...d.run.made_there.tried.count) { Tried:x = d.run.made_there.tried[i]; if (x.process.i == p.i && x.address == address) { pass i; } }
+    drop list_push(@d.run.made_there.tried, Tried{ process: p, address: address, misses: 0i64, why: NO_NAME, key: 0u64, hopeless: false });
+    pass d.run.made_there.tried.count - 1i64;
+};
+// The chosen thread has passed by a breakpoint for nothing.
+pub func:note_miss = NIL(Desk->:d, uint64:address) never fails {
+    if (d.g.tape.mode != TapeMode.Off || d.run.asks) { pass NIL; }
+    int64:i = raw tried_at(d, d.s.here_process, address);
+    if (d.run.made_there.tried[i].misses < TRIES) { d.run.made_there.tried[i].misses = d.run.made_there.tried[i].misses + 1i64; }
+    pass NIL;
+};
+
+// The gate at an address, or -1.
+func:gate_at = int64(Desk->:d, ProcId:p, uint64:address) never fails {
+    for (int64:i in 0i64...d.run.made_there.gates.count) { Gate:g = d.run.made_there.gates[i]; if (g.process.i == p.i && g.address == address && !g.over) { pass i; } }
+    pass 0i64 - 1i64;
+};
+
+// --- a gate is made --------------------------------------------------------------------------------------------------------------------------
+
+struct:Built = { Maker:m; List<MovedPart>:parts; int64:body; int64:counted; int64:out; int64:moved; int64:hit; };
+func:only_by = NIL(Desk->:d, Maker->:m, int64:thread_, int64->:past) never fails {
+    // A thread is known by its own block, whose first word is where it lies
+    uint64:base = raw register_of(d, ThreadId{ i: thread_ }, FS_BASE);
+    Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+    drop put64(b, 0i64, 0u64);
+    if (base != 0u64) { discard(raw memory(d, base, b, 0i64, 8i64)); }
+    if (base == 0u64 || (raw get64(b, 0i64)) != base) { if (m.why.len == 0i64) { m.why = "nothing in the program says which thread it is"; } pass NIL; }
+    drop add(@m.code, "64 48 8B 04 25 00 00 00 00");           // mov %fs:0, %rax
+    drop set_number(@m.code, RCX, base);
+    drop add(@m.code, "48 39 C8");                             // cmp %rcx, %rax
+    (<-past) = raw jump_on_if(@m.code, IF_NOT_ZERO);
+    pass NIL;
+};
+// Writes the whole code for a place. `b` has the covered instructions from its beginning on.
+func:build = Built(Desk->:d, uint64:address, int64:inferior, Cover->:c, Block:b, uint64:at, bool:counts_, uint64:cell) never fails {
+    Built:g = Built{ m: raw maker_new(at, address), parts: raw list_init::<MovedPart>(4i64), body: 0i64, counted: 0i64, out: 0i64, moved: 0i64, hit: 0i64 };
+    List<int64>:outs = raw list_init::<int64>(4i64);
+    drop begin_code(@g.m.code);
+    g.body = g.m.code.len;
+    for (int64:i in 1i64...d.s.locations.count) {
+        Location:x = d.s.locations[i];
+        if (x.address != address || x.inferior != inferior || !(raw counts(d, x)) || g.m.why.len > 0i64) { continue; }
+        Stop:t = d.s.stops[x.stop.i];
+        int64:past = 0i64 - 1i64;
+        if (t.only_thread != 0i64) { drop only_by(d, @g.m, t.only_thread, @past); }
+        string:words = raw stop_text(d, t.condition);
+        int64:before = g.m.hits.count;
+        if (words.len > 0i64) { discard(raw make_condition(d, @g.m, words, raw scene_at(d, address, x.function))); }
+        else if (!counts_) { drop list_push(@g.m.hits, raw jump_on(@g.m.code)); }
+        if (g.m.why.len > 0i64) { continue; }
+        if (counts_) {
+            // The last jump is the one of a condition that's true. It leads to where that's counted
+            if (words.len > 0i64 && g.m.hits.count > before) {
+                int64:holds = g.m.hits[g.m.hits.count - 1i64];
+                discard(raw list_pop(@g.m.hits));
+                drop list_push(@outs, raw jump_on(@g.m.code));
+                drop land(@g.m.code, holds);
+            }
+            drop add(@g.m.code, "F0 48 83 2D");                // lock subq $1, cell(%rip)
+            int64:way = (cell -% ((raw code_at(@g.m.code)) +% 5u64)) =>! int64;
+            if (!(raw fits_32(way))) { g.m.code.good = false; }
+            drop add_word(@g.m.code, way =>! uint64, 4i64);
+            drop add_byte(@g.m.code, 1i64);
+            g.counted = g.m.code.len;
+            drop list_push(@g.m.hits, raw jump_on_if(@g.m.code, IF_MINUS));
+        }
+        if (past >= 0i64) { drop land(@g.m.code, past); }
+    }
+    for (int64:i in 0i64...outs.count) { drop land(@g.m.code, outs[i]); }
+    g.out = g.m.code.len;
+    drop end_code(@g.m.code);
+    g.moved = g.m.code.len;
+    int64:k = 0i64;
+    bool:goes_on = true;
+    while (k < c.len) decreases c.len - k {
+        Insn:x = raw decode(b, k, b.len - k);
+        if (!x.good || x.len <= 0i64) { g.m.code.good = false; break; }
+        drop move_one(@g.m.code, b, k, @x, address +% (k =>! uint64), k, @g.parts);
+        goes_on = (raw course_of(@x)) == Course.On;
+        k = k + x.len;
+    }
+    if (goes_on) { drop list_push(@g.parts, MovedPart{ at: g.m.code.len, was_at: c.len, more: 0i64 }); drop jump_to(@g.m.code, address +% (c.len =>! uint64)); }
+    g.hit = g.m.code.len;
+    for (int64:i in 0i64...g.m.hits.count) { drop land(@g.m.code, g.m.hits[i]); }
+    drop add_byte(@g.m.code, 204i64);
+    if (!g.m.code.good && g.m.why.len == 0i64) { g.m.why = "it's too long, or too far from what it speaks of"; }
+    pass g;
+};
+// Whether a thread may come back to a place amid the covered instructions: a handler goes back to where a signal has come.
+fixed int64:LOOKED_THROUGH = 262144i64;
+func:comes_back_between = bool(Desk->:d, ProcId:p, uint64:low, uint64:high) never fails {
+    Block:b = raw block_new(65536i64);
+    defer { drop block_free(@b); }
+    for (int64:i in 1i64...d.s.threads.count) {
+        if (d.s.threads[i].process.i != p.i || d.s.threads[i].state != RunState.Stopped) { continue; }
+        uint64:sp = (raw register_of(d, ThreadId{ i: i }, RSP)) & ~7u64;
+        for (int64:part_ in 0i64...(LOOKED_THROUGH / 65536i64)) {
+            int64:n = raw t_read(@d.s, @d.g, p, sp +% ((part_ * 65536i64) =>! uint64), b, 0i64, 65536i64);
+            int64:k = 0i64;
+            while (k + 8i64 <= n) decreases n - k { uint64:v = raw get64(b, k); if (v > low && v < high) { pass true; } k = k + 8i64; }
+            if (n < 65536i64) { break; }
+        }
+    }
+    pass false;
+};
+func:has_shadow = bool(Desk->:d) never fails { pass (raw register_of(d, d.s.here_thread, PL3_SSP)) != 0u64; };
+
+// The reason why there can be no jump at a place, whatever the condition is. `b` gets the covered instructions.
+func:why_no_jump = string(Desk->:d, uint64:address, Cover->:c, Block:b) never fails {
+    Here:h = raw here_at(d, address);
+    if (raw same(raw language_at(d, h.in_unit), "go")) { pass "stacks of Go have no room for it"; }
+    Cover:x = raw covered_by(d, address, b);
+    c.len = x.len;
+    c.count = x.count;
+    if (x.why.len > 0i64) { pass raw copy_of(x.why); }
+    int64:k = 0i64;
+    while (k < c.len) decreases c.len - k {
+        Insn:i = raw decode(b, k, b.len - k);
+        if (i.len <= 0i64) { break; }
+        if ((raw course_of(@i)) == Course.Calls && (raw has_shadow(d))) { pass "it has a call, and the program has a shadow stack"; }
+        k = k + i.len;
+    }
+    if (c.count == 1i64) { pass ""; }
+    uint64:behind = address +% (JUMP_LEN =>! uint64);
+    string:why = raw why_not_alone(d, address, behind);
+    if (why.len > 0i64) { pass raw copy_of(why); }
+    if (raw comes_back_between(d, d.s.here_process, address, behind)) { pass raw copy_of(BY_HANDLER); }
+    pass "";
+};
+func:write_code = bool(Desk->:d, Code->:c) never fails { pass (raw t_write(@d.s, @d.g, d.s.here_process, c.address, c.held, 0i64, c.len)) == c.len; };
+
+// Makes the gate of a place in the chosen program, or says why not.
+func:make_gate = string(Desk->:d, uint64:address, Looked->:l) never fails {
+    ProcId:p = d.s.here_process;
+    int64:inferior = raw inferior_number(d);
+    Block:b = raw block_new(64i64);
+    defer { drop block_free(@b); }
+    Cover:c = Cover{ len: 0i64, count: 0i64, why: "" };
+    string:why = raw why_no_jump(d, address, @c, b);
+    if (why.len > 0i64) { pass raw copy_of(why); }
+    // First without a place, to see whether it can be done and how long it gets
+    Built:g = raw build(d, address, inferior, @c, b, address, l.counts, address);
+    string:refused = raw copy_of(g.m.why);
+    int64:len = g.m.code.len;
+    drop code_free(@g.m.code);
+    if (refused.len > 0i64) { pass raw copy_of(refused); }
+    int64:room = ((len + SLOT) / SLOT) * SLOT;
+    // One that's over leaves its room
+    uint64:at = 0u64;
+    int64:page = 0i64 - 1i64;
+    for (int64:i in 0i64...d.run.made_there.gates.count) {
+        Gate:x = d.run.made_there.gates[i];
+        if (at != 0u64 || x.process.i != p.i || !x.over || x.room < room) { continue; }
+        int64:n = raw page_with(d, p, x.at);
+        if (n < 0i64 || !(raw is_near(x.at, address))) { continue; }
+        at = x.at;
+        page = n;
+        room = x.room;
+        d.run.made_there.gates[i].room = 0i64;
+    }
+    if (at == 0u64) {
+        page = raw page_near(d, address, room, @why);
+        if (page < 0i64) { pass raw copy_of(why); }
+        MadePage:x = d.run.made_there.pages[page];
+        at = x.at +% (x.used =>! uint64);
+        d.run.made_there.pages[page].used = x.used + room;
+    }
+    uint64:cell = 0u64;
+    if (l.counts) { cell = raw cell_in(d, page); if (cell == 0u64) { pass "the program gets no memory to count in"; } }
+    Built:x = raw build(d, address, inferior, @c, b, at, l.counts, cell);
+    bool:good = x.m.why.len == 0i64;
+    if (good) { good = raw write_code(d, @x.m.code); }
+    int64:now = x.m.code.len;
+    drop code_free(@x.m.code);
+    if (x.m.why.len > 0i64) { pass raw copy_of(x.m.why); }
+    if (!good) { pass "its code can't be written"; }
+    Gate:n = Gate{ process: p, address: address, at: at, room: room, body: x.body, counted: x.counted, out: x.out, moved: x.moved, hit: x.hit, len: now, covered: c.len,
+                   was: raw get64(b, 0i64), was_next: raw get64(b, 8i64), was_last: raw get64(b, 16i64), first_part: d.run.made_there.parts.count, part_count: x.parts.count,
+                   cell: cell, page: page, given: 0i64, stop: d.s.stops[l.only].number, key: l.key, varies: x.m.varies, inserted: false, over: false };
+    for (int64:i in 0i64...x.parts.count) { MovedPart:m = x.parts[i]; drop list_push(@d.run.made_there.parts, m); }
+    // The rows of those that are over are used again, and so are those of their parts
+    int64:row = 0i64 - 1i64;
+    for (int64:i in 0i64...d.run.made_there.gates.count) { Gate:o = d.run.made_there.gates[i]; if (o.over && o.room == 0i64) { row = i; } }
+    if (row >= 0i64) {
+        Gate:o = d.run.made_there.gates[row];
+        if (o.part_count >= n.part_count) {
+            for (int64:i in 0i64...n.part_count) { MovedPart:m = x.parts[i]; d.run.made_there.parts[o.first_part + i] = m; }
+            drop list_truncate(@d.run.made_there.parts, n.first_part);
+            n.first_part = o.first_part;
+        }
+        d.run.made_there.gates[row] = n;
+    }
+    else { drop list_push(@d.run.made_there.gates, n); }
+    pass "";
+};
+// Whether a thread could do calls of ours now: it has nothing else to do first, and isn't within a system call of the program.
+func:is_free = bool(Desk->:d, int64:i) never fails {
+    Thread:x = d.s.threads[i];
+    pass x.state == RunState.Stopped && x.status < 0i64 && x.signal == 0i64 && !(raw is_amid_call(@d.g.live, x.task));
+};
+// Another thread than the chosen one may have to do it: the first one often waits for the others' end all the time. NO_THREAD if none can.
+func:free_thread = ThreadId(Desk->:d) never fails {
+    ThreadId:t = d.s.here_thread;
+    if (raw is_free(d, t.i)) { pass t; }
+    for (int64:i in 1i64...d.s.threads.count) { if (d.s.threads[i].process.i == d.s.here_process.i && (raw is_free(d, i))) { pass ThreadId{ i: i }; } }
+    pass NO_THREAD;
+};
+// Makes those gates that are worth it, before the traps go in. All threads of the chosen program stand. Where there's a trap already, the
+// jump takes its place as soon as somebody has passed it.
+pub func:gates_ready = NIL(Desk->:d) never fails {
+    bool:all = raw insists(d);
+    if (d.run.made_there.tried.count == 0i64 && !all) { pass NIL; }
+    if (!(raw may_gate(d))) { pass NIL; }
+    ThreadId:t = d.s.here_thread;
+    if (t.i == 0i64) { pass NIL; }
+    ProcId:p = d.s.here_process;
+    int64:inferior = raw inferior_number(d);
+    for (int64:i in 1i64...d.s.locations.count) {
+        Location:x = d.s.locations[i];
+        if (x.inferior != inferior || !(raw counts(d, x))) { continue; }
+        Looked:l = raw look_at_stops(d, x.address, inferior);
+        int64:k = raw gate_at(d, p, x.address);
+        if (k >= 0i64) {
+            Gate:g = d.run.made_there.gates[k];
+            bool:fits = l.may && g.key == l.key && (!l.counts || g.cell != 0u64) && !g.varies;
+            if (fits) { continue; }
+            if (!g.inserted) { d.run.made_there.gates[k].over = true; }
+        }
+        if (!l.may) { continue; }
+        int64:n = raw tried_at(d, p, x.address);
+        Tried:y = d.run.made_there.tried[n];
+        if (y.hopeless || (y.misses < TRIES && !all && k < 0i64)) { continue; }
+        if (y.why.i != 0i64 && y.key == l.key) { continue; }
+        // The program is to do calls of ours now, and it can't within one of its own. There will be another time
+        ThreadId:free = raw free_thread(d);
+        if (free.i == 0i64) { pass NIL; }
+        if (free.i != t.i) { drop come_to(d, free); }
+        string:why = raw make_gate(d, x.address, @l);
+        if (free.i != t.i) { drop come_to(d, t); }
+        NameId:said = raw set_stop_text(d, why);
+        // A handler is over before long
+        bool:passes = raw same(raw stop_text(d, said), BY_HANDLER);
+        d.run.made_there.tried[n].key = is (passes) : 0u64 : l.key;
+        d.run.made_there.tried[n].why = said;
+        drop forget_frames(d);
+    }
+    pass NIL;
+};
+
+// Whether somebody else wants to stop at what the jump of a gate covers. There can be no jump then.
+func:is_in_the_way = bool(Desk->:d, uint64:address, int64:covered, int64:inferior) never fails {
+    for (int64:i in 1i64...d.s.locations.count) {
+        Location:x = d.s.locations[i];
+        uint64:o = x.address -% address;
+        if (o > 0u64 && o < (covered =>! uint64) && x.inferior == inferior && (x.inserted || (raw counts(d, x)))) { pass true; }
+    }
+    pass false;
+};
+// Whether the program works out the condition of a place, as far as it's known now.
+pub func:is_made_there = bool(Desk->:d, Location:x) never fails {
+    ProcId:p = raw process_that_runs(d, x.inferior);
+    if (p.i == 0i64 || !(raw counts(d, x))) { pass false; }
+    int64:k = raw gate_at(d, p, x.address);
+    if (k < 0i64) { pass false; }
+    if (raw is_in_the_way(d, x.address, d.run.made_there.gates[k].covered, x.inferior)) { pass false; }
+    pass d.run.made_there.gates[k].key == (raw look_at_stops(d, x.address, x.inferior)).key;
+};
+// A sentence about who works out the conditions of a place.
+pub func:who_looks = string(Desk->:d, Location:x) never fails {
+    string:we = "npkdebug works it out";
+    ProcId:p = raw process_that_runs(d, x.inferior);
+    if (x.unfit) { pass "nobody works it out, because it means nothing there."; }
+    if (raw same(raw text_value(d, S_BREAKPOINT_CONDITION_EVALUATION), "host")) { pass string_concat(we, ", as `set breakpoint condition-evaluation host` says."); }
+    if (d.g.tape.mode != TapeMode.Off) { pass string_concat(we, ", because there's a recording."); }
+    if (p.i != 0i64) {
+        if (raw is_made_there(d, x)) { pass "the program works it out itself."; }
+        int64:k = raw gate_at(d, p, x.address);
+        int64:covered = is (k < 0i64) : 1i64 : d.run.made_there.gates[k].covered;
+        if (raw is_in_the_way(d, x.address, covered, x.inferior)) { pass string_concat(we, ", because there's another breakpoint where the jump would be."); }
+        int64:n = raw tried_at(d, p, x.address);
+        Tried:y = d.run.made_there.tried[n];
+        string:why = raw stop_text(d, y.why);
+        if (why.len > 0i64) { pass string_concat(string_concat(string_concat(we, ", because "), why), "."); }
+    }
+    if (raw insists(d)) { pass "the program is to work it out itself as soon as it goes on."; }
+    pass string_concat(string_concat(we, raw numbered(" until it has been false ", TRIES)), " times, and then the program itself if it can.");
+};
+
+// --- in and out -------------------------------------------------------------------------------------------------------------------------------
+
+func:stands_between = bool(Desk->:d, ProcId:p, uint64:address) never fails {
+    for (int64:i in 1i64...d.s.threads.count) {
+        if (d.s.threads[i].process.i != p.i || d.s.threads[i].state != RunState.Stopped) { continue; }
+        uint64:o = (raw register_of(d, ThreadId{ i: i }, RIP)) -% address;
+        if (o > 0u64 && o < (JUMP_LEN =>! uint64)) { pass true; }
+    }
+    pass false;
+};
+// Whether a thread has come past a breakpoint, and stands amid what its gate covers. It does these instructions one by one then, for the
+// jump can't be put there as long as it does.
+pub func:is_past_gate = bool(Desk->:d, ThreadId:t) never fails {
+    if (d.run.made_there.gates.count == 0i64) { pass false; }
+    if (d.s.threads[t.i].signal != 0i64 || !(raw may_gate(d))) { pass false; }
+    uint64:pc = raw register_of(d, t, RIP);
+    for (int64:k in 0i64...d.run.made_there.gates.count) {
+        Gate:g = d.run.made_there.gates[k];
+        uint64:o = pc -% g.address;
+        if (g.process.i == d.s.threads[t.i].process.i && !g.over && o > 0u64 && o < (JUMP_LEN =>! uint64)) { pass !(raw wants_trap(d, t, pc)); }
+    }
+    pass false;
+};
+func:write_cell = NIL(Desk->:d, int64:k, int64:v) never fails {
+    Gate:g = d.run.made_there.gates[k];
+    MadePage:x = d.run.made_there.pages[g.page];
+    Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+    drop put64(b, 0i64, v =>! uint64);
+    discard(raw k_pwrite(x.file, b.at, 8i64, (g.cell -% x.cells) =>! int64));
+    d.run.made_there.gates[k].given = v;
+    pass NIL;
+};
+// Puts the jump to a gate in where a trap belongs, if there's one that's good now. The answer is the byte that was there, or -1.
+pub func:gate_goes_in = int64(Desk->:d, ProcId:p, uint64:address, int64:inferior) never fails {
+    int64:k = raw gate_at(d, p, address);
+    if (k < 0i64) { pass 0i64 - 1i64; }
+    Gate:g = d.run.made_there.gates[k];
+    Looked:l = raw look_at_stops(d, address, inferior);
+    if (!l.may || l.key != g.key || (l.counts && g.cell == 0u64)) { pass 0i64 - 1i64; }
+    // Somebody else wants to stop at what it covers, or stands there
+    if (raw is_in_the_way(d, address, g.covered, inferior)) { pass 0i64 - 1i64; }
+    for (int64:i in 0i64...d.run.goals.count) { if (d.run.goals[i].address -% address < (g.covered =>! uint64)) { pass 0i64 - 1i64; } }
+    if (raw stands_between(d, p, address)) { pass 0i64 - 1i64; }
+    // A handler comes back to it, and that's no news. Only a trap says when
+    for (int64:i in 0i64...d.run.comes_again.count) {
+        ComesAgain:x = d.run.comes_again[i];
+        if (x.pc == address && d.s.threads[x.by.i].process.i == p.i && d.s.threads[x.by.i].state == RunState.Stopped && (raw register_of(d, x.by, RSP)) <= x.sp) { pass 0i64 - 1i64; }
+    }
+    Block:b = Block{ at: d.b.at + 64784i64, len: 32i64 };
+    drop block_clear(b, 0i64, 32i64);
+    if ((raw t_read(@d.s, @d.g, p, address, b, 0i64, g.covered)) != g.covered) { pass 0i64 - 1i64; }
+    if (!(raw is_still(@g, b))) { d.run.made_there.gates[k].over = true; pass 0i64 - 1i64; }
+    if (g.cell != 0u64) { drop write_cell(d, k, d.s.stops[l.only].ignore); }
+    int64:way = (g.at -% (address +% (JUMP_LEN =>! uint64))) =>! int64;
+    if (!(raw fits_32(way))) { pass 0i64 - 1i64; }
+    drop put8(b, 24i64, 233u8);
+    drop put32(b, 25i64, (way & 4294967295i64) =>! uint32);
+    if ((raw t_write(@d.s, @d.g, p, address, b, 24i64, JUMP_LEN)) != JUMP_LEN) { pass 0i64 - 1i64; }
+    d.run.made_there.gates[k].inserted = true;
+    pass (g.was & 255u64) =>! int64;
+};
+func:old_byte = uint8(Gate->:g, int64:i) never fails { uint64:w = is (i < 8i64) : g.was : is (i < 16i64) : g.was_next : g.was_last; pass ((w >> (((i % 8i64) * 8i64) =>! uint64)) & 255u64) =>! uint8; };
+func:is_still = bool(Gate->:g, Block:b) never fails { for (int64:i in 0i64...g.covered) { if ((raw get8(b, i)) != (raw old_byte(g, i))) { pass false; } } pass true; };
+// The gate whose jump lies at an address, or -1.
+func:gate_in = int64(Desk->:d, ProcId:p, uint64:address) never fails {
+    int64:k = raw gate_at(d, p, address);
+    if (k < 0i64) { pass k; }
+    pass is (d.run.made_there.gates[k].inserted) : k : 0i64 - 1i64;
+};
+// Takes a trap of ours away, or the jump that stands for one.
+pub func:trap_comes_out = NIL(Desk->:d, ProcId:p, uint64:address, uint8:covered) never fails {
+    int64:k = raw gate_in(d, p, address);
+    if (k < 0i64) { discard(raw t_untrap(@d.s, @d.g, p, address, covered)); pass NIL; }
+    drop gate_counted(d, k);
+    Gate:g = d.run.made_there.gates[k];
+    Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+    drop put64(b, 0i64, g.was);
+    discard(raw t_write(@d.s, @d.g, p, address, b, 0i64, JUMP_LEN));
+    d.run.made_there.gates[k].inserted = false;
+    pass NIL;
+};
+// The bytes of a jump of ours in a process, as they were: a child has them too, and who reads the program's memory isn't to see them.
+// `to` has what's at `from_`, `n` bytes.
+pub func:hide_gates = NIL(Desk->:d, ProcId:p, uint64:from_, Block:to, int64:at, int64:n) never fails {
+    for (int64:i in 0i64...d.run.made_there.gates.count) {
+        Gate:g = d.run.made_there.gates[i];
+        if (!g.inserted || g.process.i != p.i) { continue; }
+        for (int64:k in 0i64...JUMP_LEN) { uint64:o = (g.address +% (k =>! uint64)) -% from_; if (o < (n =>! uint64)) { drop put8(to, at + (o =>! int64), raw old_byte(@g, k)); } }
+    }
+    pass NIL;
+};
+// What a trap of ours has covered: one byte, or all of the jump. The bytes are in the first ones of a word.
+pub func:covered_there = int64(Desk->:d, ProcId:p, uint64:address, uint8:covered, uint64->:bytes) never fails {
+    int64:k = raw gate_in(d, p, address);
+    (<-bytes) = is (k < 0i64) : covered => uint64 : d.run.made_there.gates[k].was;
+    pass is (k < 0i64) : 1i64 : JUMP_LEN;
+};
+
+// What the program has counted meanwhile.
+func:gate_counted = NIL(Desk->:d, int64:k) never fails {
+    Gate:g = d.run.made_there.gates[k];
+    if (g.cell == 0u64 || !g.inserted) { pass NIL; }
+    MadePage:x = d.run.made_there.pages[g.page];
+    Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+    if ((raw k_pread(x.file, b.at, 8i64, (g.cell -% x.cells) =>! int64)) != 8i64) { pass NIL; }
+    int64:left_ = raw int64_at(b, 0i64);
+    if (left_ < 0i64) { left_ = 0i64; }
+    int64:n = g.given - left_;
+    if (n <= 0i64) { pass NIL; }
+    d.run.made_there.gates[k].given = left_;
+    int64:row = raw stop_with(d, g.stop);
+    if (row == 0i64) { pass NIL; }
+    Stop:t = d.s.stops[row];
+    t.hits = t.hits + n;
+    t.ignore = is (t.ignore > n) : t.ignore - n : 0i64;
+    d.s.stops[row] = t;
+    pass NIL;
+};
+pub func:gates_counted = NIL(Desk->:d) never fails { for (int64:k in 0i64...d.run.made_there.gates.count) { drop gate_counted(d, k); } pass NIL; };
+
+// --- a thread amid made code ------------------------------------------------------------------------------------------------------------------
+
+func:gate_with = int64(Desk->:d, ProcId:p, uint64:pc) never fails {
+    for (int64:i in 0i64...d.run.made_there.gates.count) { Gate:g = d.run.made_there.gates[i]; if (g.process.i == p.i && g.room > 0i64 && pc -% g.at < (g.room =>! uint64)) { pass i; } }
+    pass 0i64 - 1i64;
+};
+pub func:is_amid_gate = bool(Desk->:d, int64:i) never fails {
+    if (d.run.made_there.gates.count == 0i64) { pass false; }
+    pass (raw gate_with(d, d.s.threads[i].process, raw register_of(d, ThreadId{ i: i }, RIP))) >= 0i64;
+};
+func:set_register = NIL(Desk->:d, ThreadId:t, int64:reg, uint64:v) never fails { discard(raw t_set_register(@d.s, @d.g, t, reg, RegBytes{ len: 8i64, first: v, second: 0u64, third: 0u64, fourth: 0u64 })); pass NIL; };
+func:is_fault = bool(int64:signal) pure never fails { pass signal == SIGSEGV || signal == SIGBUS || signal == SIGFPE || signal == SIGILL; };
+
+// A thread has stopped. If that was amid made code, it's led to where it would stand without it. The answer is the news that it would
+// have then.
+pub func:out_of_gate = Status(Desk->:d, ThreadId:t, Status:s) never fails {
+    if (d.run.made_there.gates.count == 0i64 || s.told == Told.Exited || s.told == Told.Killed) { pass s; }
+    ProcId:p = d.s.threads[t.i].process;
+    uint64:pc = raw register_of(d, t, RIP);
+    int64:row = raw gate_with(d, p, pc);
+    if (row < 0i64) { pass s; }
+    Gate:g = d.run.made_there.gates[row];
+    int64:task = d.s.threads[t.i].task;
+    int64:o = (pc -% g.at) =>! int64;
+    uint64:sp = raw register_of(d, t, RSP);
+    bool:faulty = false;
+    if (s.told == Told.Stopped && (raw is_fault(s.code))) { if (raw read_signal(@d.g.live, task)) { faulty = (raw signal_code(@d.g.live)) > 0i64; } }
+    d.s.threads[t.i].told_at = 0u64;
+    d.s.threads[t.i].passed = 0u64;
+    if (o >= g.moved && o < g.hit) {
+        // In front of a covered instruction, or between the two that stand for a call
+        int64:i = g.first_part;
+        for (int64:k in g.first_part...(g.first_part + g.part_count)) { if (d.run.made_there.parts[k].at <= o) { i = k; } }
+        MovedPart:m = d.run.made_there.parts[i];
+        uint64:to = g.address +% (m.was_at =>! uint64);
+        drop set_register(d, t, RSP, sp +% ((m.more + (is (o > m.at) : 8i64 : 0i64)) =>! uint64));
+        drop set_register(d, t, RIP, to);
+        if (m.was_at == 0i64 && !faulty) { d.s.threads[t.i].told_at = to; d.s.threads[t.i].passed = to; }
+        if (faulty) {
+            if ((raw signal_address(@d.g.live)) == pc) { drop put64(d.g.live.words, W_SIGNAL + 16i64, to); discard(raw write_signal(@d.g.live, task)); }
+        }
+        pass s;
+    }
+    bool:is_hit = s.told == Told.Stopped && s.code == SIGTRAP && o == g.hit + 1i64;
+    bool:is_over = o >= g.out && o < g.moved;
+    if (o == g.counted && g.counted > 0i64) { is_over = ((raw register_of(d, t, EFLAGS)) & 128u64) == 0u64; }       // the sign says whether it was one too many
+    bool:keeps = o >= g.hit || (o >= g.body && o <= g.moved - POP_LEN);
+    if (keeps) {
+        Block:b = Block{ at: d.b.at + 64784i64, len: 32i64 };
+        if ((raw t_read(@d.s, @d.g, p, sp, b, 0i64, 32i64)) == 32i64) {
+            drop set_register(d, t, RAX, raw get64(b, KEPT_RAX));
+            drop set_register(d, t, RCX, raw get64(b, KEPT_RCX));
+            drop set_register(d, t, RDX, raw get64(b, KEPT_RDX));
+            drop set_register(d, t, EFLAGS, raw get64(b, KEPT_FLAGS));
+        }
+    }
+    if (o > 0i64) { drop set_register(d, t, RSP, sp +% ((is (o == LEA_LEN || o == g.moved - LEA_LEN) : BELOW - 8i64 : BELOW) =>! uint64)); }
+    if (!is_hit && !faulty) {
+        drop set_register(d, t, RIP, g.address);
+        // What has been found not to count isn't asked once more
+        if (is_over) { d.s.threads[t.i].told_at = g.address; d.s.threads[t.i].passed = g.address; }
+        pass s;
+    }
+    drop set_register(d, t, RIP, g.address +% 1u64);
+    if (is_hit) { pass s; }
+    drop block_clear(d.g.live.words, W_SIGNAL, 128i64);
+    drop put32(d.g.live.words, W_SIGNAL, SIGTRAP =>! uint32);
+    drop put32(d.g.live.words, W_SIGNAL + 8i64, SI_KERNEL =>! uint32);
+    discard(raw write_signal(@d.g.live, task));
+    pass Status{ told: Told.Stopped, code: SIGTRAP, event: 0i64 };
+};
+// A thread has passed by a breakpoint, hasn't done all that the jump covers, and is about to get a signal. It would come back from the
+// handler to where the jump lies now, or be counted once more. So it does the rest first, in made code, and no signal comes in between.
+// False if something else has happened then, which is kept as its news.
+fixed int64:MOST_STEPS = 64i64;
+func:does_the_rest = bool(Desk->:d, ThreadId:t, Gate->:g, int64:was_at) never fails {
+    int64:from_ = 0i64 - 1i64;
+    for (int64:k in g.first_part...(g.first_part + g.part_count)) { MovedPart:m = d.run.made_there.parts[k]; if (m.was_at == was_at && m.more == 0i64) { from_ = m.at; } }
+    if (from_ < 0i64) { pass true; }
+    int64:task = d.s.threads[t.i].task;
+    Block:b = raw block_new(128i64);
+    defer { drop block_free(@b); }
+    // What came with the signal is given back to it at the end, and so is what the thread has blocked
+    bool:has_words = (raw k_ptrace(PTRACE_GETSIGINFO, task, 0i64, b.at)) >= 0i64;
+    uint64:blocked = 0u64;
+    bool:wait_ = raw signals_wait(@d.g.live, task, @blocked);
+    drop set_register(d, t, RIP, g.at +% (from_ =>! uint64));
+    bool:good = true;
+    for (int64:i in 0i64...MOST_STEPS) {
+        if ((raw t_go(@d.s, @d.g, t, Going.Step, 0i64)) < 0i64) { good = false; break; }
+        News:n = raw t_news(@d.g, task);
+        bool:is_gone = n.task <= 0i64 || n.status.told == Told.Exited || n.status.told == Told.Killed;
+        if (is_gone) { if (n.task > 0i64) { d.s.threads[t.i].status = raw word_of(n.status); } else { d.s.threads[t.i].state = RunState.Leaving; } pass false; }
+        d.s.threads[t.i].state = RunState.Stopped;
+        if (n.status.told == Told.Event && n.status.event == PTRACE_EVENT_STOP) { d.s.threads[t.i].asked_to_stop = false; continue; }
+        if (n.status.told != Told.Stopped || n.status.code != SIGTRAP) {
+            n.status = raw out_of_gate(d, t, n.status);
+            d.s.threads[t.i].status = raw word_of(n.status);
+            good = false;
+            break;
+        }
+        if ((raw register_of(d, t, RIP)) -% g.at >= (g.room =>! uint64)) { break; }
+    }
+    if (wait_) { drop signals_come(@d.g.live, task, blocked); }
+    if (good && has_words) { discard(raw k_ptrace(PTRACE_SETSIGINFO, task, 0i64, b.at)); }
+    pass good;
+};
+// Before a thread goes on: it may stand amid the covered instructions, where the jump lies now. Then there's a trap again. Its first byte
+// comes first, for other threads may be running. False if it doesn't go on, for it has news.
+pub func:mind_gate = bool(Desk->:d, ThreadId:t, int64:signal) never fails {
+    if (d.run.made_there.gates.count == 0i64) { pass true; }
+    uint64:pc = raw register_of(d, t, RIP);
+    ProcId:p = d.s.threads[t.i].process;
+    uint64:passed = d.s.threads[t.i].passed;
+    d.s.threads[t.i].passed = 0u64;
+    if (signal != 0i64 && (raw stands_at_signal(@d.g.live, d.s.threads[t.i].task))) {
+        bool:faulty = (raw is_fault(signal)) && (raw signal_code(@d.g.live)) > 0i64;
+        for (int64:k in 0i64...d.run.made_there.gates.count) {
+            Gate:g = d.run.made_there.gates[k];
+            uint64:o = pc -% g.address;
+            if (faulty) {
+                // The rest can't be done. A handler may come back to this instruction, and there mustn't be a jump around it then
+                if (g.process.i != p.i || g.over || o == 0u64 || o >= (JUMP_LEN =>! uint64)) { continue; }
+                d.run.made_there.gates[k].over = true;
+                int64:n = raw tried_at(d, p, g.address);
+                NameId:why = raw set_stop_text(d, "one of the instructions that a jump would cover has faulted");
+                d.run.made_there.tried[n].hopeless = true;
+                d.run.made_there.tried[n].why = why;
+                continue;
+            }
+            if (g.process.i != p.i || g.over || o >= (JUMP_LEN =>! uint64) || (o == 0u64 && passed != pc)) { continue; }
+            if (!(raw does_the_rest(d, t, @g, o =>! int64))) { pass false; }
+            pc = raw register_of(d, t, RIP);
+            break;
+        }
+    }
+    for (int64:k in 0i64...d.run.made_there.gates.count) {
+        Gate:g = d.run.made_there.gates[k];
+        uint64:o = pc -% g.address;
+        if (g.process.i != p.i || o == 0u64 || o >= (JUMP_LEN =>! uint64)) { continue; }
+        if (g.inserted) {
+            drop gate_counted(d, k);
+            Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+            drop put64(b, 0i64, g.was);
+            drop put8(b, 8i64, 204u8);
+            discard(raw t_write(@d.s, @d.g, p, g.address, b, 8i64, 1i64));
+            discard(raw t_write(@d.s, @d.g, p, g.address +% 1u64, b, 1i64, JUMP_LEN - 1i64));
+            d.run.made_there.gates[k].inserted = false;
+        }
+        if (signal == 0i64 || g.over) { continue; }
+        d.run.made_there.gates[k].over = true;
+        int64:n = raw tried_at(d, p, g.address);
+        NameId:why = raw set_stop_text(d, BY_HANDLER);
+        d.run.made_there.tried[n].hopeless = true;
+        d.run.made_there.tried[n].why = why;
+    }
+    pass true;
+};
+
+// --- the end ----------------------------------------------------------------------------------------------------------------------------------
+
+// The process is gone, or has another program now, or is let go.
+pub func:gates_are_gone = NIL(Desk->:d, ProcId:p) never fails {
+    int64:kept = 0i64;
+    drop gates_counted(d);
+    for (int64:i in 0i64...d.run.made_there.gates.count) { Gate:g = d.run.made_there.gates[i]; if (g.process.i != p.i) { d.run.made_there.gates[kept] = g; kept = kept + 1i64; } }
+    drop list_truncate(@d.run.made_there.gates, kept);
+    if (kept == 0i64) { drop list_clear(@d.run.made_there.parts); }
+    kept = 0i64;
+    for (int64:i in 0i64...d.run.made_there.tried.count) { Tried:g = d.run.made_there.tried[i]; if (g.process.i != p.i) { d.run.made_there.tried[kept] = g; kept = kept + 1i64; } }
+    drop list_truncate(@d.run.made_there.tried, kept);
+    // Gates know their pages by their rows, so those stay
+    for (int64:i in 0i64...d.run.made_there.pages.count) {
+        MadePage:x = d.run.made_there.pages[i];
+        if (x.process.i != p.i) { continue; }
+        if (x.file >= 0i64) { drop k_close(x.file); }
+        d.run.made_there.pages[i] = NO_PAGE;
+    }
+    bool:is_empty = true;
+    for (int64:i in 0i64...d.run.made_there.pages.count) { if (d.run.made_there.pages[i].process.i != 0i64) { is_empty = false; } }
+    if (is_empty) { drop list_clear(@d.run.made_there.pages); }
+    pass NIL;
+};
+// The same for a process that goes on by itself: its memory is as it was. All its threads stand, and no trap is in it.
+pub func:gates_given_back = NIL(Desk->:d, ProcId:p) never fails {
+    bool:has_some = false;
+    for (int64:i in 0i64...d.run.made_there.pages.count) { if (d.run.made_there.pages[i].process.i == p.i) { has_some = true; } }
+    if (has_some) {
+        ProcId:here_ = d.s.here_process;
+        ThreadId:t = d.s.here_thread;
+        for (int64:i in 1i64...d.s.threads.count) {
+            Thread:x = d.s.threads[i];
+            if (x.process.i != p.i || x.state != RunState.Stopped || x.status >= 0i64) { continue; }
+            d.s.here_process = p;
+            d.s.here_thread = ThreadId{ i: i };
+            drop give_pages_back(d);
+            break;
+        }
+        d.s.here_process = here_;
+        d.s.here_thread = t;
+        drop forget_frames(d);
+    }
+    drop gates_are_gone(d, p);
+    pass NIL;
+};

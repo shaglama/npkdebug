@@ -1,0 +1,145 @@
+# Conditions that the program works out itself (plan doc 04 §2).
+
+== a_condition_in_the_program
+program: passes
+differs: D gdb stops at each pass and works the condition out itself
+> set breakpoint condition-evaluation target
+> break add if n == 50
+Breakpoint 1 at {addr}: file passes.c, line 6.
+> info conditions
+Breakpoint 1: the program is to work it out itself as soon as it goes on.
+> run
+Breakpoint 1, add (n=50) at passes.c:6
+6	    sum += n;
+> info conditions
+Breakpoint 1: the program works it out itself.
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in add at passes.c:6
+	stop only if n == 50 (target evals)
+	breakpoint already hit 1 time
+> print sum
+$1 = 1225
+> continue
+[Inferior 1 (process {n}) exited normally]
+
+== who_works_a_condition_out
+program: passes
+differs: D gdb has no such command
+>> break add if n == 3
+>> break 7 if twice(n) == 20
+> info conditions
+Breakpoint 1: npkdebug works it out until it has been false 3 times, and then the program itself if it can.
+Breakpoint 2: npkdebug works it out until it has been false 3 times, and then the program itself if it can.
+>> run
+>> continue
+> info conditions
+Breakpoint 1: the program works it out itself.
+Breakpoint 2: npkdebug works it out, because it calls a function.
+>> condition 1 n == 60
+>> continue
+> info conditions
+Breakpoint 1: the program works it out itself.
+Breakpoint 2: npkdebug works it out, because it calls a function.
+>> set breakpoint condition-evaluation host
+> info conditions
+Breakpoint 1: npkdebug works it out, as `set breakpoint condition-evaluation host` says.
+Breakpoint 2: npkdebug works it out, as `set breakpoint condition-evaluation host` says.
+> continue
+[Inferior 1 (process {n}) exited normally]
+
+== passes_that_the_program_counts
+program: passes
+>> break add
+> ignore 1 70
+> run
+Breakpoint 1, add (n=71) at passes.c:6
+6	    sum += n;
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in add at passes.c:6
+	breakpoint already hit 71 times
+> print n
+$1 = 71
+> ignore 1 1000
+> continue
+[Inferior 1 (process {n}) exited normally]
+
+== the_number_of_a_silent_breakpoint
+program: passes
+> source {script}
+| break add if n == 5
+| break add if n == 5
+| commands 1
+|   silent
+| end
+| run
+| print n
+| print $_hit_bpnum
+| print $_hit_locno
+| continue
+Breakpoint 1 at {addr}: file passes.c, line 6.
+Breakpoint 2 at {addr}: file passes.c, line 6.
+
+Breakpoint 2, add (n=5) at passes.c:6
+6	    sum += n;
+$1 = 5
+$2 = 2
+$3 = 1
+[Inferior 1 (process {n}) exited normally]
+
+== the_number_of_a_temporary_breakpoint
+program: passes
+>> tbreak add if n == 5
+>> break add if n == 5
+> run
+Temporary breakpoint 1, add (n=5) at passes.c:6
+6	    sum += n;
+> print $_hit_bpnum
+$1 = 2
+> info breakpoints
+Num     Type           Disp Enb Address            What
+2       breakpoint     keep y   {addr} in add at passes.c:6
+	stop only if n == 5
+	breakpoint already hit 1 time
+
+== a_condition_with_a_variable_of_the_debugger
+program: passes
+>> set breakpoint condition-evaluation target
+>> set $wanted = 5
+>> break add if n == $wanted
+> run
+Breakpoint 1, add (n=5) at passes.c:6
+6	    sum += n;
+> set $wanted = 90
+> continue
+Breakpoint 1, add (n=90) at passes.c:6
+6	    sum += n;
+> set $wanted = 20
+> continue
+[Inferior 1 (process {n}) exited normally]
+
+== the_breakpoint_that_was_hit
+program: passes
+differs: A gdb takes the first breakpoint at that place, also if its condition was false
+>> break add if n == 7
+>> break add if n == 5
+> run
+Breakpoint 2, add (n=5) at passes.c:6
+6	    sum += n;
+> print $_hit_bpnum
+$1 = 2
+
+== what_does_not_count_is_not_asked
+program: fast
+differs: A gdb works out the right side too, and says "value has been optimized out"
+>> break folded
+> run
+Breakpoint 1, folded (w=<optimized out>) at fast.c:9
+9	    sink = early;
+> print 0 && w == 1
+$1 = 0
+> print 1 || -w
+$2 = 1
+> continue
+[Inferior 1 (process {n}) exited with code 026]

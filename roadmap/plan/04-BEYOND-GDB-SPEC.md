@@ -4,7 +4,7 @@
 
 | | gdb 17.1 | `npkdebug` |
 | :--- | :--- | :--- |
-| a condition that's false | 430 µs each time | about 20 ns, where the place allows it (§2) |
+| a condition that's false | 430 µs each time | about 10 ns, where the place allows it (§2) |
 | going back | records each instruction, thousands of times slower, and stops at a `printf` | records what comes from outside, and lets the processor work (§3) |
 | "who wrote this value?" | go back, with a watchpoint, step by step | one command (§4) |
 | "why did it crash?" | a person looks at it | `explain`, for people and for programs (§5) |
@@ -18,14 +18,18 @@ All of it can be turned off, and none of it changes an answer that gdb gives too
 
 `npkdebug` can put a page of its own into the program: `mmap`, called by the stopped program itself, within 2 GiB of the code. What's in it was made by `npkdebug`, is never run by `npkdebug`, and is taken out before the program is let go.
 
-**A condition in the program.** At a breakpoint with a condition, a jump of 5 bytes leads to code that keeps the flags and the registers it uses, works the condition out, and runs `int3` if it's true. Then it runs the instructions that the jump covers, and jumps back. This is used if all of these hold, and an ordinary trap otherwise:
+**A condition in the program.** At a breakpoint with a condition, a jump of 5 bytes leads to code that keeps the flags and the registers it uses, works the condition out, and runs `int3` if it's true. Then it runs the instructions that the jump covers, and jumps back. The place, the jump and the code together are a *gate*. There is one if all of these hold, and an ordinary trap otherwise:
 
-- The condition has only numbers, comparisons, arithmetic, fields, pointers and registers, and places that are known without a call.
-- The covered instructions can be moved: places behind `rip` and short jumps are rewritten, and calls push the address they'd have pushed.
-- No jump leads into the middle of the 5 bytes. The decoder looks at the whole function, and a function with a jump through a table counts only if one instruction has 5 bytes or more by itself.
+- The condition has only whole numbers, comparisons, arithmetic, fields, pointers and registers, and places that are known without a call.
+- The covered instructions can be moved: places behind `rip` and short jumps are rewritten, and calls push the address they'd have pushed. What tells where it stands, repeats itself or isn't an instruction can't be.
+- If the jump covers several instructions, nothing leads to one behind the first: no jump in the function, no table of a `switch`, no place where an exception is caught. So the whole function is read. If it has a jump to where nobody can tell, only an instruction of 5 bytes or more by itself will do.
 - No thread stands in the 5 bytes when they're written.
 
-A fault inside made code, for instance through a null pointer in the condition, arrives as a signal at an address of ours. It's reported as a condition that can't be worked out, as without made code. How often a place was passed is counted there too, for `ignore` and `info breakpoints`. `set breakpoint condition-evaluation host` turns it off, `target` insists, `auto` is the default.
+`info conditions` says for each breakpoint who works its condition out, and if it isn't the program, why not. With `set breakpoint condition-evaluation auto`, the default, there's a gate as soon as a condition was false 3 times, `target` makes it at once, and `host` never. How often a place was passed is counted there too, for `ignore` and `info breakpoints`, and a breakpoint for one thread lets the others through.
+
+**Nobody notices.** Who reads the program's code finds what was there, and a child that isn't followed is let go without gates. The made code is never more than 2 GiB away, in a mapping of its own; it goes when the program is let go, and when a recording begins. A call for it is done by a thread that has nothing else to do, and only if it isn't amid a system call. A thread that stops in made code for another reason is led out of it before anybody looks: to the breakpoint if it hasn't worked the condition out, else through the rest. Signals wait for that, but for those that the instruction brings about itself.
+
+**Faults.** A fault while the condition is worked out, for instance through a null pointer, counts as the trap. Then `npkdebug` works the condition out once more, and says what's wrong with it, as without a gate. If one of the covered instructions faults, the signal has the program's own address in it. From then on an ordinary trap stands there, for a handler may go back into the middle.
 
 **Printing without stopping.** `dprintf` and `trace` with `collect` write what they see to a ring in shared memory, with a number that grows. `npkdebug` reads the ring while the program runs, or when it stops. If it's full, the oldest is lost and counted, and the answer says so.
 

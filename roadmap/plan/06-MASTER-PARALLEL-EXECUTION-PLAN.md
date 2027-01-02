@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 390 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 398 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
@@ -83,8 +83,8 @@ Each file belongs to one package. Another package may change it as far as its ow
 | `WP-40` | 7 | `open` | `src/front/screen.npk`, `src/front/windows.npk`, `src/front/colours.npk`, `src/front/highlight.npk` | `PORT-13 -> NONE` | `WP-37` | `AT-07` |
 | `WP-41` | 7 | `open` | `src/target/remote.npk`, `src/target/packets.npk`, `src/target/remote_files.npk`, `tests/remote.py` | `PORT-04 -> NONE` | `WP-37` | `AT-19` |
 | `WP-42` | 7 | `open` | `src/target/serve.npk` | `PORT-04, PORT-12 -> NONE` | `WP-41` | `AT-19` |
-| `WP-43` | 8 | `open` | `src/made/page.npk`, `src/made/bytes.npk`, `src/made/moved.npk`, `tests/made.py` | `PORT-04, PORT-10 -> NONE` | `WP-31` | `AT-09`, `AT-20` |
-| `WP-44` | 8 | `open` | `src/made/condition.npk`, `src/made/places.npk` | `PORT-09, PORT-12 -> NONE` | `WP-43` | `AT-08`, `AT-20` |
+| `WP-43` | 8 | `open` | `src/made/made_store.npk`, `src/made/page.npk`, `src/made/bytes.npk`, `src/made/moved.npk`, `tests/made.py` | `PORT-04, PORT-10 -> NONE` | `WP-31` | `AT-09`, `AT-20` |
+| `WP-44` | 8 | `open` | `src/made/gates.npk`, `src/made/condition.npk`, `src/made/places.npk` | `PORT-09, PORT-12 -> NONE` | `WP-43` | `AT-08`, `AT-20` |
 | `WP-45` | 8 | `open` | `src/made/ring.npk`, `src/cmd/trace.npk` | `PORT-12, PORT-13 -> NONE` | `WP-44` | `AT-20` |
 | `WP-46` | 8 | `open` | `src/tape/tape_store.npk`, `src/tape/recorder.npk`, `src/tape/call_table.npk`, `src/tape/inputs.npk`, `src/tape/handling.npk`, `src/tape/changes.npk`, `src/tape/task.npk`, `src/tape/held.npk`, `tests/tape.py` | `PORT-04, PORT-12 -> NONE` | `WP-43` | `AT-21` |
 | `WP-47` | 8 | `open` | `src/tape/player.npk`, `src/tape/place.npk`, `src/tape/format.npk`, `src/tape/restored.npk`, `src/cmd/tape_commands.npk` | `PORT-04, PORT-12 -> PORT-14` | `WP-46` | `AT-21` |

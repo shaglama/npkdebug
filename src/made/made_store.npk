@@ -1,0 +1,50 @@
+// What npkdebug has made in the programs that run: pages, and the code in them (plan doc 04 §2, WP-43, WP-44).
+
+mod:made_store;
+
+use "../contracts/handles.npk".*;
+use "./moved.npk".*;
+
+// Memory of ours in a program. What's in it can be run and not written by the program. Behind it lie cells to count in, which are in a
+// file that has no name: so they can be read when the program is gone.
+#[derive(Copy)]
+pub struct:MadePage = { ProcId:process; uint64:at; int64:len; int64:used; uint64:cells; int64:cells_len; int64:cells_used; int64:file; };
+pub fixed MadePage:NO_PAGE = MadePage{ process: ProcId{ i: 0i64 }, at: 0u64, len: 0i64, used: 0i64, cells: 0u64, cells_len: 0i64, cells_used: 0i64, file: 0i64 - 1i64 };
+
+// A breakpoint that the program looks at itself: a jump of five bytes leads to `at`, where its condition is worked out. Places in the
+// code are counted from there.
+#[derive(Copy)]
+pub struct:Gate = {
+    ProcId:process;
+    uint64:address;              // of the breakpoint
+    uint64:at;
+    int64:room;                  // bytes that are its own. Without any, the row is free
+    int64:body;                  // the registers are kept from here on
+    int64:counted;               // behind where the program counts, or 0
+    int64:out;                   // the condition is false, and they come back
+    int64:moved;                 // and are back. The instructions that the jump has covered follow
+    int64:hit;                   // the trap
+    int64:len;
+    int64:covered;               // bytes of whole instructions, at most 20
+    uint64:was;                  // those bytes
+    uint64:was_next;
+    uint64:was_last;
+    int64:first_part;            // rows of `parts`
+    int64:part_count;
+    uint64:cell;                 // where the program counts what `ignore` leaves out, or 0
+    int64:page;                  // the row of its page
+    int64:given;                 // how many were left to ignore when that was last looked at
+    int64:stop;                  // the number of the stop that it's for, if there's a cell
+    uint64:key;                  // what it was made of
+    bool:varies;                 // that has variables of the debugger in it
+    bool:inserted;               // the jump is in memory now
+    bool:over;                   // it isn't used any more
+};
+// How often a breakpoint was passed by for nothing, and why it stays a trap.
+#[derive(Copy)]
+pub struct:Tried = { ProcId:process; uint64:address; int64:misses; NameId:why; uint64:key; bool:hopeless; };
+
+pub struct:MadeStore = { List<MadePage>:pages; List<Gate>:gates; List<MovedPart>:parts; List<Tried>:tried; };
+pub func:made_store_new = MadeStore() never fails {
+    pass MadeStore{ pages: raw list_init::<MadePage>(1i64), gates: raw list_init::<Gate>(4i64), parts: raw list_init::<MovedPart>(8i64), tried: raw list_init::<Tried>(4i64) };
+};

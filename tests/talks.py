@@ -786,6 +786,7 @@ ALLOWED_IN = {
     **{f"settings values {n}": [(r"show radix", "gdb only says it to somebody who types")] for n in (2, 3)},
     "settings objects 5": [(r"break add.*", "gdb takes two away from the number that isn't there")],
     "settings calls 4": [(r"continue", "it's about breakpoints of gdb's own")],
+    "settings calls 17": [(r"(set|show) breakpoint condition-evaluation.*", "here the program can work a condition out itself")],
     "views methods": [(r"print window(\[1\]|\.size\(\))", "gdb has no method for std::span")],
     "views types": [(r"ptype (numbers|words|ages|texts|std::vector<.*)", "gdb shows only the name of a class of the library. For that there's `whatis`"),
                     (r"whatis (ages\.begin\(\)|map_it)", "gdb doesn't shorten the map's name if there's text in it")],

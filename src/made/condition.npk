@@ -1,0 +1,704 @@
+// The condition of a breakpoint as code that the program runs itself (plan doc 04 §2, WP-44).
+//
+// The code only says that a condition is false. Whatever else there is, true, a division by zero or an address without memory, leads to a
+// trap, and then the condition is worked out the ordinary way. So nothing here has to be told apart that nobody would see, and what
+// isn't known to do the same as eval.npk is refused.
+//
+// A number is in rax, as wide as 64 bits allow: a type with fewer bytes is extended with its sign or with zeros. A second one is in
+// rcx, and what has to wait lies in a slot on the program's stack.
+
+mod:condition;
+
+use "../contracts/handles.npk".*;
+use "../contracts/dwarf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/names.npk".*;
+use "../io/text.npk".*;
+use "../live/registers.npk".*;
+use "../target/target.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/settings.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../dwarf/entries.npk".*;
+use "../dwarf/forms.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../dwarf/places.npk".*;
+use "../dwarf/placed.npk".*;
+use "../dwarf/describe.npk".*;
+use "../source/spots.npk".*;
+use "../stack/rules.npk".*;
+use "../stack/frames.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/arith.npk".*;
+use "../value/register_value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "./bytes.npk".*;
+use "../image/image.npk".*;
+
+// --- the frame of made code ------------------------------------------------------------------------------------------------------------------
+
+// What lies on the program's stack while made code runs, counted from rsp. The 128 bytes below the program's own rsp are left alone, for
+// a function that calls nobody keeps things there.
+pub fixed int64:BELOW = 256i64;                                // so much lower is rsp
+pub fixed int64:KEPT_FLAGS = 0i64;
+pub fixed int64:KEPT_RAX = 8i64;
+pub fixed int64:KEPT_RCX = 16i64;
+pub fixed int64:KEPT_RDX = 24i64;
+fixed int64:SLOTS = 32i64;
+fixed int64:MOST_SLOTS = 12i64;
+
+pub func:begin_code = NIL(Code->:c) never fails {
+    drop add(c, "48 8D A4 24");                                // lea -248(%rsp), %rsp: an addition would change the flags
+    drop add_word(c, (8i64 - BELOW) =>! uint64, 4i64);
+    drop add(c, "9C");                                         // pushfq
+    drop with_memory(c, true, 89hexi64, RAX, RSP, KEPT_RAX);
+    drop with_memory(c, true, 89hexi64, RCX, RSP, KEPT_RCX);
+    drop with_memory(c, true, 89hexi64, RDX, RSP, KEPT_RDX);
+    pass NIL;
+};
+pub func:end_code = NIL(Code->:c) never fails {
+    drop with_memory(c, true, 8Bhexi64, RAX, RSP, KEPT_RAX);
+    drop with_memory(c, true, 8Bhexi64, RCX, RSP, KEPT_RCX);
+    drop with_memory(c, true, 8Bhexi64, RDX, RSP, KEPT_RDX);
+    drop add(c, "9D 48 8D A4 24");                             // popfq; lea 248(%rsp), %rsp
+    drop add_word(c, (BELOW - 8i64) =>! uint64, 4i64);
+    pass NIL;
+};
+
+// --- what has been worked out -------------------------------------------------------------------------------------------------------------------
+
+#[derive(Copy)]
+enum:Lies = {
+    Nowhere;
+    InRax;                       // the number
+    Known;                       // the number is `value`
+    InRegister;                  // the lowest bytes of `reg`, as the program has it
+    AtRegister;                  // in memory, `disp` behind what the program has in `reg`
+    AtRax;                       // in memory, `disp` behind what's in rax
+    AtPlace;                     // in memory at `value`
+};
+#[derive(Copy)]
+struct:Piece = { Lies:lies; TypeId:type; int64:reg; int64:disp; uint64:value; int64:bit_at; int64:bit_len; };
+fixed Piece:NO_PIECE = Piece{ lies: Lies.Nowhere, type: TypeId{ i: 0i64 }, reg: 0i64, disp: 0i64, value: 0u64, bit_at: 0i64, bit_len: 0i64 };
+
+pub struct:Maker = {
+    Code:code;
+    uint64:pc;                   // of the breakpoint, in the program
+    List<int64>:hits;            // jumps to where the trap is
+    int64:depth;                 // slots in use
+    string:why;                  // it can't be made. Empty as long as it can
+    bool:varies;                 // it has something in it that the user may change, such as $n
+};
+pub func:maker_new = Maker(uint64:address, uint64:pc) never fails { pass Maker{ code: raw code_new(4096i64, address), pc: pc, hits: raw list_init::<int64>(4i64), depth: 0i64, why: "", varies: false }; };
+
+func:refuse = Piece(Maker->:m, string:why) never fails { if (m.why.len == 0i64) { m.why = raw copy_of(why); } pass NO_PIECE; };
+func:is_bad = bool(Maker->:m) never fails { pass m.why.len > 0i64; };
+func:in_rax = Piece(TypeId:t) pure never fails { Piece:p = NO_PIECE; p.lies = Lies.InRax; p.type = t; pass p; };
+func:known = Piece(TypeId:t, uint64:v) pure never fails { Piece:p = NO_PIECE; p.lies = Lies.Known; p.type = t; p.value = v; pass p; };
+func:uses_rax = bool(Piece:p) pure never fails { pass p.lies == Lies.InRax || p.lies == Lies.AtRax; };
+func:is_place = bool(Piece:p) pure never fails { pass p.lies == Lies.AtRegister || p.lies == Lies.AtRax || p.lies == Lies.AtPlace; };
+
+func:hit_if = NIL(Maker->:m, int64:condition) never fails { drop list_push(@m.hits, raw jump_on_if(@m.code, condition)); pass NIL; };
+
+func:kept_at = int64(int64:reg) pure never fails { pass is (reg == RAX) : KEPT_RAX : is (reg == RCX) : KEPT_RCX : is (reg == RDX) : KEPT_RDX : 0i64; };
+
+// --- numbers -------------------------------------------------------------------------------------------------------------------------------------
+
+// The size and sign that count for a number of a type. Without a size it's none that fits here.
+#[derive(Copy)]
+struct:Shape = { int64:size; bool:sign; bool:good; };
+func:shape_of = Shape(Desk->:d, TypeId:t) never fails {
+    TypeId:p = raw plain_type(d, t);
+    TypeKind:k = d.s.types[p.i].kind;
+    if (k == TypeKind.Enumeration) { drop read_parts(d, p); }
+    Type:x = d.s.types[p.i];
+    if (k == TypeKind.Pointer) { pass Shape{ size: 8i64, sign: false, good: x.size == 8i64 }; }
+    bool:good = (raw is_number_kind(k)) && k != TypeKind.Flags && (x.size == 1i64 || x.size == 2i64 || x.size == 4i64 || x.size == 8i64);
+    pass Shape{ size: x.size, sign: x.has_sign, good: good };
+};
+func:is_number = bool(Desk->:d, TypeId:t) never fails { Shape:s = raw shape_of(d, t); pass s.good && d.s.types[(raw plain_type(d, t)).i].kind != TypeKind.Pointer; };
+func:is_pointer = bool(Desk->:d, TypeId:t) never fails { pass d.s.types[(raw plain_type(d, t)).i].kind == TypeKind.Pointer; };
+
+// Makes the number in a register what its lowest `size` bytes are by themselves.
+func:cut_to = NIL(Code->:c, int64:reg, int64:size, bool:sign) never fails {
+    if (size >= 8i64) { pass NIL; }
+    if (size == 4i64) { drop with_register(c, sign, is (sign) : 63hexi64 : 8Bhexi64, reg, reg); pass NIL; }
+    int64:op = is (size == 1i64) : 0FB6hexi64 : 0FB7hexi64;
+    drop with_register(c, sign, is (sign) : op + 8i64 : op, reg, reg);
+    pass NIL;
+};
+func:cut_number = uint64(uint64:v, int64:size, bool:sign) pure never fails {
+    if (size >= 8i64 || size <= 0i64) { pass v; }
+    uint64:mask = (1u64 << ((size * 8i64) =>! uint64)) - 1u64;
+    uint64:low = v & mask;
+    pass is (sign && ((low >> (((size * 8i64) - 1i64) =>! uint64)) & 1u64) == 1u64) : low | ~mask : low;
+};
+func:load_from = NIL(Code->:c, int64:to, int64:base, int64:disp, int64:size, bool:sign) never fails {
+    if (size == 8i64) { drop with_memory(c, true, 8Bhexi64, to, base, disp); pass NIL; }
+    if (size == 4i64) { drop with_memory(c, sign, is (sign) : 63hexi64 : 8Bhexi64, to, base, disp); pass NIL; }
+    int64:op = is (size == 1i64) : 0FB6hexi64 : 0FB7hexi64;
+    drop with_memory(c, sign, is (sign) : op + 8i64 : op, to, base, disp);
+    pass NIL;
+};
+// The register and distance by which a place can be read now. One that made code uses itself is fetched into `to` first.
+func:reach = NIL(Maker->:m, Piece:p, int64:to, int64->:base, int64->:disp) never fails {
+    (<-base) = to;
+    (<-disp) = p.disp;
+    if (p.lies == Lies.AtRax) { (<-base) = RAX; pass NIL; }
+    if (p.lies == Lies.AtPlace) { drop set_number(@m.code, to, p.value); (<-disp) = 0i64; pass NIL; }
+    if (p.reg == RSP) { (<-base) = RSP; (<-disp) = p.disp + BELOW; pass NIL; }
+    int64:kept = raw kept_at(p.reg);
+    if (kept != 0i64) { drop with_memory(@m.code, true, 8Bhexi64, to, RSP, kept); pass NIL; }
+    (<-base) = p.reg;
+    pass NIL;
+};
+// Brings a number to rax or rcx. What's in rax may be needed for that, and is gone then.
+func:load = NIL(Desk->:d, Maker->:m, Piece:p, int64:to) never fails {
+    if (raw is_bad(m)) { pass NIL; }
+    Shape:s = raw shape_of(d, p.type);
+    if (!s.good) { discard(raw refuse(m, "it has a value that's no whole number or pointer")); pass NIL; }
+    pick (p.lies) {
+        (Lies.Nowhere) { discard(raw refuse(m, "it has a value that isn't anywhere")); },
+        (Lies.InRax) { if (to != RAX) { drop with_register(@m.code, true, 8Bhexi64, to, RAX); } },
+        (Lies.Known) { drop set_number(@m.code, to, p.value); },
+        (Lies.InRegister) {
+            if (p.reg == RSP) { if (s.size != 8i64) { discard(raw refuse(m, "it has a part of the stack pointer")); pass NIL; } drop with_memory(@m.code, true, 8Dhexi64, to, RSP, BELOW); pass NIL; }
+            int64:kept = raw kept_at(p.reg);
+            if (kept != 0i64) { drop load_from(@m.code, to, RSP, kept + p.disp, s.size, s.sign); pass NIL; }
+            if (p.disp != 0i64) { discard(raw refuse(m, "it has a part of a register")); pass NIL; }
+            drop with_register(@m.code, true, 8Bhexi64, to, p.reg);
+            drop cut_to(@m.code, to, s.size, s.sign);
+        },
+        (*) {
+            int64:base = to;
+            int64:disp = 0i64;
+            drop reach(m, p, to, @base, @disp);
+            drop load_from(@m.code, to, base, disp, s.size, s.sign && p.bit_len == 0i64);
+            if (p.bit_len == 0i64) { pass NIL; }
+            // A bit field goes up to the top and down again, and takes its sign along
+            int64:up = 64i64 - (p.bit_at + p.bit_len);
+            drop add_byte(@m.code, 72i64);
+            drop add_byte(@m.code, 0C1hexi64);
+            drop add_byte(@m.code, 224i64 + (raw as_insn(to)));
+            drop add_byte(@m.code, up);
+            drop add_byte(@m.code, 72i64);
+            drop add_byte(@m.code, 0C1hexi64);
+            drop add_byte(@m.code, (is (s.sign) : 248i64 : 232i64) + (raw as_insn(to)));
+            drop add_byte(@m.code, 64i64 - p.bit_len);
+        }
+    }
+    pass NIL;
+};
+// The address of a place as a number.
+func:address_as = Piece(Maker->:m, Piece:p, TypeId:t) never fails {
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    if (p.bit_len != 0i64 || !(raw is_place(p))) { pass raw refuse(m, "it has the address of something that isn't in memory"); }
+    if (p.lies == Lies.AtPlace) { pass raw known(t, p.value); }
+    int64:base = RAX;
+    int64:disp = 0i64;
+    drop reach(m, p, RAX, @base, @disp);
+    if (base != RAX || disp != 0i64) { drop with_memory(@m.code, true, 8Dhexi64, RAX, base, disp); }
+    pass raw in_rax(t);
+};
+// An array stands for the address of its first element.
+func:decay = Piece(Desk->:d, Maker->:m, Piece:p) never fails {
+    TypeId:t = raw plain_type(d, p.type);
+    if (d.s.types[t.i].kind != TypeKind.Array || (raw is_bad(m))) { pass p; }
+    if (d.types.more[t.i].vector) { pass raw refuse(m, "it has a vector"); }
+    pass raw address_as(m, p, raw pointer_to(d, d.s.types[t.i].target));
+};
+
+// --- waiting --------------------------------------------------------------------------------------------------------------------------------------------
+
+func:lay_aside = int64(Maker->:m) never fails {
+    if (m.depth >= MOST_SLOTS) { discard(raw refuse(m, "it's too long")); pass 0i64; }
+    int64:at = SLOTS + (m.depth * 8i64);
+    drop with_memory(@m.code, true, 89hexi64, RAX, RSP, at);
+    m.depth = m.depth + 1i64;
+    pass at;
+};
+// Works out a second number and brings it to rcx, with the first one in rax again.
+func:second = Piece(Desk->:d, Maker->:m, Tree->:t, int64:n) never fails {
+    int64:began = m.code.len;
+    int64:slot = raw lay_aside(m);
+    int64:behind = m.code.len;
+    Piece:b = raw decay(d, m, raw make(d, m, t, n));
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    m.depth = m.depth - 1i64;
+    // Often it's only a number or a variable, and the first one may stay where it is
+    bool:easy = m.code.len == behind && !(raw uses_rax(b));
+    if (easy) { m.code.len = began; }
+    drop load(d, m, b, RCX);
+    if (!easy) { drop with_memory(@m.code, true, 8Bhexi64, RAX, RSP, slot); }
+    pass b;
+};
+
+// --- variables --------------------------------------------------------------------------------------------------------------------------------------------
+
+// The place that an expression of debug information describes. `base` is for DW_OP_fbreg, and nothing for the base itself.
+func:follow_place = Piece(Desk->:d, Maker->:m, Asking->:a, Block:e, TypeId:t, Piece:base) never fails {
+    if (e.len <= 0i64) { pass raw refuse(m, "it has a variable that isn't anywhere there"); }
+    uint8[]:b = raw bytes_in(e);
+    Cur:r = raw cur_of(b, 0i64, b.len);
+    uint64:op = (raw r8(b, @r)) => uint64;
+    Piece:p = NO_PIECE;
+    p.type = t;
+    if ((op >= OP_REG0 && op < OP_REG0 + 32u64) || op == OP_REGX) {
+        int64:reg = raw reg_from_dwarf(is (op == OP_REGX) : (raw r_uleb(b, @r)) : op - OP_REG0);
+        if (reg < 0i64 || reg > R15 || r.at != b.len) { pass raw refuse(m, "it has a variable in several places, or in a wide register"); }
+        p.lies = Lies.InRegister;
+        p.reg = reg;
+        pass p;
+    }
+    if (op >= OP_BREG0 && op < OP_BREG0 + 32u64) {
+        int64:reg = raw reg_from_dwarf(op - OP_BREG0);
+        int64:more = raw r_sleb(b, @r);
+        if (reg < 0i64 || reg > R15 || r.bad) { pass raw refuse(m, "it has a variable whose place has to be worked out"); }
+        p.lies = Lies.AtRegister;
+        p.reg = reg;
+        p.disp = more;
+    }
+    else if (op == OP_FBREG) {
+        int64:more = raw r_sleb(b, @r);
+        if (base.lies != Lies.AtRegister || r.bad || !(raw fits_32(more)) || !(raw fits_32(base.disp))) { pass raw refuse(m, "it has a variable whose place has to be worked out"); }
+        p.lies = Lies.AtRegister;
+        p.reg = base.reg;
+        p.disp = base.disp + more;
+    }
+    else if (op == OP_CALL_FRAME_CFA && base.lies == Lies.Nowhere) {
+        ImageId:i = raw image_at(@d.s, m.pc);
+        RuleSet:x = raw rules_at(d, i, m.pc -% d.s.images[i.i].bias);
+        if (!x.good || x.by_expression || x.base > R15) { pass raw refuse(m, "nobody knows where its variables are there"); }
+        p.lies = Lies.AtRegister;
+        p.reg = x.base;
+        p.disp = x.offset;
+    }
+    else { pass raw refuse(m, "it has a variable whose place has to be worked out"); }
+    if (r.at == b.len) { pass p; }
+    // Where the address of it is, or what it is
+    op = (raw r8(b, @r)) => uint64;
+    if (r.at != b.len) { pass raw refuse(m, "it has a variable whose place has to be worked out"); }
+    if (op == OP_DEREF) { p.type = raw known_type(d, T_ULONG); drop load(d, m, p, RAX); pass is (raw is_bad(m)) : NO_PIECE : Piece{ lies: Lies.AtRax, type: t, reg: 0i64, disp: 0i64, value: 0u64, bit_at: 0i64, bit_len: 0i64 }; }
+    if (op == OP_STACK_VALUE) {
+        Shape:s = raw shape_of(d, t);
+        if (!s.good) { pass raw refuse(m, "it has a value that's no whole number or pointer"); }
+        int64:base_ = RAX;
+        int64:disp = 0i64;
+        drop reach(m, p, RAX, @base_, @disp);
+        drop with_memory(@m.code, true, 8Dhexi64, RAX, base_, disp);
+        drop cut_to(@m.code, RAX, s.size, s.sign);
+        pass raw in_rax(t);
+    }
+    pass raw refuse(m, "it has a variable whose place has to be worked out");
+};
+// The bytes that say where something is, at the breakpoint.
+func:place_text = Block(Desk->:d, Asking->:a, Saying:v, uint64:pc) never fails {
+    if (v.what == Said.Bytes) { pass raw said_bytes(v); }
+    if (v.what == Said.Nothing) { pass NO_BLOCK; }
+    pass raw listed_at(d, a, (v.number & 9223372036854775807u64) =>! int64, pc);
+};
+func:variable = Piece(Desk->:d, Maker->:m, Node:x) never fails {
+    DieRef:e = x.meaning.entry;
+    if (x.meaning.kind == MeaningKind.Function) {
+        ValueId:f = raw name_value(d, x, false);
+        if (d.failed) { d.failed = false; pass raw refuse(m, "it has a function that isn't anywhere"); }
+        pass raw known(raw pointer_to(d, raw value_type(d, f)), d.s.values[f.i].address);
+    }
+    if (x.meaning.kind != MeaningKind.Data && x.meaning.kind != MeaningKind.Constant) { pass raw refuse(m, "it has a name that's no variable"); }
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    TypeId:t = raw type_of_entry(d, e);
+    Saying:fixed_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_CONST_VALUE);
+    Saying:where_ = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_LOCATION);
+    Asking:a = Asking{ walk: w, bias: d.s.images[w.dwarf.about.i].bias, frame: NO_FRAME, has_object: false, object: 0u64, depth: 0i64 };
+    uint64:at = m.pc -% a.bias;
+    Block:text = NO_BLOCK;
+    uint8:op = 0u8;
+    if (where_.what != Said.Nothing && p.entry.tag != TAG_ENUMERATOR) { text = raw place_text(d, @a, where_, at); if (text.len > 0i64) { op = raw get8(text, 0i64); } }
+    bool:of_frame = where_.what != Said.Nothing && op != (OP_ADDR =>! uint8) && op != (OP_ADDRX =>! uint8);
+    if (!of_frame || fixed_.what != Said.Nothing || p.entry.tag == TAG_ENUMERATOR) {
+        // It's the same at all times, or in a place that it never leaves
+        ValueId:v = raw name_value(d, x, false);
+        if (d.failed) { d.failed = false; pass raw refuse(m, "it has a variable that isn't anywhere there"); }
+        pass raw settled_piece(d, m, v);
+    }
+    if (x.meaning.kind != MeaningKind.Data) { pass raw refuse(m, "it has a name that's no variable"); }
+    Piece:base = NO_PIECE;
+    if (op == (OP_FBREG =>! uint8)) {
+        DieRef:function = (raw function_here(d, raw here_at(d, m.pc))).entry;
+        if (function.of.i == 0i64) { pass raw refuse(m, "nobody knows where its variables are there"); }
+        Place:f = raw place_of(@d.s, @d.dw, function);
+        Asking:own = Asking{ walk: f.walk, bias: a.bias, frame: NO_FRAME, has_object: false, object: 0u64, depth: 1i64 };
+        base = raw follow_place(d, m, @own, raw place_text(d, @own, raw said_by(@d.dw.abbrevs, @own.walk, f.entry, AT_FRAME_BASE), at), t, NO_PIECE);
+        if (raw is_bad(m)) { pass NO_PIECE; }
+        // Of the base itself a register says what it holds
+        if (base.lies == Lies.InRegister) { base.lies = Lies.AtRegister; base.disp = 0i64; }
+    }
+    pass raw follow_place(d, m, @a, text, t, base);
+};
+// What has been worked out already, and stays as it is.
+func:settled_piece = Piece(Desk->:d, Maker->:m, ValueId:v) never fails {
+    Value:x = d.s.values[v.i];
+    Piece:p = NO_PIECE;
+    p.type = x.type;
+    if (x.whereabouts == Whereabouts.Memory && x.bit_len == 0i32) { p.lies = Lies.AtPlace; p.value = x.address; pass p; }
+    Shape:s = raw shape_of(d, x.type);
+    if (!s.good || x.whereabouts == Whereabouts.Gone || x.whereabouts == Whereabouts.Register) { pass raw refuse(m, "it has a value that's no whole number or pointer"); }
+    int128:n = raw number_in(d, v);
+    if (d.failed) { d.failed = false; pass raw refuse(m, "it has a value that isn't anywhere"); }
+    p.lies = Lies.Known;
+    p.value = raw cut_number((n =>! uint128) =>! uint64, s.size, s.sign);
+    pass p;
+};
+
+// --- members ------------------------------------------------------------------------------------------------------------------------------------------------
+
+// Where a member with a name is, also in parts without a name and in base classes. `count` says how many there are.
+struct:Found = { int64:count; TypePart:part; int64:at; bool:odd; };
+func:find_member = NIL(Desk->:d, TypeId:t, string:name, int64:at, Found->:out, int64:depth) never fails {
+    TypeId:p = raw plain_type(d, t);
+    int64:n = raw part_count(d, p);
+    for (int64:i in 0i64...n) {
+        TypePart:x = raw type_part(d, p, i);
+        if (!(raw same(raw name_text(@d.s, x.name), name))) { continue; }
+        out.count = out.count + 1i64;
+        out.part = x;
+        out.at = at;
+        if (x.shared || x.base) { out.odd = true; }
+        pass NIL;
+    }
+    if (depth > 30i64) { pass NIL; }
+    for (int64:i in 0i64...n) {
+        TypePart:x = raw type_part(d, p, i);
+        if (!x.base && x.name.i != 0i64 && (raw name_text(@d.s, x.name)).len > 0i64) { continue; }
+        if (!(raw is_struct_kind(d.s.types[(raw plain_type(d, x.type)).i].kind))) { continue; }
+        int64:was = out.count;
+        drop find_member(d, x.type, name, at + x.at, out, depth + 1i64);
+        // Where a virtual base lies, only the object itself knows
+        if (out.count > was && x.virtual_base) { out.odd = true; }
+    }
+    pass NIL;
+};
+func:member_of = Piece(Desk->:d, Maker->:m, Piece:object, string:name) never fails {
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    if (!(raw is_struct_kind(d.s.types[(raw plain_type(d, object.type)).i].kind))) { pass raw refuse(m, "it has a member of something that's no structure"); }
+    if (!(raw is_place(object))) { pass raw refuse(m, "it has a structure that isn't in memory"); }
+    if ((raw find(name, "::", 0i64)) >= 0i64) { pass raw refuse(m, "it has a member of a base class by its name"); }
+    if (raw is_on(d, S_PRINT_OBJECT)) { pass raw refuse(m, "`print object` is on"); }
+    Found:f = Found{ count: 0i64, part: raw type_part(d, NO_TYPE, 0i64), at: 0i64, odd: false };
+    drop find_member(d, object.type, name, 0i64, @f, 0i64);
+    if (f.count != 1i64 || f.odd) { pass raw refuse(m, "it has a member whose place isn't the same in all objects"); }
+    Piece:p = object;
+    p.type = f.part.type;
+    int64:more = f.at + f.part.at;
+    if (f.part.bit_len != 0i32) {
+        int64:n = raw type_size(d, f.part.type);
+        int64:at = (more * 8i64) + (f.part.bit_at => int64);
+        int64:low = is (n > 0i64) : at % (n * 8i64) : at % 8i64;
+        if (n <= 0i64 || low + (f.part.bit_len => int64) > n * 8i64) { pass raw refuse(m, "it has a bit field that goes beyond a number"); }
+        p.bit_at = low;
+        p.bit_len = f.part.bit_len => int64;
+        more = (at - low) / 8i64;
+    }
+    if (p.lies == Lies.AtPlace) { p.value = p.value +% (more =>! uint64); pass p; }
+    p.disp = p.disp + more;
+    if (!(raw fits_32(p.disp))) { pass raw refuse(m, "it has a place that's too far away"); }
+    pass p;
+};
+// What a pointer points to.
+func:through = Piece(Desk->:d, Maker->:m, Piece:given) never fails {
+    Piece:p = raw decay(d, m, given);
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    TypeId:t = raw plain_type(d, p.type);
+    if (!(raw is_pointer(d, t))) { pass raw refuse(m, "it follows something that's no pointer"); }
+    TypeId:to = d.s.types[t.i].target;
+    TypeKind:k = d.s.types[(raw plain_type(d, to)).i].kind;
+    if (k == TypeKind.Void || k == TypeKind.Function || (raw is_reference_kind(k))) { pass raw refuse(m, "it follows a pointer to nothing in particular"); }
+    Piece:out = NO_PIECE;
+    out.type = to;
+    if (p.lies == Lies.Known) { out.lies = Lies.AtPlace; out.value = p.value; pass out; }
+    if (p.lies == Lies.InRegister && p.disp == 0i64) { out.lies = Lies.AtRegister; out.reg = p.reg; pass out; }
+    drop load(d, m, p, RAX);
+    out.lies = Lies.AtRax;
+    pass out;
+};
+func:without_reference = Piece(Desk->:d, Maker->:m, Piece:p) never fails {
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    TypeId:t = raw plain_type(d, p.type);
+    if (!(raw is_reference_kind(d.s.types[t.i].kind))) { pass p; }
+    Piece:q = p;
+    q.type = raw pointer_to(d, d.s.types[t.i].target);
+    pass raw through(d, m, q);
+};
+func:element_of = Piece(Desk->:d, Maker->:m, Tree->:t, Node:x) never fails {
+    Piece:a = raw make(d, m, t, x.a);
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    TypeId:at = raw plain_type(d, a.type);
+    TypeKind:k = d.s.types[at.i].kind;
+    if (k != TypeKind.Array && k != TypeKind.Pointer) { pass raw refuse(m, "it has an index into something that's no array"); }
+    if (d.types.more[at.i].vector) { pass raw refuse(m, "it has a vector"); }
+    TypeId:one = d.s.types[at.i].target;
+    TypeKind:what = d.s.types[(raw plain_type(d, one)).i].kind;
+    int64:each = raw type_size(d, one);
+    if (each <= 0i64 || !(raw fits_32(each)) || what == TypeKind.Void || what == TypeKind.Function || (raw is_reference_kind(what))) { pass raw refuse(m, "it has an index into something without a size"); }
+    // An array may count from another number than 0
+    if (k == TypeKind.Array) { if (d.s.types[at.i].part_count > 0i64) { if ((raw type_part(d, at, 0i64)).at != 0i64) { pass raw refuse(m, "it has an array that doesn't begin at 0"); } } }
+    // With a number there's nothing to work out
+    Node:y = t.nodes[x.b];
+    if (y.kind == NodeKind.Constant && k == TypeKind.Array && (raw is_place(a))) {
+        if (raw is_number(d, raw value_type(d, y.value))) {
+            Piece:i = raw settled_piece(d, m, y.value);
+            int64:n = i.value =>! int64;
+            if (!(raw is_bad(m)) && n >= 0i64 && n < 2147483647i64 / each) {
+                a.type = one;
+                if (a.lies == Lies.AtPlace) { a.value = a.value +% ((n * each) =>! uint64); pass a; }
+                a.disp = a.disp + (n * each);
+                if (!(raw fits_32(a.disp))) { pass raw refuse(m, "it has a place that's too far away"); }
+                pass a;
+            }
+        }
+    }
+    a = raw decay(d, m, a);
+    drop load(d, m, a, RAX);
+    Piece:i = raw second(d, m, t, x.b);
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    if (!(raw is_number(d, i.type))) { pass raw refuse(m, "it has an index that's no number"); }
+    if (each != 1i64) { drop with_register(@m.code, true, 69hexi64, RCX, RCX); drop add_word(@m.code, each =>! uint64, 4i64); }
+    drop add(@m.code, "48 01 C8");                             // add %rcx, %rax
+    Piece:out = NO_PIECE;
+    out.lies = Lies.AtRax;
+    out.type = one;
+    pass out;
+};
+
+// --- sums and comparisons ----------------------------------------------------------------------------------------------------------------------------------
+
+fixed string[10]:SETS = ["94", "95", "9C", "9F", "9E", "9D", "92", "97", "96", "93"];       // e, ne, l, g, le, ge, b, a, be, ae
+func:truth_type = TypeId(Desk->:d, Tree->:t) never fails { pass raw known_type(d, is (t.scoped) : T_BOOL : T_INT); };
+func:set_truth = NIL(Maker->:m, string:how) never fails {
+    drop add(@m.code, "0F");
+    drop add(@m.code, how);
+    drop add(@m.code, "C0 0F B6 C0");                          // setcc %al; movzbl %al, %eax
+    pass NIL;
+};
+func:test_rax = NIL(Maker->:m) never fails { drop add(@m.code, "48 85 C0"); pass NIL; };
+func:load_truth = NIL(Desk->:d, Maker->:m, Piece:given) never fails {
+    Piece:p = raw decay(d, m, given);
+    drop load(d, m, p, RAX);
+    if (!(raw is_bad(m))) { drop test_rax(m); }
+    pass NIL;
+};
+
+func:either_or_both = Piece(Desk->:d, Maker->:m, Tree->:t, Node:x) never fails {
+    drop load_truth(d, m, raw make(d, m, t, x.a));
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    int64:done = raw jump_on_if(@m.code, is (x.op == Op.Either) : IF_NOT_ZERO : IF_ZERO);
+    drop load_truth(d, m, raw make(d, m, t, x.b));
+    drop land(@m.code, done);
+    drop set_truth(m, "95");                                   // both ways come here with the last test
+    pass raw in_rax(raw truth_type(d, t));
+};
+func:whole_sum = Piece(Desk->:d, Maker->:m, Op:op, TypeId:ta, TypeId:tb) never fails {
+    TypeKind:ka = d.s.types[(raw plain_type(d, ta)).i].kind;
+    TypeKind:kb = d.s.types[(raw plain_type(d, tb)).i].kind;
+    Code->:c = @m.code;
+    if (op == Op.Left || op == Op.Right) {
+        TypeId:left = raw at_least_int(d, ta);
+        Shape:l = raw shape_of(d, left);
+        if (!l.good) { pass raw refuse(m, "it has a value that's no whole number or pointer"); }
+        drop cut_to(c, RAX, l.size, l.sign);
+        drop add(c, "48 83 F9");                               // cmp $width, %rcx: what's beyond that is worth a warning
+        drop add_byte(c, l.size * 8i64);
+        drop hit_if(m, IF_ABOVE_OR_SAME);
+        drop add(c, is (op == Op.Left) : "48 D3 E0" : is (l.sign) : "48 D3 F8" : "48 D3 E8");
+        drop cut_to(c, RAX, l.size, l.sign);
+        pass raw in_rax(left);
+    }
+    TypeId:t = raw common_type(d, ta, tb);
+    if (ka == TypeKind.Boolean && kb == TypeKind.Boolean && (op == Op.And || op == Op.Or || op == Op.Exclusive)) { t = raw without_names(d, ta); }
+    Shape:s = raw shape_of(d, t);
+    if (!s.good) { pass raw refuse(m, "it has a number that's too wide"); }
+    drop cut_to(c, RAX, s.size, s.sign);
+    drop cut_to(c, RCX, s.size, s.sign);
+    if (op == Op.Add) { drop add(c, "48 01 C8"); }
+    else if (op == Op.Subtract) { drop add(c, "48 29 C8"); }
+    else if (op == Op.Multiply) { drop add(c, "48 0F AF C1"); }
+    else if (op == Op.And) { drop add(c, "48 21 C8"); }
+    else if (op == Op.Or) { drop add(c, "48 09 C8"); }
+    else if (op == Op.Exclusive) { drop add(c, "48 31 C8"); }
+    else if (op == Op.Divide || op == Op.Remainder) {
+        // The least number by -1 is a fault of the processor, and ends at the trap as well
+        drop add(c, "48 85 C9");                               // test %rcx, %rcx
+        drop hit_if(m, IF_ZERO);
+        drop add(c, is (s.sign) : "48 99 48 F7 F9" : "31 D2 48 F7 F1");
+        if (op == Op.Remainder) { drop add(c, "48 89 D0"); }
+    }
+    else { pass raw refuse(m, "it has an operator that isn't made"); }
+    drop cut_to(c, RAX, s.size, s.sign);
+    pass raw in_rax(t);
+};
+func:sum_or_comparison = Piece(Desk->:d, Maker->:m, Tree->:t, Node:x) never fails {
+    if (x.op == Op.Both || x.op == Op.Either) { pass raw either_or_both(d, m, t, x); }
+    Piece:a = raw decay(d, m, raw make(d, m, t, x.a));
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    drop load(d, m, a, RAX);
+    Piece:b = raw second(d, m, t, x.b);
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    Code->:c = @m.code;
+    bool:pa = raw is_pointer(d, a.type);
+    bool:pb = raw is_pointer(d, b.type);
+    if (raw is_comparison(x.op)) {
+        bool:sign = false;
+        if (!pa && !pb) {
+            Shape:s = raw shape_of(d, raw common_type(d, a.type, b.type));
+            if (!s.good) { pass raw refuse(m, "it has a number that's too wide"); }
+            drop cut_to(c, RAX, s.size, s.sign);
+            drop cut_to(c, RCX, s.size, s.sign);
+            sign = s.sign;
+        }
+        drop add(c, "48 39 C8");                               // cmp %rcx, %rax
+        int64:how = is (x.op == Op.Same) : 0i64 : is (x.op == Op.Other) : 1i64 : is (x.op == Op.Less) : 2i64 : is (x.op == Op.More) : 3i64 : is (x.op == Op.LessOrSame) : 4i64 : 5i64;
+        if (how >= 2i64 && !sign) { how = how + 4i64; }
+        drop set_truth(m, string_from_bytes(SETS[how].ptr, SETS[how].len));
+        pass raw in_rax(raw truth_type(d, t));
+    }
+    if (!pa && !pb) { pass raw whole_sum(d, m, x.op, a.type, b.type); }
+    if (x.op != Op.Add && x.op != Op.Subtract) { pass raw refuse(m, "it has an operator that isn't made"); }
+    if (!pa) {
+        if (x.op == Op.Subtract) { pass raw refuse(m, "it has an operator that isn't made"); }
+        drop add(c, "48 91");                                  // xchg %rcx, %rax
+        Piece:other = a;
+        a = b;
+        b = other;
+        pb = false;
+    }
+    int64:step = (raw pointer_step(d, a.type)) =>! int64;
+    if (d.failed || step <= 0i64 || !(raw fits_32(step))) { d.failed = false; pass raw refuse(m, "it counts with a pointer to something without a size"); }
+    if (pb) {
+        int64:other = (raw pointer_step(d, b.type)) =>! int64;
+        if (d.failed || other != step) { d.failed = false; pass raw refuse(m, "it counts with pointers of two kinds"); }
+        drop add(c, "48 29 C8");
+        if (step != 1i64) { drop set_number(c, RCX, step =>! uint64); drop add(c, "48 99 48 F7 F9"); }
+        pass raw in_rax(raw known_type(d, T_LONG));
+    }
+    if (step != 1i64) { drop with_register(c, true, 69hexi64, RCX, RCX); drop add_word(c, step =>! uint64, 4i64); }
+    drop add(c, is (x.op == Op.Add) : "48 01 C8" : "48 29 C8");
+    pass raw in_rax(raw without_names(d, a.type));
+};
+func:one_operand = Piece(Desk->:d, Maker->:m, Tree->:t, Node:x) never fails {
+    if (x.op == Op.Not) {
+        drop load_truth(d, m, raw make(d, m, t, x.a));
+        if (raw is_bad(m)) { pass NO_PIECE; }
+        drop set_truth(m, "94");
+        pass raw in_rax(raw truth_type(d, t));
+    }
+    Piece:p = raw make(d, m, t, x.a);
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    if (!(raw is_number(d, p.type))) { pass raw refuse(m, "it has a value that's no whole number or pointer"); }
+    drop load(d, m, p, RAX);
+    TypeId:to = raw at_least_int(d, p.type);
+    Shape:s = raw shape_of(d, to);
+    if (!s.good) { pass raw refuse(m, "it has a number that's too wide"); }
+    if (x.op == Op.Minus) { drop add(@m.code, "48 F7 D8"); }
+    else if (x.op == Op.Flip) { drop add(@m.code, "48 F7 D0"); }
+    else if (x.op != Op.Plus) { pass raw refuse(m, "it has an operator that isn't made"); }
+    drop cut_to(@m.code, RAX, s.size, s.sign);
+    pass raw in_rax(to);
+};
+func:cast_piece = Piece(Desk->:d, Maker->:m, Tree->:t, Node:x) never fails {
+    TypeId:to = x.type;
+    if (to.i == 0i64) { pass raw refuse(m, "it has a cast to a type that has to be worked out"); }
+    Piece:p = raw decay(d, m, raw make(d, m, t, x.a));
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    Shape:s = raw shape_of(d, to);
+    TypeKind:k = d.s.types[(raw plain_type(d, to)).i].kind;
+    if (!s.good || !(raw shape_of(d, p.type)).good) { pass raw refuse(m, "it has a cast to or from something that's no number"); }
+    if (k == TypeKind.Boolean) { drop load_truth(d, m, p); drop set_truth(m, "95"); pass raw in_rax(to); }
+    if (p.lies == Lies.Known) { p.value = raw cut_number(p.value, s.size, s.sign); p.type = to; pass p; }
+    drop load(d, m, p, RAX);
+    drop cut_to(@m.code, RAX, s.size, s.sign);
+    pass raw in_rax(to);
+};
+
+// --- the tree -----------------------------------------------------------------------------------------------------------------------------------------------------
+
+// Makes the code for a part of an expression. What it gives is a number or a place, and where it is.
+func:make = Piece(Desk->:d, Maker->:m, Tree->:t, int64:n) never fails {
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    if (n <= 0i64) { pass raw refuse(m, "it has nothing in it"); }
+    Node:x = t.nodes[n];
+    if (x.frame.i != 0i64) { pass raw refuse(m, "it has something of another frame"); }
+    Piece:p = NO_PIECE;
+    pick (x.kind) {
+        (NodeKind.Constant) { p = raw settled_piece(d, m, x.value); },
+        (NodeKind.Name, NodeKind.This) { p = raw variable(d, m, x); },
+        (NodeKind.Register) {
+            ValueId:v = raw register_value(d, x.face, NO_FRAME, true);
+            if (d.failed || v.i == 0i64) { d.failed = false; pass raw refuse(m, "it has a register that isn't made"); }
+            if (x.face.reg == RIP) { p = raw known(raw value_type(d, v), m.pc); }
+            else if (x.face.reg > R15) { p = raw refuse(m, "it has a register that isn't made"); }
+            else { p.lies = Lies.InRegister; p.type = raw value_type(d, v); p.reg = x.face.reg; p.disp = x.face.inside; }
+        },
+        (NodeKind.Convenience) {
+            // It stays as it is as long as the program runs
+            m.varies = true;
+            ValueId:v = raw worked(d, t, n, false);
+            if (d.failed) { d.failed = false; pass raw refuse(m, "it has a variable of the debugger that can't be read"); }
+            if (v.i == 0i64) { pass raw refuse(m, "it has a variable of the debugger that can't be read"); }
+            if ((raw value_kind(d, v)) == TypeKind.Void) { pass raw refuse(m, "it has a variable of the debugger that holds nothing"); }
+            p = raw settled_piece(d, m, v);
+        },
+        (NodeKind.Unary) { p = raw one_operand(d, m, t, x); },
+        (NodeKind.Binary) { p = raw sum_or_comparison(d, m, t, x); },
+        (NodeKind.Field) { p = raw member_of(d, m, raw follow_to_object(d, m, raw make(d, m, t, x.a)), raw copy_of(raw name_text(@d.s, x.name))); },
+        (NodeKind.Arrow) { p = raw member_of(d, m, raw follow_to_object(d, m, raw make(d, m, t, x.a)), raw copy_of(raw name_text(@d.s, x.name))); },
+        (NodeKind.Index) { p = raw element_of(d, m, t, x); },
+        (NodeKind.Contents) { p = raw through(d, m, raw make(d, m, t, x.a)); },
+        (NodeKind.AddressOf) {
+            Piece:q = raw make(d, m, t, x.a);
+            if (raw is_bad(m)) { pass NO_PIECE; }
+            p = raw address_as(m, q, raw pointer_to(d, q.type));
+        },
+        (NodeKind.Cast) { p = raw cast_piece(d, m, t, x); },
+        (NodeKind.SizeOf, NodeKind.AlignOf) {
+            ValueId:v = raw worked(d, t, n, false);
+            if (d.failed) { d.failed = false; pass raw refuse(m, "it has a size that isn't known"); }
+            p = raw settled_piece(d, m, v);
+        },
+        (NodeKind.Call, NodeKind.Helper) { p = raw refuse(m, "it calls a function"); },
+        (NodeKind.Assign, NodeKind.AssignWith, NodeKind.Before, NodeKind.After) { p = raw refuse(m, "it changes something"); },
+        (*) { p = raw refuse(m, "it has an operator that isn't made"); }
+    }
+    pass raw without_reference(d, m, p);
+};
+// What stands in front of `.` or `->` may be the object or a pointer to it.
+func:follow_to_object = Piece(Desk->:d, Maker->:m, Piece:p) never fails {
+    if (raw is_bad(m)) { pass NO_PIECE; }
+    pass is (raw is_pointer(d, p.type)) : raw through(d, m, p) : p;
+};
+
+// Adds the code for one condition, which jumps to the trap if it's true. False if it can't be made, and `why` says for what reason.
+pub func:make_condition = bool(Desk->:d, Maker->:m, string:words, Scene:s) never fails {
+    Mark:mark = raw values_mark(d);
+    bool:was = d.failed;
+    d.failed = false;
+    Tree:t = raw read_expression(d, words, 0i64, s, true);
+    if (d.failed) { discard(raw refuse(m, "it can't be read there")); }
+    else if (t.rust) { discard(raw refuse(m, "it's written in Rust")); }
+    else { drop load_truth(d, m, raw make(d, m, @t, t.root)); }
+    if (!(raw is_bad(m))) { drop hit_if(m, IF_NOT_ZERO); }
+    d.failed = was;
+    drop values_drop(d, mark);
+    if (!m.code.good) { discard(raw refuse(m, "it's too long")); }
+    pass !(raw is_bad(m));
+};

@@ -46,6 +46,7 @@ gates=(
     "tape|tests/tape.py|AT-21: a recording plays as it was made, forwards and backwards"
     "logged|tests/logged.py|AT-21: questions to a recording have the answers that the program has noted itself"
     "explain|tests/explain.py|AT-23: the cause is named for programs that fail in known ways, and reports fit their schema"
+    "made|tests/made.py|AT-20: what the program runs for npkdebug does what it would have done without"
     "symbols|tests/symbols.py|AT-08: addresses in many programs have the names that gdb gives them"
     "plan|python3 tests/check_plan.py --self-test|AT-04: plan, ledger, cases, scripts and documents agree"
     "tracer|tests/at05_tracer.sh|AT-05: a program in Nitpick traces others"
