@@ -84,6 +84,17 @@ pub struct:HeldSignal = { int64:signal; int64:info; bool:sent; };
 #[derive(Copy)]
 pub struct:Apart = { uint64:at; uint64:last_; int64:changes; };
 
+// Places that somebody was told of, each as EVENT.COUNT, and how the program comes there again (src/tape/questions.npk).
+#[derive(Copy)]
+pub enum:ComesBy = {
+    Beginning;                   // a part of the tape begins there
+    Passing;                     // for the `times`-th time since the event it's at the address `at`, with the stack pointer `sp` or any for 0
+    Changing;                    // for the `times`-th time since the event a value has changed: row `what` of RunStore.asked
+    Copied;                      // `process` stands there
+};
+#[derive(Copy)]
+pub struct:NamedPlace = { int64:section; int64:next; int64:count; ComesBy:how; uint64:at; uint64:sp; int64:times; int64:what; int64:process; int64:state; };
+
 // What's in the memory of a process: where, how it may be used (src/tape/format.npk), and of which file it is. The name is at a place in the
 // text that it was read from.
 #[derive(Copy)]
@@ -161,6 +172,7 @@ pub struct:Tape = {
     int64:processors_len;
     int64:processor;             // the one on which it stays, or -1
     List<HiddenPiece>:uncopied;
+    List<NamedPlace>:named;
     Block:file;                  // the file that it came from: then nobody can go on behind its end, and `task` only stands there
     int64:pool_to;               // where in there the pool ends
     string:program;              // which program that was
@@ -177,7 +189,7 @@ pub func:tape_new = Tape() never fails {
                near: raw list_init::<Near>(8i64), near_for: 0i64, trail: Trail{ from_: NOWHERE, pcs: raw list_init::<uint64>(256i64), sps: raw list_init::<uint64>(256i64) }, trail_row: 0i64, trail_goes: 0i64, goes: 0i64,
                in_call: false, interrupted: false, call_waits: false, live_in_call: false, live_interrupted: false, live_signal: 0i64, live_waits: false, told: false, call_regs: 0i64, at_signal: false, over: false, steps: false, wants_calls: false, signals_wait: false, held_signals: raw list_init::<HeldSignal>(2i64), kept_news: 0i64 - 1i64,
                arrival: 0u64, arrival_byte: 0u8, arrival_shared: false, differs_at: 0u64, notes_apart: false, apart: raw list_init::<Apart>(4i64), comes: false, comes_to: 0i64, comes_with: 0i64 - 1i64, missed: 0i64 - 1i64, ticks: 0u64, nanoseconds: 0i64, ticks_per_ms: 0i64, rseq_at: 0u64, rseq_len: 0u64, rseq_sign: 0u64, vdso_at: 0u64, vdso_len: 0i64, vdso_was: 0i64,
-               traps_cpuid: false, processors: NO_BLOCK, processors_len: 0i64, processor: 0i64 - 1i64, uncopied: raw list_init::<HiddenPiece>(2i64),
+               traps_cpuid: false, processors: NO_BLOCK, processors_len: 0i64, processor: 0i64 - 1i64, uncopied: raw list_init::<HiddenPiece>(2i64), named: raw list_init::<NamedPlace>(2i64),
                file: NO_BLOCK, pool_to: 0i64, program: "", areas: raw list_init::<TapeArea>(1i64), stopped_for: "", work: NO_BLOCK, asked: NO_BLOCK };
 };
 // Room in the pool. It stays where it is as long as there's a tape.
@@ -199,6 +211,7 @@ pub func:tape_clear = NIL(Tape->:x) never fails {
     drop list_clear(@x.sections);
     drop list_clear(@x.copies);
     drop list_clear(@x.near);
+    drop list_clear(@x.named);
     drop list_clear(@x.trail.pcs);
     drop list_clear(@x.trail.sps);
     x.near_for = 0i64;

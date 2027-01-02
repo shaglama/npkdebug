@@ -76,13 +76,29 @@ Programs that come by an address very often in between, without any system call,
 
 | Command | Answer |
 | :--- | :--- |
-| `when` | the present position, as `EVENT.COUNT`, which `goto` takes |
-| `last-write EXPR` | goes to the instruction that wrote this value last |
-| `values EXPR` | every value it has had, each with its position and line |
-| `first COND`, `last COND` | goes to the first or last breakpoint hit or line where this holds |
-| `calls FUNCTION` | every call with its arguments and what it returned |
+| `when` | where the program stands, as `EVENT.COUNT` |
+| `goto EVENT.COUNT` | goes there. With another word it's short for `goto-bookmark`, as in gdb |
+| `last-write EXPR` | goes in front of the instruction that gave the value, and says what it was before |
+| `values EXPR` | every value that it has had, each with its place and the line that gave it |
+| `first PLACE [if CONDITION]`, `last …` | goes to the first or last time that the program comes there. Places and conditions are those of `break` |
+| `first if CONDITION`, `last if CONDITION` | goes to where the condition begins to hold for the first time, or to the last instruction in front of which it holds |
+| `calls PLACE [if CONDITION]` | every call of a function with its arguments, what it gave back and who called |
 
-They work on any tape, also with `-batch`. Memory is looked for by playing with a watchpoint. Its cost is that of playing, not of stepping.
+They work on any tape, also with `-batch` and with one from a file. Whoever asks doesn't lose anything: breakpoints count no hits, and `values`, `calls` and `when` leave the program where it stands. Ctrl-C ends a question that takes too long.
+
+**How.** Each question plays the tape with a breakpoint or a watchpoint of its own, while those of the user rest. So its cost is that of playing, not of stepping. What's looked for from behind (`last-write`, `last`) is looked for between the last copy and here first, then in front of that, and so on, as when going back (§3).
+
+**Places.** The event is the last one in front of the place: a system call, or a signal (`case:a_place_in_a_recording_has_a_name`). 0 as the count means right behind it. Every other place gets the next number when it's named for the first time, whichever question does that. So it's short, but it says nothing about how far away something is, and it holds until the recording ends. A file with a recording doesn't have them.
+
+**What's asked for.** Something with an address is the memory there, now: `values *p` is about what `p` points to where the program stands. Where that can't be read, and for anything without an address, such as `*p + 0`, the expression is worked out anew each time (`case:all_values_of_something_are_listed`).
+
+**Variables of a function** belong to one call of it, that of the chosen frame. So the questions about them begin with that call and end where the program stands (`case:a_variable_of_a_function_counts_for_its_call`). Conditions of `first if` and `last if` count from where `break` would stop in the function, for before that its parameters aren't in their places yet.
+
+**By hand.** A value that the debugger has changed is found like any other, and it's said that nobody else did it (`case:a_change_by_hand_is_found_too`). If the kernel did, as `read` does, the place is the system call (`case:whoever_wrote_a_value_last_is_found`). In a library without its source, the line of the program that led there is named too.
+
+**Calls.** A call is over when the program comes back to where it was called from, with the same stack. `longjmp` and exceptions lead past that, which is said (`case:all_calls_of_a_function_are_listed`). A function that's folded in has no such place, so what it gave isn't known (`case:a_function_that_is_folded_in_has_calls_too`).
+
+**Conditions** that can't be worked out somewhere, for they divide by zero or follow a null pointer, count as false there, and that's told once. gdb would stop at a breakpoint then, but nobody wants to stop at each of a thousand calls that weren't asked for (`case:a_condition_that_cant_be_worked_out_counts_as_false`).
 
 ## 5. Explaining a fault
 

@@ -86,7 +86,7 @@ If a limit can't be kept, `docs/PERFORMANCE.md` says by how much and why, and th
 - 65 programs, 37 of the system's and 28 about one thing each that comes from outside, such as signals, pipes, `mmap`, `epoll`, timers, random numbers and the time. Each is recorded and played 5 times, with the same system calls and registers at each stop, and the same bytes in all memory at 20 places. What it writes, it writes once. Programs with threads come with the recorder for them.
 - From stop to stop back to the beginning: the same registers, and the same memory at the 20 places.
 - At 200 random positions of each: `reverse-stepi`, then `stepi`, gives the same registers. From 5 places, 90 single instructions forward and back again give the same registers at each.
-- `last-write` is compared with a log that the program keeps itself.
+- The questions of doc 04 §4 are compared with a log that the program keeps itself (`tests/logged.py`): every change of six variables and every call of a function, in programs that do something else for each of 30 numbers, with changes by hand, from the end, from the past and from a file.
 - What can't be recorded is refused by name, and the program goes on without a tape and does what it does.
 - Steps back by lines and functions stop where gdb's do (`tests/questions/back.txt`, `tape.txt`), but for the differences of doc 02 §9.
 

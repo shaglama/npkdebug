@@ -71,7 +71,7 @@ func:record = NIL(Desk->:d) never fails {
 // The tape is about the program as the kernel knows it. So what we've changed of its registers has to be there.
 func:settle_registers_of = int64(Desk->:d, ThreadId:t) never fails { drop settle_all(d); pass t.i; };
 
-func:needs_tape = bool(Desk->:d) never fails {
+pub func:needs_tape = bool(Desk->:d) never fails {
     if (raw is_recording(d)) { pass true; }
     drop wrong(d, Code.TapeNone, "No recording is currently active.\nUse the \"record full\" or \"record btrace\" command first.");
     pass false;
@@ -229,9 +229,11 @@ func:info_record = NIL(Desk->:d) never fails {
     drop say_line(d, ".");
     pass NIL;
 };
-func:show_place = NIL(Desk->:d) never fails {
+pub func:show_place = NIL(Desk->:d) never fails { drop show_place_within(d, 0i64); pass NIL; };
+// With `unseen` folded functions that begin there and aren't what somebody has asked for.
+pub func:show_place_within = NIL(Desk->:d, int64:unseen) never fails {
     d.run.why = Why.Step;
-    d.run.hidden_folded = 0i64;
+    d.run.hidden_folded = unseen;
     drop forget_frames(d);
     d.s.here_frame = NO_FRAME;
     drop show_frame(d, raw chosen_frame(d), SAY_PLACE | SAY_LINE);
@@ -339,7 +341,7 @@ func:info_bookmarks = NIL(Desk->:d, string:words) never fails {
     }
     pass NIL;
 };
-func:goto_bookmark = NIL(Desk->:d, string:words) never fails {
+pub func:goto_bookmark = NIL(Desk->:d, string:words) never fails {
     if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Command requires an argument."); pass NIL; }
     if (!(raw is_recording(d))) { drop wrong(d, Code.TapeNone, "You can't do that when your target is `multi-thread'"); pass NIL; }
     if ((raw same(words, "start")) || (raw same(words, "begin"))) { drop record_goto(d, "", 0i64 - 1i64); pass NIL; }

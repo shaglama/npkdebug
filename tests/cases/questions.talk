@@ -1,0 +1,475 @@
+== a_place_in_a_recording_has_a_name
+program: answers
+differs: D gdb doesn't know where it is in a recording in a way that anybody could come back to
+>> break main
+>> run
+>> record
+> when
+The program stands at 0.0, where the recording begins.
+>> break 49
+>> continue
+> when
+The program stands at 3.1, where the recording ends.
+> when
+The program stands at 3.1, where the recording ends.
+>> reverse-next
+>> reverse-next
+> when
+The program stands at 3.2, behind 3 of 3 events.
+> goto 0.0
+#0  main () at answers.c:31
+31	{
+> when
+The program stands at 0.0, where the recording begins.
+> goto 3.1
+#0  main () at answers.c:49
+49	    there = 0;
+> when
+The program stands at 3.1, where the recording ends.
+> goto 2.0
+#0  {addr} in {*}
+> when
+The program stands at 2.0, behind 2 of 3 events.
+> continue
+Reached end of recorded history; stopping.
+Following forward execution will be added to history.
+main () at answers.c:49
+49	    there = 0;
+> when
+The program stands at 3.1, where the recording ends.
+> goto 9.0
+! There's no place 9.0. The recording has 3 events.
+> goto 1.77
+! No place has been called 1.77 so far.
+> goto 1.x
+! A place in the recording has a name such as 4.2, and not 1.x.
+> goto
+! Argument required (a place in the recording such as 4.2, or a bookmark).
+
+== a_bookmark_is_a_place_too
+program: answers
+differs: D in gdb `goto` is only short for `goto-bookmark`, and that doesn't say where the program stands
+>> break adds
+>> run
+>> record
+>> continue
+>> reverse-next
+> bookmark
+Saved bookmark 1 at {addr}
+>> record goto end
+> goto 1
+Go backward to insn number {n}
+#0  main () at answers.c:36
+36	    adds(4);
+> when
+The program stands at 0.1.
+> goto nosuch
+! goto-bookmark: invalid bookmark number 'nosuch'.
+
+== whoever_wrote_a_value_last_is_found
+program: answers
+differs: D gdb has no such command
+>> break main
+>> run
+>> record
+>> break 49
+>> continue
+> last-write count
+count is 7 here, and the next instruction makes it 8.
+#0  {addr} in leaves (n=1) at answers.c:28
+28	    count++;
+> last-write count
+count is 3 here, and the next instruction makes it 7.
+#0  {addr} in adds (n=4) at answers.c:15
+15	    count += n;
+> last-write count
+count is 0 here, and the next instruction makes it 3.
+#0  {addr} in adds (n=3) at answers.c:15
+15	    count += n;
+> last-write count
+count has been 0 since the recording began.
+> last-write range.high
+range.high has been 2 since the recording began.
+>> record goto end
+> last-write name
+name is "by hand" here, and the system call makes it "kernel\000".
+#0  {addr} in {*}
+> last-write name
+name is "\000\000\000\000\000\000\000" here, and the next instruction makes it "by hand".
+#0  {addr} in main () at answers.c:41
+41	    memcpy(name, "by hand", 8);
+> last-write name
+name has been "\000\000\000\000\000\000\000" since the recording began.
+>> record goto end
+> last-write there
+there is (int *) 0x0 here, and the next instruction makes it (int *) {addr} <range+4>.
+#0  {addr} in main () at answers.c:39
+39	    there = &range.high;
+>> record goto end
+> last-write *there
+*there is 2 here, and the next instruction makes it 6.
+#0  {addr} in main () at answers.c:40
+40	    *there = sum;
+>> record goto end
+> last-write range
+range is {low = 1, high = 2} here, and the next instruction makes it {low = 1, high = 6}.
+#0  {addr} in main () at answers.c:40
+40	    *there = sum;
+
+== a_change_by_hand_is_found_too
+program: answers
+differs: D gdb has no such command
+>> break 37
+>> run
+>> record
+>> next
+>> set var count = 20
+>> break 49
+>> continue
+> values count
+  Position  Value  Given
+  0.0       7      where the recording begins
+  0.1       20     by hand
+* 2.1       21     leaves at answers.c:28
+> last-write count
+count is 20 here, and the next instruction makes it 21.
+#0  {addr} in leaves (n=1) at answers.c:28
+28	    count++;
+> last-write count
+count is 7 here, and it was changed by hand to 20.
+#0  main () at answers.c:38
+38	    sum = deep(3);
+> print count
+$1 = 7
+> last-write count
+count has been 7 since the recording began.
+> when
+The program stands at 0.2, behind 0 of 2 events.
+
+== all_values_of_something_are_listed
+program: answers
+differs: D gdb has no such command
+>> break main
+>> run
+>> record
+>> break 51
+>> continue
+> values count
+  Position  Value  Given
+  0.0       0      where the recording begins
+  1.1       3      adds at answers.c:15
+  1.2       7      adds at answers.c:15
+  3.1       8      leaves at answers.c:28
+* 3.2       13     adds at answers.c:15
+> values count > 7
+  Position  Value  Given
+  0.0       0      where the recording begins
+* 3.3       1      leaves at answers.c:28
+> values name
+  Position  Value                           Given
+  0.0       "\000\000\000\000\000\000\000"  where the recording begins
+  1.3       "by hand"                       main at answers.c:41
+* 3.4       "kernel\000"                    {*}, from main at answers.c:42
+> values range
+  Position  Value                Given
+  0.0       {low = 1, high = 2}  where the recording begins
+* 1.4       {low = 1, high = 6}  main at answers.c:40
+> values there
+  Position  Value                       Given
+  0.0       (int *) 0x0                 where the recording begins
+  1.5       (int *) {addr} <range+4>  main at answers.c:39
+* 3.5       (int *) 0x0                 main at answers.c:49
+> values there != 0
+  Position  Value  Given
+  0.0       0      where the recording begins
+  1.6       1      main at answers.c:39
+* 3.6       0      main at answers.c:49
+> last-write $sp
+$sp is (void *) {far} here, and the next instruction makes it (void *) {far}.
+#0  {addr} in adds (n=5) at answers.c:16
+16	}
+>> record goto end
+> values nosuch
+! No symbol "nosuch" in current context.
+> values 5
+! Cannot watch constant value `5'.
+> values
+! Argument required (expression to compute).
+>> goto 1.2
+> values count
+  Position  Value  Given
+  0.0       0      where the recording begins
+  1.1       3      adds at answers.c:15
+* 1.2       7      adds at answers.c:15
+  3.1       8      leaves at answers.c:28
+  3.2       13     adds at answers.c:15
+> values *there
+  Position  Value         Given
+* 0.0       <unreadable>  where the recording begins
+  1.7       2             main at answers.c:39
+  1.8       6             main at answers.c:40
+  3.7       <unreadable>  main at answers.c:49
+> last-write *there
+*there hasn't been readable since the recording began.
+
+== a_variable_of_a_function_counts_for_its_call
+program: answers
+differs: D gdb has no such command
+>> break main
+>> run
+>> record
+>> break 22 if n == 1
+>> continue
+> values sum
+  Position  Value  Given
+* 1.1       1      deep at answers.c:19
+> values n
+  Position  Value  Given
+* 1.2       1      deep at answers.c:18
+> up
+#1  {addr} in deep (n=2) at answers.c:21
+21	        sum += deep(n - 1);
+> values sum
+  Position  Value  Given
+* 1.3       2      deep at answers.c:19
+> up
+#2  {addr} in deep (n=3) at answers.c:21
+21	        sum += deep(n - 1);
+> values sum
+  Position  Value  Given
+* 1.4       3      deep at answers.c:19
+> first if sum == 3
+#0  deep (n=3) at answers.c:20
+20	    if (n > 0)
+> last-write sum
+sum is {n} here, and the next instruction makes it 3.
+#0  {addr} in deep (n=3) at answers.c:19
+19	    int sum = n;
+>> finish
+> last if n == 2
+! n == 2 never holds between the call of its function and here.
+> last if n == 0
+! n == 0 never holds between the call of its function and here.
+> first if n == 1
+#0  deep (n=1) at answers.c:19
+19	    int sum = n;
+> last if n == 1
+#0  deep (n=1) at answers.c:19
+19	    int sum = n;
+> values n
+  Position  Value  Given
+* 1.2       1      deep at answers.c:18
+
+== the_first_and_the_last_time_at_a_place
+program: answers
+differs: D gdb has no such command
+>> break main
+>> run
+>> record
+>> break 51
+>> continue
+> first adds
+#0  adds (n=3) at answers.c:15
+15	    count += n;
+> last adds
+#0  adds (n=5) at answers.c:15
+15	    count += n;
+> first deep
+#0  deep (n=3) at answers.c:19
+19	    int sum = n;
+> last deep
+#0  deep (n=0) at answers.c:19
+19	    int sum = n;
+> last adds if n == 4
+#0  adds (n=4) at answers.c:15
+15	    count += n;
+> first deep if n < 2
+#0  deep (n=1) at answers.c:19
+19	    int sum = n;
+> first 28
+#0  leaves (n=1) at answers.c:28
+28	    count++;
+> last 28
+#0  leaves (n=1) at answers.c:28
+28	    count++;
+> first answers.c:47
+! The program never comes to answers.c:47 in the recording.
+> last nosuch
+! Function "nosuch" not defined.
+> first leaves if nosuch
+! No symbol "nosuch" in current context.
+> first
+! Argument required (a place as for `break`, or `if` with a condition).
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in main at answers.c:31
+	breakpoint already hit 1 time
+2       breakpoint     keep y   {addr} in main at answers.c:51
+	breakpoint already hit 1 time
+
+== where_something_held
+program: answers
+differs: D gdb has no such command
+>> break main
+>> run
+>> record
+>> break 51
+>> continue
+> first if count > 3
+#0  adds (n=4) at answers.c:16
+16	}
+> last if count == 7
+#0  {addr} in leaves (n=1) at answers.c:28
+28	    count++;
+> last if count
+#0  main () at answers.c:51
+51	    return count != 13;
+> first if count == 99
+! count == 99 never holds in the recording.
+> last if there
+#0  main () at answers.c:49
+49	    there = 0;
+> first if *there == 6
+#0  main () at answers.c:41
+41	    memcpy(name, "by hand", 8);
+> first if range.high > 2 && count == 8
+! range.high > 2 && count == 8 never holds in the recording.
+> first if nosuch
+! No symbol "nosuch" in current context.
+> first if
+! Argument required (expression to compute).
+
+== all_calls_of_a_function_are_listed
+program: answers
+differs: D gdb has no such command
+>> break main
+>> run
+>> record
+>> break 51
+>> continue
+> calls adds
+Position  Call
+1.1       adds (n=3), from main at answers.c:35
+1.2       adds (n=4), from main at answers.c:36
+1.3       adds (n=0), from main at answers.c:37
+3.1       adds (n=5), from main at answers.c:50
+> calls deep
+Position  Call
+1.4       deep (n=3) = 6, from main at answers.c:38
+1.5         deep (n=2) = 3, from deep at answers.c:21
+1.6           deep (n=1) = 1, from deep at answers.c:21
+1.7             deep (n=0) = 0, from deep at answers.c:21
+> calls leaves
+Position  Call
+3.2       leaves (n=1), from main at answers.c:45
+3.3       leaves (n=2), left by a jump, from main at answers.c:46
+> calls deep if n > 1
+Position  Call
+1.4       deep (n=3) = 6, from main at answers.c:38
+1.5         deep (n=2) = 3, from deep at answers.c:21
+> calls 12
+! No compiled code for line 12 in the current file.
+> calls nosuch
+! Function "nosuch" not defined.
+> calls
+! Argument required (a function).
+> goto 3.3
+#0  leaves (n=2) at answers.c:26
+26	    if (n == 2)
+> when
+The program stands at 3.3, behind 3 of 3 events.
+>> delete
+>> break deep if n == 1
+>> goto 0.0
+>> continue
+> calls deep
+Position  Call
+1.4       deep (n=3) = 6, from main at answers.c:38
+1.5         deep (n=2) = 3, from deep at answers.c:21
+1.6           deep (n=1) = 1, from deep at answers.c:21
+1.7             deep (n=0) = 0, from deep at answers.c:21
+>> set print elements 2
+> calls deep
+Position  Call
+1.4       deep (n=3) = 6, from main at answers.c:38
+1.5         deep (n=2) = 3, from deep at answers.c:21
+There are more. `set print elements` says how many are shown.
+
+== a_function_that_is_folded_in_has_calls_too
+program: folded
+differs: D gdb has no such command
+>> break main
+>> run
+>> record
+>> break 39
+>> continue
+> calls middle
+Position  Call
+3.1       middle (a=1), folded in, from first at folded.c:23
+3.2       middle (a=0), folded in, from again at folded.c:31
+3.3       middle (a=29), folded in, from main at folded.c:39
+> calls inner
+Position  Call
+3.4       inner (a=1), folded in, from first at folded.c:21
+3.5       inner (a=2), folded in, from middle at folded.c:14
+3.6       inner (a=1), folded in, from second at folded.c:27
+3.7       inner (a=1), folded in, from middle at folded.c:14
+3.8       inner (a=30), folded in, from middle at folded.c:14
+> calls both
+Position  Call
+3.9       both (n=1) = 2, from again at folded.c:32
+3.10      both (n=2) = 4, from again at folded.c:32
+3.11      both (n=3) = 6, from again at folded.c:32
+3.12      both (n=1) = 2, from main at folded.c:38
+> first middle
+#0  middle (a=1) at folded.c:13
+13	    int q = a + 1;
+> first inner
+#0  inner (a=1) at folded.c:8
+8	    sink = a;
+> last middle
+#0  middle (a=29) at folded.c:13
+13	    int q = a + 1;
+
+== a_condition_that_cant_be_worked_out_counts_as_false
+program: answers
+differs: D gdb has no such command
+>> break main
+>> run
+>> record
+>> break 51
+>> continue
+> calls deep if 6 / n == 3
+Position  Call
+1.1       deep (n=2) = 3, from deep at answers.c:21
+! warning: Where the condition can't be worked out, it counts as false: Division by zero
+> first adds if count / n > 0
+#0  adds (n=5) at answers.c:15
+15	    count += n;
+! warning: Where the condition can't be worked out, it counts as false: Division by zero
+> last adds if count / n > 9
+! warning: Where the condition can't be worked out, it counts as false: Division by zero
+> info breakpoints
+Num     Type           Disp Enb Address            What
+1       breakpoint     keep y   {addr} in main at answers.c:31
+	breakpoint already hit 1 time
+2       breakpoint     keep y   {addr} in main at answers.c:51
+	breakpoint already hit 1 time
+
+== questions_need_a_recording
+program: answers
+differs: D gdb has no such command
+> when
+! No recording is currently active.
+>> break main
+>> run
+> last-write count
+! No recording is currently active.
+> values count
+! No recording is currently active.
+> calls adds
+! No recording is currently active.
+> first adds
+! No recording is currently active.
+> goto 1.0
+! No recording is currently active.

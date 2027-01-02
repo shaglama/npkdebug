@@ -151,6 +151,18 @@ The number, the address unless the frame is at the start of a line, the function
 | `case:a_recording_from_a_file_does_nothing_for_real` | D | In both, a recording from a file can only be looked at. `npkdebug` says so when somebody changes a variable or calls a function. |
 | `case:a_recording_opens_without_its_program` | D | The file is npkdebug's own. It has the program's name and its memory, libraries included, so nothing else has to be given. gdb needs the program, and keeps a core file with what each instruction changed. |
 | `case:guarded_pages_are_kept_in_a_file_too` | D | Pages that nobody may touch (`MADV_GUARD_INSTALL`) are so in the file as well. |
+| `case:a_place_in_a_recording_has_a_name` | D | gdb says how many instructions a recording has, and which one is here. `npkdebug` doesn't count them, and gives each place that somebody asks about a name that `goto` takes (doc 04 §4). |
+| `case:a_bookmark_is_a_place_too` | D | In gdb `goto` is only short for `goto-bookmark`. It is here too, but for words like `4.2`. |
+| `case:whoever_wrote_a_value_last_is_found` | D | `last-write` is a command of `npkdebug`'s own. In gdb it takes a watchpoint and `reverse-continue`, which says neither that it was the kernel nor that nobody has changed it. |
+| `case:a_change_by_hand_is_found_too` | D | The same. |
+| `case:all_values_of_something_are_listed` | D | `values` is a command of `npkdebug`'s own. |
+| `case:a_variable_of_a_function_counts_for_its_call` | D | The same commands, about a local variable. |
+| `case:the_first_and_the_last_time_at_a_place` | D | `first` and `last` are commands of `npkdebug`'s own. |
+| `case:where_something_held` | D | The same. |
+| `case:all_calls_of_a_function_are_listed` | D | `calls` is a command of `npkdebug`'s own. |
+| `case:a_function_that_is_folded_in_has_calls_too` | D | The same. |
+| `case:a_condition_that_cant_be_worked_out_counts_as_false` | D | The same. At a breakpoint both stop there. |
+| `case:questions_need_a_recording` | D | All of these commands, without a recording. |
 | `case:a_page_that_was_opened_is_empty_in_a_file` | D | If the program opens such a page again (`MADV_GUARD_REMOVE`), it's empty in the file too, until something is written there. |
 | `case:a_breakpoint_at_a_chosen_function` | C | A function such as `strlen` is chosen by a resolver. In a program that binds all its names at the start, the resolver has done that before gdb looks, so gdb waits for it in vain. `npkdebug` reads what was chosen from the program's own table. |
 | `case:a_frame_that_goes_ends_frame_apply` | B | gdb goes on with another frame when the command let one go, and with `-c` it never ends. `npkdebug` ends there. |
