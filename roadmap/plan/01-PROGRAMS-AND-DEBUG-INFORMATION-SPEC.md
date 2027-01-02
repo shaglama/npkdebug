@@ -84,7 +84,7 @@ DWARF says it with a small program for a machine with a stack. All operations of
 - **A value may be gone**: `<optimized out>`, for the whole or for single pieces (`case:a_folded_function_is_a_frame`). It isn't an error, and what's left is shown.
 - **The value at the entry** of a function is worked out from the caller's `DW_TAG_call_site_parameter` and shown as `x@entry` (`case:arguments_are_known_from_the_call`).
 - **The caller's registers** are those that §10 restores, and what a call may have changed isn't guessed.
-- **Thread-local variables**: the module's block from the dynamic linker's `dtv`, by the ABI's rules, without `libthread_db` (doc 03 §8).
+- **Thread-local variables**: where the module's block lies for the chosen thread, without `libthread_db` (doc 03 §8).
 
 ## 8. Instructions
 

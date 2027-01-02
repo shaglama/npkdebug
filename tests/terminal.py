@@ -205,11 +205,12 @@ def type_into(words, keys, folder, home, patience=1):
         # Whatever happens, this copy of the test mustn't go on as if it were the test
         try:
             os.chdir(folder)
+            # Before the debugger begins, or it may find another size first and write its line anew
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", LINES, COLUMNS, 0, 0))
             env = {"PATH": os.environ["PATH"], "HOME": str(home), "TERM": "xterm", "LC_ALL": "C.UTF-8", "SHELL": "/bin/sh"}
             os.execvpe(words[0], words, env)
         finally:
             os._exit(127)
-    fcntl.ioctl(file, termios.TIOCSWINSZ, struct.pack("HHHH", LINES, COLUMNS, 0, 0))
     screen = Screen()
     over = False
     rest = b""

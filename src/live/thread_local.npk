@@ -1,0 +1,181 @@
+// Thread-local variables: where the block of an image lies for the chosen thread (plan doc 01 §7 and doc 03 §8, WP-29).
+//
+// The program's own block ends where the thread's data begins. A library that was there from the start, or that fits into what was
+// kept free, has its block at a fixed distance too. All others get one when a thread first uses them, and each thread has a table of
+// its blocks. Where these numbers lie in glibc's structures differs from one version to the next, so glibc tells it itself: in twelve
+// bytes for each, under names with `_thread_db_`.
+
+mod:thread_local;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/bytes.npk".*;
+use "../io/text.npk".*;
+use "../io/names.npk".*;
+use "../base/pattern.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../live/registers.npk".*;
+use "../target/target.npk".*;
+use "../run/run_store.npk".*;
+use "../run/going.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+
+pub struct:BlockAt = { bool:good; uint64:address; };
+
+fixed BlockAt:BLOCK_UNKNOWN = BlockAt{ good: false, address: 0u64 };
+// In a thread's table, for a library that it hasn't used yet
+fixed uint64:UNUSED = 0u64 -% 1u64;
+fixed int64:MOST_LISTS = 4096i64;
+
+func:number_at = uint64(Desk->:d, uint64:at, int64:n) never fails {
+    Block:b = Block{ at: d.b.at + 65080i64, len: 8i64 };
+    drop put64(b, 0i64, 0u64);
+    if ((raw memory(d, at, b, 0i64, n)) != n) { pass 0u64; }
+    pass raw get64(b, 0i64);
+};
+
+// A number in one of glibc's structures: its size in bytes, and how far from the beginning it lies.
+#[derive(Copy)]
+struct:Lies = { bool:good; int64:size; uint64:offset; };
+
+func:lies = Lies(Desk->:d, string:what) never fails {
+    string:name = string_concat("_thread_db_", what);
+    for (int64:i in 0i64...d.run.libraries.count) {
+        SharedLibrary:x = d.run.libraries[i];
+        if (x.image == 0i64) { continue; }
+        // Before 2.34 threads had a library of their own
+        string:path = raw name_text(@d.s, x.path);
+        if ((raw find(path, "/libc.so.", 0i64)) < 0i64 && (raw find(path, "/libpthread.so.", 0i64)) < 0i64) { continue; }
+        SymbolId:y = raw symbol_in(@d.s, @d.f, ImageId{ i: x.image }, name);
+        if (y.i == 0i64) { continue; }
+        uint64:at = d.s.symbols[y.i].address +% x.bias;
+        uint64:bits = raw number_at(d, at, 4i64);
+        if (bits == 0u64 || bits > 1024u64) { continue; }
+        pass Lies{ good: true, size: (bits / 8u64) =>! int64, offset: raw number_at(d, at +% 8u64, 4i64) };
+    }
+    pass Lies{ good: false, size: 0i64, offset: 0u64 };
+};
+func:number_of = uint64(Desk->:d, uint64:structure, Lies:l) never fails { pass raw number_at(d, structure +% l.offset, is (l.size > 8i64) : 8i64 : l.size); };
+
+func:put_image = NIL(Desk->:d, ImageId:i) never fails {
+    drop put(@d.said, is (d.s.images[i.i].kind == ImageKind.Program) : "executable file " : "shared library ");
+    drop put(@d.said, raw name_text(@d.s, d.s.images[i.i].path));
+    pass NIL;
+};
+func:not_found = BlockAt(Desk->:d, ImageId:i, string:why) never fails {
+    drop wrong(d, Code.DwarfPlace, "Cannot find thread-local storage for ");
+    drop put_thread(d, @d.said, d.s.here_thread);
+    drop put(@d.said, ", ");
+    drop put_image(d, i);
+    drop put(@d.said, ":\n");
+    drop put(@d.said, why);
+    pass BLOCK_UNKNOWN;
+};
+func:not_used = BlockAt(Desk->:d, ImageId:i) never fails {
+    drop wrong(d, Code.DwarfPlace, "The inferior has not yet allocated storage for thread-local variables in\nthe ");
+    drop put(@d.said, is (d.s.images[i.i].kind == ImageKind.Program) : "executable `" : "shared library `");
+    drop put(@d.said, raw name_text(@d.s, d.s.images[i.i].path));
+    drop put(@d.said, "'\nfor ");
+    drop put_thread(d, @d.said, d.s.here_thread);
+    pass BLOCK_UNKNOWN;
+};
+
+// The linker's entry of an image, or 0. What tells them apart is the table that belongs to each.
+func:entry_of_linker = uint64(Desk->:d, ImageId:i) never fails {
+    uint64:bias = d.s.images[i.i].bias;
+    uint64:low = d.s.images[i.i].low +% bias;
+    uint64:high = d.s.images[i.i].high +% bias;
+    uint64:r = d.run.link_list;
+    // One list for each `dlmopen`
+    for (int64:space in 0i64...16i64) {
+        if (r == 0u64) { break; }
+        uint64:m = raw number_at(d, r +% 8u64, 8i64);
+        for (int64:n in 0i64...65536i64) {
+            if (m == 0u64) { break; }
+            uint64:dynamic = raw number_at(d, m +% 16u64, 8i64);
+            if ((raw number_at(d, m, 8i64)) == bias && dynamic >= low && dynamic < high) { pass m; }
+            m = raw number_at(d, m +% 24u64, 8i64);
+        }
+        r = is ((raw number_at(d, r, 4i64)) >= 2u64) : raw number_at(d, r +% 40u64, 8i64) : 0u64;
+    }
+    pass 0u64;
+};
+
+// How often the linker had changed something when it gave this number to the library that has it now. 0 if nobody knows.
+func:given_at = uint64(Desk->:d, uint64:module) never fails {
+    Lies:first = raw lies(d, "rtld_global__dl_tls_dtv_slotinfo_list");
+    Lies:length = raw lies(d, "dtv_slotinfo_list_len");
+    Lies:next = raw lies(d, "dtv_slotinfo_list_next");
+    Lies:rows = raw lies(d, "dtv_slotinfo_list_slotinfo");
+    Lies:gen = raw lies(d, "dtv_slotinfo_gen");
+    if (!first.good || !length.good || !next.good || !rows.good || !gen.good || d.run.linker.i == 0i64) { pass 0u64; }
+    SymbolId:y = raw symbol_in(@d.s, @d.f, d.run.linker, "_rtld_global");
+    if (y.i == 0i64) { pass 0u64; }
+    uint64:list = raw number_of(d, d.s.symbols[y.i].address +% d.s.images[d.run.linker.i].bias, first);
+    uint64:left = module;
+    for (int64:n in 0i64...MOST_LISTS) {
+        if (list == 0u64) { break; }
+        uint64:count = raw number_of(d, list, length);
+        if (left < count) { pass raw number_of(d, list +% (left *% (rows.size =>! uint64)) +% rows.offset, gen); }
+        left = left - count;
+        list = raw number_of(d, list, next);
+    }
+    pass 0u64;
+};
+
+// Where the block of a library begins.
+func:block_of_library = BlockAt(Desk->:d, ImageId:i, uint64:own) never fails {
+    uint64:m = raw entry_of_linker(d, i);
+    Lies:number = raw lies(d, "link_map_l_tls_modid");
+    uint64:module = is (m != 0u64 && number.good) : raw number_of(d, m, number) : 0u64;
+    if (module == 0u64) { pass raw not_found(d, i, "Unable to determine TLS module id"); }
+    Lies:fixed_ = raw lies(d, "link_map_l_tls_offset");
+    if (fixed_.good) {
+        uint64:distance = raw number_of(d, m, fixed_);
+        // 0 and the numbers from -2 on say that it has none
+        if (distance != 0u64 && distance < 0u64 -% 2u64) { pass BlockAt{ good: true, address: own -% distance }; }
+    }
+    Lies:table = raw lies(d, "pthread_dtvp");
+    Lies:row = raw lies(d, "dtv_dtv");
+    Lies:counter = raw lies(d, "dtv_t_counter");
+    Lies:pointer = raw lies(d, "dtv_t_pointer_val");
+    if (!table.good || !row.good || !counter.good || !pointer.good) { pass raw not_found(d, i, "Unable to fetch DTV address"); }
+    uint64:dtv = raw number_of(d, own, table);
+    if (dtv == 0u64) { pass raw not_found(d, i, "Unable to fetch DTV address"); }
+    // A table is only brought up to date when its thread asks for something new. Until then the row may not be there yet, or it's
+    // that of a library which has gone
+    if ((raw number_of(d, dtv, counter)) < (raw given_at(d, module))) { pass raw not_used(d, i); }
+    uint64:block = raw number_of(d, dtv +% (module *% (row.size =>! uint64)), pointer);
+    if (block == UNUSED || block == 0u64) { pass raw not_used(d, i); }
+    pass BlockAt{ good: true, address: block };
+};
+
+// Where the block of the program itself begins. BLOCK_UNKNOWN without a word if it has none.
+func:block_of_program = BlockAt(Desk->:d, ImageId:i, uint64:own) never fails {
+    uint8[]:b = raw image_bytes(@d.s, @d.f, i);
+    int64:heads = (raw u64_at(b, 32i64)) =>! int64;
+    for (int64:k in 0i64...((raw u16_at(b, 56i64)) => int64)) {
+        int64:h = heads + (k * PHDR_LEN);
+        if (((raw u32_at(b, h)) => uint64) != PT_TLS) { continue; }
+        uint64:size = raw u64_at(b, h + 40i64);
+        uint64:align = raw u64_at(b, h + 48i64);
+        if (align == 0u64) { align = 1u64; }
+        pass BlockAt{ good: true, address: own -% (((size + align) - 1u64) / align * align) };
+    }
+    pass raw not_found(d, i, "Unable to determine TLS module id");
+};
+
+// Where an image keeps its thread-local variables for the chosen thread. What's wrong is said already.
+pub func:thread_block = BlockAt(Desk->:d, ImageId:i) never fails {
+    uint64:own = (raw t_register(@d.s, @d.g, d.s.here_thread, FS_BASE)).first;
+    // At the first instructions there's nothing yet
+    if (own == 0u64) { pass raw not_found(d, i, "Unable to fetch DTV address"); }
+    pass is (d.s.images[i.i].kind == ImageKind.Program) : raw block_of_program(d, i, own) : raw block_of_library(d, i, own);
+};

@@ -441,7 +441,10 @@ pub func:prepare_watch = WatchHow(Desk->:d, string:words, int64:skip, bool:by_pl
     if (d.failed) { pass WatchHow.Refused; }
     if (raw is_constant(d, @t)) { drop wrong_name(d, Code.ExprTypes, "Cannot watch constant value `", raw copy_of(raw trim(raw from(words, skip))), "'."); pass WatchHow.Refused; }
     drop note_places(d, true);
+    // What lies in an object that a function gives is gone when the expression is worked out
+    d.run.gives_values = by_place;
     ValueId:v = raw worked(d, @t, t.root, false);
+    d.run.gives_values = false;
     if (!d.failed && by_place) {
         d.vals.elsewhere = false;
         drop list_clear(@d.vals.places);
@@ -457,7 +460,8 @@ pub func:prepare_watch = WatchHow(Desk->:d, string:words, int64:skip, bool:by_pl
     // What can't be read now may be there later, but words that mean nothing never will
     if (d.failed && d.code != Code.RunMemory && !(raw same(raw buf_view(@d.said), "value has been optimized out"))) { pass WatchHow.Refused; }
     d.failed = false;
-    for (int64:i in 1i64...t.nodes.count) { NodeKind:k = t.nodes[i].kind; if (k == NodeKind.Register || k == NodeKind.Convenience || k == NodeKind.Assign || k == NodeKind.AssignWith || k == NodeKind.Before || k == NodeKind.After || k == NodeKind.Call) { elsewhere = true; } }
+    // Where it is was asked only once, and stays
+    for (int64:i in 1i64...(is (by_place) : 1i64 : t.nodes.count)) { NodeKind:k = t.nodes[i].kind; if (k == NodeKind.Register || k == NodeKind.Convenience || k == NodeKind.Assign || k == NodeKind.AssignWith || k == NodeKind.Before || k == NodeKind.After || k == NodeKind.Call) { elsewhere = true; } }
     int64:most = 0i64;
     for (int64:i in 0i64...d.vals.places.count) { int64:n = raw slots_for(d.vals.places[i].at, d.vals.places[i].len); if (n > most) { most = n; } }
     if (block.of.i != 0i64 && !by_place && s.frame.i != 0i64) {

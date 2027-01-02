@@ -1145,18 +1145,22 @@ func:info_breakpoints = NIL(Desk->:d, string:words, bool:only_watches) never fai
     int64[6]:widths = [8i64, kinds, 5i64, 4i64, is (wide) : 19i64 : 11i64, 0i64];
     for (int64:i in 0i64...6i64) { int64:from_ = d.out.len; drop say_styled(d, STYLE_TITLE, titles[i]); drop pad(@d.out, from_, widths[i]); }
     drop say_line(d, "");
-    uint64:last = 0u64;
-    bool:some = false;
     bool:unfit = false;
     for (int64:i in 0i64...rows.count) {
         drop row_of_stop(d, rows[i], wide, kinds);
         Stop:t = d.s.stops[rows[i]];
-        if (t.location_count > 0i64) { last = d.s.locations[t.first_location.i].address; some = true; }
         for (int64:k in 0i64...t.location_count) { if (d.s.locations[t.first_location.i + k].unfit) { unfit = true; } }
     }
     if (unfit) { drop say_line(d, "(*): Breakpoint condition is invalid at this location."); }
-    // The last one's address is there for `x`
-    if (some) { drop set_variable(d, "_", raw value_of_address(d, raw pointer_to(d, raw known_type(d, T_VOID)), last)); }
+    drop note_last_stop(d, @rows);
+    pass NIL;
+};
+// The last address in a list of breakpoints is there for `x`.
+pub func:note_last_stop = NIL(Desk->:d, List<int64>->:rows) never fails {
+    for (int64:k in 1i64..rows.count) {
+        Stop:t = d.s.stops[(<-rows)[rows.count - k]];
+        if (t.location_count > 0i64) { drop note_address(d, d.s.locations[t.first_location.i].address); pass NIL; }
+    }
     pass NIL;
 };
 

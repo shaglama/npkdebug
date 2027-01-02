@@ -351,12 +351,15 @@ func:clamped = int128(int128:n) pure never fails {
     pass is (n > most) : most : is (n < 0i128 - most - 1i128) : 0i128 - most - 1i128 : n;
 };
 // A value as a whole number: of floating point without what's behind the point, of an array or function its address.
+// Whether it's data that only the linker's names tell of, so that nobody knows what it is.
+pub func:has_no_type = bool(Desk->:d, TypeId:plain) never fails { pass plain.i == (raw known_type(d, T_DATA)).i || plain.i == (raw known_type(d, T_THREAD_DATA)).i; };
 pub func:number_in = int128(Desk->:d, ValueId:v) never fails {
     TypeId:p = raw plain_type(d, d.s.values[v.i].type);
     // Whether an enum has a sign, its values say
     if (d.s.types[p.i].kind == TypeKind.Enumeration) { drop read_parts(d, p); }
     Type:t = d.s.types[p.i];
     if (t.kind == TypeKind.Array || t.kind == TypeKind.Function) { pass d.s.values[v.i].address => int128; }
+    if (raw has_no_type(d, p)) { drop wrong(d, Code.ExprTypes, "Value can't be converted to integer."); pass 0i128; }
     uint128:b = raw bits_of(d, v);
     if (d.failed) { pass 0i128; }
     if (t.kind == TypeKind.Float) {
@@ -384,6 +387,7 @@ pub func:real_in = Real(Desk->:d, ValueId:v) never fails {
 };
 pub func:is_true = bool(Desk->:d, ValueId:v) never fails {
     TypeKind:k = raw value_kind(d, v);
+    if (raw has_no_type(d, raw plain_type(d, d.s.values[v.i].type))) { pass false; }
     if (k == TypeKind.Float || k == TypeKind.Decimal) { Real:r = raw real_in(d, v); pass r.kind != RealKind.Zero; }
     bool:vector = k == TypeKind.Array && d.types.more[(raw plain_type(d, d.s.values[v.i].type)).i].vector;
     if (vector || (raw is_struct_kind(k)) || k == TypeKind.Complex) {
@@ -456,6 +460,7 @@ pub func:put_big = NIL(Buf->:o, uint128:n) never fails {
 pub func:part_of_value = ValueId(Desk->:d, ValueId:v, TypeId:t, int64:at, int64:n) never fails {
     Value:x = d.s.values[v.i];
     ValueMore:m = d.vals.more[v.i];
+    m.returned = false;
     Value:y = x;
     y.type = t;
     y.len = n;
@@ -487,7 +492,9 @@ pub func:field_value = ValueId(Desk->:d, ValueId:v, TypePart:p) never fails {
         y.address = x.address +% (((at - low) / 8i64) =>! uint64);
         y.bit_at = low =>! int32;
         y.bit_len = p.bit_len;
-        pass raw add_row(d, y, d.vals.more[v.i]);
+        ValueMore:own = d.vals.more[v.i];
+        own.returned = false;
+        pass raw add_row(d, y, own);
     }
     if (x.whereabouts == Whereabouts.Gone) { pass raw gone_value(d, p.type); }
     if (!(raw fetched(d, v))) { pass NO_VALUE; }
@@ -507,6 +514,7 @@ pub func:field_value = ValueId(Desk->:d, ValueId:v, TypePart:p) never fails {
     y.bytes_at = raw take_room(d, n);
     drop put_wide(d.vals.room, y.bytes_at, raw cut_bits(d, p.type, bits, low, p.bit_len => int64), n);
     ValueMore:m = d.vals.more[v.i];
+    m.returned = false;
     m.inside = m.inside + p.at;
     pass raw add_row(d, y, m);
 };
@@ -753,6 +761,7 @@ func:again = ValueId(Desk->:d, KeptValue:k) never fails {
 pub func:put_in_history = int64(Desk->:d, ValueId:v) never fails {
     KeptValue:k = raw keep(d, v);
     k.more.variable = 0i64 - 1i64;
+    if (k.more.returned) { k.row.whereabouts = Whereabouts.Nowhere; }
     drop list_push(@d.vals.history, k);
     pass d.vals.history.count;
 };
@@ -821,6 +830,23 @@ pub func:set_variable = NIL(Desk->:d, string:name, ValueId:v) never fails {
     pass NIL;
 };
 pub func:set_variable_int = NIL(Desk->:d, string:name, int64:n) never fails { drop set_variable(d, name, raw value_of_int(d, T_INT, n)); pass NIL; };
+
+// --- where `x` goes on ------------------------------------------------------------------------------------------------------------------------------------------------
+
+// Where the next `x` begins if nobody names a place.
+pub func:goes_on_at = NIL(Desk->:d, uint64:at) never fails { d.vals.next_address = at; d.vals.has_next = true; pass NIL; };
+// That's behind a value from memory, once it has been shown. gdb wants to have had another place before.
+pub func:goes_behind = NIL(Desk->:d, ValueId:v) never fails {
+    Value:x = d.s.values[v.i];
+    if (d.vals.has_next && x.whereabouts == Whereabouts.Memory && !d.vals.more[v.i].returned) { drop goes_on_at(d, x.address +% ((raw type_size(d, x.type)) =>! uint64)); }
+    pass NIL;
+};
+// An address that was named to the user is there for `x`, and is $_.
+pub func:note_address = NIL(Desk->:d, uint64:at) never fails {
+    drop goes_on_at(d, at);
+    drop set_variable(d, "_", raw value_of_address(d, raw pointer_to(d, raw known_type(d, T_VOID)), at));
+    pass NIL;
+};
 
 // --- changing the program -------------------------------------------------------------------------------------------------------------------------------------------------
 

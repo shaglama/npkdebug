@@ -318,13 +318,15 @@ class Talk:
                         refused = isinstance(answer, dict) and answer.get("success") is False
                         self.note(a, command, arguments, answer)
                         out.append((line, not own, self.told(answer)))
-                # What comes through a pipe and what comes at once have no order
-                out.append(("what it writes", not self.writes_more, "\n".join(sorted(a.output.split("\n")))))
             finally:
                 trouble = a.end()
                 if guest:
                     guest.kill()
                     guest.wait()
+            # What the program wrote last may come behind the word that it has ended. What comes through a pipe and what comes at once have no order
+            while a.take(5) not in (None, "silence"):
+                pass
+            out.append(("what it writes", not self.writes_more, "\n".join(sorted(a.output.split("\n")))))
             if ours and trouble:
                 out.append(("the end", True, trouble))
             out = [(line, both, plain(said, guest and guest.pid, folder)) for line, both, said in out]

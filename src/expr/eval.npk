@@ -74,11 +74,16 @@ func:symbol_value = ValueId(Desk->:d, Node:x, bool:quiet, bool:only_place) never
         DieRef:e = raw data_by_another_name(d, x.meaning.symbol.image, x.meaning.symbol.symbol);
         if (e.of.i != 0i64) { pass raw value_of_entry(d, e, NO_FRAME); }
     }
+    ValueId:own = NO_VALUE;
+    if (y.kind == SymbolKind.ThreadLocal) {
+        own = raw value_of_symbol(d, raw known_type(d, T_THREAD_DATA), x.meaning.symbol, raw copy_of(raw name_text(@d.s, x.name)));
+        if (d.failed) { pass NO_VALUE; }
+    }
     if (!only_place && !quiet) {
         drop wrong_name(d, Code.ExprTypes, "'", raw name_text(@d.s, x.name), "' has unknown type; cast it to its declared type");
         pass NO_VALUE;
     }
-    if (y.kind == SymbolKind.ThreadLocal && !quiet) { drop wrong(d, Code.ExprNoPlace, "Cannot access memory at address "); drop put_hex(@d.said, y.address); pass NO_VALUE; }
+    if (own.i != 0i64) { pass own; }
     pass raw value_at(d, raw known_type(d, T_DATA), x.meaning.symbol.address);
 };
 func:is_code_symbol = bool(Desk->:d, Named:n) never fails {
@@ -660,6 +665,8 @@ func:call_value = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:as_type, bool:quie
     if (quiet) {
         if (d.s.types[(raw plain_type(d, back_)).i].kind == TypeKind.Void) { pass raw nothing_value(d); }
         ValueId:z = raw zero_value(d, back_);
+        bool:object = raw is_struct_kind(d.s.types[(raw plain_type(d, back_)).i].kind);
+        d.vals.more[z.i].returned = object;
         pass z;
     }
     List<ValueId>:given = raw arguments_of(d, t, n, ft, false);
@@ -981,7 +988,6 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
                 TypeKind:k = d.s.types[p.i].kind;
                 if (k == TypeKind.Pointer || (k == TypeKind.Array && !d.types.more[p.i].vector)) {
                     TypeId:to = d.s.types[p.i].target;
-                    if (d.s.types[(raw plain_type(d, to)).i].kind == TypeKind.Void) { pass raw trouble(d, "Attempt to take contents of a non-pointer value."); }
                     pass raw model_of(d, to);
                 }
                 if (k == TypeKind.Integer || k == TypeKind.Character) { pass raw model_of(d, raw known_type(d, T_INT)); }
@@ -1005,6 +1011,8 @@ pub func:worked = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet) never fails {
             }
             if (t.nodes[x.a].kind == NodeKind.Member) { pass raw member_of_class(d, t.nodes[x.a].type, raw copy_of(raw name_text(@d.s, t.nodes[x.a].name)), true); }
             ValueId:a = raw worked(d, t, x.a, quiet);
+            // What a function will give has a type, and a place only when it's there
+            if (quiet && !d.failed && a.i != 0i64) { if (d.vals.more[a.i].returned) { pass raw zero_value(d, raw pointer_to(d, raw value_type(d, a))); } }
             if (d.failed) { pass NO_VALUE; }
             if (raw is_nowhere(d, t, x.a, a)) {
                 if (!quiet) { pass raw no_place(d, t.nodes[x.a], a); }

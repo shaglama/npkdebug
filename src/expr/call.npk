@@ -39,6 +39,7 @@ use "../dwarf/index.npk".*;
 use "../lang/cpp_types.npk".*;
 use "../io/names.npk".*;
 use "../lang/cpp.npk".*;
+use "../lang/language.npk".*;
 use "../io/calls.npk".*;
 use "../live/interrupts.npk".*;
 use "../run/forks.npk".*;
@@ -108,7 +109,7 @@ pub func:returned_value = ValueId(Desk->:d, TypeId:t, uint64:memory_at) never fa
     if (d.s.types[p.i].kind == TypeKind.Void) { pass raw nothing_value(d); }
     int64:size = raw type_size(d, t);
     Classes:c = raw classes_of(d, t);
-    if (c.first == Class.Memory) { ValueId:v = raw value_at(d, t, memory_at); if (!(raw fetched(d, v))) { pass NO_VALUE; } pass v; }
+    if (c.first == Class.Memory) { ValueId:v = raw value_at(d, t, memory_at); if (!(raw fetched(d, v))) { pass NO_VALUE; } d.vals.more[v.i].returned = true; pass v; }
     ValueId:v = raw zero_value(d, t);
     int64:to = d.s.values[v.i].bytes_at;
     if (size == 0i64) { pass v; }
@@ -164,12 +165,17 @@ pub func:called = ValueId(Desk->:d, ValueId:f, TypeId:back_, List<ValueId>->:giv
 
 // --- objects that need a place ----------------------------------------------------------------------------------------------------------------
 
+// Where a call may begin to use the stack: behind the red zone of the function that stands still, and behind objects of ours.
+func:free_below = uint64(Desk->:d, uint64:sp) never fails {
+    uint64:at = sp -% (is (d.run.reserved > 128i64) : d.run.reserved =>! uint64 : 128u64);
+    if (d.run.given_at != 0u64 && d.run.given_for == sp && d.run.given_at < at) { at = d.run.given_at; }
+    pass at & ~15u64;
+};
 // Keeps so many bytes of the stack for an object of ours, below all that a call may still use, and says where. What's called afterwards
 // begins below it, until `reserved` is what it was before.
 pub func:keep_room = uint64(Desk->:d, int64:n) never fails {
     uint64:sp = (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first;
-    uint64:top = is (d.run.reserved > 0i64) : sp -% (d.run.reserved =>! uint64) : sp -% 128u64;
-    uint64:at = (top -% ((n + 16i64) =>! uint64)) & ~63u64;
+    uint64:at = ((raw free_below(d, sp)) -% ((n + 16i64) =>! uint64)) & ~63u64;
     d.run.reserved = (sp -% at) =>! int64;
     pass at;
 };
@@ -177,8 +183,8 @@ pub func:keep_room = uint64(Desk->:d, int64:n) never fails {
 pub func:keep_off = NIL(Desk->:d, uint64:at) never fails {
     uint64:sp = (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first;
     if (at >= sp || sp -% at > 1048576u64) { pass NIL; }
-    int64:n = ((sp -% at) =>! int64) + 64i64;
-    if (n > d.run.reserved) { d.run.reserved = (n + 63i64) & ~63i64; }
+    int64:n = (sp -% at) =>! int64;
+    if (n > d.run.reserved) { d.run.reserved = n; }
     pass NIL;
 };
 func:special_function = uint64(Desk->:d, TypeId:class_, bool:ends_) never fails {
@@ -266,6 +272,31 @@ func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<
     d.run.reserved = was;
     pass is (d.failed) : NO_VALUE : v;
 };
+// Where something of a type begins that ends at `top` or a little before it.
+func:place_for = uint64(Desk->:d, uint64:top, TypeId:t) never fails {
+    int64:step = raw step_of(d, t, 0i64);
+    uint64:each = is (step > 16i64) : step =>! uint64 : 16u64;
+    pass (top -% ((raw type_size(d, t)) =>! uint64)) & ~(each -% 1u64);
+};
+// An object that a function has given. In C++ it stays on the stack until the expression is worked out, so it can be handed on by its
+// place. Elsewhere it's only a value.
+func:given_place = ValueId(Desk->:d, ValueId:v, string:language) never fails {
+    Value:x = d.s.values[v.i];
+    if (!(raw is_struct_kind(raw value_kind(d, v))) || (raw same(language, "rust"))) { pass v; }
+    if (!(raw same(language, "c++")) || d.run.gives_values) { if (x.whereabouts == Whereabouts.Memory) { d.s.values[v.i].whereabouts = Whereabouts.Nowhere; } pass v; }
+    uint64:sp = (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first;
+    uint64:at = x.address;
+    if (x.whereabouts != Whereabouts.Memory) {
+        at = raw place_for(d, (raw free_below(d, sp)) -% 16u64, x.type);
+        if (x.len > 0i64) { if (!(raw change_memory(d, at, d.vals.room, x.bytes_at, x.len))) { pass NO_VALUE; } }
+        d.s.values[v.i].whereabouts = Whereabouts.Memory;
+        d.s.values[v.i].address = at;
+        d.vals.more[v.i].returned = true;
+    }
+    d.run.given_at = at;
+    d.run.given_for = sp;
+    pass v;
+};
 func:called_plainly = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<ValueId>->:given) never fails {
     int64:before = d.run.calls.count;
     bool:taped = raw call_begins(d);
@@ -289,12 +320,12 @@ func:called_untaped = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, 
         drop list_push(@ready_, v);
     }
     int64:level = d.s.frames[(raw chosen_frame(d)).i].level;
+    string:language = raw language_at(d, UnitId{ i: 0i64 });
     // Its arguments and where it comes back to are written before it begins
     if ((raw memory_is_shut(d, (raw register_of(d, d.s.here_thread, RSP)) -% 8u64, 8i64)) || (raw register_is_shut(d, RSP))) { pass NO_VALUE; }
     int64:own = raw keep_registers(d);
     uint64:sp = (raw t_register(@d.s, @d.g, d.s.here_thread, RSP)).first;
-    // Behind the red zone of the function that stands still, and behind objects of ours
-    sp = (sp -% (is (d.run.reserved > 128i64) : d.run.reserved =>! uint64 : 128u64)) & ~15u64;
+    sp = raw free_below(d, sp);
     // Where the function comes back to: a place on the stack that's nobody's. Coming there stops the program, whether it may run
     // code on its stack or not
     uint64:home = sp -% 1u64;
@@ -304,7 +335,7 @@ func:called_untaped = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, 
     int64:whole = 0i64;
     int64:real = 0i64;
     if (result_.first == Class.Memory && d.s.types[(raw plain_type(d, back_)).i].kind != TypeKind.Void) {
-        memory_at = (sp -% ((raw type_size(d, back_)) =>! uint64)) & ~63u64;
+        memory_at = raw place_for(d, sp, back_);
         sp = memory_at;
         drop set_reg(d, RDI, memory_at);
         whole = 1i64;
@@ -485,6 +516,7 @@ func:called_untaped = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, 
     uint64:result_at = (raw t_register(@d.s, @d.g, d.s.here_thread, RAX)).first;
     ValueId:v = raw returned_value(d, back_, is (memory_at != 0u64) : memory_at : result_at);
     drop end_call(d, own);
+    if (!d.failed) { v = raw given_place(d, v, language); }
     if (raw has_frame(d, level)) { d.s.here_frame = FrameId{ i: level + 1i64 }; }
     if (outer.why != Why.Nothing || outer.goals.count > 0i64) { d.run.why = outer.why; }
     pass is (d.failed) : NO_VALUE : v;

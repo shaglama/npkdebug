@@ -64,7 +64,9 @@ pub func:shared_member = ValueId(Desk->:d, TypeId:owner, TypePart:p) never fails
 pub func:base_value = ValueId(Desk->:d, ValueId:v, TypeId:owner, TypePart:p) never fails {
     if (!p.virtual_base) { pass raw field_value(d, v, p); }
     Value:x = d.s.values[v.i];
-    if (x.whereabouts != Whereabouts.Memory) { pass raw gone_value(d, p.type); }
+    if (x.whereabouts == Whereabouts.Gone) { pass raw gone_value(d, p.type); }
+    // Where it is stands in memory, seen from the object
+    if (x.whereabouts != Whereabouts.Memory) { drop no_access(d, 0u64); pass NO_VALUE; }
     // One that only stands for its type has bytes, and no place
     if (x.address == 0u64 && x.bytes_at >= 0i64) { pass raw value_at(d, p.type, ((raw plain_type(d, p.type)).i =>! uint64) << 32u64); }
     Place:at = raw place_of(@d.s, @d.dw, DieRef{ of: d.s.types[owner.i].entry.of, at: p.at });
@@ -412,10 +414,21 @@ pub func:class_of_table = TypeId(Desk->:d, uint64:table) never fails {
     string:front = "vtable for ";
     if (!(raw begins(said_, front))) { pass NO_TYPE; }
     string:name = raw copy_of(raw from(said_, front.len));
-    Scene:s = NO_SCENE;
-    Meaning:m = raw look_up_exactly(d, @s, name);
-    if (m.kind != MeaningKind.TypeName) { pass NO_TYPE; }
-    pass raw type_of(d, m.entry);
+    // Only classes count: in a library something else may have the same name
+    TypeId:t = NO_TYPE;
+    List<Found>:found = raw list_init::<Found>(4i64);
+    for (int64:f in 1i64...d.dw.files.count) {
+        if (d.dw.files[f].unit_count == 0i64) { continue; }
+        drop list_clear(@found);
+        drop find_names_in(@d.s, @d.dw, f, name, true, @found);
+        for (int64:i in 0i64...found.count) {
+            Found:x = found[i];
+            if ((x.kind != NameKind.Tag && x.kind != NameKind.Type) || (raw is_c(d.s.units[x.entry.of.i].language))) { continue; }
+            t = raw type_of(d, x.entry);
+            if ((x.flags & NAME_DECLARED) == 0u64) { pass t; }                 // the definition knows more
+        }
+    }
+    pass t;
 };
 // The whole object that one is a part of, by the table that it points to. The same value if nothing else is known.
 pub func:whole_object = ValueId(Desk->:d, ValueId:v) never fails {

@@ -4,6 +4,7 @@ mod:scene;
 
 use "../lang/cpp_scope.npk".*;
 use "../contracts/handles.npk".*;
+use "../live/thread_local.npk".*;
 use "../contracts/dwarf_spec.npk".*;
 use "../contracts/diag_catalog.npk".*;
 use "../contracts/rows.npk".*;
@@ -634,7 +635,7 @@ pub func:value_of_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
             Meaning:m = raw look_up_global(d, @s, name);
             if (m.kind == MeaningKind.Data && (m.entry.at != e.at || m.entry.of.i != e.of.i)) { pass raw value_of_entry(d, m.entry, f); }
             Named:y = raw symbol_named(@d.s, @d.f, name);
-            if (y.symbol.i != 0i64) { pass raw value_at(d, t, y.address); }
+            if (y.symbol.i != 0i64) { pass raw value_of_symbol(d, t, y, name); }
             drop wrong_name(d, Code.NameUnknown, "Missing ELF symbol \"", name, "\".");
             pass NO_VALUE;
         }
@@ -643,5 +644,14 @@ pub func:value_of_entry = ValueId(Desk->:d, DieRef:e, FrameId:f) never fails {
     if (f.i != 0i64) { drop with_caller(d, f); }
     Asking:a = raw asking_at(d, w, f);
     Placed:at = raw place_said(d, @a, where_);
+    if (d.failed && (raw same(raw buf_view(@d.said), "Cannot read it without registers"))) { drop wrong_name(d, Code.RunNoProgram, "Cannot read `", raw name_at(d, e), "' without registers"); }
     pass raw value_of_placed(d, t, at, f);
+};
+// The value where a symbol lies, as a type that's known from elsewhere.
+pub func:value_of_symbol = ValueId(Desk->:d, TypeId:t, Named:y, string:name) never fails {
+    if (d.s.symbols[y.symbol.i].kind != SymbolKind.ThreadLocal) { pass raw value_at(d, t, y.address); }
+    if (!(raw runs(d))) { drop wrong_name(d, Code.RunNoProgram, "Cannot find address of TLS symbol `", name, "' without registers"); pass NO_VALUE; }
+    BlockAt:b = raw thread_block(d, y.image);
+    if (!b.good) { pass NO_VALUE; }
+    pass raw value_at(d, t, b.address +% d.s.symbols[y.symbol.i].address);
 };
