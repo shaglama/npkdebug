@@ -63,15 +63,20 @@ pub func:place_in_scene = uint64(Desk->:d, string:words, Scene:s) never fails {
 
 pub func:examine = NIL(Desk->:d, string:words) never fails {
     Look:l = raw look_now(d);
-    uint8:format = is (d.vals.last_format == 0u8) : 120u8 : d.vals.last_format;
+    // `x` alone begins with hexadecimal numbers. Where only a size or a count is given, and nobody has named a format yet, numbers
+    // look as they do everywhere else, and there's still no format then
+    bool:says = (raw byte_at(words, 0i64)) == 47u8;
+    uint8:format = is (d.vals.last_format == 0u8 && !says) : 120u8 : d.vals.last_format;
     uint8:size = d.vals.last_size;
     int64:count = is (words.len == 0i64 && d.vals.last_count != 0i64) : d.vals.last_count : 1i64;
     int64:at = 0i64;
-    if ((raw byte_at(words, 0i64)) == 47u8) {
+    if (says) {
         Asked:a = raw read_format(d, words, 1i64);
         count = a.count;
+        // An instruction has no size, so who names one wants something else
+        if (a.format == 0u8 && a.size != 0u8 && format == 105u8) { format = 120u8; }
         if (a.format != 0u8) {
-            if (!(raw is_format(a.format)) || a.format == 114u8) { drop undefined_format(d, a.format); pass NIL; }
+            if (a.format == 114u8) { drop undefined_format(d, a.format); pass NIL; }
             format = a.format;
         }
         if (a.size != 0u8) { size = a.size; }
@@ -83,18 +88,19 @@ pub func:examine = NIL(Desk->:d, string:words) never fails {
     }
     while (at < words.len) decreases words.len - at { if (!(raw is_blank(raw byte_at(words, at)))) { break; } at = at + 1i64; }
     uint64:from_ = d.vals.next_address;
+    // The count is the next one's even if there's nothing to look at. Format and size are once all of this has been shown
+    d.vals.last_count = is (count < 0i64) : 1i64 : count;
     if (at < words.len) {
         from_ = raw place_to_look(d, raw copy_of(raw from(words, at)));
         if (d.failed) { pass NIL; }
     }
     else if (!d.vals.has_next) { drop wrong(d, Code.CliWords, "Argument required (starting display address)."); pass NIL; }
     if (format == 115u8 && size == 103u8) { drop warn(d, "Unable to display strings with size 'g', using 'b' instead."); size = 98u8; }
+    if (format == 105u8) { drop examine_insns(d, from_, count); } else { drop show_pieces(d, from_, count, is (format == 0u8) : 100u8 : format, size, @l); }
+    if (d.failed) { pass NIL; }
     d.vals.last_format = format;
-    if (format == 105u8) { d.vals.last_count = count; drop examine_insns(d, from_, count); pass NIL; }
-    // The next one starts with bytes again
+    // After a text the next one starts with bytes again
     d.vals.last_size = is (format == 115u8) : 98u8 : size;
-    d.vals.last_count = count;
-    drop show_pieces(d, from_, count, format, size, @l);
     pass NIL;
 };
 
@@ -102,7 +108,8 @@ pub func:examine = NIL(Desk->:d, string:words) never fails {
 pub func:examine_insns = NIL(Desk->:d, uint64:from_, int64:count) never fails {
     uint64:last = from_;
     uint64:next = raw show_insns(d, from_, count, @last);
-    if (d.failed) { pass NIL; }
+    // What can't be read is passed all the same
+    if (d.failed) { drop goes_on_at(d, next +% 1u64); pass NIL; }
     // Who goes backwards goes on from the first one
     d.vals.next_address = is (count < 0i64) : raw insns_before(d, from_, 0i64 - count) : next;
     d.vals.has_next = true;
@@ -136,13 +143,12 @@ pub func:show_pieces = NIL(Desk->:d, uint64:begins_, int64:given, uint8:format, 
             from_ = from_ +% (taken =>! uint64);
             continue;
         }
+        from_ = from_ +% (each =>! uint64);                        // also if it can't be read
         Mark:m = raw values_mark(d);
-        ValueId:v = raw value_at(d, t, from_);
-        if (!(raw fetched(d, v))) { pass NIL; }
-        drop put_formatted(d, @d.out, v, @own);
+        ValueId:v = raw value_at(d, t, last);
+        if (raw fetched(d, v)) { if (raw is_format(format)) { drop put_formatted(d, @d.out, v, @own); } else { drop undefined_format(d, format); } }
+        if (d.failed) { drop goes_on_at(d, from_); pass NIL; }
         drop values_drop(d, m);
-        if (d.failed) { pass NIL; }
-        from_ = from_ +% (each =>! uint64);
     }
     if (count > 0i64) { drop put_byte(@d.out, 10u8); }
     // Who goes backwards goes on from the beginning

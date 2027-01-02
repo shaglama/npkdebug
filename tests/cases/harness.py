@@ -104,6 +104,8 @@ PROGRAMS = {
     "macros": ("macros.c", CC + " -g3 -O0 -no-pie {src} -o {out}"),
     "classes": ("classes.cc", CXX + " -g -O0 -no-pie {src} -o {out}"),
     **{n: (f"{n}.cc", CXX + " -std=c++20 -g -O0 -no-pie {src} -o {out}") for n in ("objects", "shapes", "members", "tables", "thrown", "given", "overloads", "library", "containers", "wrapped", "constness", "arguments", "boxes", "unreadable")},
+    # Names of C come first in the debug information, and mustn't be taken for classes
+    "virtually": ("virtually.cc", CXX + " -std=c++20 -g -O0 -no-pie -w -x c virtually_names.c -x none {src} -lstdc++ -o {out}"),
     **{f"{n}-fast": (f"{n}.cc", CXX + " -std=c++20 -g -O2 -no-pie {src} -o {out}") for n in ("library", "references", "objects")},
     "objects-clang": ("objects.cc", "/usr/lib/llvm-20/bin/clang++ -std=c++20 -march=x86-64 -g -O0 -no-pie {src} -o {out}"),
     "arguments-clang": ("arguments.cc", "/usr/lib/llvm-20/bin/clang++ -std=c++20 -march=x86-64 -g -O0 -no-pie -w {src} -o {out}"),
@@ -136,6 +138,9 @@ PROGRAMS = {
     "counter.so": ("counter.c", CC + " -g -O0 -shared -fPIC {src} -o {out}"),
     "plugin.so": ("plugin.c", CC + " -g -shared -fPIC {src} -o {out}"),
     "plain.so": ("plugin.c", CC + " -shared -fPIC {src} -o {out}"),
+    "lending-late.so": ("lending_library.c", CC + " -Dlent=late -g -O0 -shared -fPIC {src} -o {out}"),
+    "lending-far.so": ("lending_library.c", CC + " -Dlent=far -g -O0 -shared -fPIC {src} -o {out}"),
+    "lending-near.so": ("lending_library.c", CC + " -Dlent=near -O0 -shared -fPIC -ftls-model=initial-exec {src} -o {out}"),
     "dirt.so": ("dirt.c", CC + " -shared -fPIC {src} -o {out}"),
     "family": ("family.c", C),
     "lends": ("lends.c", C),
@@ -154,6 +159,7 @@ PROGRAMS = {
     "pointed": ("pointed.c", C),
     "tails": ("tails.c", CC + " -g -O2 -no-pie -Wl,-z,lazy {src} -o {out}"),
     "doubles": ("doubles.c", CC + " -O0 -no-pie {src} doubles_a.c doubles_b.c -o {out}"),
+    "lending": ("lending.c", "sh -c '" + CC + " -g -O0 -shared -fPIC lending_library.c -o {out}.so && " + CC + " -g -O0 -no-pie {src} {out}.so -o {out}'"),
     "handled": ("handled.c", CC + " -g -O0 -no-pie {src} -o {out}"),
     "traps": ("traps.npk", "scripts/build.sh -O0 {src} {out}"),
     "errors": ("errors.npk", "scripts/build.sh -O0 {src} {out}"),
@@ -161,7 +167,7 @@ PROGRAMS = {
 }
 
 # The libraries that a program loads by itself while it runs. Without them it would do something else, and so would the debuggers
-LOADED = {"spaces": ["counter.so"], "loads": ["plugin.so"]}
+LOADED = {"spaces": ["counter.so"], "loads": ["plugin.so"], "lending": ["lending-late.so", "lending-far.so", "lending-near.so"]}
 
 
 def build(name):

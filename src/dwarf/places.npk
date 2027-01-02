@@ -14,6 +14,7 @@ use "../io/block.npk".*;
 use "../io/bytes.npk".*;
 use "../io/text.npk".*;
 use "../live/registers.npk".*;
+use "../live/thread_local.npk".*;
 use "../target/target.npk".*;
 use "../image/image.npk".*;
 use "../cmd/table.npk".*;
@@ -529,24 +530,10 @@ pub func:call_from = CallSite(Desk->:d, DieRef:function, uint64:back) never fail
 
 // --- thread-local data ------------------------------------------------------------------------------------------------------------------------------------------------
 
-// The address of a thread-local variable of the program itself: its block ends where the thread's own data begins. Those of
-// libraries come with WP-29.
+// The address of a thread-local variable, which the debug information only knows within its block.
 func:thread_local = RegSaid(Desk->:d, Asking->:a, uint64:offset) never fails {
-    RegSaid:none = RegSaid{ good: false, value: 0u64 };
-    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "Cannot access memory at address "); drop put_hex(@d.said, offset); pass none; }
-    ImageId:i = a.walk.dwarf.about;
-    uint8[]:b = raw image_bytes(@d.s, @d.f, i);
-    int64:heads = (raw u64_at(b, 32i64)) =>! int64;
-    for (int64:k in 0i64...((raw u16_at(b, 56i64)) => int64)) {
-        int64:h = heads + (k * PHDR_LEN);
-        if (((raw u32_at(b, h)) => uint64) != PT_TLS) { continue; }
-        uint64:size = raw u64_at(b, h + 40i64);
-        uint64:align = raw u64_at(b, h + 48i64);
-        if (align == 0u64) { align = 1u64; }
-        uint64:own = (raw t_register(@d.s, @d.g, d.s.here_thread, FS_BASE)).first;
-        if (d.s.images[i.i].kind != ImageKind.Program) { break; }
-        pass RegSaid{ good: true, value: (own -% (((size + align) - 1u64) / align * align)) +% offset };
-    }
-    drop wrong(d, Code.DwarfPlace, "Cannot find thread-local storage for this library yet");
-    pass none;
+    // Whoever knows the name puts it in
+    if (!(raw runs(d))) { drop wrong(d, Code.RunNoProgram, "Cannot read it without registers"); pass RegSaid{ good: false, value: 0u64 }; }
+    BlockAt:b = raw thread_block(d, a.walk.dwarf.about);
+    pass RegSaid{ good: b.good, value: b.address +% offset };
 };

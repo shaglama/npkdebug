@@ -870,18 +870,21 @@ func:release_others = NIL(Desk->:d, ThreadId:but, Going:how) never fails {
 };
 
 // What a run of the program is about, for the time that another one takes in between.
-pub struct:Going_ = { List<Goal>:goals; List<int64>:hits; List<int64>:hit_places; List<string>:hit_words; string:event_words; Why:why; ThreadId:goal_thread; };
+pub struct:Going_ = { List<Goal>:goals; List<int64>:hits; List<int64>:hit_places; List<string>:hit_words; string:event_words; Why:why; ThreadId:goal_thread; uint64:given_at; uint64:given_for; };
 pub func:keep_going = Going_(Desk->:d) never fails {
     Going_:k = Going_{ goals: raw list_init::<Goal>(2i64), hits: raw list_init::<int64>(2i64), hit_places: raw list_init::<int64>(2i64), hit_words: raw list_init::<string>(2i64),
-                       event_words: raw copy_of(string_from_bytes(d.run.event_words.ptr, d.run.event_words.len)), why: d.run.why, goal_thread: d.run.goal_thread };
+                       event_words: raw copy_of(string_from_bytes(d.run.event_words.ptr, d.run.event_words.len)), why: d.run.why, goal_thread: d.run.goal_thread, given_at: d.run.given_at, given_for: d.run.given_for };
     for (int64:i in 0i64...d.run.hit_words.count) { drop list_push(@k.hit_words, raw copy_of(string_from_bytes(d.run.hit_words[i].ptr, d.run.hit_words[i].len))); }
     drop put_traps(d, false, 0u64);
     for (int64:i in 0i64...d.run.goals.count) { drop list_push(@k.goals, d.run.goals[i]); }
     for (int64:i in 0i64...d.run.hits.count) { drop list_push(@k.hits, d.run.hits[i]); drop list_push(@k.hit_places, d.run.hit_places[i]); }
     drop list_clear(@d.run.goals);
+    d.run.given_at = 0u64;
     pass k;
 };
 pub func:restore_going = NIL(Desk->:d, Going_->:k) never fails {
+    d.run.given_at = k.given_at;
+    d.run.given_for = k.given_for;
     if (d.run.why == Why.Ended) { pass NIL; }
     drop list_clear(@d.run.goals);
     for (int64:i in 0i64...k.goals.count) { drop list_push(@d.run.goals, k.goals[i]); }

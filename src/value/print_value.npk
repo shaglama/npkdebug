@@ -727,7 +727,12 @@ func:put_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never
     if (!(raw fetched(d, v))) { pass NIL; }
     drop put_byte(o, 123u8);
     int64:shown = 0i64;
-    if (depth == 0i64) { drop list_clear(@d.types.virtual_shown); }
+    bool:is_placed = d.s.values[v.i].whereabouts == Whereabouts.Memory && !d.vals.more[v.i].returned;
+    bool:is_base = d.types.as_base;
+    d.types.as_base = false;
+    if (depth == 0i64) { drop list_clear(@d.types.virtual_shown); d.types.virtual_from = 0i64; }
+    int64:outer = d.types.virtual_from;
+    if (!is_base) { d.types.virtual_from = d.types.virtual_shown.count; }
     int64:bases = 0i64;
     int64:own = 0i64;
     for (int64:i in 0i64...n) { TypePart:x = raw type_part(d, p, i); if (x.base) { bases = bases + 1i64; } else { own = own + 1i64; } }
@@ -750,7 +755,7 @@ func:put_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never
         if (x.virtual_base) {
             TypeId:which = raw plain_type(d, x.type);
             bool:seen = false;
-            for (int64:q in 0i64...d.types.virtual_shown.count) { if (d.types.virtual_shown[q] == which.i) { seen = true; } }
+            for (int64:q in d.types.virtual_from...d.types.virtual_shown.count) { if (d.types.virtual_shown[q] == which.i) { seen = true; } }
             if (seen) { continue; }
             drop list_push(@d.types.virtual_shown, which.i);
         }
@@ -770,14 +775,21 @@ func:put_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never
             if (name.len > 0i64) { drop put_styled(d, o, is (x.shared) : STYLE_NONE : STYLE_VARIABLE, name); drop put(o, " = "); }
         }
         ValueId:e = is (x.shared) : raw shared_member(d, p, x) : is (x.base) : raw base_value(d, v, p, x) : raw field_value(d, v, x);
+        // The object's own table says where a virtual base is, and that may be nonsense
+        if (x.virtual_base && (d.failed || !is_placed)) { d.failed = false; drop put_styled(d, o, STYLE_METADATA, "<invalid address>"); drop values_drop(d, m); continue; }
+        if (d.vals.more[v.i].returned && e.i != 0i64) { d.vals.more[e.i].returned = true; }
+        d.types.as_base = x.base;
         // A member without a name is on the same level as those around it
         int64:most = l.max_depth;
         if (name.len == 0i64 && most >= 0i64) { l.max_depth = most + 1i64; }
-        // Where the table is says more than any letter
+        // Where the table is says more than any letter, and its name is always worth saying
         uint8:letter = l.format;
-        if (l.object && (raw begins(name, "_vptr"))) { l.format = 0u8; }
+        bool:by_name = l.symbol;
+        if (raw begins(name, "_vptr")) { l.format = 0u8; l.symbol = true; }
         if (!d.failed) { drop put_inner(d, o, e, l, depth + 1i64); }
+        d.types.as_base = false;
         l.format = letter;
+        l.symbol = by_name;
         l.max_depth = most;
         if (d.failed) { drop put_trouble(d, o); }
         drop values_drop(d, m);
@@ -786,6 +798,8 @@ func:put_struct = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) never
     else if (shown == 0i64) { drop put(o, ""); }
     else if (l.pretty) { drop indent(d, o, 2i64 * depth); }
     drop put_byte(o, 125u8);
+    if (!is_base) { drop list_truncate(@d.types.virtual_shown, d.types.virtual_from); }
+    d.types.virtual_from = outer;
     pass NIL;
 };
 
@@ -864,7 +878,12 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
         drop put_styled(d, o, STYLE_METADATA, string_concat(string_concat("<internal function ", raw helper_name(n)), ">"));
         pass NIL;
     }
-    if (k == TypeKind.Unknown) { drop put(o, "<unknown type>"); pass NIL; }
+    if (k == TypeKind.Unknown) {
+        bool:data = raw has_no_type(d, p);
+        // It has no bytes, so as a number it's 0
+        if (!data || !has_format || l.format == 115u8) { drop put(o, is (data) : raw type_name(d, p) : "<unknown type>"); pass NIL; }
+        if (l.format == 97u8 || l.format == 99u8) { discard(raw number_in(d, v)); pass NIL; }
+    }
     if (has_format) { drop put_formatted(d, o, v, l); pass NIL; }
     drop put_plain_number(d, o, v);
     pass NIL;
@@ -894,8 +913,7 @@ pub func:put_value = NIL(Desk->:d, Buf->:o, ValueId:given, Look->:l) never fails
     // A name for a pointer to characters is worth saying
     if (text) { TypeId:own = raw unqualified(d, t); if (d.s.types[own.i].kind == TypeKind.Named) { text = false; } }
     bool:wants = (k == TypeKind.Pointer && !text) || ((raw is_reference_kind(k)) && !(k == TypeKind.Reference && raw has_view(d, d.s.types[p.i].target, l)));
-    bool:lettered = l.format != 0u8 && l.format != 115u8;
-    if (lettered && (raw is_reference_kind(k))) { lettered = !(raw is_struct_kind(d.s.types[(raw plain_type(d, d.s.types[p.i].target)).i].kind)); }
+    bool:lettered = l.format != 0u8 && l.format != 115u8 && !(raw is_reference_kind(k));
     if (wants && !lettered && !l.quiet_address && d.s.values[v.i].whereabouts != Whereabouts.Gone) {
         drop put_byte(o, 40u8);
         drop put(o, raw shown_type(d, is (raw is_reference_kind(k)) : p : t));

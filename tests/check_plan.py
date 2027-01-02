@@ -342,6 +342,9 @@ for name in DOCS:
     for told in re.findall(r"\b(\d+) (?:cases|small talks)\b", text):
         if int(told) > 100 and int(told) != number:
             fault(name, f"it says {told} cases, and there are {number}")
+    for told in re.findall(r"\b(\d+) of them show where npkdebug does better", text):
+        if int(told) != len(table):
+            fault(name, f"it says that {told} cases show a difference, and there are {len(table)}")
 
 # --- faults on purpose --------------------------------------------------------------------------------
 
@@ -377,6 +380,7 @@ PLANTED = [
     ("docs/TESTING.md", "(#writing-a-case)", "(#writing-cases)", "no such heading"),
     ("README.md", "(docs/TESTING.md)", "(docs/TESTS.md)", "leads nowhere"),
     ("README.md", f"{number} cases: small talks", f"{number - 1} cases: small talks", f"it says {number - 1} cases"),
+    ("README.md", f"{len(table)} of them show", f"{len(table) + 1} of them show", f"it says that {len(table) + 1} cases"),
     ("AGENTS.md", "`scripts/build.sh` is", "`scripts/make.sh` is", "there's no scripts/make.sh"),
 ]
 

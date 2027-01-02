@@ -273,6 +273,12 @@ class Talk:
         return r.choice([f"{v} + {w}", f"{v} == {w}", f"&{v}", f"sizeof({v})", f"(char){w}", f"{w} * 3 - {self.number()}", f"-{w}", f"!{v}", f"{w} % 5", f"(long){v}", f"{w} > 3 && {self.number()} < 9", f"*&{v}", f"{v}, {w}", f"{w} / 2.5",
                          f"(unsigned char){w}", f"{r.choice(self.p.functions)['name']}", f"&{r.choice(self.p.functions)['name']}", "$", "$$2", "$rip", "$sp", "$pc", f"$x = {w}", "$x", f"text[{r.randint(0, 6)}]@3", f"{w} << 3", f"~{w}", f"({w} ? {v} : {v})"])
 
+    def dump(self):
+        """Memory in one of the many forms of `x`, where each has the format and the size of the last one if it names none."""
+        r = self.r
+        form = r.choice(["", "", "2", "3", "5"]) + r.choice(["", "", "x", "d", "u", "o", "t", "a", "c", "z", "f", "s", "i"]) + r.choice(["", "", "b", "h", "w", "g"])
+        return r.choice(["x", f"x/{form}" if form else "x"]) + r.choice(["", f" &{r.choice(self.p.numbers)}", f" &{r.choice(self.p.numbers)}", " text", " $pc", " $sp"])
+
     def place(self):
         r = self.r
         f = r.choice(self.p.functions)
@@ -298,7 +304,7 @@ class Talk:
         if way < 0.88:
             return r.choice(["bt", "bt", "bt full", "bt 1", "bt -1", "info locals", "info locals", "info args", "up", "down", "frame", "frame 1", "frame 0", "info frame", "info source", "info line", "list", "list", "list -", f"list {self.place()}",
                              f"info line {self.place()}", "x/3i $pc", "x/4xw $sp", "x/2xg $sp", "info registers rip", "info registers rax rdx eflags", "info symbol $pc", "info display", "info program", f"info scope {self.place()}", f"info address {self.variable()}",
-                             f"x/2dw &{r.choice(self.p.numbers)}", "x/s text", "disassemble $pc,+12", "print $_", "print $_exitcode", "print $bpnum"])
+                             f"x/2dw &{r.choice(self.p.numbers)}", "x/s text", self.dump(), self.dump(), "disassemble $pc,+12", "print $_", "print $_exitcode", "print $bpnum"])
         if way < 0.94:
             v = r.choice([r.choice(self.p.numbers), self.variable()])
             return r.choice([f"set var {v} = {self.number()}", f"print {v} = {self.number()}", f"print {r.choice(self.p.numbers)}++", f"print {r.choice(self.p.numbers)} += 3"])
