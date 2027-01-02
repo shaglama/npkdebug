@@ -50,7 +50,7 @@ CC, CXX = "gcc -march=x86-64", "g++ -march=x86-64"
 C = CC + " -g -O0 -Wall -no-pie {src} -o {out}"
 PROGRAMS = {
     "values": ("values.c", C), "calls": ("calls.c", C), "backs": ("backs.c", C), "rounds": ("rounds.c", C + " -Wl,-z,now"), "leftovers": ("leftovers.c", C), "flags": ("flags.c", C), "flickering": ("flickering.c", C + " -Wl,-z,now"), "crowded": ("crowded.c", C + " -Wl,-z,now"), "queued": ("queued.c", C + " -Wl,-z,now"), "guarded": ("guarded.c", C), "taken": ("taken.c", C + " -Wl,-z,now"), "sudden": ("sudden.c", C), "watched": ("watched.c", C), "signals": ("signals.c", C),
-    "threads": ("threads.c", C), "leaving": ("leaving.c", C), "forks": ("forks.c", C), "loads": ("loads.c", C),
+    "threads": ("threads.c", C), "leaving": ("leaving.c", C), "forks": ("forks.c", C), "passes": ("passes.c", C), "loads": ("loads.c", C),
     "calls-pie": ("calls.c", CC + " -g -O0 -pie -fPIE {src} -o {out}"),
     "calls-static": ("calls.c", CC + " -g -O0 -static {src} -o {out}"),
     "calls-stripped": ("calls.c", CC + " -O0 -no-pie -s {src} -o {out}"),

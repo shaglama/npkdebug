@@ -33,6 +33,7 @@ use "../cmd/settings.npk".*;
 use "../cmd/running.npk".*;
 use "../cmd/printing.npk".*;
 use "../cmd/interp.npk".*;
+use "../made/gates.npk".*;
 use "./run_store.npk".*;
 use "../live/libraries.npk".*;
 use "./prologue.npk".*;
@@ -75,7 +76,7 @@ func:block_with = int64(Desk->:d, Here:h, FunctionRow:f) never fails {
     pass raw innermost(d, @w, p.entry, h.address, p.entry.at, false, 0i64);
 };
 // Where a condition is read: in the function that the breakpoint is of, or else in the innermost one at an address, also a folded one.
-func:scene_at = Scene(Desk->:d, uint64:address, DieRef:named) never fails {
+pub func:scene_at = Scene(Desk->:d, uint64:address, DieRef:named) never fails {
     Here:h = raw here_at(d, address);
     Scene:s = NO_SCENE;
     s.in_unit = h.in_unit;
@@ -384,7 +385,7 @@ pub func:delete_stop = NIL(Desk->:d, int64:row) never fails {
     for (int64:i in 0i64...t.location_count) {
         int64:k = t.first_location.i + i;
         Location:l = d.s.locations[k];
-        if (l.inserted) { discard(raw t_untrap(@d.s, @d.g, raw process_that_runs(d, l.inferior), l.address, l.covered)); l.inserted = false; }
+        if (l.inserted) { drop trap_comes_out(d, raw process_that_runs(d, l.inferior), l.address, l.covered); l.inserted = false; }
         l.enabled = false;
         l.stop = NO_STOP;
         d.s.locations[k] = l;
@@ -543,7 +544,7 @@ pub func:renew_for_files = NIL(Desk->:d) never fails {
 
 // --- traps ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-func:counts = bool(Desk->:d, Location:l) never fails {
+pub func:counts = bool(Desk->:d, Location:l) never fails {
     if (l.stop.i == 0i64 || !l.enabled || l.unfit) { pass false; }
     if ((raw process_that_runs(d, l.inferior)).i == 0i64) { pass false; }
     Stop:t = d.s.stops[l.stop.i];
@@ -559,15 +560,17 @@ func:counts_in_register = bool(Desk->:d, Location:l) never fails {
 func:may_trap = bool(Desk->:d) never fails { pass (raw is_on(d, S_MAY_WRITE_MEMORY)) && (raw is_on(d, S_MAY_INSERT_BREAKPOINTS)); };
 // Puts all traps in, or takes them out. With `but`, none at this address.
 pub func:put_traps = NIL(Desk->:d, bool:in_, uint64:but) never fails {
+    bool:gates = in_ && d.run.made_there.gates.count > 0i64 && (raw may_gate(d));
     for (int64:i in 1i64...d.s.locations.count) {
         Location:l = d.s.locations[i];
         if (in_ && !l.inserted && l.address != but && (raw counts(d, l))) {
             if (raw trap_there(d, l.inferior, l.address)) { continue; }     // another place has it already
             if (!(raw may_trap(d))) { continue; }
-            int64:c = raw t_trap(@d.s, @d.g, raw process_that_runs(d, l.inferior), l.address);
+            int64:c = is (gates) : raw gate_goes_in(d, raw process_that_runs(d, l.inferior), l.address, l.inferior) : 0i64 - 1i64;
+            if (c < 0i64) { c = raw t_trap(@d.s, @d.g, raw process_that_runs(d, l.inferior), l.address); }
             if (c >= 0i64) { l.covered = c =>! uint8; l.inserted = true; d.s.locations[i] = l; }
         } else if (l.inserted && (!in_ || l.address == but)) {
-            discard(raw t_untrap(@d.s, @d.g, raw process_that_runs(d, l.inferior), l.address, l.covered));
+            drop trap_comes_out(d, raw process_that_runs(d, l.inferior), l.address, l.covered);
             l.inserted = false;
             d.s.locations[i] = l;
         }
@@ -676,6 +679,7 @@ pub func:traps_are_gone = NIL(Desk->:d) never fails {
     int64:own = raw inferior_number(d);
     for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inferior == own && (l.inserted || l.fits)) { l.inserted = false; l.fits = false; d.s.locations[i] = l; } }
     if (own == raw inferior_of_goals(d)) { drop list_clear(@d.run.goals); }
+    drop gates_are_gone(d, d.s.here_process);
     pass NIL;
 };
 
@@ -773,12 +777,13 @@ func:resolver_is_done = NIL(Desk->:d, int64:row, uint64:address) never fails {
 // Whether a stop that the chosen thread has met is one: for this thread, with its condition, and not to be ignored. It's counted.
 func:is_hit = bool(Desk->:d, int64:i, int64:place) never fails {
     Stop:t = d.s.stops[i];
-    if (t.only_thread != 0i64 && t.only_thread != d.s.here_thread.i) { pass false; }
+    uint64:address = is (place > 0i64) : d.s.locations[t.first_location.i + place - 1i64].address : 0u64;
+    if (t.only_thread != 0i64 && t.only_thread != d.s.here_thread.i) { if (place > 0i64) { drop note_miss(d, address); } pass false; }
     if (raw is_thrown(t.kind)) { bool:wanted_ = is (raw is_npk_catch(t.kind)) : raw is_wanted_trap(d, raw stop_text(d, t.place)) : raw is_wanted_exception(d, raw stop_text(d, t.place)); if (!wanted_) { pass false; } }
-    if (!(raw condition_holds(d, i, place))) { pass false; }
+    if (!(raw condition_holds(d, i, place))) { if (place > 0i64) { drop note_miss(d, address); } pass false; }
     t = d.s.stops[i];
     t.hits = t.hits + 1i64;
-    if (t.ignore > 0i64) { t.ignore = t.ignore - 1i64; d.s.stops[i] = t; pass false; }
+    if (t.ignore > 0i64) { t.ignore = t.ignore - 1i64; d.s.stops[i] = t; if (place > 0i64) { drop note_miss(d, address); } pass false; }
     if (t.kind != StopKind.Print) {
         if (t.enable_count > 0i64) { t.enable_count = t.enable_count - 1i64; if (t.enable_count == 0i64) { t.enabled = false; } }
         else if (t.afterwards == Afterwards.Disable) { t.enabled = false; }

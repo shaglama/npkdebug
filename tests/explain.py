@@ -58,7 +58,6 @@ class Program:
 
     def build(self):
         """The program, made anew if its source or its options have changed."""
-        BUILT.mkdir(parents=True, exist_ok=True)
         stem, end = self.name.rsplit(".", 1)
         options = list(self.options)
         compiler = options.pop(0) + "-20" if options[:1] in (["clang"], ["clang++"]) else {"c": "gcc", "cc": "g++"}[end]
@@ -264,6 +263,7 @@ def main():
         except subprocess.TimeoutExpired:
             return [("in time", [f"(no end after {LIMIT} seconds)"])]
 
+    BUILT.mkdir(parents=True, exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(max(4, (os.cpu_count() or 4) // 2)) as pool:
         others = pool.submit(more_reports, tool) if not a.record and (not a.words or "report" in a.words) else None
         for p, ways in zip(programs, pool.map(one, programs)):

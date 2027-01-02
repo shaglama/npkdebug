@@ -167,6 +167,7 @@ pub func:write_register = bool(Live->:l, ThreadId:t, int64:task, int64:reg, RegB
         drop put64(s.held, WIDE_AT + X_COMPONENTS_AT, (raw get64(s.held, WIDE_AT + X_COMPONENTS_AT)) | which);
     }
     s.changed_wide = true;
+    if (reg >= YMM0H) { s.changed_upper = true; }
     l.stores[t.i] = s;
     pass true;
 };
@@ -178,11 +179,14 @@ pub func:settle_registers = int64(Live->:l, ThreadId:t, int64:task) never fails 
     int64:r = 0i64;
     if (s.changed_general) { r = raw set_of(l, PTRACE_SETREGSET, task, NT_PRSTATUS, s.held.at, USER_REGS_LEN); }
     if (s.changed_wide && r >= 0i64) {
-        uint64:which = is (s.wide_len > 512i64) : NT_X86_XSTATE : NT_FPREGSET;
-        r = raw set_of(l, PTRACE_SETREGSET, task, which, s.held.at + WIDE_AT, s.wide_len);
+        // The whole area only if it has to be: up to the first instruction of a program the kernel doesn't say what its keys of memory are,
+        // and takes them for 0 when they come back
+        bool:all = s.changed_upper && s.wide_len > 512i64;
+        r = raw set_of(l, PTRACE_SETREGSET, task, is (all) : NT_X86_XSTATE : NT_FPREGSET, s.held.at + WIDE_AT, is (all) : s.wide_len : 512i64);
     }
     s.changed_general = false;
     s.changed_wide = false;
+    s.changed_upper = false;
     s.has_general = false;
     s.has_wide = false;
     l.stores[t.i] = s;
@@ -201,6 +205,7 @@ pub func:forget_registers = NIL(Live->:l, ThreadId:t) never fails {
     s.has_wide = false;
     s.changed_general = false;
     s.changed_wide = false;
+    s.changed_upper = false;
     l.stores[t.i] = s;
     pass NIL;
 };

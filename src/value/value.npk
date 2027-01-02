@@ -315,7 +315,7 @@ func:cut_bits = uint128(Desk->:d, TypeId:t, uint128:all, int64:low, int64:n) nev
     uint128:mask = is (n >= 128i64) : ~0u128 : (1u128 << (n =>! uint128)) - 1u128;
     uint128:v = (all >> (low =>! uint128)) & mask;
     TypeId:p = raw plain_type(d, t);
-    if (d.s.types[p.i].has_sign && n > 0i64) { if (((v >> ((n - 1i64) =>! uint128)) & 1u128) == 1u128) { v = v | ~mask; } }
+    if ((raw can_be_negative(d, p)) && n > 0i64) { if (((v >> ((n - 1i64) =>! uint128)) & 1u128) == 1u128) { v = v | ~mask; } }
     pass v;
 };
 
@@ -358,8 +358,10 @@ pub func:number_in = int128(Desk->:d, ValueId:v) never fails {
     // Whether an enum has a sign, its values say
     if (d.s.types[p.i].kind == TypeKind.Enumeration) { drop read_parts(d, p); }
     Type:t = d.s.types[p.i];
+    if (t.kind == TypeKind.Array && d.types.more[p.i].vector) { drop wrong(d, Code.ExprTypes, "Value can't be converted to integer."); pass 0i128; }
     if (t.kind == TypeKind.Array || t.kind == TypeKind.Function) { pass d.s.values[v.i].address => int128; }
-    if (raw has_no_type(d, p)) { drop wrong(d, Code.ExprTypes, "Value can't be converted to integer."); pass 0i128; }
+    bool:is_none = t.kind == TypeKind.Void || t.kind == TypeKind.Complex || (raw is_struct_kind(t.kind)) || (raw has_no_type(d, p));
+    if (is_none) { drop wrong(d, Code.ExprTypes, "Value can't be converted to integer."); pass 0i128; }
     uint128:b = raw bits_of(d, v);
     if (d.failed) { pass 0i128; }
     if (t.kind == TypeKind.Float) {
@@ -387,7 +389,7 @@ pub func:real_in = Real(Desk->:d, ValueId:v) never fails {
 };
 pub func:is_true = bool(Desk->:d, ValueId:v) never fails {
     TypeKind:k = raw value_kind(d, v);
-    if (raw has_no_type(d, raw plain_type(d, d.s.values[v.i].type))) { pass false; }
+    if (k == TypeKind.Void || (raw has_no_type(d, raw plain_type(d, d.s.values[v.i].type)))) { pass false; }
     if (k == TypeKind.Float || k == TypeKind.Decimal) { Real:r = raw real_in(d, v); pass r.kind != RealKind.Zero; }
     bool:vector = k == TypeKind.Array && d.types.more[(raw plain_type(d, d.s.values[v.i].type)).i].vector;
     if (vector || (raw is_struct_kind(k)) || k == TypeKind.Complex) {

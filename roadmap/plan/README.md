@@ -4,7 +4,7 @@
 
 1. **Who knows gdb knows npkdebug**: the same commands, short names, expressions and formats, and the same answers, letter for letter. So scripts, editors and habits go on working. A difference stays only for one of the reasons in doc 00 §2, and each has a case that shows it.
 2. **As complete as it makes sense**: of the 1,622 commands and settings of gdb 17.1, 1,105 have a package that brings them. The others are named with the reason (doc 02 §11).
-3. **Quicker where it hurts.** A breakpoint with a condition that's false costs gdb 430 µs each time. Tried inside the program, it's 20 ns.
+3. **Quicker where it hurts.** A breakpoint with a condition that's false costs gdb 430 µs each time. Worked out inside the program, it's 10 ns.
 4. **It goes where gdb doesn't**: back in time through any program, to the place that wrote a wrong value; from a crash to its cause; into Nitpick programs, with their traps and errors by name.
 
 ## 1. Blueprint Manifest & Reading Order
@@ -25,7 +25,7 @@
 
 **The plan is ready, and the program has begun**: it goes the thin path (CP-1). Doc 06 §2 has the state of each checkpoint.
 
-What these documents say of gdb was tried, not remembered. `tests/cases` has it as 390 small talks, and CI has them with gdb on every change. A text such as `case:finish_shows_what_a_function_returns` names the talk that shows what's said there. What no small talk can show, such as times, is in [research/](../../research/2026-12-30-gdb-and-the-machine.md). What nobody has tried yet is listed in doc 06 §7.
+What these documents say of gdb was tried, not remembered. `tests/cases` has it as 398 small talks, and CI has them with gdb on every change. A text such as `case:finish_shows_what_a_function_returns` names the talk that shows what's said there. What no small talk can show, such as times, is in [research/](../../research/2026-12-30-gdb-and-the-machine.md). What nobody has tried yet is listed in doc 06 §7.
 
 ## 3. Clean room
 

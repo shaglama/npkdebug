@@ -90,6 +90,10 @@ GATES = {
     "set": OURS + "tests/commands.py --only settings talks",
     "typed": OURS + "tests/terminal.py a_program ctrl_c a_function a_half the_program",
     "ended": OURS + "tests/stress.py asked",
+    "made": OURS + "tests/made.py --count 500",
+    "moved": OURS + "tests/made.py moved",
+    "worked": OURS + "tests/made.py conditions",
+    "gates": OURS + "tests/cases/run.py made.talk",
     "thin": OURS + "tests/cases/run.py --pending tests/cases/pending.txt thin",
 }
 FEW = True
@@ -232,7 +236,7 @@ PLANTED = [
     ("src/run/stops.npk", "t.hits = t.hits + 1i64;\n    if (t.ignore > 0i64) {", "if (t.ignore > 0i64) {", "cases"),
     ("src/run/stops.npk", "if (t.enable_count == 0i64) { t.enabled = false; }", "if (t.enable_count <= 1i64) { t.enabled = false; }", "cases"),
     ("src/source/spots.npk", "if (raw goes_elsewhere(d, l, i)) { continue; }", "", "talks"),
-    ("src/run/going.npk", "        if (one || (d.s.threads[t.i].told_at == pc && (raw wants_trap(d, t, pc)) && (d.s.threads[t.i].signal == 0i64 || meanwhile))) {", "        if (one) {", "cases"),
+    ("src/run/going.npk", "        if (one || (d.s.threads[t.i].told_at == pc && (raw wants_trap(d, t, pc)) && (d.s.threads[t.i].signal == 0i64 || meanwhile)) || (raw is_past_gate(d, t))) {", "        if (one || (raw is_past_gate(d, t))) {", "cases"),
     ("src/run/going.npk", "is (w.passed) : s.code : 0i64", "s.code", "cases"),
     # WP-19
     ("src/value/abi.npk", "if (((at + q.at) % own) != 0i64) { c.first = Class.Memory; pass NIL; }", "", "calls"),
@@ -332,7 +336,7 @@ PLANTED = [
     ("src/cmd/going_commands.npk", "if (number != 0i64) { d.run.signal = number; d.run.why = Why.Signal; }", "", "talks signals"),
     ("src/cmd/complete.npk", "int64:colon = is (raw begins(word, \"group:\")) : 6i64 : is (raw begins(word, \"g:\")) : 2i64 : 0i64;", "int64:colon = is (raw begins(word, \"group:\")) : 6i64 : 0i64;", "talks system calls"),
     # What the talks about instructions found besides: signals amid steps, stubs, names in several files
-    ("src/run/going.npk", "if (code == ENTERED) { d.run.entered = true; }", "", "talks handlers", FEW),
+    ("src/run/going.npk", "            d.run.entered = true;\n", "", "talks handlers", FEW),
     ("src/run/steps.npk", "if ((raw rip(d)) != pc) { pass true; }", "", "cases"),
     ("src/run/steps.npk", "if (!(raw has_line(d, now))) { pass true; }\n            back = true;", "back = true;", "talks by signal"),
     ("src/run/steps.npk", "(<-there) = d.s.symbols[n.symbol.i].kind != SymbolKind.Resolver;", "(<-there) = true;", "talks tails"),
@@ -347,8 +351,8 @@ PLANTED = [
     ("src/image/image.npk", " || s.images[c.image.i].file < 0i64", "", "talks programs"),
     ("src/run/stops.npk", "if (o.address < l.address || (o.address == l.address && o.inferior <= l.inferior)) { break; }", "if (o.inferior <= l.inferior) { break; }", "talks programs"),
     ("src/run/spaces.npk", "    drop copy_texts(@d.run.inferiors[to].environment, @d.environment);\n    pass NIL;", "    pass NIL;", "talks programs"),
-    ("src/run/forks.npk", "if (l.inserted && l.inferior == own) { drop clean_child(d, id, l.address, l.covered); }", "", "stress forks"),
-    ("src/run/forks.npk", "if (l.inserted && l.inferior == own) { discard(raw t_untrap(@d.s, @d.g, p, l.address, l.covered));", "if (l.inserted && l.inferior == own) {", "stress forks"),
+    ("src/run/forks.npk", "drop clean_child(d, id, l.address +% (k =>! uint64), ((bytes >> ((k * 8i64) =>! uint64)) & 255u64) =>! uint8);", "", "stress forks"),
+    ("src/run/forks.npk", "if (l.inserted && l.inferior == own) { drop trap_comes_out(d, p, l.address, l.covered);", "if (l.inserted && l.inferior == own) {", "stress forks"),
     ("src/run/forks.npk", "{ discard(raw t_set_debug(@d.s, @d.g, t, 7i64, 0u64)); d.run.armed[i] = 0u64; }", "{ d.run.armed[i] = 0u64; }", "stress forks"),
     ("src/run/going.npk", "if (!(raw is_taped(@d.g, t.task)) && (raw is_behind_trap(d, i))) {", "if (false) {", "stress attach", FEW),
     ("src/run/going.npk", "bool:no_news = raw has_come_again(d, t, at);", "bool:no_news = false;", "talks arriving"),
@@ -705,6 +709,27 @@ PLANTED = [
     ("src/explain/locks.npk", "if (!closed || again) { continue; }", "if (!closed) { continue; }", "reasons"),
     ("src/explain/written.npk", "if (c == Change.ByProgram) {", "if (false) {", "recorded"),
     ("src/explain/report.npk", "    h.count = h.count + 1i64;\n", "", "reported"),
+    # WP-43
+    ("src/made/moved.npk", "uint64:goal = was +% (x.len =>! uint64) +%", "uint64:goal = was +%", "made moved", FEW),
+    ("src/made/moved.npk", "    if (!x.good || (raw is_misplaced(x))) {", "    if (!x.good) {", "moved"),
+    ("src/made/moved.npk", "    drop add_word(c, back >> 32u64, 4i64);\n", "    drop add_word(c, 0u64, 4i64);\n", "moved"),
+    ("src/made/condition.npk", "drop cut_to(c, RAX, l.size, l.sign);\n        pass raw in_rax(left);", "pass raw in_rax(left);", "made conditions"),
+    ("src/made/condition.npk", "if (how >= 2i64 && !sign) { how = how + 4i64; }", "", "made conditions", FEW),
+    ("src/made/condition.npk", "(is (s.sign) : 248i64 : 232i64)", "232i64", "worked"),
+    ("src/made/condition.npk", "    if (p.reg == RSP) { (<-base) = RSP; (<-disp) = p.disp + BELOW; pass NIL; }", "    if (p.reg == RSP) { (<-base) = RSP; pass NIL; }", "worked"),
+    ("src/made/condition.npk", "            m.varies = true;\n", "", "gates"),
+    ("src/made/gates.npk", "&& (x.inserted || (raw counts(d, x)))) { pass true; }", "&& false) { pass true; }", "made threads"),
+    ("src/made/gates.npk", "    t.hits = t.hits + n;\n", "", "made threads", FEW),
+    ("src/made/gates.npk", "            drop set_register(d, t, RCX, raw get64(b, KEPT_RCX));\n", "", "made threads"),
+    ("src/made/gates.npk", "            drop give_pages_back(d);\n", "", "made left"),
+    ("src/made/page.npk", "    discard(raw asks_for(d, NR_MADVISE_, at =>! int64, len, DONT_FORK, 0i64, 0i64));\n", "", "made threads"),
+    ("src/made/page.npk", "    discard(raw asks_for(d, NR_CLOSE_, r.value, 0i64, 0i64, 0i64, 0i64));\n", "", "made left"),
+    ("src/cmd/tape_commands.npk", "    drop gates_given_back(d, d.s.here_process);\n", "", "made left"),
+    # WP-44
+    ("src/made/gates.npk", "pass string_concat(we, \", because there's another breakpoint where the jump would be.\");", "pass we;", "made threads"),
+    ("src/dwarf/types.npk", "    if (d.s.types[plain.i].kind == TypeKind.Enumeration) { drop read_parts(d, plain); }\n    pass d.s.types[plain.i].has_sign;", "    pass d.s.types[plain.i].has_sign;", "talks enums"),
+    ("src/cmd/going_commands.npk", "        if (t.afterwards == Afterwards.Delete) { continue; }\n", "", "gates"),
+    ("src/run/going.npk", "OFTEN_ENOUGH = 3i64", "OFTEN_ENOUGH = 3000000000i64", "stress storm"),
 ]
 
 
@@ -734,7 +759,7 @@ def plant(fault):
         (folder / path).write_text(text.replace(there, instead, 1))
         # "talks folded,step" has only the talks with these words, for all of them take a minute, and "insns forms" only that part
         name, _, only = gate.partition(" ")
-        r = subprocess.run(["bash", "-c", GATES[name] + (f" {'' if name in ('insns', 'stress', 'dwarf', 'malformed', 'unwind', 'tape') else '--only '}'{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ},
+        r = subprocess.run(["bash", "-c", GATES[name] + (f" {'' if name in ('insns', 'stress', 'dwarf', 'malformed', 'unwind', 'tape', 'made') else '--only '}'{only}'" if only else "")], cwd=folder, capture_output=True, text=True, env={"LLVM_BIN": "/usr/lib/llvm-20/bin", **os.environ},
                            start_new_session=True)            # a signal that goes astray hits nobody else
     said = r.stdout + r.stderr
     took = time.monotonic() - began

@@ -45,9 +45,12 @@ fixed int64:NR_LSEEK_ = 8i64;
 fixed int64:NR_CLONE_ = 56i64;
 fixed int64:COPY_OF_US = 32785i64;                             // CLONE_PARENT | SIGCHLD
 
+// What a system call changes, and what it's told. The wide ones stay as they are, and it would harm to write them: up to the first
+// instruction of a program, the kernel doesn't say what its keys of memory are.
+func:is_for_calls = bool(int64:reg) pure never fails { pass reg < ST0 || reg > PL3_SSP; };
 func:keep_all = List<RegBytes>(Desk->:d, ThreadId:t) never fails {
     List<RegBytes>:kept = raw list_init::<RegBytes>(REG_COUNT);
-    for (int64:i in 0i64...REG_COUNT) { drop list_push(@kept, raw t_register(@d.s, @d.g, t, i)); }
+    for (int64:i in 0i64...REG_COUNT) { drop list_push(@kept, is (raw is_for_calls(i)) : raw t_register(@d.s, @d.g, t, i) : NO_BYTES); }
     pass kept;
 };
 func:put_back = NIL(Desk->:d, ThreadId:t, List<RegBytes>->:kept) never fails {
@@ -66,16 +69,16 @@ func:put_register = NIL(Desk->:d, ThreadId:t, int64:reg, int64:v) never fails {
     pass NIL;
 };
 
-struct:Done_ = { bool:good; int64:value; int64:made; };        // `made` is a process that the call has made
+pub struct:Done_ = { bool:good; int64:value; int64:made; };        // `made` is a process that the call has made
 // Has the chosen thread do a system call where it stands, and puts everything back as it was.
-func:call_there = Done_(Desk->:d, int64:number, int64:a, int64:b, int64:c) never fails {
+pub func:call_there = Done_(Desk->:d, int64:number, int64[6]:args) never fails {
     bool:was = d.g.tape.paused;
     d.g.tape.paused = true;                                      // it's our doing, and no business of a recording
-    Done_:r = raw call_untaped(d, number, a, b, c);
+    Done_:r = raw call_untaped(d, number, args);
     d.g.tape.paused = was;
     pass r;
 };
-func:call_untaped = Done_(Desk->:d, int64:number, int64:a, int64:b, int64:c) never fails {
+func:call_untaped = Done_(Desk->:d, int64:number, int64[6]:args) never fails {
     Done_:none = Done_{ good: false, value: 0i64, made: 0i64 };
     ThreadId:t = d.s.here_thread;
     int64:task = d.s.threads[t.i].task;
@@ -88,14 +91,14 @@ func:call_untaped = Done_(Desk->:d, int64:number, int64:a, int64:b, int64:c) nev
     if ((raw t_write(@d.s, @d.g, d.s.here_process, pc, room, 8i64, 2i64)) != 2i64) { pass none; }
     drop put_register(d, t, RAX, number);
     drop put_register(d, t, ORIG_RAX, 0i64 - 1i64);
-    drop put_register(d, t, RDI, a);
-    drop put_register(d, t, RSI, b);
-    drop put_register(d, t, RDX, c);
-    drop put_register(d, t, R8 + 2i64, 0i64);                    // R10
-    drop put_register(d, t, R8, 0i64);
+    int64[6]:places = [RDI, RSI, RDX, R8 + 2i64, R8, R8 + 1i64];
+    for (int64:i in 0i64...6i64) { drop put_register(d, t, places[i], args[i]); }
     Done_:r = none;
     int64:signal = d.s.threads[t.i].signal;
-    // Until the instruction is done: an event may come in between, or a signal, which is kept
+    // Signals wait meanwhile, for only one could be kept
+    uint64:blocked = 0u64;
+    bool:wait_ = raw signals_wait(@d.g.live, task, @blocked);
+    // Until the instruction is done: an event may come in between, or a signal that can't wait
     for (int64:round in 0i64...16i64) {
         if ((raw t_go(@d.s, @d.g, t, Going.Step, 0i64)) < 0i64) { break; }
         News:n = raw t_news(@d.g, task);
@@ -109,10 +112,12 @@ func:call_untaped = Done_(Desk->:d, int64:number, int64:a, int64:b, int64:c) nev
     r.value = (raw t_register(@d.s, @d.g, t, RAX)).first =>! int64;
     discard(raw t_write(@d.s, @d.g, d.s.here_process, pc, room, 0i64, 2i64));
     drop put_back(d, t, @kept);
+    if (wait_) { drop signals_come(@d.g.live, task, blocked); }
     d.s.threads[t.i].signal = signal;
     if (r.made != 0i64) {
         // The copy has our instruction too, and the registers of the call
         if (!(raw take_early(d, r.made))) { discard(raw t_news(@d.g, r.made)); }
+        if (wait_) { drop signals_come(@d.g.live, r.made, blocked); }
         ProcId:p = raw add_process(@d.s, r.made, d.program, true);
         d.s.processes[p.i].number = d.s.processes[d.s.here_process.i].number;
         d.s.processes[p.i].resting = true;
@@ -179,7 +184,8 @@ func:set_files = NIL(Desk->:d, ProcId:p) never fails {
         if (x.process.i != p.i) { continue; }
         string:t = raw whole(string_concat(raw in_proc(id, "/fdinfo/"), raw numbered("", x.file)));
         if (raw begins(t, string_concat(raw numbered("pos:\t", x.place), "\n"))) { continue; }
-        discard(raw call_there(d, NR_LSEEK_, x.file, x.place, 0i64));
+        int64[6]:args = [x.file, x.place, 0i64, 0i64, 0i64, 0i64];
+        discard(raw call_there(d, NR_LSEEK_, args));
     }
     pass NIL;
 };
@@ -254,7 +260,8 @@ func:checkpoint = NIL(Desk->:d) never fails {
     if ((raw memory_is_shut(d, raw register_of(d, d.s.here_thread, RIP), 2i64)) || (raw register_is_shut(d, RIP))) { pass NIL; }
     if ((raw threads_alive(d)) > 1i64) { drop wrong(d, Code.RunCall, "checkpoint: can't checkpoint multiple threads."); pass NIL; }
     int64:number = raw inferior_number(d);
-    Done_:r = raw call_there(d, NR_CLONE_, COPY_OF_US, 0i64, 0i64);
+    int64[6]:args = [COPY_OF_US, 0i64, 0i64, 0i64, 0i64, 0i64];
+    Done_:r = raw call_there(d, NR_CLONE_, args);
     if (r.made == 0i64) { drop wrong(d, Code.RunCall, "checkpoint: the program can't make a copy of itself."); pass NIL; }
     ProcId:p = ProcId{ i: r.made };
     int64:id = 0i64;

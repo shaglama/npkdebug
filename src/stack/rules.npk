@@ -19,9 +19,9 @@ use "./rules_store.npk".*;
 
 // --- the rows ------------------------------------------------------------------------------------------------------------------------------
 
-struct:Section_ = { Block:bytes; uint64:address; bool:old_way; };       // where it is in the file's addresses
+pub struct:Section_ = { Block:bytes; uint64:address; bool:old_way; };       // where it is in the file's addresses
 
-func:frame_section = Section_(Desk->:d, ImageId:i, bool:old_way) never fails {
+pub func:frame_section = Section_(Desk->:d, ImageId:i, bool:old_way) never fails {
     ImageId:from_ = i;
     int64:n = raw section_named(@d.s, @d.f, i, is (old_way) : ".debug_frame" : ".eh_frame");
     if (n == 0i64 && old_way && d.s.images[i.i].debug.i != 0i64) { from_ = d.s.images[i.i].debug; n = raw section_named(@d.s, @d.f, from_, ".debug_frame"); }
@@ -31,19 +31,20 @@ func:frame_section = Section_(Desk->:d, ImageId:i, bool:old_way) never fails {
 
 // What several rows have in common.
 #[derive(Copy)]
-struct:Common = {
+pub struct:Common = {
     bool:good;
     int64:code_factor;
     int64:data_factor;
     uint64:back;                 // the column of the return address
     uint64:how;                  // how addresses are written, EH_PE_
+    uint64:how_landing;          // how a row says where it's told who catches what, or EH_PE_OMIT
     bool:has_length;             // rows have a piece of their own behind the addresses
     bool:of_signal;
     int64:program;               // its steps
     int64:ends;
 };
 
-func:encoded = uint64(uint8[]:b, Cur->:r, uint64:how, uint64:here_, uint64:base) never fails {
+pub func:encoded = uint64(uint8[]:b, Cur->:r, uint64:how, uint64:here_, uint64:base) never fails {
     uint64:v = 0u64;
     uint64:form = how & 15u64;
     if (form == EH_PE_ABSPTR || form == EH_PE_UDATA8 || form == EH_PE_SDATA8) { v = raw r64(b, r); }
@@ -59,8 +60,8 @@ func:encoded = uint64(uint8[]:b, Cur->:r, uint64:how, uint64:here_, uint64:base)
     pass v;
 };
 
-func:read_common = Common(Section_->:s, int64:at) never fails {
-    Common:c = Common{ good: false, code_factor: 1i64, data_factor: 1i64, back: 16u64, how: EH_PE_ABSPTR, has_length: false, of_signal: false, program: 0i64, ends: 0i64 };
+pub func:read_common = Common(Section_->:s, int64:at) never fails {
+    Common:c = Common{ good: false, code_factor: 1i64, data_factor: 1i64, back: 16u64, how: EH_PE_ABSPTR, how_landing: EH_PE_OMIT, has_length: false, of_signal: false, program: 0i64, ends: 0i64 };
     uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(s.bytes.at), s.bytes.len);
     if (at < 0i64) { pass c; }
     Cur:r = raw cur_of(b, at, b.len);
@@ -86,7 +87,7 @@ func:read_common = Common(Section_->:s, int64:at) never fails {
         for (int64:i in 1i64...w.len) {
             uint8:x = raw byte_at(w, i);
             if (x == 82u8) { c.how = (raw r8(b, @r)) => uint64; }                                                    // R
-            else if (x == 76u8) { drop skip(@r, 1i64); }                                                             // L
+            else if (x == 76u8) { c.how_landing = (raw r8(b, @r)) => uint64; }                                       // L
             else if (x == 80u8) { uint64:h = (raw r8(b, @r)) => uint64; discard(raw encoded(b, @r, h & 15u64, 0u64, 0u64)); }      // P
             else if (x == 83u8) { c.of_signal = true; }                                                              // S
         }
@@ -99,7 +100,7 @@ func:read_common = Common(Section_->:s, int64:at) never fails {
 func:rows_of_section = NIL(Desk->:d, Section_->:s) never fails {
     if (s.bytes.len == 0i64) { pass NIL; }
     uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(s.bytes.at), s.bytes.len);
-    Common:c = Common{ good: false, code_factor: 1i64, data_factor: 1i64, back: 16u64, how: 0u64, has_length: false, of_signal: false, program: 0i64, ends: 0i64 };
+    Common:c = Common{ good: false, code_factor: 1i64, data_factor: 1i64, back: 16u64, how: 0u64, how_landing: EH_PE_OMIT, has_length: false, of_signal: false, program: 0i64, ends: 0i64 };
     int64:common_at = 0i64 - 1i64;
     int64:at = 0i64;
     while (at < b.len) decreases b.len - at {

@@ -22,6 +22,7 @@ use "../cmd/table.npk".*;
 use "../cmd/settings.npk".*;
 use "../cmd/running.npk".*;
 use "../cmd/files.npk".*;
+use "../made/gates.npk".*;
 use "./run_store.npk".*;
 use "./stops.npk".*;
 use "./spaces.npk".*;
@@ -56,7 +57,7 @@ pub func:process_made = NIL(Desk->:d, ThreadId:by, int64:id, bool:shares) never 
     if (!(raw take_early(d, id))) { discard(raw t_news(@d.g, id)); }
     if (!shares) {
         int64:own = raw inferior_number(d);
-        for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted && l.inferior == own) { drop clean_child(d, id, l.address, l.covered); } }
+        for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted && l.inferior == own) { uint64:bytes = 0u64; int64:n = raw covered_there(d, d.s.here_process, l.address, l.covered, @bytes); for (int64:k in 0i64...n) { drop clean_child(d, id, l.address +% (k =>! uint64), ((bytes >> ((k * 8i64) =>! uint64)) & 255u64) =>! uint8); } } }
         for (int64:i in 0i64...d.run.goals.count) { Goal:g = d.run.goals[i]; if (g.inserted) { drop clean_child(d, id, g.address, g.covered); } }
     }
     drop put_traps(d, false, 0u64);
@@ -150,7 +151,7 @@ pub func:give_back = NIL(Desk->:d, string:why) never fails {
     int64:id = d.s.processes[p.i].id;
     if (id == 0i64) { pass NIL; }
     int64:own = raw inferior_number(d);
-    for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted && l.inferior == own) { discard(raw t_untrap(@d.s, @d.g, p, l.address, l.covered)); l.inserted = false; d.s.locations[i] = l; } }
+    for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted && l.inferior == own) { drop trap_comes_out(d, p, l.address, l.covered); l.inserted = false; d.s.locations[i] = l; } }
     for (int64:i in 0i64...d.run.goals.count) { Goal:g = d.run.goals[i]; if (g.inserted) { discard(raw t_untrap(@d.s, @d.g, p, g.address, g.covered)); g.inserted = false; d.run.goals[i] = g; } }
     if (!goes_) { pass NIL; }
     int64:number = d.s.processes[p.i].number;
@@ -187,7 +188,8 @@ pub func:let_process_go = NIL(Desk->:d, ProcId:p) never fails {
     bool:here_ = d.s.here_process.i == p.i;
     if (d.run.made.id != 0i64 && d.s.threads[d.run.made.by.i].process.i == p.i) { discard(raw k_ptrace(PTRACE_DETACH, d.run.made.id, 0i64, 0i64)); d.run.made = NOBODY_MADE; }
     int64:number = d.s.processes[p.i].number;
-    for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted && l.inferior == number) { discard(raw t_untrap(@d.s, @d.g, p, l.address, l.covered)); l.inserted = false; d.s.locations[i] = l; } }
+    for (int64:i in 1i64...d.s.locations.count) { Location:l = d.s.locations[i]; if (l.inserted && l.inferior == number) { drop trap_comes_out(d, p, l.address, l.covered); l.inserted = false; d.s.locations[i] = l; } }
+    drop gates_given_back(d, p);
     drop take_back(d, p);
     for (int64:i in 1i64...d.s.threads.count) {
         if (d.s.threads[i].process.i != p.i || d.s.threads[i].state != RunState.Stopped) { continue; }

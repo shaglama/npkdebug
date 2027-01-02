@@ -28,6 +28,7 @@ use "../expr/parser.npk".*;
 use "../expr/eval.npk".*;
 use "../run/run_store.npk".*;
 use "../run/stops.npk".*;
+use "../made/gates.npk".*;
 use "./gdb_names.npk".*;
 use "./table.npk".*;
 use "./settings.npk".*;
@@ -1074,7 +1075,17 @@ func:row_of_stop = NIL(Desk->:d, int64:row, bool:wide, int64:kinds) never fails 
     }
     else { from_ = d.out.len; drop pad(@d.out, from_, is (wide) : 19i64 : 11i64); drop say_what(d, t, row); }
     drop say_line(d, "");
-    if (t.condition.i != 0i64) { drop say(d, "\tstop only if "); drop say_line(d, raw stop_text(d, t.condition)); }
+    if (t.condition.i != 0i64) {
+        drop say(d, "\tstop only if ");
+        drop say(d, raw stop_text(d, t.condition));
+        // Said to those who have asked that the program does it
+        if ((raw insists(d)) && (raw is_break(t.kind))) {
+            bool:is_made = false;
+            for (int64:i in t.first_location.i...(t.first_location.i + t.location_count)) { if (raw is_made_there(d, d.s.locations[i])) { is_made = true; } }
+            drop say(d, is (is_made) : " (target evals)" : " (host evals)");
+        }
+        drop say_line(d, "");
+    }
     if (t.only_thread != 0i64) { drop say(d, "\tstop only in thread "); drop put_thread_number(d, @d.out, ThreadId{ i: t.only_thread }); drop say_line(d, ""); }
     if (t.only_inferior != 0i64) { drop say(d, "\tstop only in inferior "); drop say_number(d, t.only_inferior); drop say_line(d, ""); }
     if (t.hits > 0i64) {
@@ -1153,6 +1164,27 @@ func:info_breakpoints = NIL(Desk->:d, string:words, bool:only_watches) never fai
     }
     if (unfit) { drop say_line(d, "(*): Breakpoint condition is invalid at this location."); }
     drop note_last_stop(d, @rows);
+    pass NIL;
+};
+// Who works out the conditions of breakpoints.
+func:info_conditions = NIL(Desk->:d, string:words) never fails {
+    List<int64>:asked = raw list_init::<int64>(8i64);
+    if (words.len > 0i64) { if (!(raw asked_numbers(d, words, @asked))) { pass NIL; } }
+    bool:said = false;
+    for (int64:i in 1i64...d.s.stops.count) {
+        Stop:t = d.s.stops[i];
+        if (t.number <= 0i64 || !(raw is_break(t.kind)) || (words.len > 0i64 && !(raw is_asked(@asked, t.number)))) { continue; }
+        if (t.condition.i == 0i64 && t.only_thread == 0i64 && t.ignore <= 0i64) { continue; }
+        for (int64:k in 0i64...t.location_count) {
+            drop say(d, "Breakpoint ");
+            drop say_number(d, t.number);
+            if (t.location_count > 1i64) { drop say(d, "."); drop say_number(d, k + 1i64); }
+            drop say(d, ": ");
+            drop say_line(d, raw who_looks(d, d.s.locations[t.first_location.i + k]));
+        }
+        said = true;
+    }
+    if (!said) { drop say_line(d, is (words.len > 0i64) : "None of these breakpoints has a condition." : "No breakpoint has a condition."); }
     pass NIL;
 };
 // The last address in a list of breakpoints is there for `x`.
@@ -1462,6 +1494,7 @@ pub func:break_command = bool(Desk->:d, int64:id, string:words) never fails {
         (C_DPRINTF) { drop dprintf(d, words); },
         (C_SAVE_BREAKPOINTS) { drop save(d, words); },
         (C_INFO_BREAKPOINTS) { drop info_breakpoints(d, words, false); },
+        (C_INFO_CONDITIONS) { drop info_conditions(d, words); },
         (*) { pass false; }
     }
     pass true;

@@ -601,6 +601,8 @@ Many settings were taken and shown, and nothing came of them. Each has been trie
 
 **Done when** each form of the table does the same moved as in place, for 100 random states of the registers, or is refused.
 
+**As built.** The stopped program asks the kernel for the page itself. What the program counts lies beside it, in a file without a name that both have, so `npkdebug` reads that while the program runs. 12,700 forms do the same there as in place, and so do the signals that they bring about. Refused are those that tell where they stand, that repeat themselves, far jumps, and what isn't an instruction. The first version took `movhlps` for a load of memory, and only the comparison of all wide registers told so.
+
 ### WP-44 — Conditions in the program
 
 **Read.** Doc 04 §2, and the rules there for when it's not allowed.
@@ -608,6 +610,8 @@ Many settings were taken and shown, and nothing came of them. Each has been trie
 **Do.** `condition.npk` from a tree to code; `places.npk` decides whether a jump fits; counting; faults inside; `set breakpoint condition-evaluation`.
 
 **Done when** 5,000 random conditions stop at the same passes as with a trap, also with 16 threads, and the limit of doc 05 §7 is kept.
+
+**As built.** `gates.npk` makes the gates, puts them in and takes them out, and leads threads out of them. Doc 04 §2 says what a thread, a handler, a child or a recorder sees of it: nothing. Counting for `ignore`, and a breakpoint for one thread, are done by the program as well. Beside what was wanted, this found faults that had nothing to do with it: the first use of a negative constant of an enumeration was taken as positive, and a step never got anywhere in a program that gets a signal every 50 µs.
 
 ### WP-45 — Printing without stopping
 

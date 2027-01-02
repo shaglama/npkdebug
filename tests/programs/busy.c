@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -82,6 +83,26 @@ static void steps(void)
     }
     printf("even %d odd %d passed %d heard %s\n", even, odd, passed, heard ? "some" : "none");
 }
+// Signals come so quickly that a debugger hardly gets to anything else. After many of them it's over, for a slow one
+static void often(int microseconds)
+{
+    struct itimerval t = { { 0, microseconds }, { 0, microseconds } };
+    setitimer(ITIMER_REAL, &t, 0);
+}
+static void hear_much(int n)
+{
+    if (++heard == 5000)
+        often(0);
+}
+static void storm(void)
+{
+    signal(SIGALRM, hear_much);
+    often(50);
+    for (int i = 0; i < 100; i++)
+        passed += i;
+    often(0);
+    printf("passed %d heard %s\n", passed, heard ? "some" : "none");
+}
 static int in_child(int n) { return n % 50 + 1; }
 static void breed(char *program)
 {
@@ -123,6 +144,8 @@ int main(int argc, char **argv)
         sums();
     if (!strcmp(what, "steps"))
         steps();
+    if (!strcmp(what, "storm"))
+        storm();
     if (!strcmp(what, "breed"))
         breed(argv[0]);
     if (!strcmp(what, "child"))

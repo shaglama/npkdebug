@@ -1,0 +1,117 @@
+// An instruction of the program at another address, where it does the same (plan doc 04 §2, WP-43).
+//
+// Most are copied as they are. What speaks of places counts from behind itself: such a distance is written anew, a short jump becomes a
+// long one, and a call leaves the address that it would have left. What can't be moved is refused, and the answer says why.
+
+mod:moved;
+
+use "../contracts/x64_spec.npk".*;
+use "../io/block.npk".*;
+use "../insn/table.npk".*;
+use "../insn/decode.npk".*;
+use "./bytes.npk".*;
+
+// Where a moved instruction begins in made code, and which one it was. A call is two instructions there. In front of the second one the
+// stack pointer is lower by `more` than it was.
+#[derive(Copy)]
+pub struct:MovedPart = { int64:at; int64:was_at; int64:more; };
+
+// What a covered instruction is, for whoever decides which ones are covered.
+#[derive(Copy)]
+pub enum:Course = { On; Ends; Calls; Cannot; };                // it goes on behind it; it never does; it comes back behind it; it can't be moved
+
+fixed int64:SECOND = 256i64;                                   // opcodes behind a 0F
+
+func:has_operand_size = bool(Insn->:x) never fails { pass x.has_66; };
+// The field of ModR/M that says which one of several instructions it is.
+func:field = int64(Insn->:x) never fails { pass x.reg & 7i64; };
+
+// Why an instruction can't be moved, or an empty text.
+pub func:why_not_moved = string(Insn->:x) never fails {
+    if (!x.good || (raw is_misplaced(x))) { pass "it has an instruction that isn't one"; }
+    int64:o = x.line;
+    if (x.rex2 >= 0i64 && (raw has_target(x))) { pass "it has a jump that can't be moved"; }
+    if (x.base == IS_RIP && x.address32) { pass "it has an address that can't be moved"; }
+    if (o == SECOND + 5i64 || o == SECOND + 34hexi64) { pass "it has a system call"; }
+    if (o == 0CChexi64 || o == 0CDhexi64 || o == 0CEhexi64 || o == 0F1hexi64) { pass "it has a trap of its own"; }
+    if (o >= 0E0hexi64 && o <= 0E3hexi64) { pass "it has a jump that can't be moved"; }
+    if (raw has_target(x)) {
+        bool:known = o == 0EBhexi64 || o == 0E9hexi64 || o == 0E8hexi64 || (o >= 70hexi64 && o <= 7Fhexi64) || (o >= SECOND + 80hexi64 && o <= SECOND + 8Fhexi64);
+        if (!known || (raw has_operand_size(x))) { pass "it has a jump that can't be moved"; }
+    }
+    // Far calls and jumps, and what comes back from the kernel
+    if (o == 0FFhexi64 && ((raw field(x)) == 3i64 || (raw field(x)) == 5i64)) { pass "it has a far jump"; }
+    if (o == 0CAhexi64 || o == 0CBhexi64 || o == 0CFhexi64) { pass "it has a far jump"; }
+    // These go round many times, and whoever has one finish has to wait for all of them
+    if (x.repeats != 0u8 && ((o >= 0A4hexi64 && o <= 0A7hexi64) || (o >= 0AAhexi64 && o <= 0AFhexi64) || (o >= 6Chexi64 && o <= 6Fhexi64))) { pass "it has an instruction that repeats itself"; }
+    // Behind this one the processor keeps back a trap
+    if (o == 8Ehexi64) { pass "it has an instruction about segments"; }
+    if (o == 0FFhexi64 && (raw field(x)) == 2i64) {
+        // The call's own address is worked out behind the place where the stack pointer has moved
+        if (x.memory && x.base == 4i64) { pass "it has a call by way of the stack"; }
+        if (!x.memory && x.rm == 4i64) { pass "it has a call by way of the stack"; }
+        if (raw has_operand_size(x)) { pass "it has a jump that can't be moved"; }
+    }
+    pass "";
+};
+pub func:course_of = Course(Insn->:x) never fails {
+    if ((raw why_not_moved(x)).len > 0i64) { pass Course.Cannot; }
+    int64:o = x.line;
+    if (o == 0E8hexi64 || (o == 0FFhexi64 && (raw field(x)) == 2i64)) { pass Course.Calls; }
+    if (o == 0EBhexi64 || o == 0E9hexi64 || o == 0C2hexi64 || o == 0C3hexi64 || (o == 0FFhexi64 && (raw field(x)) == 4i64) || o == SECOND + 0Bhexi64 || o == 0F4hexi64) { pass Course.Ends; }
+    pass Course.On;
+};
+
+// How many bytes stand behind the displacement.
+func:behind_address = int64(Insn->:x) never fails {
+    int64:n = 0i64;
+    for (int64:k in 0i64...2i64) { int64:c = raw cell(x, F_IMMS + k); if (c != 0i64) { n = n + (1i64 << ((c % 5i64) - 1i64)); } }
+    // The opcode of 3DNow! comes last
+    if ((raw form_cell(x.line, x.at, F_TAIL)) != 16i64) { n = n + 1i64; }
+    pass n;
+};
+// The return address that a call leaves, in one instruction or in two.
+func:leave_address = NIL(Code->:c, uint64:back) never fails {
+    int64:low = ((back & 4294967295u64) ^ 2147483648u64) =>! int64 - 2147483648i64;
+    drop add_byte(c, 104i64);                                  // push
+    drop add_word(c, low =>! uint64, 4i64);
+    if ((low =>! uint64) == back) { pass NIL; }
+    drop add(c, "C7 44 24 04");                                // movl $.., 4(%rsp)
+    drop add_word(c, back >> 32u64, 4i64);
+    pass NIL;
+};
+
+// Writes the instruction that lies at `at` of a block, and in the program at `was`, to the end of made code.
+pub func:move_one = NIL(Code->:c, Block:b, int64:at, Insn->:x, uint64:was, int64:covered_at, List<MovedPart>->:parts) never fails {
+    int64:o = x.line;
+    drop list_push(parts, MovedPart{ at: c.len, was_at: covered_at, more: 0i64 });
+    if (raw has_target(x)) {
+        uint64:to = raw target_of(x, was);
+        if (o == 0E8hexi64) {
+            drop leave_address(c, was +% (x.len =>! uint64));
+            drop list_push(parts, MovedPart{ at: c.len, was_at: covered_at, more: 8i64 });
+            drop jump_to(c, to);
+            pass NIL;
+        }
+        if (o == 0EBhexi64 || o == 0E9hexi64) { drop jump_to(c, to); pass NIL; }
+        drop add_byte(c, 15i64);
+        drop add_byte(c, 128i64 + (o & 15i64));
+        drop add_way(c, to);
+        pass NIL;
+    }
+    bool:calls = o == 0FFhexi64 && (raw field(x)) == 2i64;
+    if (calls) { drop leave_address(c, was +% (x.len =>! uint64)); drop list_push(parts, MovedPart{ at: c.len, was_at: covered_at, more: 8i64 }); }
+    int64:began = c.len;
+    for (int64:i in 0i64...x.len) { drop add_byte(c, (raw get8(b, at + i)) => int64); }
+    if (!c.good) { pass NIL; }
+    // ModR/M says whether FF calls or jumps
+    if (calls) { int64:modrm = began + (x.opcode_at - at) + 1i64; drop put8(c.held, modrm, ((raw get8(c.held, modrm)) & 199u8) | 32u8); }
+    if (x.memory && x.base == IS_RIP) {
+        int64:disp_at = (c.len - (raw behind_address(x))) - 4i64;
+        uint64:goal = was +% (x.len =>! uint64) +% (x.disp =>! uint64);
+        int64:disp = (goal -% (raw code_at(c))) =>! int64;
+        if (!(raw fits_32(disp))) { c.good = false; }
+        drop put32(c.held, disp_at, (disp & 4294967295i64) =>! uint32);
+    }
+    pass NIL;
+};

@@ -693,7 +693,7 @@ TALKS = {
     **{name: row for p in ("family", "forks", "lends", "calls", "watched", "reads") for name, row in alone(f"programs {p}", p, f"programs-{p}").items()},
     **{f"casts {part}": ("casts", questions(f"casts-{part}")) for part in ("table", "arrays", "lists", "operators")}, "placeless": ("placeless", questions("placeless-values")),
     **alone("numbers", "scopes", "numbers"), "displays scopes": ("scopes", questions("displays")), **alone("stopped", "scopes", "stopped"),
-    **alone("lent", "lending", "lent"), **alone("onwards", "values", "onwards"), **alone("virtually", "virtually", "virtually"), **alone("typeless", "calls-symbols", "typeless"), "signals": ("signals", questions("signals")), **alone("arriving", "rounds", "arriving"), "system calls": ("watched", questions("system-calls")),
+    **alone("lent", "lending", "lent"), **alone("enums", "kinds", "enums"), **alone("nothing", "values", "nothing"), **alone("nothing objects", "objects", "nothing-objects"), **alone("printf", "values", "printf"), **alone("onwards", "values", "onwards"), **alone("virtually", "virtually", "virtually"), **alone("typeless", "calls-symbols", "typeless"), "signals": ("signals", questions("signals")), **alone("arriving", "rounds", "arriving"), "system calls": ("watched", questions("system-calls")),
     **alone("tape", "calls", "tape", AT_ONCE), **alone("tape asked", "calls", "tape-asked", AT_ONCE), **alone("tape back", "backs", "back", AT_ONCE), **alone("tape signals", "signals", "back-signals", AT_ONCE), **alone("tape library", "twins", "back-library"), **alone("tape sudden", "sudden", "back-sudden", AT_ONCE), **alone("tape stops", "calls", "back-stops", AT_ONCE), **alone("tape arriving", "rounds", "back-arriving", AT_ONCE),
     # C++
     **{f"objects {w}": ("objects", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names", "demangled", "completion")}, "completion": ("values", questions("completion")), "languages": ("objects", questions("languages")),
@@ -786,6 +786,7 @@ ALLOWED_IN = {
     **{f"settings values {n}": [(r"show radix", "gdb only says it to somebody who types")] for n in (2, 3)},
     "settings objects 5": [(r"break add.*", "gdb takes two away from the number that isn't there")],
     "settings calls 4": [(r"continue", "it's about breakpoints of gdb's own")],
+    "settings calls 17": [(r"(set|show) breakpoint condition-evaluation.*", "here the program can work a condition out itself")],
     "views methods": [(r"print window(\[1\]|\.size\(\))", "gdb has no method for std::span")],
     "views types": [(r"ptype (numbers|words|ages|texts|std::vector<.*)", "gdb shows only the name of a class of the library. For that there's `whatis`"),
                     (r"whatis (ages\.begin\(\)|map_it)", "gdb doesn't shorten the map's name if there's text in it")],

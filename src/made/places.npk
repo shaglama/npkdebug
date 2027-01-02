@@ -1,0 +1,156 @@
+// Whether a jump of five bytes has room at a breakpoint (plan doc 04 §2, WP-44).
+//
+// One instruction that's long enough is always good. With several, somebody could come to the second one without having been at the
+// first: by a jump from elsewhere in the function, by a table of a `switch`, or where an exception is caught. So the whole function is
+// looked at, and if it's not clear where it leads, there's no jump.
+
+mod:places;
+
+use "../contracts/handles.npk".*;
+use "../contracts/elf_spec.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../image/image.npk".*;
+use "../image/symbols.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/running.npk".*;
+use "../insn/table.npk".*;
+use "../insn/decode.npk".*;
+use "../stack/landing.npk".*;
+use "./moved.npk".*;
+
+pub fixed int64:JUMP_LEN = 5i64;
+fixed int64:MOST_COVERED = 32i64;
+fixed int64:LONGEST_FUNCTION = 1048576i64;
+fixed int64:LONGEST_TABLE = 65536i64;
+
+pub struct:Cover = { int64:len; int64:count; string:why; };
+
+// The instructions that a jump at an address covers. `b` gets their bytes, from its beginning on.
+pub func:covered_by = Cover(Desk->:d, uint64:address, Block:b) never fails {
+    Cover:c = Cover{ len: 0i64, count: 0i64, why: "" };
+    drop block_clear(b, 0i64, MOST_COVERED + 16i64);
+    int64:have = raw memory(d, address, b, 0i64, MOST_COVERED + 16i64);
+    while (c.len < JUMP_LEN) decreases JUMP_LEN - c.len {
+        Insn:x = raw decode(b, c.len, have - c.len);
+        string:bad = raw why_not_moved(@x);
+        if (bad.len > 0i64) { c.why = raw copy_of(bad); pass c; }
+        c.len = c.len + x.len;
+        c.count = c.count + 1i64;
+        // What follows isn't run behind it, or only when a call comes back
+        if (c.len < JUMP_LEN && (raw course_of(@x)) != Course.On) { c.why = "there's no room for a jump in front of what comes next"; pass c; }
+    }
+    pass c;
+};
+
+// --- the function around it -----------------------------------------------------------------------------------------------------------------
+
+struct:CodePiece = { uint64:low; uint64:high; };
+struct:Around = {
+    List<CodePiece>:pieces;         // of the function's code
+    List<uint64>:tables;         // addresses that it speaks of
+    bool:jumps_about;            // it has a jump to where only a register knows
+    uint64:low;                  // nobody may come to an address between these two
+    uint64:high;
+};
+func:is_inside = bool(Around->:a, uint64:at) never fails { for (int64:i in 0i64...a.pieces.count) { if (at >= a.pieces[i].low && at < a.pieces[i].high) { pass true; } } pass false; };
+func:is_forbidden = bool(Around->:a, uint64:at) never fails { pass at > a.low && at < a.high; };
+
+// Where the code of the function with an address lies. What's rarely run may be a piece of its own, by the name of `function.cold`.
+func:find_pieces = bool(Desk->:d, uint64:address, Around->:a) never fails {
+    Named:n = raw symbol_at(@d.s, @d.f, address, true);
+    if (n.symbol.i == 0i64) { pass false; }
+    Symbol:y = d.s.symbols[n.symbol.i];
+    if (y.kind != SymbolKind.Function && y.kind != SymbolKind.Resolver) { pass false; }
+    if (y.size == 0u64 || n.offset >= y.size) { pass false; }
+    drop list_push(@a.pieces, CodePiece{ low: n.address, high: n.address +% y.size });
+    string:own = raw symbol_name(@d.s, @d.f, n.image, n.symbol);
+    int64:cold = raw find(own, ".cold", 0i64);
+    string:base = raw copy_of(raw part(own, 0i64, is (cold > 0i64) : cold : own.len));
+    string:other = string_concat(base, ".cold");
+    Image:m = d.s.images[n.image.i];
+    for (int64:k in 0i64...2i64) {
+        ImageId:where_ = is (k == 0i64) : n.image : m.debug;
+        if (where_.i == 0i64) { continue; }
+        Image:x = d.s.images[where_.i];
+        for (int64:i in x.first_symbol...(x.first_symbol + x.symbol_count)) {
+            Symbol:s = d.s.symbols[i];
+            if (s.kind != SymbolKind.Function || s.size == 0u64 || s.address +% m.bias == n.address) { continue; }
+            string:name = raw symbol_name(@d.s, @d.f, where_, SymbolId{ i: i });
+            if (!(raw begins(name, base))) { continue; }
+            if ((raw same(name, other)) || (raw begins(name, string_concat(other, "."))) || (cold > 0i64 && (raw same(name, base)))) { drop list_push(@a.pieces, CodePiece{ low: s.address +% m.bias, high: s.address +% m.bias +% s.size }); }
+        }
+    }
+    pass true;
+};
+// Reads a piece of the function, and notes where it leads. False if somebody may come to a forbidden place, or if that can't be told.
+func:read_piece = bool(Desk->:d, Around->:a, CodePiece:p) never fails {
+    int64:n = (p.high - p.low) =>! int64;
+    if (n <= 0i64 || n > LONGEST_FUNCTION) { pass false; }
+    Block:b = raw block_new(n + 16i64);
+    defer { drop block_free(@b); }
+    drop block_clear(b, n, 16i64);
+    if ((raw memory(d, p.low, b, 0i64, n)) != n) { pass false; }
+    int64:i = 0i64;
+    while (i < n) decreases n - i {
+        Insn:x = raw decode(b, i, n - i);
+        if (!x.good || x.len <= 0i64) { pass false; }
+        uint64:at = p.low +% (i =>! uint64);
+        if (raw has_target(@x)) { if (raw is_forbidden(a, raw target_of(@x, at))) { pass false; } }
+        if (x.memory) {
+            // `lea` of a label, or a table that a `switch` goes by
+            if (x.base == IS_RIP) { drop list_push(@a.tables, at +% (x.len =>! uint64) +% (x.disp =>! uint64)); }
+            else if (x.base == NO_REGISTER && x.disp > 0i64) { drop list_push(@a.tables, x.disp =>! uint64); }
+            else if (x.index != NO_REGISTER && x.disp > 65536i64) { drop list_push(@a.tables, x.disp =>! uint64); }
+        }
+        // `mov $label, %reg`, for code that isn't to be moved
+        for (int64:k in 0i64...2i64) { if (x.imms[k] > 65536u64) { if (raw is_forbidden(a, x.imms[k])) { pass false; } } }
+        // By way of a table, or to a label that somebody has worked out. `jmp *8(%rax)` is a call that doesn't come back
+        if (x.line == 0FFhexi64 && (x.reg & 7i64) == 4i64 && (!x.memory || x.index != NO_REGISTER)) { a.jumps_about = true; }
+        i = i + x.len;
+    }
+    pass true;
+};
+// Whether what lies at an address is a table of the function's places. -1 if it leads to a forbidden one, 0 if it's no table, else 1.
+func:read_table = int64(Desk->:d, Around->:a, uint64:at) never fails {
+    if (raw is_forbidden(a, at)) { pass 0i64 - 1i64; }
+    if (raw is_inside(a, at)) { pass 0i64; }
+    Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+    int64:found = 0i64;
+    // Distances from the table's beginning, as compilers write them, or whole addresses
+    for (int64:wide in 0i64...2i64) {
+        int64:each = is (wide == 0i64) : 4i64 : 8i64;
+        for (int64:i in 0i64...LONGEST_TABLE) {
+            if ((raw memory(d, at +% ((i * each) =>! uint64), b, 0i64, each)) != each) { break; }
+            uint64:to = is (wide == 0i64) : at +% ((raw int32_at(b, 0i64)) =>! uint64) : raw get64(b, 0i64);
+            if (!(raw is_inside(a, to))) { break; }
+            if (raw is_forbidden(a, to)) { pass 0i64 - 1i64; }
+            found = 1i64;
+        }
+    }
+    pass found;
+};
+// Whether nobody comes to an address behind `low` and in front of `high` but from `low` on. If not, the answer says why.
+pub func:why_not_alone = string(Desk->:d, uint64:low, uint64:high) never fails {
+    Around:a = Around{ pieces: raw list_init::<CodePiece>(2i64), tables: raw list_init::<uint64>(8i64), jumps_about: false, low: low, high: high };
+    if (!(raw find_pieces(d, low, @a))) { pass "nobody knows where its function begins and ends"; }
+    string:jumped = "the program may jump to the instruction behind it";
+    if (!(raw is_inside(@a, high - 1u64))) { pass raw copy_of(jumped); }
+    for (int64:i in 0i64...a.pieces.count) { CodePiece:p = a.pieces[i]; if (!(raw read_piece(d, @a, p))) { pass raw copy_of(jumped); } }
+    int64:tables = 0i64;
+    for (int64:i in 0i64...a.tables.count) {
+        uint64:at = a.tables[i];
+        int64:r = raw read_table(d, @a, at);
+        if (r < 0i64) { pass raw copy_of(jumped); }
+        tables = tables + r;
+    }
+    if (a.jumps_about && tables == 0i64) { pass raw copy_of(jumped); }
+    for (int64:i in 0i64...a.pieces.count) {
+        List<uint64>:caught = raw list_init::<uint64>(4i64);
+        if (!(raw landings_of(d, a.pieces[i].low, @caught))) { pass raw copy_of(jumped); }
+        for (int64:k in 0i64...caught.count) { if (raw is_forbidden(@a, caught[k])) { pass raw copy_of(jumped); } }
+    }
+    pass "";
+};

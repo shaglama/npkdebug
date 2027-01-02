@@ -81,7 +81,17 @@ func:say_switch = NIL(Desk->:d) never fails {
     drop say_line(d, "]");
     pass NIL;
 };
+// Why the program stands, as somebody who steps or goes on is told. The numbers of what was hit change last, so that `display` still has
+// the old ones, as with gdb.
 pub func:report_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
+    d.run.hit_number = 0i64;
+    drop tell_stop(d, before, in_line);
+    if (d.run.hit_number == 0i64) { pass NIL; }
+    drop set_variable_int(d, "_hit_bpnum", d.run.hit_number);
+    drop set_variable_int(d, "_hit_locno", d.run.hit_place);
+    pass NIL;
+};
+func:tell_stop = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
     if (d.run.given_up) { d.run.given_up = false; d.after_stop = ""; pass NIL; }
     drop note_stopped(d);
     int64:from_ = raw quiet_from(d);
@@ -132,6 +142,7 @@ func:report_news = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
             if (!silent && told < 0i64) { told = i; }
             d.after_stop = string_concat(string_from_bytes(d.after_stop.ptr, d.after_stop.len), raw from(own, is (silent) : 7i64 : 0i64));
         }
+        drop note_hits(d);
         if (d.run.told_already) { d.run.told_already = false; d.run.no_reason = false; drop list_clear(@d.run.met); told = 0i64 - 1i64; }
         if (told < 0i64 && d.run.hits.count > 0i64) { d.front.silent_stop = true; drop delete_hit(d); pass NIL; }
     }
@@ -166,8 +177,6 @@ func:report_news = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
             if (told < d.run.hit_words.count) { drop say(d, string_from_bytes(d.run.hit_words[told].ptr, d.run.hit_words[told].len)); }
             drop say(d, "), ");
             drop show_stop(d);
-            drop set_variable_int(d, "_hit_bpnum", t.number);
-            drop set_variable_int(d, "_hit_locno", 0i64);
             drop show_displays(d);
             drop delete_hit(d);
             pass NIL;
@@ -183,8 +192,6 @@ func:report_news = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
             }
             else { drop say(d, is (t.kind == StopKind.CatchThrow) : " (exception thrown), " : is (t.kind == StopKind.CatchCatch) : " (exception caught), " : " (exception rethrown), "); }
             drop show_stop(d);
-            drop set_variable_int(d, "_hit_bpnum", t.number);
-            drop set_variable_int(d, "_hit_locno", 0i64);
             drop show_displays(d);
             drop delete_hit(d);
             pass NIL;
@@ -194,8 +201,6 @@ func:report_news = NIL(Desk->:d, ThreadId:before, bool:in_line) never fails {
         if (t.location_count > 1i64) { drop say(d, "."); drop say_number(d, d.run.hit_places[told]); }
         drop say(d, ", ");
         drop show_stop(d);
-        drop set_variable_int(d, "_hit_bpnum", t.number);
-        drop set_variable_int(d, "_hit_locno", d.run.hit_places[told]);
     }
     else if (in_line) { drop show_line_only(d); }
     else { drop show_stop(d); }
@@ -218,6 +223,26 @@ func:say_tape_news = NIL(Desk->:d) never fails {
     if (d.run.moved_on) { drop say_line(d, "\nProgram stopped."); }
     pass NIL;
 };
+// $_hit_bpnum and $_hit_locno: each that was hit, by its number, up to the first one that says so and isn't a watched expression. Temporary
+// ones don't count.
+func:note_hits = NIL(Desk->:d) never fails {
+    int64:before = 0i64;
+    for (int64:turn in 0i64...d.run.hits.count) {
+        int64:at = 0i64 - 1i64;
+        for (int64:i in 0i64...d.run.hits.count) {
+            int64:number = d.s.stops[d.run.hits[i]].number;
+            if (number > before) { if (at < 0i64) { at = i; } else if (number < d.s.stops[d.run.hits[at]].number) { at = i; } }
+        }
+        if (at < 0i64) { pass NIL; }
+        Stop:t = d.s.stops[d.run.hits[at]];
+        before = t.number;
+        if (t.afterwards == Afterwards.Delete) { continue; }
+        d.run.hit_number = t.number;
+        d.run.hit_place = is ((t.kind == StopKind.Break || t.kind == StopKind.HardBreak || t.kind == StopKind.Print) && at < d.run.hit_places.count) : d.run.hit_places[at] : 1i64;
+        if (!(raw is_watch(t.kind)) && !(raw begins(raw stop_text(d, t.commands), "silent\n"))) { pass NIL; }
+    }
+    pass NIL;
+};
 // Which of the stops that were hit is a breakpoint: the first one that isn't silent, by its number. -1 if there's none.
 func:first_break = int64(Desk->:d) never fails {
     int64:best = 0i64 - 1i64;
@@ -237,8 +262,6 @@ func:say_watched = bool(Desk->:d, int64:told) never fails {
         if (!(raw is_watch(t.kind)) || (raw begins(raw stop_text(d, t.commands), "silent\n"))) { continue; }
         if (last >= 0i64) { if (t.number > d.s.stops[d.run.hits[last]].number) { continue; } }
         drop say(d, string_from_bytes(d.run.hit_words[i].ptr, d.run.hit_words[i].len));
-        drop set_variable_int(d, "_hit_bpnum", t.number);
-        drop set_variable_int(d, "_hit_locno", 1i64);
     }
     pass last < 0i64;
 };

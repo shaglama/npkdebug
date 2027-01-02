@@ -315,10 +315,6 @@ pub func:set_value = NIL(Desk->:d, int64:id, string:given) never fails {
         drop wrong_name(d, Code.CliWords, "npkdebug can't read the character set ", chosen, "");
         pass NIL;
     }
-    if (id == S_BREAKPOINT_CONDITION_EVALUATION && (raw same(chosen, "target"))) {
-        drop warn(d, "Target does not support breakpoint condition evaluation.\nUsing host evaluation mode instead.");
-        pass NIL;
-    }
     drop keep(d, id, chosen, c);
     pass NIL;
 };
@@ -436,7 +432,13 @@ pub func:say_sentence = NIL(Desk->:d, int64:id) never fails {
         pass NIL;
     }
     if (id == S_DISASSEMBLER_OPTIONS) { drop say_line(d, "The current disassembler options are ''\n"); drop say_line(d, "There are no disassembler options available for this architecture."); pass NIL; }
-    if (id == S_BREAKPOINT_CONDITION_EVALUATION && (raw same(value, "auto"))) { drop say_line(d, "Breakpoint condition evaluation mode is auto (currently host)."); pass NIL; }
+    if (id == S_BREAKPOINT_CONDITION_EVALUATION && (raw same(value, "auto"))) {
+        // The program does it where that's worth it
+        bool:is_made = false;
+        for (int64:i in 0i64...d.run.made_there.gates.count) { if (!d.run.made_there.gates[i].over) { is_made = true; } }
+        drop say_line(d, is (is_made) : "Breakpoint condition evaluation mode is auto (currently target)." : "Breakpoint condition evaluation mode is auto (currently host).");
+        pass NIL;
+    }
     if (id == S_ARCHITECTURE && (raw same(value, "auto"))) { drop say_line(d, "The target architecture is set to \"auto\" (currently \"i386:x86-64\")."); pass NIL; }
     if (id == S_CHARSET) { drop say_sentence(d, S_HOST_CHARSET); drop say_sentence(d, S_TARGET_CHARSET); drop say_sentence(d, S_TARGET_WIDE_CHARSET); pass NIL; }
     if (id == S_HOST_CHARSET || id == S_TARGET_CHARSET || id == S_TARGET_WIDE_CHARSET) {

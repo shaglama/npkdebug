@@ -1,0 +1,66 @@
+/* Functions for the conditions of tests/made.py. FUNCTIONS are made there: each has the same names in it, and other instructions. */
+#include <stdio.h>
+#include <stdlib.h>
+
+enum kind { NONE, SOME = 3, MANY = 40, LESS = -2 };
+struct item {
+    int value;
+    short half;
+    unsigned char byte;
+    signed char sign;
+    _Bool good;
+    unsigned three : 3;
+    int five : 5;
+    unsigned long wide;
+    enum kind kind;
+    float ratio;
+    struct item *next;
+    struct { int x, y[3]; } in;
+    union { int whole; unsigned char parts[4]; } both;
+    char name[8];
+    int *to;
+};
+struct item items[8];
+int table[8] = { 3, -1, 4, 1, -5, 9, 2, 6 };
+unsigned total = 7;
+long far_away = -1234567890123;
+double part = 0.5;
+volatile int sink, turn;
+static int hidden_ = 11;
+int *hidden_at = &hidden_;
+int *nowhere;
+
+FUNCTIONS
+typedef int function(struct item *it, int n, long wide, unsigned char small, const int *numbers);
+function *const all[] = { NAMES };
+
+__attribute__((noinline)) void finished(void) { __asm__ volatile(""); }
+
+int main(int argc, char **argv)
+{
+    int rounds = argc > 1 ? atoi(argv[1]) : 1;
+    for (int i = 0; i < 8; i++) {
+        struct item *it = &items[i];
+        it->value = i * 37 % 11 - 5;
+        it->half = (short)(i * 9001);
+        it->byte = (unsigned char)(i * 77);
+        it->sign = (signed char)(i * 77);
+        it->good = i % 3 == 0;
+        it->three = (unsigned)i;
+        it->five = i * 5 % 32 - 16;
+        it->wide = 1ul << (i * 9);
+        it->kind = i % 4 == 0 ? NONE : i % 4 == 1 ? SOME : i % 4 == 2 ? MANY : LESS;
+        it->ratio = (float)i / 2 - 1;
+        it->next = i == 5 ? 0 : &items[(i + 3) % 8];
+        it->in.x = -i;
+        it->in.y[0] = i, it->in.y[1] = i * i, it->in.y[2] = 7 - i;
+        it->both.whole = i * 0x01234567;
+        it->to = i % 2 ? &table[i] : 0;
+        snprintf(it->name, sizeof it->name, "item %d", i);
+    }
+    for (int k = 0; k < rounds; k++, turn++)
+        for (unsigned i = 0; i < sizeof all / sizeof *all; i++)
+            sink += all[i](&items[(k * 5 + i) % 8], k - rounds / 2, (k * 2654435761L) >> (i % 20), (unsigned char)(k * 29), table + (k + i) % 4);
+    finished();
+    return hidden_ == 0;
+}

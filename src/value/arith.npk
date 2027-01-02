@@ -34,8 +34,8 @@ pub func:common_type = TypeId(Desk->:d, TypeId:a, TypeId:b) never fails {
     TypeId:pb = raw plain_type(d, b);
     int64:la = d.s.types[pa.i].size;
     int64:lb = d.s.types[pb.i].size;
-    bool:ua = !d.s.types[pa.i].has_sign;
-    bool:ub = !d.s.types[pb.i].has_sign;
+    bool:ua = !(raw can_be_negative(d, pa));
+    bool:ub = !(raw can_be_negative(d, pb));
     if (la < 4i64) { la = 4i64; ua = false; }
     if (lb < 4i64) { lb = 4i64; ub = false; }
     int64:l = is (la > lb) : la : lb;
@@ -112,9 +112,9 @@ func:whole_binary = ValueId(Desk->:d, Op:op, ValueId:a, ValueId:b) never fails {
     if (op == Op.Left || op == Op.Right) {
         // The type is that of the left side alone
         TypeId:left = raw at_least_int(d, raw value_type(d, a));
-        Type:plain = d.s.types[(raw plain_type(d, left)).i];
-        int64:wide = plain.size;
-        bool:left_sign = plain.has_sign;
+        TypeId:plain = raw plain_type(d, left);
+        int64:wide = d.s.types[plain.i].size;
+        bool:left_sign = raw can_be_negative(d, plain);
         int128:v = raw signed_from((raw number_in(d, a)) =>! uint128, wide, left_sign);
         int128:by = raw number_in(d, b);
         string:side = is (op == Op.Left) : "left" : "right";
@@ -141,7 +141,7 @@ func:whole_binary = ValueId(Desk->:d, Op:op, ValueId:a, ValueId:b) never fails {
 };
 
 // What's as wide as an int stays what it is, also an enum. Only a name for it is gone.
-func:at_least_int = TypeId(Desk->:d, TypeId:t) never fails { if ((raw type_size(d, t)) < 4i64) { pass raw known_type(d, T_INT); } pass raw without_names(d, t); };
+pub func:at_least_int = TypeId(Desk->:d, TypeId:t) never fails { if ((raw type_size(d, t)) < 4i64) { pass raw known_type(d, T_INT); } pass raw without_names(d, t); };
 
 func:order = int64(Desk->:d, ValueId:a, ValueId:b) never fails {              // -1, 0 or 1, and 2 if they can't be compared
     TypeKind:ka = raw value_kind(d, a);
@@ -301,7 +301,8 @@ pub func:binary = ValueId(Desk->:d, Op:op, ValueId:ga, ValueId:gb, bool:cpp) nev
     TypeKind:ka = raw value_kind(d, a);
     TypeKind:kb = raw value_kind(d, b);
     if (op == Op.Both || op == Op.Either) {
-        if ((raw has_operators(ka)) || (raw has_operators(kb))) { pass raw user_operator(d, op, cpp); }
+        if (raw has_operators(ka)) { pass raw user_operator(d, op, cpp); }
+        if (raw has_operators(kb)) { pass raw not_these(d, "Can't do that binary op on that type"); }
         bool:x = raw is_true(d, a);
         bool:y = raw is_true(d, b);
         if (d.failed) { pass NO_VALUE; }

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Many things at once: threads, signals, processes, coming and going (AT-16, plan doc 05 §6).
 
-    tests/stress.py [--tool PROGRAM] [threads|signals|forks|attach|killed|asked]...
+    tests/stress.py [--tool PROGRAM] [threads|signals|storm|forks|attach|killed|asked]...
 
 tests/programs/busy.c counts itself whether all went right, so nothing here depends on another debugger.
 
 threads  200 threads that come and go pass a breakpoint, with and without a condition: every pass is counted, none twice
 signals  a thousand signals a second come from outside while the program is stepped, and every step goes to the next line
+storm    the next signal is there before the last one's handler is done, and steps get somewhere all the same, recorded or not
 forks    a hundred children, by fork, vfork and execve, are let go, and no trap is in them; then forty are followed, one after the other
 attach   500 times to a program with three threads that adds up. It's right at the end, and nothing of ours is left in it
 killed   npkdebug is killed at a random moment: what it started ends too, and what it was attached to and what stood still goes on
@@ -133,6 +134,30 @@ def signals(tool, busy):
 
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         return 2, [x for bad in pool.map(one, ["next", "step"]) for x in bad]
+
+
+# --- a storm of signals ---------------------------------------------------------------------------------------------------------
+
+STEPS = 60
+
+
+def storm(tool, busy):
+    """The next signal is there before the last one's handler is done. Each step has to get somewhere all the same."""
+    def one(kind):
+        source = (ROOT / "tests/programs/busy.c").read_text().splitlines()
+        line = next(i for i, text in enumerate(source, 1) if "passed += i;" in text)
+        if kind == "recorded":
+            before, after = ["record"], ["reverse-stepi", "stepi", "record stop"]
+        else:
+            before, after = [], []
+        commands = ["handle SIGALRM nostop noprint pass", f"break {line} if i == 3", "run", *before, *["set $was = $pc", "stepi", r'printf "gone on %d\n", $pc != $was'] * STEPS, "print heard < 5000", *after, "delete", "continue"]
+        said = said_by(tool, commands, busy, "storm")
+        n = said.count("gone on 1\n")
+        return expect(f"a storm, {kind}", said, r"= 1\n(?s:.*)passed 4950 heard some\n") + ([] if n == STEPS else [f"a storm, {kind}: {n} of {STEPS} steps went on"])
+
+    kinds = ["as it is", "recorded"] * 3
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        return len(kinds), [x for bad in pool.map(one, kinds) for x in bad]
 
 
 # --- forks ----------------------------------------------------------------------------------------------------------------------
@@ -317,7 +342,7 @@ def asked(tool, busy):
         return 200, [x for bad in pool.map(one, range(200)) for x in bad]
 
 
-PARTS = {"threads": threads, "signals": signals, "forks": forks, "attach": attach, "killed": killed, "asked": asked}
+PARTS = {"threads": threads, "signals": signals, "storm": storm, "forks": forks, "attach": attach, "killed": killed, "asked": asked}
 
 
 def main():

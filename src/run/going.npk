@@ -39,6 +39,7 @@ use "../cmd/table.npk".*;
 use "../cmd/settings.npk".*;
 use "../cmd/running.npk".*;
 use "../cmd/files.npk".*;
+use "../made/gates.npk".*;
 use "./run_store.npk".*;
 use "./stops.npk".*;
 use "./watched.npk".*;
@@ -258,6 +259,7 @@ func:let_go = NIL(Desk->:d, ThreadId:t, Going:how) never fails {
     // Over an instruction where it stands because of a debug register, it goes without that
     if (d.run.slots.count > 0i64 || d.run.armed.count > 0i64) { drop arm_thread(d, t, how == Going.Step && (raw wants_trap(d, t, raw register_of(d, t, RIP)))); }
     d.s.threads[t.i].told_at = 0u64;
+    if (!(raw mind_gate(d, t, raw signal_for(d, t)))) { pass NIL; }
     if (d.run.background) { if (t.i >= d.run.bases.count || d.run.bases[t.i] == 0u64) { discard(raw note_base(d, t)); } }
     discard(raw t_go(@d.s, @d.g, t, how, raw signal_for(d, t)));
     pass NIL;
@@ -303,8 +305,15 @@ func:has_ended = bool(Desk->:d, int64:process) never fails {
     pass c == 90u8 || c == 88u8;                               // Z, X
 };
 
+fixed int64[5]:BY_ITSELF = [SIGTRAP, SIGSEGV, SIGBUS, SIGFPE, SIGILL];
 // Whether a thread stands behind a trap that it has run into, and hasn't said so yet.
 func:is_behind_trap = bool(Desk->:d, int64:i) never fails {
+    if (raw is_amid_gate(d, i)) {
+        // There a fault is worth as much
+        int64:task = d.s.threads[i].task;
+        for (int64:s in 0i64...5i64) { if (raw has_waiting(@d.g.live, task, BY_ITSELF[s])) { pass true; } }
+        pass false;
+    }
     uint64:at = (raw register_of(d, ThreadId{ i: i }, RIP)) -% 1u64;
     if (!(raw trap_there(d, d.s.processes[d.s.threads[i].process.i].number, at))) { pass false; }
     pass raw has_waiting(@d.g.live, d.s.threads[i].task, SIGTRAP);
@@ -348,11 +357,16 @@ pub func:stop_others = NIL(Desk->:d) never fails {
                     if ((raw k_ptrace(PTRACE_CONT, t.task, 0i64, 0i64)) < 0i64) { continue; }
                     n = raw t_news(@d.g, t.task);
                     if (n.task <= 0i64 || n.status.told != Told.Stopped) { continue; }
-                    t.status = raw word_of(n.status);
-                    d.s.threads[i] = t;
+                    n.status = raw out_of_gate(d, ThreadId{ i: i }, n.status);
+                    d.s.threads[i].status = raw word_of(n.status);
+                    continue;
                 }
+                discard(raw out_of_gate(d, ThreadId{ i: i }, n.status));
                 continue;
             }
+            d.s.threads[i] = t;
+            n.status = raw out_of_gate(d, ThreadId{ i: i }, n.status);
+            t = d.s.threads[i];
             if (t.sent != 0i64 && n.status.told == Told.Stopped && n.status.code == t.sent) { t.signal = t.sent; t.sent = 0i64; d.s.threads[i] = t; continue; }
             // It had something else to say. The stop that we asked for comes later
             t.status = raw word_of(n.status);
@@ -364,6 +378,7 @@ pub func:stop_others = NIL(Desk->:d) never fails {
             }
         }
     }
+    drop gates_counted(d);
     pass NIL;
 };
 
@@ -391,17 +406,25 @@ func:has_kept_news = bool(Desk->:d) never fails { for (int64:i in 1i64...d.s.thr
 
 // Waits for the program. An empty answer means that nobody is there any more. `how` is the way that they went.
 func:hear = Heard(Desk->:d, int64:only, Going:how) never fails {
+    bool:some_wait = false;
     // Each round takes the news of somebody
     while (true) unbounded {
         bool:listens = d.run.background && d.run.in_call == 0i64 && only < 0i64;
-        News:n = is (listens) : raw t_news_now(@d.g, only) : raw t_news(@d.g, only);
+        News:n = is (listens || some_wait) : raw t_news_now(@d.g, only) : raw t_news(@d.g, only);
+        if (some_wait && n.task == 0i64) {
+            // Everybody has been heard
+            some_wait = false;
+            drop end_of_waiting(d, how);
+            if (raw has_kept_news(d)) { pass raw kept_news(d); }
+            continue;
+        }
         if (listens && n.task == 0i64) {
             if (raw wait_meanwhile(d)) { continue; }
             Heard:h = raw nobody();
             h.other = true;
             pass h;
         }
-        if (n.task <= 0i64) { pass raw nobody(); }
+        if (n.task <= 0i64) { if (some_wait) { drop end_of_waiting(d, how); } pass raw nobody(); }
         ThreadId:t = raw thread_of(d, n.task);
         if (t.i == 0i64) {
             // A thread that nobody has told us of yet: its first stop comes in front of its maker's news
@@ -417,20 +440,53 @@ func:hear = Heard(Desk->:d, int64:only, Going:how) never fails {
             drop let_go(d, t, how);
             continue;
         }
+        d.s.threads[t.i] = x;
+        n.status = raw out_of_gate(d, t, n.status);
+        x = d.s.threads[t.i];
         if (x.sent != 0i64 && n.status.told == Told.Stopped && n.status.code == x.sent) {
             // What we sent has come, and now it can be given
             x.signal = x.sent;
             x.sent = 0i64;
             d.s.threads[t.i] = x;
             drop let_go(d, t, how);
-            continue;
+            if (d.s.threads[t.i].status < 0i64) { continue; }
+            n.status = raw status_of(d.s.threads[t.i].status);
+            d.s.threads[t.i].status = 0i64 - 1i64;
+            x = d.s.threads[t.i];
         }
         // Somebody else's end, for example. It's told when that program is let go on
         if (!(raw is_ours(d, t.i))) { x.status = raw word_of(n.status); d.s.threads[t.i] = x; continue; }
+        if (only < 0i64 && (raw is_no_news(d, n.status))) {
+            // All others go on meanwhile. This one waits until they've been heard: the kernel begins with the first thread each time,
+            // and signals that come fast enough would leave no room for the others
+            x.signal = is ((raw way_of(d, n.status.code)).passed) : n.status.code : 0i64;
+            x.waits_turn = true;
+            d.s.threads[t.i] = x;
+            some_wait = true;
+            continue;
+        }
+        x.waits_turn = false;
         d.s.threads[t.i] = x;
+        if (some_wait) { drop end_of_waiting(d, how); }
         pass Heard{ from_: t, status: n.status, message: n.message, other: false };
     }
     pass raw nobody();
+};
+func:end_of_waiting = NIL(Desk->:d, Going:how) never fails {
+    for (int64:i in 1i64...d.s.threads.count) {
+        if (!d.s.threads[i].waits_turn) { continue; }
+        d.s.threads[i].waits_turn = false;
+        drop let_go(d, ThreadId{ i: i }, how);
+    }
+    pass NIL;
+};
+// Whether it's a signal that the program just gets: nobody is told of it, and nobody waits for it.
+func:is_no_news = bool(Desk->:d, Status:s) never fails {
+    if (s.told != Told.Stopped || s.code == SIGTRAP || s.code == SIGINT || (s.code == SIGSEGV && d.run.goals.count > 0i64) || d.g.tape.mode != TapeMode.Off) { pass false; }
+    SignalWay:w = raw way_of(d, s.code);
+    if (w.stops || w.said) { pass false; }
+    for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].kind == StopKind.CatchSignal && d.s.stops[i].number > 0i64 && d.s.stops[i].enabled) { pass false; } }
+    pass true;
 };
 func:keep_early = NIL(Desk->:d, int64:task) never fails { drop list_push(@d.run.early, task); pass NIL; };
 pub func:take_early = bool(Desk->:d, int64:task) never fails {
@@ -634,7 +690,10 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
             drop come_to(d, was);
             if (code == TRAP_HWBKPT && !stepping) { pass Verdict.GoOn; }
         }
-        if (code == ENTERED) { d.run.entered = true; }
+        if (code == ENTERED) {
+            d.run.entered = true;
+            drop led_astray(d);
+        }
         if (code == TRAP_TRACE || code == ENTERED || (stepping && code == TRAP_BRKPT && !(raw wants_trap(d, t, pc -% 1u64)))) {
             // A place of ours that a step has led to counts as well
             if (raw wants_trap(d, t, pc)) {
@@ -767,27 +826,49 @@ func:alone = bool(Desk->:d, bool:stepping) never fails {
     pass (raw same(how, "on")) || (stepping && (raw same(how, "step")));
 };
 
+// So often signals may lead a step away from the same instruction. Where they come faster than we look at them it would never be done.
+fixed int64:OFTEN_ENOUGH = 3i64;
+
 // Lets one thread do one instruction, while the others wait. Unless something else happened, the answer is Done.
 // `came_now` says that the signal that waits for it came just now, and the user hasn't seen it.
 func:one_step = Verdict(Desk->:d, ThreadId:t, bool:wanted, bool:came_now) never fails {
+    // With a signal it may get past that place first
+    if (!(raw mind_gate(d, t, raw signal_for(d, t)))) { pass Verdict.GoOn; }
     uint64:pc = raw register_of(d, t, RIP);
     uint64:sp = raw register_of(d, t, RSP);
     drop put_traps(d, false, 0u64);
     drop tape_goes_on(d);
+    int64:task = d.s.threads[t.i].task;
+    bool:is_due = d.run.led_away >= OFTEN_ENOUGH && d.run.led_pc == pc && d.run.led_sp == sp;
+    d.run.step_pc = pc;
+    d.run.step_sp = sp;
+    // While the others stand still, each signal for the program would come to this one and lead it away from here
+    uint64:blocked = 0u64;
+    bool:wait_ = false;
     if (raw is_system_call(d, pc)) { if (raw has_others(d, t)) { drop release_others(d, t, raw way_on(d)); } }          // what it waits for may be another one's to do
+    else {
+        bool:at_rest = !wanted && !(raw is_taped(@d.g, task)) && (raw has_others(d, t));
+        bool:led_enough = is_due && (!(raw is_taped(@d.g, task)) || d.g.tape.mode == TapeMode.Records);
+        if ((at_rest || led_enough) && (raw signal_for(d, t)) == 0i64) { if (is_due) { d.run.led_away = 0i64; } wait_ = raw signals_wait(@d.g.live, task, @blocked); }
+    }
     drop let_go(d, t, Going.Step);
-    if (d.s.threads[t.i].state != RunState.Running && d.s.threads[t.i].state != RunState.Leaving) { pass Verdict.GoOn; }
+    if (d.s.threads[t.i].state != RunState.Running && d.s.threads[t.i].state != RunState.Leaving) {
+        if (wait_) { drop signals_come(@d.g.live, task, blocked); }
+        pass Verdict.GoOn;
+    }
     // ends with the news of this very thread
     while (true) unbounded {
-        Heard:h = raw hear(d, d.s.threads[t.i].task, Going.Step);
+        Heard:h = raw hear(d, task, Going.Step);
+        if (wait_) { wait_ = false; drop signals_come(@d.g.live, task, blocked); }
         if (h.from_.i == 0i64) { drop ended(d, Status{ told: Told.Killed, code: SIGKILL, event: 0i64 }); pass Verdict.Stay; }
         drop stop_others(d);
         if (d.run.why == Why.Ended) { pass Verdict.Stay; }
         if (h.status.told == Told.Stopped && h.status.code == SIGTRAP && !wanted && d.run.slots.count == 0i64) {
             int64:code = is (raw read_signal(@d.g.live, d.s.threads[t.i].task)) : raw signal_code(@d.g.live) : 0i64;
-            if (code == ENTERED && came_now && !(raw is_taped(@d.g, d.s.threads[t.i].task))) { drop come_again(d, t, pc, sp); }
+            if (code == ENTERED && came_now && (raw wants_trap(d, t, pc)) && !(raw is_taped(@d.g, d.s.threads[t.i].task))) { drop come_again(d, t, pc, sp); }
             // Another trap may lie behind that one. It comes before the signals that wait, which the kernel would give first if the program
             // just went on
+            if (code == ENTERED && !(raw wants_trap(d, t, raw register_of(d, t, RIP)))) { drop led_astray(d); }
             if ((code == TRAP_TRACE || code == ENTERED || code == TRAP_BRKPT) && !(raw wants_trap(d, t, raw register_of(d, t, RIP)))) { pass Verdict.Done; }
         }
         Verdict:v = raw judged(d, h, true);
@@ -796,6 +877,12 @@ func:one_step = Verdict(Desk->:d, ThreadId:t, bool:wanted, bool:came_now) never 
         pass v;
     }
     pass Verdict.Done;
+};
+// A signal led a step away from its instruction.
+func:led_astray = NIL(Desk->:d) never fails {
+    if (d.run.led_pc != d.run.step_pc || d.run.led_sp != d.run.step_sp) { d.run.led_pc = d.run.step_pc; d.run.led_sp = d.run.step_sp; d.run.led_away = 0i64; }
+    d.run.led_away = d.run.led_away + 1i64;
+    pass NIL;
 };
 // A thread was about to get over a trap when a signal led it into a handler. It comes back to that trap, and that's no news.
 func:come_again = NIL(Desk->:d, ThreadId:t, uint64:pc, uint64:sp) never fails { drop list_push(@d.run.comes_again, ComesAgain{ by: t, pc: pc, sp: sp }); pass NIL; };
@@ -965,7 +1052,7 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
         uint64:pc = raw register_of(d, t, RIP);
         // With a signal to give it doesn't: the program's own handler comes first, and then the trap once more. One that came just now,
         // in front of that instruction, makes no difference
-        if (one || (d.s.threads[t.i].told_at == pc && (raw wants_trap(d, t, pc)) && (d.s.threads[t.i].signal == 0i64 || meanwhile))) {
+        if (one || (d.s.threads[t.i].told_at == pc && (raw wants_trap(d, t, pc)) && (d.s.threads[t.i].signal == 0i64 || meanwhile)) || (raw is_past_gate(d, t))) {
             drop forget_frames(d);
             d.run.came_from = pc;
             Verdict:v = raw one_step(d, t, one, meanwhile);
@@ -977,7 +1064,7 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
             if (one && v == Verdict.Done) { d.run.why = Why.Step; break; }
             // A signal may have come first, and then it still stands there
             meanwhile = v == Verdict.GoOn;
-            if (one || meanwhile) { continue; }
+            if (one || meanwhile || (raw is_past_gate(d, t))) { continue; }
         }
         bool:again_ = false;
         if (!locked) {
@@ -986,7 +1073,7 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
                 if (i == t.i || !(raw is_ours(d, i)) || d.s.threads[i].state != RunState.Stopped || d.s.threads[i].status >= 0i64) { continue; }
                 // Who was stopped right in front of a trap hasn't come by it yet, and will run into it
                 uint64:at = raw register_of(d, o, RIP);
-                if (d.s.threads[i].told_at == at && (raw wants_trap(d, o, at))) { Verdict:v = raw one_step(d, o, false, true); if (d.run.why != Why.Nothing) { break; } if (v == Verdict.GoOn || (raw has_kept_news(d))) { again_ = true; } }
+                if ((d.s.threads[i].told_at == at && (raw wants_trap(d, o, at))) || (raw is_past_gate(d, o))) { Verdict:v = raw one_step(d, o, false, true); if (d.run.why != Why.Nothing) { break; } if (v == Verdict.GoOn || (raw has_kept_news(d)) || (raw is_past_gate(d, o))) { again_ = true; } }
             }
         }
         if (d.run.why != Why.Nothing) { break; }
@@ -1010,9 +1097,11 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
         // The kernel writes into memory too, and that's looked at when a system call ends
         Going:way = raw way_on(d);
         drop tape_goes_on(d);
+        drop gates_ready(d);
         if (!d.run.lent) { drop put_traps(d, true, 0u64); }
         drop let_go(d, t, way);
         if (!locked) { drop release_others(d, t, way); }
+        if (d.run.made_there.gates.count > 0i64) { if (raw has_kept_news(d)) { drop stop_others(d); continue; } }
         uint64:before = raw stops_mark(d);
         d.run.rests = false;
         Heard:h = raw hear(d, 0i64 - 1i64, way);
