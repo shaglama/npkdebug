@@ -10,7 +10,7 @@ A debugger for Linux programs on x86-64, written in [Nitpick](https://github.com
 
 - **At once familiar**: the commands, short names, expressions and formats of gdb 17.1, with the same answers. 1,105 of gdb's 1,622 commands and settings [have their place in the plan](roadmap/plan/commands.tsv), and the others a reason why not.
 - **Quick**: gdb needs 430 µs each time it finds that a breakpoint's condition is false. Worked out inside the program, as npkdebug will do it, that took 20 ns in a first trial.
-- **Able to go back**: record a program once, then step backwards through it, or ask which instruction wrote a wrong value. gdb's recorder stops at the first `printf` here. npkdebug records programs with one thread so far, and lets the processor run each instruction itself. A recording can be kept in a file, and opened where the program isn't.
+- **Able to go back**: record a program once, then step backwards through it. Or ask: `last-write count` goes to the instruction that wrote a wrong value, `values count` lists all that it has had, `calls f` every call with what it gave back, and `first if count > 9` goes to where it went wrong. gdb's recorder stops at the first `printf` here. npkdebug records programs with one thread so far, and lets the processor run each instruction itself. A recording can be kept in a file, and opened where the program isn't.
 - **Helpful after a crash**: `explain` says what happened and why, in a sentence for people or as JSON for CI and agents.
 - **At home with Nitpick**: traps and errors by name, and the way that an error came. No debugger knows that today.
 - **One static file** without any library, for C, C++, Rust, assembly and Nitpick, for the terminal, for editors (MI and DAP) and over the network. It's written from public descriptions and from what gdb does, without a look at its source.
@@ -22,7 +22,7 @@ It's one of a family: the C compiler [npkcee](https://github.com/shaglama/npkcee
 | | |
 | :--- | :--- |
 | [The plan](roadmap/plan/README.md) | what npkdebug does, and 58 packages of work with 11 checkpoints |
-| [The cases](docs/TESTING.md#the-cases) | 370 cases: small talks with a debugger, with every answer known and tried with gdb. 111 of them show where npkdebug does better, or will, [each with its reason](roadmap/plan/02-COMMANDS-AND-ANSWERS-SPEC.md#9-where-npkdebug-differs-from-gdb-171) |
+| [The cases](docs/TESTING.md#the-cases) | 386 cases: small talks with a debugger, with every answer known and tried with gdb. 126 of them show where npkdebug does better, or will, [each with its reason](roadmap/plan/02-COMMANDS-AND-ANSWERS-SPEC.md#9-where-npkdebug-differs-from-gdb-171) |
 | [The long talks](docs/TESTING.md#the-long-talks) | over 52,000 answers of gdb about 109 programs, compared word for word, in a script and again as somebody would type them on a screen of 80 columns, with the same colours |
 | [The random talks](docs/TESTING.md#the-gates) | 10,000 talks about C programs that are made at random: breakpoints, steps, watched values and expressions in code of GCC and Clang from `-O0` to `-O2`, with the same answers from both debuggers |
 | [The instructions](docs/TESTING.md#the-gates) | 13,764 forms of x86-64 instructions with gdb's text in both ways of writing, and all code of the C library read the same way as gdb does, in a third of its time |

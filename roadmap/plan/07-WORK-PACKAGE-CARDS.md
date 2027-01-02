@@ -655,6 +655,8 @@ Many settings were taken and shown, and nothing came of them. Each has been trie
 
 **Done when** `last-write` agrees with the programs' own logs.
 
+**So far.** All seven are there, and doc 04 §4 says what they do. `tests/programs/logged.c` notes every change and every call itself, and `tests/logged.py` asks thousands of questions about it: of 60 programs the answers were the same as the notes. That found three faults that no case had: a question from the past began with a copy that had the program's own system call half done, changes by hand made the count of a place start anew, and a repeating instruction was named one too late.
+
 ### WP-50 — Explaining
 
 **Read.** Doc 04 §5.

@@ -549,6 +549,8 @@ func:tape_says = Verdict(Desk->:d, ThreadId:t, int64:event) never fails {
         } else {
             d.run.crossed = raw watches_hit(d, raw seen_slots(d, t), true, false);
             if (raw watches_hit(d, 0u64, false, true)) { d.run.crossed = true; }
+            // No register tells of what a system call has written, and its end may be this very place
+            if (raw watches_hit(d, 0u64, false, false)) { d.run.crossed = true; }
         }
     }
     if (event == TAPE_EXIT) {
@@ -965,6 +967,7 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
         // in front of that instruction, makes no difference
         if (one || (d.s.threads[t.i].told_at == pc && (raw wants_trap(d, t, pc)) && (d.s.threads[t.i].signal == 0i64 || meanwhile))) {
             drop forget_frames(d);
+            d.run.came_from = pc;
             Verdict:v = raw one_step(d, t, one, meanwhile);
             // The same instruction may have changed what only steps can notice
             if (d.run.why == Why.Place && (raw needs_steps(d))) { discard(raw watches_hit(d, 0u64, false, true)); }
@@ -991,6 +994,7 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
         drop forget_frames(d);
         if (raw needs_steps(d)) {
             // Something is watched that the processor can't: each instruction is looked at. The threads take turns
+            d.run.came_from = pc;
             Verdict:v = raw one_step(d, t, true, false);
             // Where a breakpoint stands it may have changed as well
             if (d.run.why == Why.Place) { discard(raw watches_hit(d, 0u64, false, true)); }
@@ -1002,6 +1006,7 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
             if (!locked) { drop take_turn(d); }
             continue;
         }
+        d.run.came_from = 0u64;
         // The kernel writes into memory too, and that's looked at when a system call ends
         Going:way = raw way_on(d);
         drop tape_goes_on(d);
@@ -1052,7 +1057,8 @@ pub func:let_run = NIL(Desk->:d, bool:one, bool:stepping) never fails {
     drop pass_on_to(d.asked, 0i64);
     // Whoever stops the program with Ctrl-C wants to type something, and no loop that lets it go on at once
     bool:pressed = (raw asked_for(d.asked)) == ASKED_TO_STOP;
-    if (pressed) { drop nothing_asked(d.asked); }                                            // the program got it
+    // The program got it. But whoever waits for an answer about the past means us
+    if (pressed && !d.run.looks_back) { drop nothing_asked(d.asked); }
     if (d.run.why == Why.Signal && d.run.signal == SIGINT) {
         if (!pressed && (raw read_signal(@d.g.live, d.s.threads[d.s.here_thread.i].task))) { pressed = (raw signal_code(@d.g.live)) == SI_KERNEL; }
         d.ends_loops = pressed;

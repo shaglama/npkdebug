@@ -110,6 +110,10 @@ OWN = [
 NOT_OURS = re.compile(r'^[~&]"(\[Thread debugging using|Using host libthread_db|warning: Missing auto-load script|warning: (Unexpected size of s|S)ection `\.reg-xstate|of file |Use `info auto-load|/\S*rusty\.\\n|python-scripts)')
 
 
+# A thread may end while gdb takes its breakpoint out. Then gdb can't, says so, and tells of a process that isn't there
+STUMBLED = "warning: error removing breakpoint"
+
+
 def parts(lines, programs, known):
     """An answer in three parts: what's said, what has happened, and the answer itself. What the program writes goes to `programs`."""
     said, events, result = [], [], []
@@ -148,7 +152,12 @@ def one(name, tool):
     with tempfile.TemporaryDirectory(prefix="npkdebug-mi-") as folder:
         both = []
         for t in (["gdb"], tool):
-            said = records(t, program, version or "mi", [c.replace("FOLDER", folder) for c in commands])
+            asks = [c.replace("FOLDER", folder) for c in commands]
+            said = records(t, program, version or "mi", asks)
+            for _ in range(4):
+                if t != ["gdb"] or not any(STUMBLED in line for lines in said for line in lines):
+                    break
+                said = records(t, program, version or "mi", asks)
             both.append([[line.replace(folder, "FOLDER") for line in lines] for lines in said])
             for p in pathlib.Path(folder).iterdir():
                 p.unlink()

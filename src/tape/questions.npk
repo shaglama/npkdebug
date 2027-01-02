@@ -1,0 +1,1044 @@
+// Questions to a recording (plan doc 04 §4, WP-49).
+//
+// Each one is worked out by playing, with a breakpoint or something watched that nobody else sees, while the user's own ones rest. So
+// an answer takes as long as playing does, and not as long as going through each instruction. Afterwards the program stands where it
+// stood, unless the question leads elsewhere.
+//
+// A place is told as EVENT.COUNT: so many events have been, and it's that one of the places behind the last of them that somebody was
+// told of. EVENT.0 is right behind the event.
+
+mod:questions;
+
+use "../contracts/handles.npk".*;
+use "../contracts/diag_catalog.npk".*;
+use "../contracts/rows.npk".*;
+use "../contracts/session.npk".*;
+use "../contracts/x64_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/text.npk".*;
+use "../live/interrupts.npk".*;
+use "../image/symbols.npk".*;
+use "../dwarf/units.npk".*;
+use "../dwarf/types.npk".*;
+use "../dwarf/type_store.npk".*;
+use "../source/spots.npk".*;
+use "../stack/frame_store.npk".*;
+use "../stack/frames.npk".*;
+use "../target/target.npk".*;
+use "../value/value_store.npk".*;
+use "../value/value.npk".*;
+use "../value/print_value.npk".*;
+use "../expr/scene.npk".*;
+use "../expr/tree.npk".*;
+use "../expr/parser.npk".*;
+use "../expr/eval.npk".*;
+use "../lang/rust_call.npk".*;
+use "../lang/cpp_names.npk".*;
+use "../insn/decode.npk".*;
+use "../run/run_store.npk".*;
+use "../run/watched.npk".*;
+use "../run/stops.npk".*;
+use "../run/going.npk".*;
+use "../run/back.npk".*;
+use "../run/spaces.npk".*;
+use "../run/forks.npk".*;
+use "../cmd/gdb_names.npk".*;
+use "../cmd/table.npk".*;
+use "../cmd/settings.npk".*;
+use "../cmd/framing.npk".*;
+use "../cmd/display.npk".*;
+use "../cmd/breaks.npk".*;
+use "../cmd/tape_commands.npk".*;
+use "./tape_store.npk".*;
+use "./task.npk".*;
+use "./place.npk".*;
+use "./handling.npk".*;
+use "./trail.npk".*;
+use "../dwarf/places.npk".*;
+use "../dwarf/scopes.npk".*;
+use "../cmd/running.npk".*;
+use "../source/files.npk".*;
+use "../run/prologue.npk".*;
+use "../front/events.npk".*;
+
+// --- playing for an answer -----------------------------------------------------------------------------------------------------------------
+
+struct:Tour = {
+    Way:w;                       // `w.here` is where the program stands while this goes on, and `w.good` says whether all went well
+    bool:plays;                  // that's in the past
+    Counts:was;                  // the user's stops, which rest
+    int64:own;                   // the first row of our own ones, and of their places
+    int64:own_places;
+    List<int64>:met;             // the stops that stood where it stands
+    Going_:stood;                // why the program stopped where it stands, and what was chosen there
+    FrameId:chosen;
+    int64:folded_;
+    bool:has_from;               // it's about a variable of a function, whose call begins at `from_`
+    Stand:from_;
+    bool:ended;                  // the part that's played is over, with a stop at its very end
+    int64:section;               // the last event in front of a stop, and how many stops there were since then
+    int64:next;
+    int64:times;
+};
+func:tour_begins = Tour(Desk->:d) never fails {
+    bool:plays = raw is_playing(d);
+    FrameId:chosen = d.s.here_frame;
+    Going_:stood = raw keep_going(d);
+    List<int64>:met = raw list_init::<int64>(2i64);
+    for (int64:i in 0i64...d.run.met.count) { drop list_push(@met, d.run.met[i]); }
+    Way:w = raw way_from_here(d);
+    Tour:t = Tour{ w: w, met: move(met), plays: plays, was: raw counts_now(d), own: d.s.stops.count, own_places: d.s.locations.count, stood: move(stood), chosen: chosen, folded_: d.run.hidden_folded,
+                   has_from: false, from_: NOWHERE, ended: false, section: 0i64, next: 0i64 - 1i64, times: 0i64 };
+    for (int64:i in 1i64...d.s.stops.count) { if (d.s.stops[i].number > 0i64) { d.s.stops[i].enabled = false; } }
+    d.run.asks = true;
+    d.run.unsaid = "";
+    pass t;
+};
+// Our own stops are gone, and the user's are there again. With `stays` the program stands where it stood, and else where it is now.
+func:tour_ends = NIL(Desk->:d, Tour->:t, bool:stays) never fails {
+    for (int64:i in t.own...d.s.stops.count) { if (d.s.stops[i].number > 0i64 || d.s.stops[i].number == LEFT) { drop delete_stop(d, i); } }
+    while (d.s.stops.count > t.own) decreases d.s.stops.count { if (d.s.stops[d.s.stops.count - 1i64].number != 0i64) { break; } discard(raw list_pop(@d.s.stops)); }
+    while (d.s.locations.count > t.own_places) decreases d.s.locations.count { if (d.s.locations[d.s.locations.count - 1i64].stop.i != 0i64) { break; } discard(raw list_pop(@d.s.locations)); }
+    drop counts_back(d, @t.was, false);
+    d.run.asks = false;
+    d.run.fresh = false;
+    drop way_ends(d, @t.w);
+    drop leave_here(d, t.w.here, !stays);
+    if (t.has_from && t.from_.process != 0i64 && t.from_.process != d.g.tape.player) { drop end_copy(@d.g.live, t.from_.process); }
+    drop list_clear(@d.run.met);
+    if (d.run.unsaid.len > 0i64) { drop warn(d, string_concat("Where the condition can't be worked out, it counts as false: ", raw copy_of(d.run.unsaid))); d.run.unsaid = ""; }
+    if (!stays) { drop forget_hits(d); d.run.why = Why.Step; pass NIL; }
+    for (int64:i in 0i64...t.met.count) { drop list_push(@d.run.met, t.met[i]); }
+    d.run.why = Why.Trap;
+    drop restore_going(d, @t.stood);
+    d.run.why = t.stood.why;
+    d.run.hidden_folded = t.folded_;
+    if (t.chosen.i > 0i64) { if (raw has_frame(d, t.chosen.i - 1i64)) { d.s.here_frame = t.chosen; } }
+    pass NIL;
+};
+// It couldn't be played, or somebody doesn't want to wait any longer.
+func:tour_fails = NIL(Desk->:d, Tour->:t) never fails {
+    bool:quit = d.run.tape_news == TAPE_QUIT || (raw asked_for(d.asked)) != 0i64;
+    string:why = raw copy_of(string_from_bytes(d.g.tape.stopped_for.ptr, d.g.tape.stopped_for.len));
+    drop tour_ends(d, t, true);
+    if (quit) { drop nothing_asked(d.asked); drop wrong(d, Code.CliWords, "Quit"); pass NIL; }
+    drop wrong(d, Code.TapeAstray, string_concat(is (why.len > 0i64) : "The recording doesn't play as it was made: " : "The recording can't be played", why));
+    pass NIL;
+};
+// Another part of the way, up to `to`. With `fresh` a breakpoint counts where it begins.
+func:tour_goes = bool(Desk->:d, Tour->:t, Stand:from_, Stand:to, bool:fresh) never fails {
+    t.ended = false;
+    if (!(raw play_from(@d.g.live, @d.g.tape, from_, to))) { t.w.good = false; pass false; }
+    drop another_plays(d);
+    d.run.fresh = fresh;
+    pass true;
+};
+#[derive(Copy)]
+enum:Met = { Stops; Ends; Breaks; };
+// On to the next of our own stops, or to the end of this part of the way.
+func:tour_on = Met(Desk->:d, Tour->:t) never fails {
+    if (t.ended) { pass Met.Ends; }
+    int64:said = d.out.len;
+    Met:met = Met.Breaks;
+    d.held = d.held + 1i64;
+    d.run.looks_back = true;
+    // ends at the other place, or where it was to stop
+    while (true) unbounded {
+        d.run.crossed = false;
+        drop let_run(d, false, false);
+        if (d.failed || d.run.why == Why.Ended || d.run.tape_news == TAPE_QUIT || (raw asked_for(d.asked)) != 0i64) { break; }
+        if (d.run.why == Why.Tape) {
+            if (d.run.tape_news != TAPE_END) { break; }
+            t.ended = true;
+            met = is (d.run.crossed) : Met.Stops : Met.Ends;
+            if (met == Met.Ends) { uint64:pc = raw register_of(d, d.s.here_thread, RIP); if (raw wants_trap(d, d.s.here_thread, pc)) { if (raw hit_at(d, pc)) { met = Met.Stops; } } }
+            break;
+        }
+        if (d.run.why == Why.Place && d.run.hits.count > 0i64) { drop settle_all(d); met = Met.Stops; break; }
+    }
+    d.held = d.held - 1i64;
+    d.run.looks_back = false;
+    drop buf_truncate(@d.out, said);
+    if (met == Met.Breaks) { t.w.good = false; }
+    if (met == Met.Stops) {
+        if (d.g.tape.next != t.next || d.g.tape.section != t.section) { t.times = 0i64; t.section = d.g.tape.section; t.next = d.g.tape.next; }
+        t.times = t.times + 1i64;
+    }
+    pass met;
+};
+func:last_part = int64(Desk->:d) never fails { pass d.g.tape.sections.count - 1i64; };
+// The player becomes a place of its own, to come back to.
+func:player_stays = Stand(Desk->:d) never fails {
+    drop settle_all(d);
+    Tape->:x = @d.g.tape;
+    pass Stand{ process: raw copy_of_task(@d.g.live, x, x.player), section: x.section, next: x.next, exact: false, state: raw state_now(x) };
+};
+// A stop of our own at an address.
+func:own_break = int64(Desk->:d, uint64:at) never fails {
+    drop list_push(@d.s.stops, Stop{ number: d.s.last_stop_number + 1i64, kind: StopKind.Break, afterwards: Afterwards.Keep, enabled: true, waits: false, place: NO_NAME, condition: NO_NAME, commands: NO_NAME, only_thread: 0i64, only_inferior: 0i64,
+                                     ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 1i64 });
+    drop list_push(@d.s.locations, Location{ stop: StopId{ i: d.s.stops.count - 1i64 }, address: at, enabled: true, inserted: false, fits: false, unfit: false, covered: 0u8, slot: 0i8 - 1i8,
+                                             inferior: raw inferior_number(d), line: 0i64, file: NO_NAME, function: NO_DIE, resolver: false });
+    pass d.s.stops.count - 1i64;
+};
+func:is_met = bool(Desk->:d, int64:row) never fails { for (int64:i in 0i64...d.run.hits.count) { if (d.run.hits[i] == row) { pass true; } } pass false; };
+
+// --- places with a name ---------------------------------------------------------------------------------------------------------------------
+
+func:place_words = string(int64:next, int64:count) never fails { pass string_concat(raw numbered("", next), raw numbered(".", count)); };
+// The name of a place. It keeps the one that it has.
+func:name_place = string(Desk->:d, NamedPlace:given) never fails {
+    Tape->:x = @d.g.tape;
+    int64:most = 0i64;
+    for (int64:i in 0i64...x.named.count) {
+        NamedPlace:n = x.named[i];
+        if (n.next != given.next) { continue; }
+        bool:same_ = n.how == given.how && n.how != ComesBy.Copied && n.section == given.section && n.at == given.at && n.sp == given.sp && n.times == given.times && n.what == given.what;
+        if (same_) { pass raw place_words(n.next, n.count); }
+        if (n.count > most) { most = n.count; }
+    }
+    NamedPlace:n = given;
+    n.count = most + 1i64;
+    drop list_push(@x.named, n);
+    pass raw place_words(n.next, n.count);
+};
+func:place_by = NamedPlace(ComesBy:how, int64:section, int64:next) pure never fails { pass NamedPlace{ section: section, next: next, count: 0i64, how: how, at: 0u64, sp: 0u64, times: 0i64, what: 0i64, process: 0i64, state: 0i64 }; };
+func:place_passed = NamedPlace(int64:section, int64:next, uint64:at, uint64:sp, int64:times) pure never fails { NamedPlace:n = raw place_by(ComesBy.Passing, section, next); n.at = at; n.sp = sp; n.times = times; pass n; };
+// Who can play up to right behind the event in front of a place.
+func:before_event = Stand(Tape->:x, int64:section, int64:next) never fails { pass raw stand_of_copy(x, raw copy_before(x, section, is (next > x.sections[section].first) : next - 1i64 : next)); };
+// Whether the registers of a process are those right behind an event. No program has the same ones there once more without another event.
+func:is_behind = bool(Desk->:d, int64:process, int64:section, int64:next) never fails {
+    Tape->:x = @d.g.tape;
+    if (next <= x.sections[section].first) { pass false; }
+    TapeEvent:e = x.events[next - 1i64];
+    if (e.after == 0i64) { pass false; }
+    Block:b = raw block_new(256i64);
+    bool:yes = (raw get_regs(process, b)) && (raw same_regs(b, raw regs_in(e.after)));
+    drop block_free(@b);
+    pass yes;
+};
+func:player_is_at = bool(Desk->:d, uint64:at, uint64:sp) never fails { Block:b = raw regs_now(@d.g.tape); pass (raw get64(b, U_RIP)) == at && (sp == 0u64 || (raw get64(b, U_RSP)) == sp); };
+// For which time since the last event the program is at the address where somebody stands. -1 if that can't be played.
+func:times_to = int64(Desk->:d, Stand:here, uint64:at, uint64:sp) never fails {
+    Tape->:x = @d.g.tape;
+    if (raw is_behind(d, here.process, here.section, here.next)) { pass 1i64; }
+    if (!(raw play_from(@d.g.live, x, raw before_event(x, here.section, here.next), here))) { pass 0i64 - 1i64; }
+    if (!(raw up_to_event(@d.g.live, x, here.next))) { pass 0i64 - 1i64; }
+    int64:n = is (raw player_is_at(d, at, sp)) : 1i64 : 0i64;
+    int64:m = raw passes(@d.g.live, x, at, sp, 0i64);
+    pass is (m < 0i64) : 0i64 - 1i64 : n + m + 1i64;
+};
+// The player goes to a place by how often the program has come by.
+func:goes_by_passing = bool(Desk->:d, NamedPlace:n) never fails {
+    Tape->:x = @d.g.tape;
+    if (!(raw play_from(@d.g.live, x, raw before_event(x, n.section, n.next), raw end_of_part(x, n.section)))) { pass false; }
+    if (!(raw up_to_event(@d.g.live, x, n.next))) { pass false; }
+    int64:left_ = n.times - (is (raw player_is_at(d, n.at, n.sp)) : 1i64 : 0i64);
+    if (left_ <= 0i64) { pass left_ == 0i64; }
+    int64:m = raw passes(@d.g.live, x, n.at, n.sp, left_);
+    if (x.next != n.next) { pass false; }
+    // Where this part of the tape ends nobody comes by, but stands
+    pass m == left_ || (m == left_ - 1i64 && (raw player_is_at(d, n.at, n.sp)));
+};
+func:goes_to_named = bool(Desk->:d, Tour->:t, NamedPlace:n) never fails {
+    Tape->:x = @d.g.tape;
+    if (n.how == ComesBy.Copied) { pass raw play_from(@d.g.live, x, Stand{ process: n.process, section: n.section, next: n.next, exact: false, state: n.state }, NOWHERE); }
+    if (n.how == ComesBy.Beginning) { pass raw play_from(@d.g.live, x, raw first_of_part(d, n.section), NOWHERE); }
+    if (n.how == ComesBy.Passing) { pass raw goes_by_passing(d, n); }
+    AskedValue:a = d.run.asked[n.what];
+    discard(raw own_watch(d, a));
+    Stand:from_ = raw before_event(x, n.section, n.next);
+    bool:by_call = a.is_local && a.from_.how == ComesBy.Passing && a.from_.section == n.section && a.from_.next >= from_.next;
+    if (by_call) {
+        // Nothing counts that was in its place before the function was called
+        if (!(raw goes_by_passing(d, a.from_))) { pass false; }
+        from_ = raw player_stays(d);
+        if (from_.process == 0i64) { pass false; }
+    }
+    bool:good = raw tour_goes(d, t, from_, raw end_of_part(x, n.section), false);
+    // ends with this part of the tape
+    while (good) unbounded {
+        if ((raw tour_on(d, t)) != Met.Stops || t.next > n.next) { good = false; break; }
+        if (t.next == n.next && t.times == n.times) { break; }
+    }
+    if (by_call) { drop end_copy(@d.g.live, from_.process); }
+    pass good;
+};
+// The program itself stands at the end, and goes on from there.
+func:maybe_the_program = NIL(Desk->:d) never fails {
+    Tape->:x = @d.g.tape;
+    if (x.mode != TapeMode.Plays || x.file.len > 0i64 || x.section != (raw last_part(d)) || x.next != x.events.count || (raw state_now(x)) != 0i64) { pass NIL; }
+    drop settle_all(d);
+    if (!(raw same_state(@d.g.live, x, x.player, x.task))) { pass NIL; }
+    drop back_to_the_program(@d.g.live, x);
+    drop another_plays(d);
+    pass NIL;
+};
+
+// The program stands where the answer is. Editors look at it anew then.
+func:stands_there_now = NIL(Desk->:d) never fails { drop maybe_the_program(d); drop tell_running(d); pass NIL; };
+func:tell_when = NIL(Desk->:d) never fails {
+    if (!(raw needs_tape(d))) { pass NIL; }
+    Tape->:x = @d.g.tape;
+    bool:plays = raw is_playing(d);
+    Tour:t = raw tour_begins(d);
+    Stand:here = t.w.here;
+    string:name = "";
+    bool:begins_ = false;
+    int64:first = x.sections[here.section].first;
+    if (plays && d.run.stands_at.len > 0i64 && d.run.stands_goes == x.goes) { name = raw copy_of(string_from_bytes(d.run.stands_at.ptr, d.run.stands_at.len)); }
+    else if (here.state != 0i64) {
+        // Amid a system call, or where a signal is about to come. Only somebody who stands there can say so
+        for (int64:i in 0i64...x.named.count) {
+            NamedPlace:n = x.named[i];
+            if (name.len == 0i64 && n.how == ComesBy.Copied && n.section == here.section && n.next == here.next && n.state == here.state) { if (raw same_state(@d.g.live, x, n.process, here.process)) { name = raw place_words(n.next, n.count); } }
+        }
+        if (name.len == 0i64) {
+            NamedPlace:n = raw place_by(ComesBy.Copied, here.section, here.next);
+            n.state = here.state;
+            n.process = is (here.process == x.task) : raw copy_of_program(@d.g.live, x) : raw copy_of_task(@d.g.live, x, here.process);
+            if (n.process == 0i64) { t.w.good = false; } else { name = raw name_place(d, n); }
+        }
+    }
+    else if (raw is_behind(d, here.process, here.section, here.next)) { name = raw place_words(here.next, 0i64); }
+    else {
+        if (here.next == first) { begins_ = raw same_state(@d.g.live, x, (raw first_of_part(d, here.section)).process, here.process); }
+        if (begins_ && here.section == 0i64) { name = "0.0"; }
+        else if (begins_) { name = raw name_place(d, raw place_by(ComesBy.Beginning, here.section, here.next)); }
+        else {
+            uint64:pc = raw register_of(d, d.s.here_thread, RIP);
+            int64:times = raw times_to(d, here, pc, 0u64);
+            if (times < 0i64) { t.w.good = false; } else { name = raw name_place(d, raw place_passed(here.section, here.next, pc, 0u64, times)); }
+        }
+    }
+    if (!t.w.good) { drop tour_fails(d, @t); pass NIL; }
+    int64:all = x.events.count;
+    drop tour_ends(d, @t, true);
+    if (raw same(name, "0.0")) { begins_ = true; }
+    drop say(d, "The program stands at ");
+    drop say(d, name);
+    if (begins_ && here.section == 0i64) { drop say_line(d, ", where the recording begins."); }
+    else if (!plays) { drop say_line(d, ", where the recording ends."); }
+    else if (all == 0i64) { drop say_line(d, "."); }
+    else { drop say(d, ", behind "); drop say_number(d, here.next); drop say(d, " of "); drop say_number(d, all); drop say_line(d, is (all == 1i64) : " event." : " events."); }
+    pass NIL;
+};
+// With another word than EVENT.COUNT it's short for `goto-bookmark`.
+func:goto_place = NIL(Desk->:d, string:words) never fails {
+    int64:point = raw find_byte(words, 46u8, 0i64);
+    Number:a = raw digits(words, 0i64, 10u64);
+    Number:b = raw digits(words, point + 1i64, 10u64);
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (a place in the recording such as 4.2, or a bookmark)."); pass NIL; }
+    if (point < 1i64 || a.len == 0i64) { drop goto_bookmark(d, words); pass NIL; }
+    if (!a.good || !b.good || a.len != point || b.len != words.len - point - 1i64) { drop wrong_name(d, Code.CliWords, "A place in the recording has a name such as 4.2, and not ", words, "."); pass NIL; }
+    if (!(raw needs_tape(d))) { pass NIL; }
+    Tape->:x = @d.g.tape;
+    if (a.value > (x.events.count =>! uint64)) {
+        drop wrong_name(d, Code.TapeNone, "There's no place ", words, string_concat(raw numbered(". The recording has ", x.events.count), is (x.events.count == 1i64) : " event." : " events."));
+        pass NIL;
+    }
+    int64:next = a.value =>! int64;
+    NamedPlace:n = raw place_by(ComesBy.Beginning, 0i64, 0i64);
+    bool:found = b.value == 0u64;
+    for (int64:i in 0i64...x.named.count) { if (!found && x.named[i].next == next && (x.named[i].count =>! uint64) == b.value) { found = true; n = x.named[i]; } }
+    if (!found) { drop wrong_name(d, Code.TapeNone, "No place has been called ", words, " so far."); pass NIL; }
+    Tour:t = raw tour_begins(d);
+    bool:good = true;
+    if (b.value == 0u64 && next > 0i64) {
+        // Right behind the event. It belongs to the part that has it, and not to the one that begins there
+        int64:section = 0i64;
+        for (int64:i in 0i64...x.sections.count) { if (x.sections[i].first < next) { section = i; } }
+        good = raw play_from(@d.g.live, x, raw before_event(x, section, next), raw end_of_part(x, section));
+        if (good) { good = raw up_to_event(@d.g.live, x, next); }
+    }
+    else { good = raw goes_to_named(d, @t, n); }
+    if (!good) { t.w.good = false; drop tour_fails(d, @t); pass NIL; }
+    drop tour_ends(d, @t, false);
+    drop stands_there_now(d);
+    d.run.stands_at = raw place_words(next, b.value =>! int64);
+    d.run.stands_goes = x.goes;
+    drop show_place(d);
+    pass NIL;
+};
+
+// --- values --------------------------------------------------------------------------------------------------------------------------------------
+
+// The frame that has some memory among its own, or 0. Frames lie close together, each from where the one further in ends.
+func:frame_with = int64(Desk->:d, uint64:address) never fails {
+    uint64:low = (raw register_of(d, d.s.here_thread, RSP)) -% 128u64;
+    if (address < low) { pass 0i64; }
+    int64:level = 0i64;
+    while (raw has_frame(d, level)) unbounded {                // the stack has an end
+        int64:row = d.frames[level + 1i64].physical;
+        uint64:cfa = d.frames[row].cfa;
+        if (!d.frames[row].has_cfa || cfa < low || cfa -% low > 1073741824u64) { pass 0i64; }
+        if (address < cfa) { pass row; }
+        low = cfa;
+        level = level + 1i64;
+    }
+    pass 0i64;
+};
+// Reads what a question is about. What has a place in memory is that place from then on, and anything else the expression.
+func:ask_value = bool(Desk->:d, string:words, AskedValue->:a) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (expression to compute)."); pass false; }
+    Scene:s = raw scene_here(d);
+    if (d.failed) { pass false; }
+    Mark:m = raw values_mark(d);
+    Tree:tree = raw read_expression(d, words, 0i64, s, false);
+    if (d.failed) { pass false; }
+    ValueId:v = raw worked(d, @tree, tree.root, false);
+    bool:by_place = false;
+    if (!d.failed) { if (raw fetched(d, v)) { Value:x = d.s.values[v.i]; by_place = x.whereabouts == Whereabouts.Memory && x.bit_len <= 0i32; } }
+    // What can't be read here may have been there earlier. Anything else that's wrong is told below
+    d.failed = false;
+    drop values_drop(d, m);
+    DieRef:block = is (by_place) : NO_DIE : raw block_of_words(d, words, 0i64);
+    if (d.failed) { pass false; }
+    Watched:w = raw no_watched();
+    WatchHow:how = raw prepare_watch(d, words, 0i64, by_place, block, @w);
+    if (how == WatchHow.Refused) { pass false; }
+    NameId:own = raw set_stop_text(d, words);
+    a.watched = w;
+    a.words = own;
+    a.by_steps = how != WatchHow.ByProcessor || (raw number_of(d, S_CAN_USE_HW_WATCHPOINTS)) == 0i64;
+    a.is_local = false;
+    int64:row = 0i64;
+    if (by_place) { row = raw frame_with(d, w.address); }
+    else if (w.local) { int64:level = 0i64; while (raw has_frame(d, level)) unbounded { int64:r = d.frames[level + 1i64].physical; if (d.frames[r].cfa == w.cfa) { row = r; break; } level = level + 1i64; } }          // the stack has an end
+    if (row == 0i64) { pass true; }
+    if (d.s.frames[row].function == 0u64 || !d.frames[row].has_cfa) { pass true; }
+    a.is_local = true;
+    a.cfa = d.frames[row].cfa;
+    a.from_ = raw place_passed(0i64, 0i64, d.s.frames[row].function, d.frames[row].cfa -% 8u64, 0i64);
+    a.home = 0u64;
+    FrameMore:up = raw no_frame_more();
+    if (raw step_out(d, row, @up)) { RegSaid:back = raw kept_value(d, @up, RIP); if (back.good) { a.home = back.value; } }
+    pass true;
+};
+// Something of our own is watched. The answer is its row among all that is.
+func:own_watch = int64(Desk->:d, AskedValue:a) never fails {
+    drop list_push(@d.s.stops, Stop{ number: d.s.last_stop_number + 1i64, kind: is (a.by_steps) : StopKind.WatchSteps : StopKind.Watch, afterwards: Afterwards.Keep, enabled: true, waits: false, place: a.words, condition: NO_NAME, commands: NO_NAME,
+                                     only_thread: 0i64, only_inferior: 0i64, ignore: 0i64, enable_count: 0i64, hits: 0i64, first_location: LocationId{ i: d.s.locations.count }, location_count: 0i64 });
+    Watched:w = a.watched;
+    w.stop = d.s.stops.count - 1i64;
+    w.by = d.s.here_thread;
+    w.bytes = NO_BLOCK;
+    w.len = 0i64;
+    w.first_place = 0i64;
+    w.place_count = 0i64;
+    drop list_push(@d.run.watches, w);
+    int64:i = d.run.watches.count - 1i64;
+    drop learn_value(d, i);
+    pass i;
+};
+// Where the call of the function begins whose variable it is. Without one on the tape it's all about the whole recording.
+func:find_call = NIL(Desk->:d, AskedValue->:a, Tour->:t) never fails {
+    if (!a.is_local) { pass NIL; }
+    Tape->:x = @d.g.tape;
+    Stand:to = t.w.here;
+    bool:found = false;
+    // It may have begun just now
+    uint64:pc = raw register_of(d, d.s.here_thread, RIP);
+    if (pc == a.from_.at && (raw register_of(d, d.s.here_thread, RSP)) == a.from_.sp) { found = raw play_from(@d.g.live, x, to, NOWHERE); }
+    // Each round looks at one part of the tape
+    while (!found) unbounded {
+        if (raw last_time_at(@d.g.live, x, to, a.from_.at, a.from_.sp)) { found = true; break; }
+        if (to.section == 0i64) { break; }
+        to = raw end_of_part(x, to.section - 1i64);
+    }
+    if (found) {
+        t.from_ = raw player_stays(d);
+        t.has_from = t.from_.process != 0i64;
+        if (!t.has_from) { t.w.good = false; pass NIL; }
+        a.from_.section = t.from_.section;
+        a.from_.next = t.from_.next;
+        a.from_.times = raw times_to(d, t.from_, a.from_.at, a.from_.sp);
+        if (a.from_.times < 0i64) { t.w.good = false; }
+    }
+    else { a.from_ = raw place_by(ComesBy.Beginning, 0i64, 0i64); }
+    drop another_plays(d);
+    pass NIL;
+};
+func:kept_text = string(Desk->:d, int64:i) never fails {
+    Buf:o = raw buf_new();
+    d.uncoloured = true;
+    drop put_kept(d, @o, d.run.watches[i]);
+    d.uncoloured = false;
+    pass raw buf_take(@o);
+};
+// Whether the value is what it was, as the bytes in a block say.
+struct:Was = { Block:bytes; int64:len; bool:readable; };
+func:value_was = Was(Desk->:d, int64:i) never fails {
+    Watched:w = d.run.watches[i];
+    Was:x = Was{ bytes: raw block_new(w.len + 16i64), len: w.len, readable: w.readable };
+    if (w.readable) { drop block_copy(x.bytes, 0i64, w.bytes, 0i64, w.len); }
+    pass x;
+};
+func:is_as_it_was = bool(Desk->:d, int64:i, Was->:x) never fails {
+    Watched:w = d.run.watches[i];
+    if (w.readable != x.readable) { pass false; }
+    if (!w.readable) { pass true; }
+    if (w.len != x.len) { pass false; }
+    for (int64:k in 0i64...w.len) { if ((raw get8(w.bytes, k)) != (raw get8(x.bytes, k))) { pass false; } }
+    pass true;
+};
+// The player stands somewhere else, and that's what is known of the value now.
+func:look_there = NIL(Desk->:d, int64:i) never fails { drop another_plays(d); drop learn_value(d, i); d.run.watches[i].is_old = false; pass NIL; };
+
+#[derive(Copy)]
+enum:Change = { Never; ByProgram; ByHand; Astray; };
+// The player goes to right in front of the last change between the beginning of all this and `given`.
+func:last_change = Change(Desk->:d, Tour->:t, int64:i, Stand:given) never fails {
+    Tape->:x = @d.g.tape;
+    Stand:to = given;
+    int64:row = raw copy_before(x, to.section, to.next);
+    // ends with the first copy, or with the call of the function
+    while (row >= 0i64) decreases row + 1i64 {
+        Stand:from_ = raw stand_of_copy(x, row);
+        bool:is_first = false;
+        if (t.has_from) { if (from_.section < t.from_.section || (from_.section == t.from_.section && from_.next <= t.from_.next)) { from_ = t.from_; is_first = true; } }
+        if (from_.section != to.section) {
+            // Between two parts of the tape the debugger has changed the program
+            if (!(raw play_from(@d.g.live, x, raw first_of_part(d, to.section), NOWHERE))) { pass Change.Astray; }
+            drop look_there(d, i);
+            Was:behind = raw value_was(d, i);
+            to = raw end_of_part(x, to.section - 1i64);
+            if (!(raw play_from(@d.g.live, x, to, NOWHERE))) { drop block_free(@behind.bytes); pass Change.Astray; }
+            drop look_there(d, i);
+            bool:same_ = raw is_as_it_was(d, i, @behind);
+            drop block_free(@behind.bytes);
+            if (!same_) { pass Change.ByHand; }
+            if (from_.section != to.section) { continue; }
+        }
+        bool:is_here = from_.next == to.next && (raw same_state(@d.g.live, x, from_.process, to.process));
+        if (!is_here) {
+            if (raw last_stop(d, @t.w, from_, false, to, false)) { drop look_there(d, i); pass Change.ByProgram; }
+            if (!t.w.good) { pass Change.Astray; }
+        }
+        if (is_first) { pass Change.Never; }
+        to = from_;
+        row = (raw copy_row(d, from_.process)) - 1i64;
+    }
+    pass Change.Never;
+};
+func:is_call_next = bool(Desk->:d) never fails {
+    Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+    if ((raw code_at(d, raw register_of(d, d.s.here_thread, RIP), b)) < 2i64) { pass false; }
+    pass (raw get8(b, 0i64)) == 15u8 && (raw get8(b, 1i64)) == 5u8;
+};
+func:last_write = NIL(Desk->:d, string:words) never fails {
+    if (!(raw needs_tape(d))) { pass NIL; }
+    AskedValue:a = raw nothing_asked_for();
+    if (!(raw ask_value(d, words, @a))) { pass NIL; }
+    string:function = is (a.is_local) : raw function_at_start(d, a.from_.at) : "";
+    Tour:t = raw tour_begins(d);
+    int64:i = raw own_watch(d, a);
+    string:now = raw kept_text(d, i);
+    drop find_call(d, @a, @t);
+    Change:c = is (t.w.good) : raw last_change(d, @t, i, t.w.here) : Change.Astray;
+    if (c == Change.Astray) { drop tour_fails(d, @t); pass NIL; }
+    if (c == Change.Never) {
+        bool:by_call = t.has_from;
+        bool:was_there = d.run.watches[i].readable;
+        drop tour_ends(d, @t, true);
+        drop say(d, words);
+        if (!was_there) { drop say(d, " hasn't been readable since "); now = ""; }
+        else { drop say(d, is (raw contains_line(now)) : " has had this value since " : " has been "); if (!(raw contains_line(now))) { drop say(d, now); drop say(d, " since "); } }
+        if (by_call) { drop say(d, function); drop say(d, " was called"); } else { drop say(d, "the recording began"); }
+        if (raw contains_line(now)) { drop say_line(d, ":"); drop say_line(d, now); } else { drop say_line(d, "."); }
+        pass NIL;
+    }
+    string:before = raw kept_text(d, i);
+    bool:readable = d.run.watches[i].readable;
+    drop tour_ends(d, @t, false);
+    drop stands_there_now(d);
+    string:who = is (c == Change.ByHand) : "it was changed by hand to" : is (raw is_call_next(d)) : "the system call makes it" : "the next instruction makes it";
+    drop say(d, words);
+    if ((raw contains_line(now)) || (raw contains_line(before))) {
+        drop say_line(d, " here:");
+        drop say_line(d, before);
+        drop say(d, is (c == Change.ByHand) : "It was changed by hand to" : is (raw is_call_next(d)) : "The system call makes it" : "The next instruction makes it");
+        drop say_line(d, ":");
+        drop say_line(d, now);
+    } else {
+        if (readable) { drop say(d, " is "); drop say(d, before); drop say(d, " here, and "); } else { drop say(d, " can't be read here, and "); }
+        drop say(d, who);
+        drop say(d, " ");
+        drop say(d, now);
+        drop say_line(d, ".");
+    }
+    drop show_place(d);
+    pass NIL;
+};
+func:contains_line = bool(string:t) never fails { pass (raw find_byte(t, 10u8, 0i64)) >= 0i64; };
+func:nothing_asked_for = AskedValue() never fails {
+    pass AskedValue{ watched: raw no_watched(), words: NO_NAME, by_steps: false, is_local: false, from_: raw place_by(ComesBy.Beginning, 0i64, 0i64), home: 0u64, cfa: 0u64 };
+};
+func:function_at_start = string(Desk->:d, uint64:at) never fails {
+    FunctionRow:f = raw function_here(d, raw here_at(d, at));
+    if (f.entry.of.i != 0i64) { pass raw function_known_as(d, f.entry, false); }
+    Named:n = raw symbol_at(@d.s, @d.f, at, true);
+    pass is (n.symbol.i == 0i64) : "the function" : raw known_as(d, n, false);
+};
+// Where the instruction is that has just changed something, for memory at `address`.
+func:changed_by = uint64(Desk->:d, uint64:address) never fails {
+    if (d.run.came_from != 0u64) { pass d.run.came_from; }
+    uint64:pc = raw register_of(d, d.s.here_thread, RIP);
+    Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
+    // One that repeats itself stands where it is until it's done
+    if ((raw code_at(d, pc, b)) > 0i64) {
+        Insn:x = raw decode(b, 0i64, 16i64);
+        uint8:c = is (x.good) : raw get8(b, x.opcode_at) : 0u8;
+        if (x.good && x.repeats != 0u8 && (c == 164u8 || c == 165u8 || c == 170u8 || c == 171u8 || c == 108u8 || c == 109u8)) { if (address -% ((raw register_of(d, d.s.here_thread, RDI)) -% 16u64) < 32u64) { pass pc; } }
+    }
+    // A call has written where it goes back to
+    uint64:sp = raw register_of(d, d.s.here_thread, RSP);
+    if (address -% (sp -% 7u64) < 15u64) {
+        if ((raw memory(d, sp, b, 0i64, 8i64)) == 8i64) {
+            uint64:home = raw get64(b, 0i64);
+            for (int64:n in 2i64..7i64) {
+                if ((raw code_at(d, home -% (n =>! uint64), b)) < n) { continue; }
+                Insn:x = raw decode(b, 0i64, 16i64);
+                if (x.good && x.len == n && (raw is_call_in(b, n))) { pass home -% (n =>! uint64); }
+            }
+        }
+    }
+    pass pc -% 1u64;
+};
+// `main at calls.c:35`, for a frame.
+func:frame_words = string(Desk->:d, FrameId:f) never fails {
+    Buf:o = raw buf_new();
+    string:name = raw frame_function(d, f);
+    drop put(@o, raw either(name.len > 0i64, name, "??"));
+    FrameLine:at = raw frame_line(d, f);
+    if (at.line > 0i64) { drop put(@o, " at "); drop put(@o, raw frame_file(d, at.file)); drop put_byte(@o, 58u8); drop put_signed(@o, at.line); }
+    pass raw buf_take(@o);
+};
+func:can_be_shown = bool(Desk->:d, int64:file, int64:line) never fails { if (line <= 0i64) { pass false; } pass raw is_open(d, raw open_source(d, file)); };
+// In a library without its source, the line that led there says more.
+func:own_caller = string(Desk->:d) never fails {
+    for (int64:level in 1i64..64i64) {
+        if (!(raw has_frame(d, level))) { pass ""; }
+        FrameLine:at = raw frame_line(d, FrameId{ i: level + 1i64 });
+        if (raw can_be_shown(d, at.file, at.line)) { pass raw frame_words(d, FrameId{ i: level + 1i64 }); }
+    }
+    pass "";
+};
+// `leaf at calls.c:9` for an instruction with this address in it.
+func:written_at = string(Desk->:d, uint64:at) never fails {
+    Here:h = raw here_at(d, at);
+    FunctionRow:f = raw function_here(d, h);
+    DieRef:e = is (f.entry.of.i == 0i64) : NO_DIE : raw folded_function_at(d, f.entry, h.address);
+    string:name = is (e.of.i != 0i64) : raw function_known_as(d, e, false) : "";
+    if (name.len == 0i64) { Named:n = raw symbol_at(@d.s, @d.f, at, true); if (n.symbol.i != 0i64) { name = raw known_as(d, n, false); } }
+    Buf:o = raw buf_new();
+    drop put(@o, raw either(name.len > 0i64, name, "??"));
+    if (h.line.good && h.line.line > 0i64) { drop put(@o, " at "); drop put(@o, raw frame_file(d, h.line.file)); drop put_byte(@o, 58u8); drop put_signed(@o, h.line.line); }
+    if (!(raw can_be_shown(d, h.line.file, is (h.line.good) : h.line.line : 0i64))) { string:from_ = raw own_caller(d); if (from_.len > 0i64) { drop put(@o, ", from "); drop put(@o, from_); } }
+    pass raw buf_take(@o);
+};
+
+struct:ValueRow = { string:place; string:value; string:where_; };
+// The value that's there where a part of the tape begins: at its very beginning, or changed by hand.
+func:value_at_part = NIL(Desk->:d, int64:i, int64:section, Was->:last, bool:is_first, List<ValueRow>->:rows) never fails {
+    drop look_there(d, i);
+    if (!is_first && (raw is_as_it_was(d, i, last))) { pass NIL; }
+    string:name = is (section == 0i64) : "0.0" : raw name_place(d, raw place_by(ComesBy.Beginning, section, d.g.tape.sections[section].first));
+    drop list_push(rows, ValueRow{ place: move(name), value: raw kept_text(d, i), where_: is (is_first) : "where the recording begins" : "by hand" });
+    pass NIL;
+};
+// The row of RunStore.asked for something that's named on the tape from now on.
+func:keep_asked = int64(Desk->:d, AskedValue:a) never fails {
+    if (d.g.tape.named.count == 0i64) { drop list_clear(@d.run.asked); }
+    for (int64:i in 0i64...d.run.asked.count) {
+        AskedValue:b = d.run.asked[i];
+        if (b.words.i == a.words.i && b.watched.fixed_at == a.watched.fixed_at && b.watched.address == a.watched.address && b.watched.type.i == a.watched.type.i && b.by_steps == a.by_steps && b.is_local == a.is_local && b.cfa == a.cfa
+            && (a.watched.fixed_at || b.watched.code_at == a.watched.code_at) && b.from_.section == a.from_.section && b.from_.next == a.from_.next && b.from_.times == a.from_.times && b.from_.at == a.from_.at) { pass i; }
+    }
+    drop list_push(@d.run.asked, a);
+    pass d.run.asked.count - 1i64;
+};
+func:most_rows = int64(Desk->:d) never fails { int64:n = raw number_of(d, S_PRINT_ELEMENTS); pass is (n <= 0i64) : 1i64 << 40i64 : n; };
+func:values = NIL(Desk->:d, string:words) never fails {
+    if (!(raw needs_tape(d))) { pass NIL; }
+    AskedValue:a = raw nothing_asked_for();
+    if (!(raw ask_value(d, words, @a))) { pass NIL; }
+    Tape->:x = @d.g.tape;
+    Tour:t = raw tour_begins(d);
+    int64:i = raw own_watch(d, a);
+    drop find_call(d, @a, @t);
+    int64:what = raw keep_asked(d, a);
+    // A variable of a function is gone when that goes back
+    int64:home = is (a.is_local && a.home != 0u64) : raw own_break(d, a.home) : 0i64 - 1i64;
+    List<ValueRow>:rows = raw list_init::<ValueRow>(8i64);
+    int64:most = raw most_rows(d);
+    int64:now = 0i64 - 1i64;
+    bool:is_over = !t.w.good;
+    bool:is_more = false;
+    Was:last = Was{ bytes: NO_BLOCK, len: 0i64, readable: false };
+    int64:section = is (t.has_from) : t.from_.section : 0i64;
+    // Each round looks at one part of the tape, and at the one where the program stands in two pieces
+    Stand:from_ = is (t.has_from) : t.from_ : raw first_of_part(d, 0i64);
+    bool:passed = false;
+    while (!is_over) unbounded {
+        bool:is_here = !passed && section == t.w.here.section;
+        Stand:to = is (is_here) : t.w.here : raw end_of_part(x, section);
+        if (!(raw tour_goes(d, @t, from_, to, false))) { break; }
+        if (from_.exact) { drop value_at_part(d, i, section, @last, section == 0i64, @rows); }
+        // ends with this piece
+        while (true) unbounded {
+            Met:met = raw tour_on(d, @t);
+            if (met == Met.Breaks) { is_over = true; break; }
+            if (met == Met.Ends) { break; }
+            if (raw is_met(d, home)) { if ((raw register_of(d, d.s.here_thread, RSP)) >= a.cfa) { is_over = true; break; } }
+            if (d.s.stops[d.run.watches[i].stop].number == 0i64) { is_over = true; break; }
+            if (!(raw is_met(d, d.run.watches[i].stop))) { t.times = t.times - 1i64; continue; }
+            if (rows.count >= most) { is_more = true; is_over = true; break; }
+            NamedPlace:n = raw place_by(ComesBy.Changing, t.section, t.next);
+            n.times = t.times;
+            n.what = what;
+            drop list_push(@rows, ValueRow{ place: raw name_place(d, n), value: raw kept_text(d, i), where_: raw written_at(d, raw changed_by(d, is (a.watched.fixed_at) : a.watched.address : 0u64)) });
+        }
+        if (is_here) {
+            passed = true;
+            if (!is_over || is_more) { now = rows.count - 1i64; }
+            if (is_over) { break; }
+            from_ = t.w.here;
+            from_.exact = false;
+            if (t.plays) { continue; }
+        }
+        if (is_over || section >= (raw last_part(d))) { break; }
+        if (last.bytes.len > 0i64) { drop block_free(@last.bytes); }
+        last = raw value_was(d, i);
+        section = section + 1i64;
+        from_ = raw first_of_part(d, section);
+        from_.exact = true;
+    }
+    if (last.bytes.len > 0i64) { drop block_free(@last.bytes); }
+    if (!t.w.good) { drop tour_fails(d, @t); pass NIL; }
+    if (is_more) { if (!passed) { now = 0i64 - 1i64; } }
+    string:still = raw kept_text(d, i);
+    drop tour_ends(d, @t, true);
+    if (rows.count == 0i64) { drop say(d, words); drop say(d, " has had only one value: "); drop say(d, still); drop say_line(d, ""); pass NIL; }
+    int64:wide = 8i64;
+    int64:wide_value = 5i64;
+    for (int64:k in 0i64...rows.count) { if (rows[k].place.len > wide) { wide = rows[k].place.len; } if (rows[k].value.len > wide_value && rows[k].value.len <= 40i64) { wide_value = rows[k].value.len; } }
+    drop value_row(d, "  ", "Position", "Value", "Given", wide, wide_value);
+    for (int64:k in 0i64...rows.count) { drop value_row(d, is (k == now) : "* " : "  ", rows[k].place, rows[k].value, rows[k].where_, wide, wide_value); }
+    if (is_more) { drop say(d, "There are more. `set print elements` says how many are shown.\n"); }
+    pass NIL;
+};
+func:value_row = NIL(Desk->:d, string:mark, string:place, string:value, string:where_, int64:wide, int64:wide_value) never fails {
+    drop put(@d.out, mark);
+    int64:at = d.out.len;
+    drop put(@d.out, place);
+    drop pad(@d.out, at, wide + 2i64);
+    at = d.out.len;
+    drop put(@d.out, value);
+    drop pad(@d.out, at, wide_value);
+    drop put(@d.out, "  ");
+    drop say_line(d, where_);
+    pass NIL;
+};
+
+// --- where something holds -------------------------------------------------------------------------------------------------------------------------
+
+func:holds_now = bool(Desk->:d, int64:i) never fails {
+    Watched:w = d.run.watches[i];
+    if (!w.readable) { pass false; }
+    bool:was = d.failed;
+    d.failed = false;
+    Mark:m = raw values_mark(d);
+    bool:yes = raw is_true(d, raw value_of_bytes(d, w.type, w.bytes, 0i64, w.len));
+    if (d.failed) { yes = false; }
+    drop values_drop(d, m);
+    d.failed = was;
+    pass yes;
+};
+// Whether the call has only just begun whose variable it is: what it was given may not be in its place yet, and there's what was left by others.
+// `behind` is where `break` stops in that function.
+func:only_begins = bool(Desk->:d, AskedValue->:a, uint64:behind) never fails {
+    if (!a.is_local) { pass false; }
+    uint64:pc = raw register_of(d, d.s.here_thread, RIP);
+    if (pc < a.from_.at || pc >= behind) { pass false; }
+    // Another call of the same function may begin, which has a stack of its own
+    drop forget_frames(d);
+    if (!(raw has_frame(d, 0i64))) { pass false; }
+    int64:row = d.frames[1i64].physical;
+    pass !d.frames[row].has_cfa || d.frames[row].cfa == a.cfa;
+};
+func:never_held = NIL(Desk->:d, string:words, bool:by_call) never fails {
+    drop wrong_name(d, Code.TapeNone, "", words, is (by_call) : " never holds between the call of its function and here." : " never holds in the recording.");
+    pass NIL;
+};
+// `first if CONDITION` and `last if CONDITION`. If it has variables of a function, only this call of it counts, up to here.
+func:where_it_holds = NIL(Desk->:d, string:words, bool:last_) never fails {
+    AskedValue:a = raw nothing_asked_for();
+    if (!(raw ask_value(d, words, @a))) { pass NIL; }
+    Tape->:x = @d.g.tape;
+    Tour:t = raw tour_begins(d);
+    int64:i = raw own_watch(d, a);
+    drop find_call(d, @a, @t);
+    Stand:end_ = is (a.is_local) : t.w.here : raw end_of_part(x, raw last_part(d));
+    bool:found = false;
+    uint64:behind = is (a.is_local) : raw after_prologue(d, a.from_.at) : 0u64;
+    if (t.w.good && last_) {
+        Stand:to = end_;
+        bool:is_ours = false;                                  // `to` was made on the way
+        if (!(raw play_from(@d.g.live, x, to, NOWHERE))) { t.w.good = false; }
+        drop look_there(d, i);
+        found = (raw holds_now(d, i)) && !(raw only_begins(d, @a, behind));
+        // Each round goes to the change before
+        while (t.w.good && !found) unbounded {
+            Change:c = raw last_change(d, @t, i, to);
+            if (is_ours) { drop end_copy(@d.g.live, to.process); is_ours = false; }
+            if (c == Change.Astray) { t.w.good = false; }
+            if (c == Change.Astray || c == Change.Never) { break; }
+            found = (raw holds_now(d, i)) && !(raw only_begins(d, @a, behind));
+            if (!found) { to = raw player_stays(d); is_ours = true; if (to.process == 0i64) { t.w.good = false; } }
+        }
+    }
+    else if (t.w.good) {
+        int64:section = is (t.has_from) : t.from_.section : 0i64;
+        Stand:from_ = is (t.has_from) : t.from_ : raw first_of_part(d, 0i64);
+        // What held too early may hold still where the function really begins
+        if (behind > a.from_.at) { discard(raw own_break(d, behind)); }
+        // Each round looks at one part of the tape
+        while (!found && t.w.good) unbounded {
+            if (!(raw tour_goes(d, @t, from_, is (section == end_.section) : end_ : raw end_of_part(x, section), false))) { break; }
+            drop look_there(d, i);
+            found = (raw holds_now(d, i)) && !(raw only_begins(d, @a, behind));
+            while (!found) unbounded { if ((raw tour_on(d, @t)) != Met.Stops) { break; } found = (raw holds_now(d, i)) && !(raw only_begins(d, @a, behind)); }          // ends with this part
+            if (found || section >= end_.section) { break; }
+            section = section + 1i64;
+            from_ = raw first_of_part(d, section);
+        }
+    }
+    bool:by_call = t.has_from;
+    if (!t.w.good) { drop tour_fails(d, @t); pass NIL; }
+    drop tour_ends(d, @t, !found);
+    if (!found) { drop never_held(d, words, by_call); pass NIL; }
+    drop stands_there_now(d);
+    drop show_place(d);
+    pass NIL;
+};
+// `first PLACE [if CONDITION]` and `last …`, as `break` has them.
+func:where_it_comes = NIL(Desk->:d, string:words, bool:last_) never fails {
+    Tape->:x = @d.g.tape;
+    Tour:t = raw tour_begins(d);
+    int64:row = raw make_break(d, words, StopKind.Break, false, true);
+    if (row == 0i64) { bool:was = d.failed; d.failed = false; drop tour_ends(d, @t, true); d.failed = was; pass NIL; }
+    bool:found = false;
+    if (last_) {
+        Stand:to = raw end_of_part(x, raw last_part(d));
+        bool:is_end = true;
+        int64:k = raw copy_before(x, to.section, to.next);
+        // ends with the first copy
+        while (k >= 0i64 && t.w.good) decreases k + 1i64 {
+            Stand:from_ = raw stand_of_copy(x, k);
+            if (from_.section != to.section) { to = raw end_of_part(x, from_.section); }
+            found = raw last_stop(d, @t.w, from_, true, to, is_end);
+            if (found) { break; }
+            is_end = false;
+            to = from_;
+            k = (raw copy_row(d, from_.process)) - 1i64;
+        }
+    }
+    else {
+        for (int64:section in 0i64...x.sections.count) {
+            if (!(raw tour_goes(d, @t, raw first_of_part(d, section), raw end_of_part(x, section), true))) { break; }
+            Met:met = raw tour_on(d, @t);
+            found = met == Met.Stops;
+            if (met != Met.Ends) { break; }
+        }
+    }
+    if (!t.w.good) { drop tour_fails(d, @t); pass NIL; }
+    // Of the folded functions that begin there, the one that was asked for is shown
+    int64:unseen = d.run.hidden_folded;
+    drop tour_ends(d, @t, !found);
+    if (!found) { drop wrong_name(d, Code.TapeNone, "The program never comes to ", words, " in the recording."); pass NIL; }
+    drop stands_there_now(d);
+    drop show_place_within(d, unseen);
+    pass NIL;
+};
+func:first_or_last = NIL(Desk->:d, string:words, bool:last_) never fails {
+    if (!(raw needs_tape(d))) { pass NIL; }
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (a place as for `break`, or `if` with a condition)."); pass NIL; }
+    int64:at = 0i64;
+    bool:by_condition = (raw begins(words, "if(")) || (raw same(raw next_word(words, @at), "if"));
+    if (by_condition) { drop where_it_holds(d, raw copy_of(raw trim(raw from(words, 2i64))), last_); } else { drop where_it_comes(d, words, last_); }
+    pass NIL;
+};
+
+// --- calls -------------------------------------------------------------------------------------------------------------------------------------------
+
+struct:CallRow = { string:place; string:words; string:from_; int64:depth; int64:state; string:gave; };
+fixed int64:CALL_OPEN = 0i64;            // it hasn't come back
+fixed int64:CALL_DONE = 1i64;
+fixed int64:CALL_LEFT = 2i64;            // a jump has led past it
+fixed int64:CALL_FOLDED = 3i64;          // its code is part of its caller, so nothing says when it's over
+#[derive(Copy)]
+struct:OpenRow = { int64:row; uint64:cfa; uint64:home; DieRef:function; TypeId:type; };
+#[derive(Copy)]
+struct:PassedBy = { uint64:at; int64:times; };
+
+func:call_words = string(Desk->:d) never fails {
+    Buf:o = raw buf_new();
+    string:name = raw frame_function(d, FrameId{ i: 1i64 });
+    d.uncoloured = true;
+    drop put(@o, raw either(name.len > 0i64, name, "??"));
+    drop put(@o, " (");
+    drop put_arguments(d, @o, FrameId{ i: 1i64 }, raw way(d, S_PRINT_FRAME_ARGUMENTS), "no");
+    drop put_byte(@o, 41u8);
+    d.uncoloured = false;
+    d.failed = false;
+    pass raw buf_take(@o);
+};
+func:caller_words = string(Desk->:d) never fails {
+    if (!(raw has_frame(d, 1i64))) { pass ""; }
+    if (d.s.frames[2i64].kind == FrameKind.Handler) { pass "a signal"; }
+    pass raw frame_words(d, FrameId{ i: 2i64 });
+};
+func:result_words = string(Desk->:d, OpenRow:c) never fails {
+    if (c.type.i == 0i64) { pass ""; }
+    if (d.s.types[(raw plain_type(d, c.type)).i].kind == TypeKind.Void) { pass ""; }
+    Mark:m = raw values_mark(d);
+    Buf:o = raw buf_new();
+    ValueId:v = raw returned_by(d, c.function, c.type, raw register_of(d, d.s.here_thread, RAX));
+    Look:l = raw look_now(d);
+    d.uncoloured = true;
+    if (!d.failed) { drop put_value(d, @o, v, @l); }
+    d.uncoloured = false;
+    if (d.failed) { d.failed = false; o.len = 0i64; drop put_byte(@o, 63u8); }
+    drop values_drop(d, m);
+    pass raw buf_take(@o);
+};
+func:calls = NIL(Desk->:d, string:words) never fails {
+    if (!(raw needs_tape(d))) { pass NIL; }
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (a function)."); pass NIL; }
+    Tape->:x = @d.g.tape;
+    Tour:t = raw tour_begins(d);
+    int64:own = raw make_break(d, words, StopKind.Break, false, true);
+    if (own == 0i64) { bool:was = d.failed; d.failed = false; drop tour_ends(d, @t, true); d.failed = was; pass NIL; }
+    // How often a place was passed counts for its name, so the condition is looked at only here
+    NameId:condition = d.s.stops[own].condition;
+    d.s.stops[own].condition = NO_NAME;
+    List<CallRow>:rows = raw list_init::<CallRow>(8i64);
+    List<OpenRow>:open_ = raw list_init::<OpenRow>(4i64);
+    List<PassedBy>:by = raw list_init::<PassedBy>(2i64);
+    List<uint64>:homes = raw list_init::<uint64>(2i64);
+    int64:most = raw most_rows(d);
+    bool:is_more = false;
+    int64:section = 0i64;
+    int64:by_next = 0i64 - 1i64;                             // `by` counts behind this event, in this part
+    int64:by_section = 0i64;
+    bool:was_listed = false;                                 // a call that begins right where the part in front ends, and this one begins there too
+    // Each round looks at one part of the tape
+    while (section <= (raw last_part(d)) && !(is_more && open_.count == 0i64)) unbounded {
+        if (!(raw tour_goes(d, @t, raw first_of_part(d, section), raw end_of_part(x, section), true))) { break; }
+        uint64:begins_at = is (was_listed) : raw register_of(d, d.s.here_thread, RIP) : 0u64;
+        uint64:begins_with = raw register_of(d, d.s.here_thread, RSP);
+        was_listed = false;
+        // ends with this part
+        while (true) unbounded {
+            Met:met = raw tour_on(d, @t);
+            if (met == Met.Breaks) { break; }
+            uint64:pc = raw register_of(d, d.s.here_thread, RIP);
+            uint64:sp = raw register_of(d, d.s.here_thread, RSP);
+            bool:is_call = met == Met.Stops && (raw is_met(d, own));
+            if (is_call) {
+                if (by_next != t.next || by_section != section) { drop list_clear(@by); by_next = t.next; by_section = section; }
+                int64:k = 0i64;
+                while (k < by.count) decreases by.count - k { if (by[k].at == pc) { break; } k = k + 1i64; }
+                if (k == by.count) { drop list_push(@by, PassedBy{ at: pc, times: 0i64 }); }
+                by[k].times = by[k].times + 1i64;
+                bool:is_known = pc == begins_at && sp == begins_with;
+                begins_at = 0u64;
+                if (is_known) { was_listed = t.ended; continue; }
+            }
+            // Who comes back here? What jumped on comes back with the one that took its place
+            while (open_.count > 0i64) decreases open_.count {
+                OpenRow:c = open_[open_.count - 1i64];
+                if (c.cfa > sp) { break; }
+                bool:back = pc == c.home && c.cfa == sp;
+                rows[c.row].state = is (back) : CALL_DONE : CALL_LEFT;
+                if (back) { string:gave = raw result_words(d, c); rows[c.row].gave = move(gave); }
+                discard(raw list_pop(@open_));
+            }
+            if (met == Met.Ends || (is_more && open_.count == 0i64)) { break; }
+            if (!is_call) { continue; }
+            if (condition.i != 0i64) {
+                d.s.stops[own].condition = condition;
+                int64:place = 1i64;
+                for (int64:k in 0i64...d.run.hits.count) { if (d.run.hits[k] == own) { place = d.run.hit_places[k]; } }
+                bool:holds = raw condition_holds(d, own, place);
+                d.s.stops[own].condition = NO_NAME;
+                if (!holds) { continue; }
+            }
+            // Whether those that are open come back is still to be seen
+            if (rows.count >= most) { is_more = true; d.s.stops[own].enabled = false; if (open_.count == 0i64) { break; } continue; }
+            drop hide_folded(d);
+            if (!(raw has_frame(d, 0i64))) { t.w.good = false; break; }
+            int64:physical = d.frames[1i64].physical;
+            bool:folded = physical > 1i64;
+            uint64:cfa = d.frames[physical].cfa;
+            // A jump may have led out of some
+            while (open_.count > 0i64) decreases open_.count { OpenRow:c = open_[open_.count - 1i64]; if (c.cfa >= cfa) { break; } rows[c.row].state = CALL_LEFT; discard(raw list_pop(@open_)); }
+            int64:times = 1i64;
+            for (int64:k in 0i64...by.count) { if (by[k].at == pc) { times = by[k].times; } }
+            string:name = raw name_place(d, raw place_passed(t.section, t.next, pc, 0u64, times));
+            drop list_push(@rows, CallRow{ place: move(name), words: raw call_words(d), from_: raw caller_words(d), depth: open_.count, state: is (folded) : CALL_FOLDED : CALL_OPEN, gave: "" });
+            was_listed = t.ended;
+            if (folded || !d.frames[1i64].has_cfa) { continue; }
+            FrameMore:up = raw no_frame_more();
+            if (!(raw step_out(d, 1i64, @up))) { continue; }
+            RegSaid:back = raw kept_value(d, @up, RIP);
+            if (!back.good || back.value == 0u64) { continue; }
+            DieRef:function = d.s.frames[1i64].entry;
+            TypeId:type = is (function.of.i == 0i64) : NO_TYPE : d.s.types[(raw plain_type(d, raw type_of(d, function))).i].target;
+            drop list_push(@open_, OpenRow{ row: rows.count - 1i64, cfa: cfa, home: back.value, function: function, type: type });
+            bool:known = false;
+            for (int64:k in 0i64...homes.count) { if (homes[k] == back.value) { known = true; } }
+            if (!known) { drop list_push(@homes, back.value); discard(raw own_break(d, back.value)); }
+        }
+        if (!t.w.good) { break; }
+        section = section + 1i64;
+    }
+    if (!t.w.good) { drop tour_fails(d, @t); pass NIL; }
+    drop tour_ends(d, @t, true);
+    if (rows.count == 0i64) { drop wrong_name(d, Code.TapeNone, "The program never comes to ", words, " in the recording."); pass NIL; }
+    int64:wide = 8i64;
+    for (int64:k in 0i64...rows.count) { if (rows[k].place.len > wide) { wide = rows[k].place.len; } }
+    int64:at = d.out.len;
+    drop put(@d.out, "Position");
+    drop pad(@d.out, at, wide + 2i64);
+    drop say_line(d, "Call");
+    for (int64:k in 0i64...rows.count) {
+        at = d.out.len;
+        drop put(@d.out, rows[k].place);
+        drop pad(@d.out, at, wide + 2i64);
+        drop put_times(@d.out, 32u8, (is (rows[k].depth < 20i64) : rows[k].depth : 20i64) * 2i64);
+        drop put(@d.out, rows[k].words);
+        int64:state = rows[k].state;
+        if (state == CALL_DONE) { if (rows[k].gave.len > 0i64) { drop put(@d.out, " = "); drop put(@d.out, rows[k].gave); } }
+        else { drop put(@d.out, is (state == CALL_OPEN) : ", not back yet" : is (state == CALL_LEFT) : ", left by a jump" : ", folded in"); }
+        if (rows[k].from_.len > 0i64) { drop put(@d.out, ", from "); drop put(@d.out, rows[k].from_); }
+        drop say_line(d, "");
+    }
+    if (is_more) { drop say(d, "There are more. `set print elements` says how many are shown.\n"); }
+    pass NIL;
+};
+
+pub func:question_command = bool(Desk->:d, int64:id, string:words) never fails {
+    pick (id) {
+        (C_WHEN) { drop tell_when(d); },
+        (C_GOTO) { drop goto_place(d, words); },
+        (C_LAST_WRITE) { drop last_write(d, words); },
+        (C_VALUES) { drop values(d, words); },
+        (C_FIRST) { drop first_or_last(d, words, false); },
+        (C_LAST) { drop first_or_last(d, words, true); },
+        (C_CALLS) { drop calls(d, words); },
+        (*) { pass false; }
+    }
+    pass true;
+};

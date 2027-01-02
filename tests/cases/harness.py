@@ -49,7 +49,7 @@ LIMIT = 40          # seconds for one talk. None needs more than two, but the ma
 CC, CXX = "gcc -march=x86-64", "g++ -march=x86-64"
 C = CC + " -g -O0 -Wall -no-pie {src} -o {out}"
 PROGRAMS = {
-    "values": ("values.c", C), "calls": ("calls.c", C), "backs": ("backs.c", C), "rounds": ("rounds.c", C + " -Wl,-z,now"), "leftovers": ("leftovers.c", C), "flags": ("flags.c", C), "flickering": ("flickering.c", C + " -Wl,-z,now"), "crowded": ("crowded.c", C + " -Wl,-z,now"), "queued": ("queued.c", C + " -Wl,-z,now"), "guarded": ("guarded.c", C), "sudden": ("sudden.c", C), "watched": ("watched.c", C), "signals": ("signals.c", C),
+    "values": ("values.c", C), "calls": ("calls.c", C), "backs": ("backs.c", C), "rounds": ("rounds.c", C + " -Wl,-z,now"), "leftovers": ("leftovers.c", C), "flags": ("flags.c", C), "flickering": ("flickering.c", C + " -Wl,-z,now"), "crowded": ("crowded.c", C + " -Wl,-z,now"), "queued": ("queued.c", C + " -Wl,-z,now"), "guarded": ("guarded.c", C), "taken": ("taken.c", C + " -Wl,-z,now"), "sudden": ("sudden.c", C), "watched": ("watched.c", C), "signals": ("signals.c", C),
     "threads": ("threads.c", C), "leaving": ("leaving.c", C), "forks": ("forks.c", C), "loads": ("loads.c", C),
     "calls-pie": ("calls.c", CC + " -g -O0 -pie -fPIE {src} -o {out}"),
     "calls-static": ("calls.c", CC + " -g -O0 -static {src} -o {out}"),
@@ -65,6 +65,7 @@ PROGRAMS = {
     "fast": ("fast.c", CC + " -g -O2 -no-pie {src} -o {out}"),
     # Bound at the start: where the dynamic linker does that later it saves registers, and some processors leave other bits there each time.
     # Nobody reads them, but tests/tape.py compares all memory. flickering.c is about that
+    "logged": ("logged.c", C + " -Wl,-z,now"), "long_way": ("long_way.c", C + " -Wl,-z,now"), "answers": ("answers.c", C + " -Wl,-z,now"),
     "outside": ("outside.c", CC + " -g -O0 -Wall -Wno-unused-result -no-pie -Wl,-z,now {src} -o {out}"),
     "outside-clang": ("outside.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O2 -no-pie -Wl,-z,now -w {src} -o {out}"),
     "refused": ("refused.c", C),

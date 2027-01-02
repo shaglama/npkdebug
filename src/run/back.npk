@@ -66,7 +66,7 @@ pub struct:Way = {
     bool:by_hand;                // the last step was over a change that the debugger has made
     bool:good;
 };
-func:way_ends = NIL(Desk->:d, Way->:w) never fails {
+pub func:way_ends = NIL(Desk->:d, Way->:w) never fails {
     if (w.end_ != w.here.process) { drop end_copy(@d.g.live, w.end_); }
     w.end_ = 0i64;
     pass NIL;
@@ -121,7 +121,7 @@ pub func:stand_here = Stand(Desk->:d) never fails {
     if (d.g.tape.mode == TapeMode.Records && t < d.run.armed.count) { if (d.run.armed[t] != 0u64) { discard(raw t_set_debug(@d.s, @d.g, d.s.here_thread, 7i64, 0u64)); d.run.armed[t] = 0u64; } }
     pass raw stand_now(@d.g.tape);
 };
-func:way_from_here = Way(Desk->:d) never fails {
+pub func:way_from_here = Way(Desk->:d) never fails {
     Way:w = Way{ here: raw stand_here(d), end_: 0i64, row: 0i64, depth: 0i64, elsewhere: false, moved: false, taken: 0i64, by_hand: false, good: true };
     drop thin_out(@d.g.live, @d.g.tape);
     d.g.tape.keeps = w.here.process;
@@ -163,13 +163,13 @@ func:row_back = bool(Desk->:d, Way->:w) never fails {
     pass true;
 };
 // The player goes to where the way has led to.
-func:go_there = bool(Desk->:d, Way->:w) never fails {
+pub func:go_there = bool(Desk->:d, Way->:w) never fails {
     if (!w.moved) { pass true; }
-    if (!(raw stand_on_trail(@d.g.live, @d.g.tape, w.here, w.row))) { pass false; }
+    if (!(raw stand_on_trail(@d.g.live, @d.g.tape, w.row))) { pass false; }
     pass true;
 };
 // Where it stood before is given up, unless that's the program itself.
-func:leave_here = NIL(Desk->:d, Stand:here, bool:good) never fails {
+pub func:leave_here = NIL(Desk->:d, Stand:here, bool:good) never fails {
     if (!good) {
         // That didn't work, and it stands where it stood
         d.g.tape.keeps = 0i64;
@@ -187,7 +187,7 @@ func:leave_here = NIL(Desk->:d, Stand:here, bool:good) never fails {
 
 // --- instructions ----------------------------------------------------------------------------------------------------------------------------------------------
 
-func:code_at = int64(Desk->:d, uint64:at, Block:b) never fails { drop block_clear(b, 0i64, 16i64); pass raw memory(d, at, b, 0i64, 16i64); };
+pub func:code_at = int64(Desk->:d, uint64:at, Block:b) never fails { drop block_clear(b, 0i64, 16i64); pass raw memory(d, at, b, 0i64, 16i64); };
 func:is_return = bool(Desk->:d, uint64:at) never fails {
     Block:b = Block{ at: d.b.at + 64784i64, len: 16i64 };
     if ((raw code_at(d, at, b)) < 1i64) { pass false; }
@@ -201,7 +201,7 @@ func:ends_handler = bool(Desk->:d, uint64:at) never fails {
     if ((raw memory(d, at -% 7u64, b, 0i64, 9i64)) != 9i64) { pass false; }
     pass (raw get64(b, 0i64)) == 1080863910833211208u64 && (raw get8(b, 8i64)) == 5u8;              // mov $15, %rax; syscall
 };
-func:is_call_in = bool(Block:b, int64:len) never fails {
+pub func:is_call_in = bool(Block:b, int64:len) never fails {
     int64:i = 0i64;
     while (i < len) decreases len - i { uint8:c = raw get8(b, i); if ((c >= 64u8 && c < 80u8) || c == 102u8 || c == 62u8 || c == 242u8) { i = i + 1i64; continue; } break; }
     if (i >= len) { pass false; }
@@ -268,7 +268,7 @@ func:over_the_handler = bool(Desk->:d, Way->:w, uint64:frame) never fails {
     Stand:to = w.here;
     if (w.moved) {
         // Somebody who stands there: the handler may have run since the trail began
-        if (!(raw stand_on_trail(@d.g.live, @d.g.tape, w.here, w.row))) { w.good = false; pass false; }
+        if (!(raw stand_on_trail(@d.g.live, @d.g.tape, w.row))) { w.good = false; pass false; }
         to = Stand{ process: w.here.process, section: d.g.tape.section, next: d.g.tape.next, exact: false, state: w.here.state };
     }
     if (!(raw back_to_signal(@d.g.live, @d.g.tape, to, frame))) { pass false; }
@@ -377,10 +377,10 @@ func:may_stop_at = bool(Desk->:d, uint64:pc) never fails {
     for (int64:i in 1i64...d.s.stops.count) { Stop:t = d.s.stops[i]; if (t.number > 0i64 && t.enabled && (raw is_watch(t.kind))) { pass true; } }
     pass raw wants_trap(d, d.s.here_thread, pc);
 };
-struct:Counts = { List<Stop>:rows; };
-func:counts_now = Counts(Desk->:d) never fails { Counts:c = Counts{ rows: raw list_init::<Stop>(8i64) }; for (int64:i in 0i64...d.s.stops.count) { drop list_push(@c.rows, d.s.stops[i]); } pass c; };
+pub struct:Counts = { List<Stop>:rows; };
+pub func:counts_now = Counts(Desk->:d) never fails { Counts:c = Counts{ rows: raw list_init::<Stop>(8i64) }; for (int64:i in 0i64...d.s.stops.count) { drop list_push(@c.rows, d.s.stops[i]); } pass c; };
 // How often each was hit, and whether that has switched it off, isn't what it was while the tape was only looked through.
-func:counts_back = NIL(Desk->:d, Counts->:c, bool:with_hits) never fails {
+pub func:counts_back = NIL(Desk->:d, Counts->:c, bool:with_hits) never fails {
     for (int64:i in 0i64...c.rows.count) {
         if (i >= d.s.stops.count) { break; }
         Stop:was = c.rows[i];
@@ -433,11 +433,11 @@ func:play_through = Passed(Desk->:d, Stand:from_, Stand:to, bool:starts_too, boo
     drop buf_truncate(@d.out, said);
     pass p;
 };
-func:copy_row = int64(Desk->:d, int64:process) never fails { for (int64:i in 0i64...d.g.tape.copies.count) { if (d.g.tape.copies[i].process == process) { pass i; } } pass 0i64 - 1i64; };
+pub func:copy_row = int64(Desk->:d, int64:process) never fails { for (int64:i in 0i64...d.g.tape.copies.count) { if (d.g.tape.copies[i].process == process) { pass i; } } pass 0i64 - 1i64; };
 
 // The program goes to the last place between two others where a breakpoint or something watched would have stopped it. False if there's
 // none. `w.good` says whether the tape could be played at all.
-func:last_stop = bool(Desk->:d, Way->:w, Stand:from_, bool:starts_too, Stand:to, bool:ends_too) never fails {
+pub func:last_stop = bool(Desk->:d, Way->:w, Stand:from_, bool:starts_too, Stand:to, bool:ends_too) never fails {
     Counts:c = raw counts_now(d);
     Passed:p = raw play_through(d, from_, to, starts_too, ends_too, 0i64);
     drop counts_back(d, @c, false);
@@ -770,7 +770,7 @@ func:at_the_beginning = bool(Desk->:d, Way->:w) never fails {
     Stand:f = d.g.tape.trail.from_;
     pass w.moved && w.row == 0i64 && f.exact && f.section == 0i64 && f.next == d.g.tape.sections[0i64].first;
 };
-func:first_of_part = Stand(Desk->:d, int64:section) never fails {
+pub func:first_of_part = Stand(Desk->:d, int64:section) never fails {
     for (int64:i in 0i64...d.g.tape.copies.count) { if (d.g.tape.copies[i].section == section) { pass raw stand_of_copy(@d.g.tape, i); } }
     pass raw stand_of_copy(@d.g.tape, 0i64);
 };

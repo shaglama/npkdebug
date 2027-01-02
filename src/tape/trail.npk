@@ -18,7 +18,7 @@ use "./player.npk".*;
 use "./handling.npk".*;
 use "../live/interrupts.npk".*;
 
-func:regs_now = Block(Tape->:x) never fails { Block:b = Block{ at: x.work.at + 46336i64, len: REGS_LEN }; discard(raw get_regs(x.player, b)); pass b; };
+pub func:regs_now = Block(Tape->:x) never fails { Block:b = Block{ at: x.work.at + 46336i64, len: REGS_LEN }; discard(raw get_regs(x.player, b)); pass b; };
 // Whether the player has come to where a signal is to come.
 pub func:stands_in_front = bool(Tape->:x, TapeEvent:e) never fails { pass x.player != 0i64 && e.before != 0i64 && (raw same_regs(raw regs_now(x), raw regs_in(e.before))); };
 // Whether it has done nothing since an event.
@@ -88,7 +88,10 @@ func:passes_counted = int64(Live->:l, Tape->:x, uint64:at, uint64:sp, int64:most
         Status:s = Status{ told: Told.Continued, code: 0i64, event: 0i64 };
         bool:is_here = false;
         if ((raw get64(b, U_RIP)) == at) {
+            // Whoever stands here without having run into the register would do so now, and be counted twice
+            if (by_register) { discard(raw k_ptrace(PTRACE_POKEUSER, x.player, DEBUG_REGISTERS + 56i64, 0i64)); }
             s = raw advance(l, x, true);
+            if (by_register) { discard(raw k_ptrace(PTRACE_POKEUSER, x.player, DEBUG_REGISTERS + 56i64, 1i64)); }
             is_here = raw is_step(s);
         } else if (by_register) {
             if ((raw play_go(l, x, false, false)) < 0i64) { pass 0i64 - 1i64; }
@@ -359,6 +362,19 @@ func:landmark = uint64(Tape->:x) never fails {
     drop block_free(@t);
     pass best;
 };
+// The player goes on to right behind the event in front of number `event`. It stays where it is if it has come so far already.
+pub func:up_to_event = bool(Live->:l, Tape->:x, int64:event) never fails {
+    x.stop_at = event;
+    // ends behind the event
+    while (x.next < event) unbounded {
+        Status:s = raw advance(l, x, false);
+        if (raw is_news(s, TAPE_COPY)) { drop copy_now(l, x); continue; }
+        if ((raw is_news(s, TAPE_END)) && x.next >= event) { break; }          // where it's to stop is right behind the event
+        if (raw is_news(s, TAPE_WRONG) || (raw is_news(s, TAPE_END))) { x.stop_at = 0i64 - 1i64; pass false; }
+    }
+    x.stop_at = 0i64 - 1i64;
+    pass true;
+};
 // Goes up to `to` from a place shortly before it, by single instructions. `known`: so many of those that are near come before it. Without
 // `before_event` that's behind the last event at the earliest. False if that can't be.
 pub func:trail_to = bool(Live->:l, Tape->:x, Stand:to, int64:known, bool:before_event) never fails {
@@ -373,15 +389,7 @@ pub func:trail_to = bool(Live->:l, Tape->:x, Stand:to, int64:known, bool:before_
     if (n > 0i64) { Stand:c = x.near[n - 1i64].stand; if (c.section == to.section && c.next >= from_.next) { from_ = c; is_near = true; } }
     if (!(raw play_from(l, x, from_, to))) { pass false; }
     if (x.next < event) { is_near = false; }
-    x.stop_at = event;
-    // ends behind the event
-    while (x.next < event) unbounded {
-        Status:s = raw advance(l, x, false);
-        if (raw is_news(s, TAPE_COPY)) { drop copy_now(l, x); continue; }
-        if ((raw is_news(s, TAPE_END)) && x.next >= event) { break; }          // `to` is right behind the event
-        if (raw is_news(s, TAPE_WRONG) || (raw is_news(s, TAPE_END))) { x.stop_at = 0i64 - 1i64; pass false; }
-    }
-    x.stop_at = 0i64 - 1i64;
+    if (!(raw up_to_event(l, x, event))) { pass false; }
     if (!is_near) { if (!(raw comes_near(l, x, true, 0i64))) { pass false; } }
     drop trail_begins(x);
     int64:done = 0i64;
@@ -417,12 +425,13 @@ pub func:trail_to = bool(Live->:l, Tape->:x, Stand:to, int64:known, bool:before_
     pass false;
 };
 // The player goes to row `k` of the trail.
-pub func:stand_on_trail = bool(Live->:l, Tape->:x, Stand:to, int64:k) never fails {
+pub func:stand_on_trail = bool(Live->:l, Tape->:x, int64:k) never fails {
     int64:i = x.near.count - 1i64;
     while (i >= 0i64) decreases i + 1i64 { if (x.near[i].row >= 0i64 && x.near[i].row <= k) { break; } i = i - 1i64; }
     if (i < 0i64) { pass false; }
     int64:left_ = k - x.near[i].row;
-    if (!(raw play_from(l, x, x.near[i].stand, to))) { pass false; }
+    // The trail needn't lead to where somebody stood before, so that place is no goal
+    if (!(raw play_from(l, x, x.near[i].stand, NOWHERE))) { pass false; }
     int64:done = 0i64;
     Went:w = raw many_steps(l, x, left_, false, @done);
     if (w == Went.Astray || done != left_) { pass false; }
