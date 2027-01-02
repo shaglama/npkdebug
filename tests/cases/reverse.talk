@@ -922,3 +922,49 @@ Breakpoint 2, main (argc=1, argv={addr}) at calls.c:35
 $1 = 12
 > until
 32	    int i, sum = 0;
+
+== what_a_system_call_wrote_right_in_front_of_here_was_changed_there
+program: taken
+>> break main
+>> run
+>> record
+>> break *twice
+>> continue
+>> delete
+> watch value
+Hardware watchpoint 3: value
+> reverse-continue
+Hardware watchpoint 3: value
+
+Old value = 7
+New value = 5
+{addr} in main () at taken.c:15
+15	    __asm__ volatile("syscall\n.globl twice\ntwice: nop" : "=a"(n) : "0"(0L), "D"((long)ends[0]), "S"(&value), "d"(4L) : "rcx", "r11", "memory");
+> reverse-continue
+Hardware watchpoint 3: value
+
+Old value = 5
+New value = 1
+{addr} in main () at taken.c:14
+14	    __asm__ volatile("syscall\n.globl once\nonce: nop" : "=a"(n) : "0"(0L), "D"((long)ends[0]), "S"(&value), "d"(4L) : "rcx", "r11", "memory");
+> reverse-continue
+Hardware watchpoint 3: value
+
+Old value = 1
+New value = 0
+main () at taken.c:13
+13	    value = 1;
+> continue
+Hardware watchpoint 3: value
+
+Old value = 0
+New value = 1
+main () at taken.c:14
+14	    __asm__ volatile("syscall\n.globl once\nonce: nop" : "=a"(n) : "0"(0L), "D"((long)ends[0]), "S"(&value), "d"(4L) : "rcx", "r11", "memory");
+> continue
+Hardware watchpoint 3: value
+
+Old value = 1
+New value = 5
+{addr} in main () at taken.c:14
+14	    __asm__ volatile("syscall\n.globl once\nonce: nop" : "=a"(n) : "0"(0L), "D"((long)ends[0]), "S"(&value), "d"(4L) : "rcx", "r11", "memory");

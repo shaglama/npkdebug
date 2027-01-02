@@ -632,6 +632,7 @@ PLANTED = [
     ("src/tape/restored.npk", "e.place_count < 0i64 || e.place_count > m - e.first_place", "e.place_count < 0i64", "malformed tapes"),
     ("src/tape/questions.npk", "if (by_next != t.next || by_section != section) {", "if (by_next != t.next) {", "logged", FEW),
     ("src/run/going.npk", "if (pressed && !d.run.looks_back) {", "if (pressed) {", "logged"),
+    ("src/run/going.npk", "            if (raw watches_hit(d, 0u64, false, false)) { d.run.crossed = true; }\n", "", "reverse"),
     ("src/tape/questions.npk", "if (x.good && x.repeats != 0u8 &&", "if (false && x.repeats != 0u8 &&", "logged"),
     ("src/tape/questions.npk", "    if (d.run.came_from != 0u64) { pass d.run.came_from; }\n", "", "logged"),
     ("src/tape/questions.npk", "                if (c.cfa > sp) { break; }\n", "                if (c.cfa >= sp) { break; }\n", "questions"),
