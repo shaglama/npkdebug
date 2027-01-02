@@ -99,7 +99,7 @@ func:passes_counted = int64(Live->:l, Tape->:x, uint64:at, uint64:sp, int64:most
             else {
                 int64:word = raw next_word(l, x);
                 // Nobody else has to hear of it, unless the tape has something of its own on the way
-                bool:is_other = x.over || x.arrival == at || x.arrival +% 1u64 == at;
+                bool:is_other = x.over || x.arrival == at || x.arrival +% 1u64 == at || (raw trap_comes_next(x));
                 while (!is_other && word == STEP_DONE) unbounded {          // and it has an end, as above
                     b = raw regs_now(x);
                     if ((raw get64(b, U_RIP)) != at) { break; }
@@ -195,6 +195,7 @@ func:many_steps = Went(Live->:l, Tape->:x, int64:most, bool:notes, int64->:done)
             if (x.asked.len > 0i64) { if ((raw asked_for(x.asked)) != 0i64) { pass Went.Astray; } }
             // Nearly all of them have nothing to do with the tape. Those are done here
             uint64:at = raw awaited(x);
+            if (raw trap_comes_next(x)) { at = raw get64(raw regs_in(x.events[x.next].before), U_RIP); }
             drop forget_memory(l);
             l.said_signal = 0i64;
             x.steps = true;

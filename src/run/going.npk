@@ -253,8 +253,18 @@ func:signal_for = int64(Desk->:d, ThreadId:t) never fails {
     int64:s = d.s.threads[t.i].signal;
     pass s;
 };
+// Where SIGTRAP is blocked, as in its own handler, a trap of ours would cost the program this handler: the kernel takes it away. So the
+// signal may come there, if the program is to get any. The end of the handler puts that right.
+func:keep_handler = NIL(Desk->:d, ThreadId:t) never fails {
+    if (!(raw way_of(d, SIGTRAP)).passed || d.g.kind != TargetKind.Living || ((raw is_taped(@d.g, d.s.threads[t.i].task)) && d.g.tape.mode != TapeMode.Records)) { pass NIL; }
+    uint64:blocked = 0u64;
+    if (!(raw blocked_signals(@d.g.live, d.s.threads[t.i].task, @blocked))) { pass NIL; }
+    if ((blocked & 16u64) != 0u64) { drop signals_come(@d.g.live, d.s.threads[t.i].task, blocked & ~16u64); }
+    pass NIL;
+};
 func:let_go = NIL(Desk->:d, ThreadId:t, Going:how) never fails {
     if (d.s.threads[t.i].state != RunState.Stopped) { pass NIL; }
+    drop keep_handler(d, t);
     if (d.run.last_signal_of.i == t.i) { d.run.last_signal_of = NO_THREAD; }
     // Over an instruction where it stands because of a debug register, it goes without that
     if (d.run.slots.count > 0i64 || d.run.armed.count > 0i64) { drop arm_thread(d, t, how == Going.Step && (raw wants_trap(d, t, raw register_of(d, t, RIP)))); }
@@ -625,6 +635,16 @@ func:tape_says = Verdict(Desk->:d, ThreadId:t, int64:event) never fails {
     pass Verdict.Stay;
 };
 
+// Whether a thread stops after each instruction by its own doing. The flag may just have been taken away, with `popf`, and then that
+// was the last one.
+fixed uint64:TRAP_FLAG = 256u64;
+func:traps_itself = bool(Desk->:d, ThreadId:t, uint64:pc) never fails {
+    if (raw has_trap_flag(d, t)) { pass true; }
+    Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+    drop put8(b, 0i64, 0u8);
+    discard(raw memory(d, pc -% 1u64, b, 0i64, 1i64));
+    pass (raw get8(b, 0i64)) == 157u8;
+};
 // What a stop of a thread means. All threads are stopped then.
 func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
     ThreadId:t = h.from_;
@@ -694,7 +714,10 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
             d.run.entered = true;
             drop led_astray(d);
         }
-        if (code == TRAP_TRACE || code == ENTERED || (stepping && code == TRAP_BRKPT && !(raw wants_trap(d, t, pc -% 1u64)))) {
+        // A trap that the program has brought about by its own trap flag is a signal like others, and so is one by an `int3` of its own. Ours
+        // aren't there while it steps
+        bool:is_own = is (stepping) : code == SI_KERNEL : code == TRAP_TRACE && (raw traps_itself(d, t, pc));
+        if ((code == TRAP_TRACE && !is_own) || code == ENTERED || (stepping && code == TRAP_BRKPT)) {
             // A place of ours that a step has led to counts as well
             if (raw wants_trap(d, t, pc)) {
                 drop come_to(d, t);
@@ -704,7 +727,7 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
             }
             pass Verdict.Done;
         }
-        if (raw wants_trap(d, t, pc -% 1u64)) {
+        if (!stepping && !is_own && (raw wants_trap(d, t, pc -% 1u64))) {
             uint64:at = pc -% 1u64;
             drop set_pc(d, t, at);
             d.s.threads[t.i].told_at = at;
@@ -723,7 +746,7 @@ func:judged = Verdict(Desk->:d, Heard:h, bool:stepping) never fails {
             drop come_to(d, was);
             pass Verdict.GoOn;
         }
-        if (code == SI_KERNEL && (raw is_our_trap(d, t, pc -% 1u64))) { drop set_pc(d, t, pc -% 1u64); pass Verdict.GoOn; }
+        if (!is_own && code == SI_KERNEL && (raw is_our_trap(d, t, pc -% 1u64))) { drop set_pc(d, t, pc -% 1u64); pass Verdict.GoOn; }
     }
     // Where a function comes back to that the debugger called there may be no code, and then it's this signal that tells
     if (s.code == SIGSEGV && (raw is_goal(d, pc))) {
@@ -845,11 +868,18 @@ func:one_step = Verdict(Desk->:d, ThreadId:t, bool:wanted, bool:came_now) never 
     // While the others stand still, each signal for the program would come to this one and lead it away from here
     uint64:blocked = 0u64;
     bool:wait_ = false;
-    if (raw is_system_call(d, pc)) { if (raw has_others(d, t)) { drop release_others(d, t, raw way_on(d)); } }          // what it waits for may be another one's to do
+    int64:kind = raw kind_of_step(d, pc);
+    bool:own_trap = raw has_trap_flag(d, t);
+    bool:back = false;
+    bool:has_signal = (raw signal_for(d, t)) != 0i64;
+    if (kind == A_CALL) {
+        back = raw goes_back_to_traps(d, t, sp);
+        if (raw has_others(d, t)) { drop release_others(d, t, raw way_on(d)); }          // what it waits for may be another one's to do
+    }
     else {
         bool:at_rest = !wanted && !(raw is_taped(@d.g, task)) && (raw has_others(d, t));
         bool:led_enough = is_due && (!(raw is_taped(@d.g, task)) || d.g.tape.mode == TapeMode.Records);
-        if ((at_rest || led_enough) && (raw signal_for(d, t)) == 0i64) { if (is_due) { d.run.led_away = 0i64; } wait_ = raw signals_wait(@d.g.live, task, @blocked); }
+        if ((at_rest || led_enough) && !has_signal) { if (is_due) { d.run.led_away = 0i64; } wait_ = raw signals_wait(@d.g.live, task, @blocked); }
     }
     drop let_go(d, t, Going.Step);
     if (d.s.threads[t.i].state != RunState.Running && d.s.threads[t.i].state != RunState.Leaving) {
@@ -863,6 +893,7 @@ func:one_step = Verdict(Desk->:d, ThreadId:t, bool:wanted, bool:came_now) never 
         if (h.from_.i == 0i64) { drop ended(d, Status{ told: Told.Killed, code: SIGKILL, event: 0i64 }); pass Verdict.Stay; }
         drop stop_others(d);
         if (d.run.why == Why.Ended) { pass Verdict.Stay; }
+        if (h.status.told == Told.Stopped && h.status.code == SIGTRAP && (kind != 0i64 || own_trap || has_signal || (raw has_trap_flag(d, t)))) { drop after_flags(d, t, sp, kind, own_trap, back); }
         if (h.status.told == Told.Stopped && h.status.code == SIGTRAP && !wanted && d.run.slots.count == 0i64) {
             int64:code = is (raw read_signal(@d.g.live, d.s.threads[t.i].task)) : raw signal_code(@d.g.live) : 0i64;
             if (code == ENTERED && came_now && (raw wants_trap(d, t, pc)) && !(raw is_taped(@d.g, d.s.threads[t.i].task))) { drop come_again(d, t, pc, sp); }
@@ -908,12 +939,66 @@ func:has_come_again = bool(Desk->:d, ThreadId:t, uint64:pc) never fails {
     }
     pass false;
 };
-func:is_system_call = bool(Desk->:d, uint64:pc) never fails {
+// What's special about the instruction at a place, for whoever steps over it.
+fixed int64:A_CALL = 1i64;                                     // of the system
+fixed int64:PUSHES_FLAGS = 2i64;
+fixed int64:SETS_FLAGS = 3i64;
+func:kind_of_step = int64(Desk->:d, uint64:pc) never fails {
     Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
-    drop put16(b, 0i64, 0u16);
-    discard(raw memory(d, pc, b, 0i64, 2i64));
-    pass (raw get16(b, 0i64)) == 1295u16;                      // 0f 05
+    drop put64(b, 0i64, 0u64);
+    discard(raw memory(d, pc, b, 0i64, 3i64));
+    if ((raw get16(b, 0i64)) == 1295u16) { pass A_CALL; }      // 0f 05
+    for (int64:i in 0i64...3i64) {
+        uint8:c = raw get8(b, i);
+        if (c == 156u8) { pass PUSHES_FLAGS; }
+        if (c == 157u8 || c == 207u8) { pass SETS_FLAGS; }     // popf, iret
+        if (c != 102u8 && (c & 240u8) != 64u8) { pass 0i64; }  // it may have a prefix for its size in front, and a REX
+    }
+    pass 0i64;
 };
+// Whether a handler is about to go back to where the program had its own trap flag.
+fixed uint64:FLAGS_IN_FRAME = 176u64;                          // rt_sigreturn finds a ucontext at the stack pointer
+func:goes_back_to_traps = bool(Desk->:d, ThreadId:t, uint64:sp) never fails {
+    if ((raw register_of(d, t, RAX)) != 15u64) { pass false; }
+    Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+    drop put64(b, 0i64, 0u64);
+    discard(raw memory(d, sp +% FLAGS_IN_FRAME, b, 0i64, 8i64));
+    pass ((raw get64(b, 0i64)) & TRAP_FLAG) != 0u64;
+};
+func:has_trap_flag = bool(Desk->:d, ThreadId:t) never fails { pass ((raw register_of(d, t, EFLAGS)) & TRAP_FLAG) != 0u64; };
+func:set_trap_flag = NIL(Desk->:d, ThreadId:t, bool:to) never fails {
+    uint64:v = (raw register_of(d, t, EFLAGS)) & ~TRAP_FLAG;
+    discard(raw t_set_register(@d.s, @d.g, t, EFLAGS, RegBytes{ len: 8i64, first: is (to) : v | TRAP_FLAG : v, second: 0u64, third: 0u64, fourth: 0u64 }));
+    pass NIL;
+};
+// A step is done with the processor's trap flag, and the kernel doesn't always know afterwards whether that was ours or the program's:
+// after `popf` ours stays there for good, and a handler that goes back loses the program's. If the program has pushed its flags, ours is
+// among them. And if the flag was the program's own, the trap is meant for the program as well.
+func:after_flags = NIL(Desk->:d, ThreadId:t, uint64:sp, int64:kind, bool:own_trap, bool:back) never fails {
+    if (!(raw read_signal(@d.g.live, d.s.threads[t.i].task))) { pass NIL; }
+    int64:code = raw signal_code(@d.g.live);
+    if (code == ENTERED && !own_trap) { drop clear_trap_flag_at(d, t, (raw register_of(d, t, RSP)) +% 8u64 +% FLAGS_IN_FRAME); pass NIL; }
+    if (code != TRAP_TRACE && !(code == TRAP_BRKPT && kind == A_CALL)) { pass NIL; }
+    bool:has_now = raw has_trap_flag(d, t);
+    if (back && !has_now) { drop set_trap_flag(d, t, true); }
+    if (has_now && !back && !own_trap && kind != SETS_FLAGS) { drop set_trap_flag(d, t, false); }
+    if (own_trap) { if ((raw way_of(d, SIGTRAP)).passed) { drop give_signal(d, t, SIGTRAP); } pass NIL; }
+    uint64:now = raw register_of(d, t, RSP);
+    if (kind == PUSHES_FLAGS && sp != now && sp -% now <= 8u64) { drop clear_trap_flag_at(d, t, now); }
+    pass NIL;
+};
+// The same in flags that lie in memory.
+func:clear_trap_flag_at = NIL(Desk->:d, ThreadId:t, uint64:at) never fails {
+    Block:b = Block{ at: d.b.at + 64784i64, len: 8i64 };
+    ProcId:p = d.s.threads[t.i].process;
+    if ((raw t_read(@d.s, @d.g, p, at +% 1u64, b, 0i64, 1i64)) != 1i64) { pass NIL; }
+    uint8:v = raw get8(b, 0i64);
+    if ((v & 1u8) == 0u8) { pass NIL; }
+    drop put8(b, 0i64, v & 254u8);
+    discard(raw t_write(@d.s, @d.g, p, at +% 1u64, b, 0i64, 1i64));
+    pass NIL;
+};
+func:is_system_call = bool(Desk->:d, uint64:pc) never fails { pass (raw kind_of_step(d, pc)) == A_CALL; };
 // Up to the next system call, if somebody wants to know of it.
 func:way_on = Going(Desk->:d) never fails { pass is ((raw watches_memory(d)) || (raw catches_calls(d))) : Going.ToCall : Going.On; };
 func:call_of = int64(Desk->:d, ThreadId:t) never fails { pass (raw register_of(d, t, ORIG_RAX)) =>! int64; };

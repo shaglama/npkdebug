@@ -57,6 +57,7 @@ A breakpoint is `int3` in the program's memory, written through `/proc/PID/mem`,
 - `skip` names functions and files that `step` doesn't enter (`case:skip_goes_over_functions`).
 - **A step out of the middle of a system call**, as after `execve` or `fork`, ends when the call does, before any instruction ran. The kernel says `TRAP_BRKPT` then and not `TRAP_TRACE`, and one more step is due.
 - A signal that arrives during a step runs its handler to the end, unless a breakpoint is in it.
+- **The trap flag** with which the processor steps is the program's as well. If the program pushes its flags at such a step, ours isn't among them (`case:steps_leave_no_trap_flag_in_what_the_program_has_pushed`), nor is it in the frame of a handler, whose end would bring it back. And if the program sets it itself, each trap is a signal for its own handler (`case:a_program_sets_its_trap_flag_itself`), as an `int3` in its code is (`case:a_trap_in_the_code_is_a_signal_for_the_program`). The kernel takes the handler away from a program in which a trap comes while `SIGTRAP` is blocked, so it's let through while `handle` says that the program is to have it.
 
 ## 6. Watching
 
