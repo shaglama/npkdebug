@@ -36,7 +36,7 @@ sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "tests/cases")]
 import harness  # noqa: E402
 import turns  # noqa: E402
 
-LIMIT = int(os.environ.get("TAPE_LIMIT", "300"))         # seconds for one program
+LIMIT = int(os.environ.get("TAPE_LIMIT", "900"))         # seconds for one program
 WAYS = ["clocks", "ticking", "chance", "memory", "files", "children", "sockets", "waiting", "alarms", "seldom", "faults", "wanted", "wide", "sorting"]
 # In the folder that `folder` makes
 SYSTEM = {

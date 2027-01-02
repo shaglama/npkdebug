@@ -180,6 +180,9 @@ def build(name):
     with open(BUILT / f".{name}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if out.exists() and stamp.exists() and stamp.read_text() == mark:
+            # Git writes a source anew when it goes from one branch to another, and a debugger warns of one that's younger than its program
+            if out.stat().st_mtime < path.stat().st_mtime:
+                os.utime(out)
             return out
         stamp.unlink(missing_ok=True)
         # The compiler runs beside the source, so that the debug information has the short name.
