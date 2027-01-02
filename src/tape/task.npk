@@ -16,6 +16,7 @@ use "../live/wait.npk".*;
 use "../live/memory.npk".*;
 use "../io/text.npk".*;
 use "./tape_store.npk".*;
+use "./held.npk".*;
 
 pub fixed int64:REGS_LEN = 216i64;
 // Where each register stands among them
@@ -114,6 +115,19 @@ pub func:one_instruction = int64(Live->:l, int64:task, int64:signal) never fails
     while (who == 0i64 - EINTR) unbounded { who = raw k_wait(task, l.words, WALL); }          // signals to us don't end it
     pass is (who <= 0i64) : 0i64 - 1i64 : raw wait_word(l.words);
 };
+// One that's no system call, for us. Signals that come first are sent once more.
+pub func:one_for_us = int64(Live->:l, Tape->:x, int64:task) never fails {
+    int64:word = raw one_instruction(l, task, 0i64);
+    // only so many signals can wait
+    while (word >= 0i64) unbounded {
+        Status:s = raw status_of(word);
+        if (s.told != Told.Stopped || s.code == SIGTRAP) { break; }
+        drop puts_off(l, x, task, s.code);
+        word = raw one_instruction(l, task, 0i64);
+    }
+    if (task == x.task) { drop send_again(x); }
+    pass word;
+};
 // Has the thread do a system call, at a place where `syscall` stands. Its registers are another call's afterwards.
 pub func:call_in = int64(Live->:l, Tape->:x, int64:task, Block:regs, int64:number, uint64[6]:args, int64->:made) never fails {
     (<-made) = 0i64;
@@ -129,21 +143,20 @@ pub func:call_in = int64(Live->:l, Tape->:x, int64:task, Block:regs, int64:numbe
     drop put64(b, U_R8, args[4i64]);
     drop put64(b, U_R9, args[5i64]);
     if (!(raw set_regs(task, b))) { pass 0i64 - ESRCH; }
-    // A signal may come first. It's sent once more
-    int64[8]:late = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
-    for (int64:turn in 0i64...16i64) {
+    // Signals may come first. They're sent once more
+    int64:turn = 0i64;
+    while (turn < 16i64) unbounded {                             // a signal is no turn, and only so many can wait
         int64:w = raw one_instruction(l, task, 0i64);
         if (w < 0i64) { pass 0i64 - ESRCH; }
         Status:s = raw status_of(w);
-        if (s.told == Told.Event && s.event != PTRACE_EVENT_STOP) { (<-made) = raw event_message(l, task); continue; }
-        if (s.told == Told.Event) { continue; }
+        if (s.told == Told.Event) { if (s.event != PTRACE_EVENT_STOP) { (<-made) = raw event_message(l, task); } turn = turn + 1i64; continue; }
         if (s.told != Told.Stopped) { pass 0i64 - ESRCH; }
         // Behind a call that was left out there's a stop of its own, in front of ours
-        if (s.code == SIGTRAP) { if (raw get_regs(task, b)) { if ((raw get64(b, U_RIP)) == (raw get64(regs, U_RIP))) { continue; } } break; }
-        late[turn % 8i64] = s.code;
+        if (s.code == SIGTRAP) { if (raw get_regs(task, b)) { if ((raw get64(b, U_RIP)) == (raw get64(regs, U_RIP))) { turn = turn + 1i64; continue; } } break; }
+        drop puts_off(l, x, task, s.code);
     }
     if (!(raw get_regs(task, b))) { pass 0i64 - ESRCH; }
-    for (int64:i in 0i64...8i64) { if (late[i] != 0i64) { discard(raw k_tgkill(task, task, late[i])); } }
+    if (task == x.task) { drop send_again(x); }
     pass raw int64_at(b, U_RAX);
 };
 // The same where no `syscall` stands: it's put there for a moment, and all is as it was afterwards.

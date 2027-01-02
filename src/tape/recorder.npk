@@ -14,6 +14,7 @@ use "../live/wait.npk".*;
 use "../live/memory.npk".*;
 use "./tape_store.npk".*;
 use "./task.npk".*;
+use "./held.npk".*;
 use "./inputs.npk".*;
 use "./call_table.npk".*;
 
@@ -367,36 +368,25 @@ func:is_from_inside = bool(Live->:l, int64:signal) never fails {
     int64:code = raw signal_code(l);
     pass code > 0i64 && code <= 128i64 && (raw may_be_a_fault(signal));
 };
-// Where there's what a signal came with, if it's one that was held back. It isn't any more then, and has that again. Else 0. The last
-// `waiting` ones haven't been sent once more yet.
-func:was_held = int64(Live->:l, Tape->:x, int64:signal, int64:waiting) never fails {
-    for (int64:i in 0i64...(x.held_signals.count - waiting)) {
-        HeldSignal:h = x.held_signals[i];
-        if (h.signal != signal) { continue; }
-        discard(raw list_remove(@x.held_signals, i));
-        drop block_copy(l.words, W_SIGNAL, Block{ at: h.info, len: 128i64 }, 0i64, 128i64);
-        pass h.info;
-    }
-    pass 0i64;
-};
-// How many are to be sent once more for this one: of those up to 31 the kernel keeps only one of a kind.
-func:puts_by = int64(Live->:l, Tape->:x, int64:signal, int64:info) never fails {
-    for (int64:i in 0i64...x.held_signals.count) { if (x.held_signals[i].signal == signal && signal < 32i64) { pass 0i64; } }
-    int64:at = info;
-    if (at == 0i64) {
-        Block:b = raw tape_room(x, 128i64);
-        drop block_copy(b, 0i64, Block{ at: l.words.at + W_SIGNAL, len: 128i64 }, 0i64, 128i64);
-        at = b.at;
-    }
-    drop list_push(@x.held_signals, HeldSignal{ signal: signal, info: at });
-    pass 1i64;
+// Whether a signal is given where it has found the program. `again`: it was held back before.
+func:comes_now = bool(Live->:l, Tape->:x, bool:again) never fails {
+    if (x.in_call || x.steps) { pass true; }
+    // Where somebody has just stood it's known, and it comes at once
+    Block:regs = Block{ at: x.work.at + 36864i64, len: REGS_LEN };
+    if (!(raw get_regs(x.task, regs)) || (raw same_regs(regs, raw went_from(x)))) { pass true; }
+    if (raw is_trap_ahead(l, x)) { pass false; }
+    if (again || x.held_signals.count > 0i64) { pass true; }
+    // Right behind an event it's easy to find: a system call, or another signal that has led into its handler
+    if (x.events.count == 0i64) { pass false; }
+    TapeEvent:e = x.events[x.events.count - 1i64];
+    if (e.after == 0i64 || !(raw get_regs(x.task, regs))) { pass false; }
+    pass raw same_regs(regs, raw regs_in(e.after));
 };
 // A signal from outside finds the program at some place that's hard to find again. So it waits a moment for the next system call, and
-// comes during that. In front of a breakpoint it waits until somebody was told of that, and so does each one that comes meanwhile.
-// `info` is what was_held has said of it. False if it's news for others.
+// comes during that. In front of a breakpoint it waits until somebody was told of that. So does each one that comes meanwhile, and then
+// all of them come in the order that they had. False if it can't go on.
 fixed int64:PATIENCE = 10i64;            // milliseconds
-func:holds_back = bool(Live->:l, Tape->:x, int64:signal, int64:info) never fails {
-    int64:waiting = raw puts_by(l, x, signal, info);
+func:holds_back = bool(Live->:l, Tape->:x) never fails {
     bool:ahead = raw is_trap_ahead(l, x);
     if ((raw k_ptrace(PTRACE_SYSCALL, x.task, 0i64, 0i64)) < 0i64) { pass false; }
     int64:word = 0i64 - 1i64;
@@ -417,14 +407,14 @@ func:holds_back = bool(Live->:l, Tape->:x, int64:signal, int64:info) never fails
         }
         word = raw wait_word(l.words);
         Status:now = raw status_of(word);
-        if (now.told != Told.Stopped || now.code == SIGTRAP || !(raw is_trap_ahead(l, x))) { break; }
-        int64:came_with = raw was_held(l, x, now.code, waiting);
-        if (came_with == 0i64) { if (!(raw read_signal(l, x.task)) || (raw is_from_inside(l, now.code))) { break; } }
-        waiting = waiting + (raw puts_by(l, x, now.code, came_with));
-        ahead = true;
+        if (now.told != Told.Stopped || now.code == SIGTRAP) { break; }
+        if (!(raw read_signal(l, x.task)) || (raw is_from_inside(l, now.code))) { break; }
+        drop holds(l, x, now.code);
+        // Those that have waited come at once, and others take their time
+        if (raw is_trap_ahead(l, x)) { ahead = true; } else if (left_ > 0i64) { left_ = left_ - 1i64; }
         if ((raw k_ptrace(PTRACE_SYSCALL, x.task, 0i64, 0i64)) < 0i64) { pass false; }
     }
-    for (int64:k in 0i64...waiting) { discard(raw k_tgkill(x.task, x.task, x.held_signals[x.held_signals.count - waiting + k].signal)); }
+    drop send_again(x);
     Status:s = raw status_of(word);
     if (s.told == Told.Event && s.event == PTRACE_EVENT_STOP) { pass (raw k_ptrace(PTRACE_SYSCALL, x.task, 0i64, 0i64)) >= 0i64; }
     // Whatever else it is comes first
@@ -596,19 +586,9 @@ pub func:record_hears = bool(Live->:l, Tape->:x, News->:n) never fails {
             }
         }
     }
-    int64:held = raw was_held(l, x, s.code, 0i64);
-    if (held != 0i64) { discard(raw write_signal(l, x.task)); }
-    else if (!(raw read_signal(l, x.task)) || (raw is_from_inside(l, s.code))) { pass false; }
-    if (x.in_call || x.steps) { pass false; }
-    // Where somebody has just stood it's known, and it comes at once
-    Block:regs = Block{ at: x.work.at + 36864i64, len: REGS_LEN };
-    if (!(raw get_regs(x.task, regs)) || (raw same_regs(regs, raw went_from(x)))) { pass false; }
-    if (raw is_trap_ahead(l, x)) { pass raw holds_back(l, x, s.code, held); }
-    if (held != 0i64 || x.held_signals.count > 0i64) { pass false; }
-    // Right behind a system call it's easy to find
-    if (x.events.count > 0i64) {
-        TapeEvent:e = x.events[x.events.count - 1i64];
-        if (e.kind == EventKind.Call && (raw get_regs(x.task, regs))) { if (raw same_regs(regs, raw regs_in(e.after))) { pass false; } }
-    }
-    pass raw holds_back(l, x, s.code, 0i64);
+    if (!(raw read_signal(l, x.task)) || (raw is_from_inside(l, s.code))) { pass false; }
+    bool:again = raw was_held(l, x, s.code);
+    if (raw comes_now(l, x, again)) { if (again) { drop gives_held(l, x, s.code); } pass false; }
+    if (!again) { drop holds(l, x, s.code); }
+    pass raw holds_back(l, x);
 };

@@ -15,6 +15,7 @@ use "../live/wait.npk".*;
 use "../live/memory.npk".*;
 use "./tape_store.npk".*;
 use "./task.npk".*;
+use "./held.npk".*;
 use "./place.npk".*;
 use "./inputs.npk".*;
 use "./player.npk".*;
@@ -89,19 +90,18 @@ func:out_of_the_call = int64(Live->:l, Tape->:x) never fails {
 };
 func:into_the_call = NIL(Live->:l, Tape->:x, int64:kept) never fails {
     if (kept == 0i64) { pass NIL; }
-    int64:late = 0i64;
-    // ends at the beginning of the call, and only a signal can come before that
-    for (int64:turn in 0i64...8i64) {
+    // ends at the beginning of the call. Only signals can come before that, and only so many can wait
+    while (true) unbounded {
         if ((raw k_ptrace(PTRACE_SYSCALL, x.task, 0i64, 0i64)) < 0i64) { pass NIL; }
         int64:who = raw k_wait(x.task, l.words, WALL);
         while (who == 0i64 - EINTR) unbounded { who = raw k_wait(x.task, l.words, WALL); }          // signals to us don't end it
         if (who <= 0i64) { pass NIL; }
         Status:s = raw status_of(raw wait_word(l.words));
         if (s.told == Told.SystemCall) { break; }
-        if (s.told == Told.Stopped && s.code != SIGTRAP) { late = s.code; }
+        if (s.told == Told.Stopped && s.code != SIGTRAP) { drop puts_off(l, x, x.task, s.code); }
     }
     discard(raw set_regs(x.task, raw regs_in(kept)));
-    if (late != 0i64) { discard(raw k_tgkill(x.task, x.task, late)); }
+    drop send_again(x);
     x.in_call = true;
     x.call_waits = true;
     drop forget_memory(l);

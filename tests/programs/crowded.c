@@ -30,6 +30,6 @@ int main(void)
     raise(SIGUSR1);
     long gave = SYS_rt_sigprocmask;
     register long size __asm__("r10") = 8;
-    __asm__ volatile("syscall\nlets_in: nop" : "+a"(gave) : "D"((long)SIG_UNBLOCK), "S"(&some), "d"(0L), "r"(size) : "rcx", "r11", "memory");
+    __asm__ volatile("asks: syscall\nlets_in: nop" : "+a"(gave) : "D"((long)SIG_UNBLOCK), "S"(&some), "d"(0L), "r"(size) : "rcx", "r11", "memory");
     return gave != 0 || order == 0;
 }

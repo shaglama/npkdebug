@@ -4,7 +4,7 @@
 // registers, as the dynamic linker does at the first call of a function, some processors leave other bits each time for those that nobody
 // has used. Such leftovers may lie on another stack, or where somebody else has room now. So if nothing else is different, a copy goes on
 // up to the next event. If it comes by once more with less that's different, the place is still to come. Else it's here. It doesn't go on
-// for long, for it may be in a loop that only a signal ends.
+// for long, for it may be in a loop that only a signal ends. But what changes each time that it comes by is no leftover.
 
 mod:place;
 
@@ -54,6 +54,7 @@ func:words_apart = int64(Tape->:x, int64:one, int64:two, int64:n, uint64:at, int
         uint64:v = <-(#wild_ptr<uint64>(two + (k * 8i64)));
         if (u == v) { continue; }
         r = is (leftovers && !(raw are_leftovers(u, v))) : most : r + 1i64;
+        if (x.notes_apart && x.apart.count < MOST_NOTED) { drop list_push(@x.apart, Apart{ at: at +% ((k * 8i64) =>! uint64), last_: u, changes: 0i64 }); }
         if (r >= most) { x.differs_at = at +% ((k * 8i64) =>! uint64); pass r; }
     }
     pass r;
@@ -148,6 +149,21 @@ pub func:same_state = bool(Live->:l, Tape->:x, int64:a, int64:b) never fails {
 // --- a look ahead ---------------------------------------------------------------------------------------------------------------------------
 
 fixed int64:MOST_APART = 65536i64;       // words: no processor leaves as many
+fixed int64:MOST_NOTED = 16i64;
+fixed int64:OFTEN_ENOUGH = 8i64;
+// Whether one of the words that were different at the first look changes each time that the copy comes by. Then it's no leftover but in use,
+// such as a counter, and the value that it has at the place is still to come.
+func:is_in_use = bool(Tape->:x, int64:copy) never fails {
+    Block:small = Block{ at: x.work.at + 42304i64, len: 16i64 };
+    for (int64:i in 0i64...x.apart.count) {
+        Apart:w = x.apart[i];
+        if ((raw k_peek(copy, w.at, small.at, 8i64, raw pair_of(x))) != 8i64) { continue; }
+        uint64:now = raw get64(small, 0i64);
+        x.apart[i] = Apart{ at: w.at, last_: now, changes: is (now == w.last_) : 0i64 : w.changes + 1i64 };
+        if (x.apart[i].changes >= OFTEN_ENOUGH) { pass true; }
+    }
+    pass false;
+};
 fixed int64:LONG_ENOUGH = 250000000i64;     // nanoseconds: what comes later than that isn't this place any more
 // `a` is at the address of `b` with the same registers, and has other memory. Whether that's as close as it gets before the next event.
 // `comes` in the tape says afterwards whether it's known to come exactly.
@@ -155,7 +171,10 @@ pub func:is_closest = bool(Live->:l, Tape->:x, int64:a, Standing:b) never fails 
     x.comes = false;
     Block:regs = Block{ at: x.work.at + 43008i64, len: REGS_LEN };
     if (!(raw get_regs(a, regs))) { pass false; }
+    drop list_clear(@x.apart);
+    x.notes_apart = true;
     int64:least = raw memory_apart(x, a, b, raw live_from(regs), MOST_APART, true);
+    x.notes_apart = false;
     if (least >= MOST_APART) { pass false; }
     // Whoever has stopped it may still be asked for, and a call of ours takes its place
     Block:news = Block{ at: x.work.at + 43264i64, len: 128i64 };
@@ -224,6 +243,7 @@ func:comes_closer = bool(Live->:l, Tape->:x, int64:copy, Standing:b, int64:least
                 if (!(raw same_regs(regs, there))) { continue; }
                 int64:n = raw memory_apart(x, copy, b, raw live_from(regs), least, true);
                 if (n < least) { x.comes = n == 0i64; pass true; }
+                if (raw is_in_use(x, copy)) { pass true; }
                 continue;
             }
         }

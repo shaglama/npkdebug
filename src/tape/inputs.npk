@@ -114,12 +114,10 @@ func:ticks_there = uint64(Live->:l, Tape->:x) never fails {
     if ((raw read_memory(l, x.task, pc, code, 0i64, 2i64)) != 2i64) { pass 0u64; }
     drop put16(code, 8i64, 12559u16);                            // 0f 31
     discard(raw write_memory(l, x.task, pc, code, 8i64, 2i64));
-    int64:w = raw one_instruction(l, x.task, 0i64);
+    int64:w = raw one_for_us(l, x, x.task);
     Block:after = Block{ at: x.work.at + 41728i64, len: REGS_LEN };
     uint64:v = 0u64;
     if (w >= 0i64 && (raw get_regs(x.task, after))) { if ((raw get64(after, U_RIP)) == pc +% 2u64) { v = ((raw get64(after, U_RAX)) & 4294967295u64) | ((raw get64(after, U_RDX)) << 32u64); } }
-    Status:s = raw status_of(is (w >= 0i64) : w : 0i64);
-    if (s.told == Told.Stopped && s.code != SIGTRAP) { discard(raw k_tgkill(x.task, x.task, s.code)); }      // it came first, and comes again
     discard(raw write_memory(l, x.task, pc, code, 0i64, 2i64));
     discard(raw set_regs(x.task, regs));
     pass v;
@@ -182,13 +180,7 @@ pub func:cpuid_into = NIL(Live->:l, Tape->:x, int64:task, Block:regs) never fail
     uint64:leaf = (raw get64(regs, U_RAX)) & 4294967295u64;
     uint64:more = (raw get64(regs, U_RCX)) & 4294967295u64;
     discard(raw cpuid_goes(l, x, task, true));
-    int64:w = raw one_instruction(l, task, 0i64);
-    Status:s = raw status_of(is (w >= 0i64) : w : 0i64);
-    if (s.told == Told.Stopped && s.code != SIGTRAP) {
-        // A signal came first, and comes again
-        discard(raw k_tgkill(task, task, s.code));
-        discard(raw one_instruction(l, task, 0i64));
-    }
+    discard(raw one_for_us(l, x, task));
     discard(raw get_regs(task, regs));
     if (leaf == 1u64) { drop put64(regs, U_RCX, (raw get64(regs, U_RCX)) & ~1073741824u64); }
     if (leaf == 7u64 && more == 0u64) { drop put64(regs, U_RBX, (raw get64(regs, U_RBX)) & ~262144u64); }

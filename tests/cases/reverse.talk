@@ -786,7 +786,7 @@ Breakpoint 3, main () at rounds.c:15
 == a_breakpoint_comes_before_all_the_signals_that_found_it_there
 program: crowded
 >> handle SIGUSR1 SIGUSR2 SIG35 nostop noprint pass
->> break main
+>> tbreak *asks
 >> run
 >> record
 >> break *lets_in
@@ -817,6 +817,54 @@ main () at crowded.c:34
 34	    return gave != 0 || order == 0;
 > print order * 100 + words
 $7 = 332145
+
+== without_a_recording_signals_still_have_what_they_came_with
+program: crowded
+>> handle SIGUSR1 SIGUSR2 SIG35 nostop noprint pass
+>> break *asks
+>> run
+>> record
+>> break *lets_in
+>> continue
+> print order
+$1 = 0
+> record stop
+Process record is stopped and all execution logs are deleted.
+>> tbreak 34
+>> continue
+> print order * 100 + words
+$2 = 332145
+
+== a_breakpoint_right_behind_another_comes_before_the_signals
+program: crowded
+>> handle SIGUSR1 SIGUSR2 SIG35 nostop noprint pass
+>> break *asks
+>> run
+>> break *lets_in
+>> continue
+> print order
+$1 = 0
+> print $_hit_bpnum
+$2 = 2
+
+== signals_of_one_number_keep_their_order
+program: queued
+>> handle SIG35 nostop noprint pass
+>> break 18
+>> run
+>> record
+>> break 24
+> continue
+Breakpoint 2, main () at queued.c:24
+24	    return words != 12345;
+> print words
+$1 = 12345
+>> reverse-continue
+> print words
+$2 = 0
+>> continue
+> print words
+$3 = 12345
 
 == a_breakpoint_where_a_handler_comes_back_to_is_passed_once
 program: rounds
