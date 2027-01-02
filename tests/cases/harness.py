@@ -63,8 +63,10 @@ PROGRAMS = {
     "values-types": ("values.c", CC + " -g -fdebug-types-section -O0 -no-pie {src} -o {out}"),
     "values-clang": ("values.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O0 -no-pie -w {src} -o {out}"),
     "fast": ("fast.c", CC + " -g -O2 -no-pie {src} -o {out}"),
-    "outside": ("outside.c", CC + " -g -O0 -Wall -Wno-unused-result -no-pie {src} -o {out}"),
-    "outside-clang": ("outside.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O2 -no-pie -w {src} -o {out}"),
+    # Bound at the start: where the dynamic linker does that later it saves registers, and some processors leave other bits there each time.
+    # Nobody reads them, but tests/tape.py compares all memory. flickering.c is about that
+    "outside": ("outside.c", CC + " -g -O0 -Wall -Wno-unused-result -no-pie -Wl,-z,now {src} -o {out}"),
+    "outside-clang": ("outside.c", "/usr/lib/llvm-20/bin/clang -march=x86-64 -g -O2 -no-pie -Wl,-z,now -w {src} -o {out}"),
     "refused": ("refused.c", C),
     "aligned": ("aligned.c", CC + " -g -O2 -fno-stack-protector -no-pie {src} -o {out}"),
     "parts": ("parts.c", CC + " -g -O0 -no-pie {src} parts_one.c parts_two.c -o {out}"),

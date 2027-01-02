@@ -63,7 +63,7 @@ define here
   set $here = $pc == $at
 end
 define look
-  printf "\\n@ %d %lx %lx %lx %lx %lx %lx %lx\\n", places, known, $pc, $sp, $rbp, $rdi, $rbx, $r12
+  printf "\\n@ %d %lx %lx %lx %lx %lx %lx %lx %lx\\n", places, known, $pc, $sp, $rbp, $rdi, $rbx, $r12, came_at
 end
 define made
   eval "set $made_%d_%lx = 1", places, $sp
@@ -267,21 +267,22 @@ def told_again(made, back):
     due, waits, number = [], None, -1
     for s in made:
         due.append((s, False))
-        if waits is None or int(s.split()[0]) != number:
-            waits, number = s, int(s.split()[0])
-        else:
-            # It has the number of the place that waits, so that hasn't gone on yet
+        words = s.split()
+        if waits is None or int(words[0]) != number:
+            waits, number = words, int(words[0])
+        elif words[8] == waits[2]:
+            # It has the number of the place that waits, and came there. So that hasn't gone on yet
             number += 1
-            due.append((f"{number} {waits.split(' ', 2)[2]}", True))
+            due.append(([str(number), *waits[2:8]], True))
     others, wrong, rest = [], [], list(back)
     for s, silent in reversed(due):
         if not silent:
             others += rest[:1]
             del rest[:1]
-        elif rest and [rest[0].split()[0], rest[0].split(" ", 2)[2]] == s.split(" ", 1):
+        elif rest and [rest[0].split()[0], *rest[0].split()[2:8]] == s:
             del rest[:1]
         else:
-            wrong.append(f"the program comes by once more at {s!r}, and on the way back there's {rest[:1]}")
+            wrong.append(f"the program comes by once more at {' '.join(s)!r}, and on the way back there's {rest[:1]}")
             break
     return others + rest, wrong
 

@@ -284,16 +284,22 @@ static void waiting(void)
 // --- signals --------------------------------------------------------------------------------------------------------------------------------------
 
 volatile int ticks;
-static void ticks_on(int s)
+volatile unsigned long came_at;                                     // where the program was when the last one came
+static void ticks_on(int s, siginfo_t *i, void *c)
 {
+    came_at = ((ucontext_t *)c)->uc_mcontext.gregs[REG_RIP];
     if (++ticks == 40)                                              // who looks at each of them is slower than they come
         setitimer(ITIMER_REAL, &(struct itimerval){0}, 0);
     place(s);
 }
+static void ticks_for(int s)
+{
+    struct sigaction a = {.sa_sigaction = ticks_on, .sa_flags = SA_SIGINFO | SA_RESTART};
+    sigaction(s, &a, 0);
+}
 static void rings_every(int time)                                   // some come while it computes, and some during a system call
 {
-    struct sigaction a = {.sa_handler = ticks_on, .sa_flags = SA_RESTART};
-    sigaction(SIGALRM, &a, 0);
+    ticks_for(SIGALRM);
     struct itimerval each = {{0, time}, {0, time}};
     setitimer(ITIMER_REAL, &each, 0);
     unsigned long n = 0;
@@ -312,7 +318,7 @@ static void alarms(void) { rings_every(3000); }
 static void seldom(void) { rings_every(9000); }                     // then the program gets somewhere between two of them, whoever looks at it
 static void computing(void)                                         // and here they come where nothing but the program itself goes on
 {
-    signal(SIGALRM, ticks_on);
+    ticks_for(SIGALRM);
     struct itimerval once = {{0, 0}, {0, 30000}};
     unsigned long n = 0;
     for (int i = 1; i < 4; i++) {
@@ -376,7 +382,7 @@ static void wanted(void)                                            // signals t
     struct signalfd_siginfo told;
     place(read(f, &told, sizeof told));
     place(told.ssi_signo + told.ssi_pid);
-    signal(SIGCHLD, ticks_on);
+    ticks_for(SIGCHLD);
     for (int i = 0; i < 3; i++) {
         if (fork() == 0)
             _exit(0);
