@@ -71,11 +71,18 @@ func:put_padded = NIL(Buf->:o, string:s, Item->:x, bool:number) never fails {
     pass NIL;
 };
 
+// A whole number that `printf` can show: no letter is for more than 64 bits.
+func:number_that_fits = int128(Desk->:d, ValueId:v) never fails {
+    int128:n = raw number_in(d, v);
+    int128:most = 9223372036854775807i128;
+    if (!d.failed && (n > most + most + 1i128 || n < 0i128 - most - 1i128)) { drop wrong(d, Code.ExprTypes, "Value cannot be represented as integer of 8 bytes."); pass 0i128; }
+    pass n;
+};
 func:put_one = NIL(Desk->:d, Buf->:o, Item->:x, ValueId:v) never fails {
     uint8:c = x.letter;
     Buf:t = raw buf_new();
     if (c == 100u8 || c == 105u8 || c == 117u8 || c == 120u8 || c == 88u8 || c == 111u8) {
-        int128:n = raw number_in(d, v);
+        int128:n = raw number_that_fits(d, v);
         if (d.failed) { drop buf_free(@t); pass NIL; }
         int64:size = is (x.longs > 0i64) : 8i64 : is (x.shorts == 1i64) : 2i64 : is (x.shorts > 1i64) : 1i64 : 4i64;
         bool:sign = c == 100u8 || c == 105u8;
@@ -95,7 +102,7 @@ func:put_one = NIL(Desk->:d, Buf->:o, Item->:x, ValueId:v) never fails {
         pass NIL;
     }
     if (c == 99u8) {
-        int128:n = raw number_in(d, v);
+        int128:n = raw number_that_fits(d, v);
         if (d.failed) { drop buf_free(@t); pass NIL; }
         if (x.longs > 0i64) { drop put_code(@t, ((n =>! uint128) & 2097151u128) =>! uint32); } else if (((n =>! uint128) & 255u128) != 0u128) { drop put_byte(@t, ((n =>! uint128) & 255u128) =>! uint8); }
         drop put_padded(o, raw buf_take(@t), x, false);
@@ -121,7 +128,7 @@ func:put_one = NIL(Desk->:d, Buf->:o, Item->:x, ValueId:v) never fails {
         pass NIL;
     }
     if (c == 112u8) {
-        uint64:a = raw address_in(d, v);
+        uint64:a = ((raw number_that_fits(d, v)) =>! uint128) =>! uint64;
         if (d.failed) { drop buf_free(@t); pass NIL; }
         if (a == 0u64) { drop put(@t, "(nil)"); } else { drop put_hex(@t, a); }
         drop put_padded(o, raw buf_take(@t), x, false);
@@ -134,9 +141,19 @@ func:put_one = NIL(Desk->:d, Buf->:o, Item->:x, ValueId:v) never fails {
         pass NIL;
     }
     // Floating point. The bits of a whole number are taken for one, as with /f
-    Real:r = raw real_in(d, v);
+    TypeKind:k_ = raw value_kind(d, v);
+    Value:held = d.s.values[v.i];
+    ValueId:w = v;
+    if (k_ == TypeKind.Void || k_ == TypeKind.Complex || (raw is_struct_kind(k_)) || (k_ == TypeKind.Array && d.types.more[(raw plain_type(d, held.type)).i].vector)) {
+        // What's as large as a number is taken for one, and of something else it's what lies at its beginning
+        if (k_ == TypeKind.Void || held.whereabouts != Whereabouts.Memory) { drop wrong(d, Code.ExprTypes, "Invalid cast."); drop buf_free(@t); pass NIL; }
+        int64:known = is (held.len == 4i64) : T_FLOAT : is (held.len == 8i64) : T_DOUBLE : is (held.len == 16i64) : T_LDOUBLE : is (x.longs > 0i64) : T_LDOUBLE : T_DOUBLE;
+        w = raw value_at(d, raw known_type(d, known), held.address);
+    }
+    Real:r = raw real_in(d, w);
     if (r.kind == RealKind.Broken) { d.failed = false; r.kind = RealKind.NoNumber; }           // the C library says `nan` of such bits
-    if (raw is_number_kind(raw value_kind(d, v))) {
+    if (k_ == TypeKind.Pointer || k_ == TypeKind.Array || k_ == TypeKind.Function) { r = raw real_from((raw address_in(d, v)) => uint128, DOUBLE); }
+    if (raw is_number_kind(k_)) {
         int64:n = d.s.values[v.i].len;
         if (n == 4i64 || n == 8i64) { r = raw real_from(raw bits_of(d, v), is (n == 4i64) : SINGLE : DOUBLE); }
     }
