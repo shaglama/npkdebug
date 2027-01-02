@@ -172,9 +172,10 @@ pub func:without_names = TypeId(Desk->:d, TypeId:t) never fails {
 pub func:pointer_step = uint64(Desk->:d, TypeId:pointer) never fails {
     TypeId:to = d.s.types[(raw plain_type(d, pointer)).i].target;
     TypeKind:k = d.s.types[(raw plain_type(d, to)).i].kind;
-    if (k == TypeKind.Void || k == TypeKind.Function) { pass 1u64; }
+    bool:unsaid = d.types.more[(raw plain_type(d, to)).i].unsaid;
+    if ((k == TypeKind.Void && !unsaid) || k == TypeKind.Function) { pass 1u64; }
     int64:n = raw type_size(d, to);
-    if (n == 0i64) { if ((raw is_struct_kind(k)) || (raw has_no_type(d, raw plain_type(d, to)))) { drop wrong(d, Code.ExprTypes, "Cannot perform pointer math on incomplete type \""); drop put(@d.said, raw type_name(d, raw plain_type(d, to))); drop put(@d.said, "\", try casting to a known type, or void *."); } pass 1u64; }
+    if (n == 0i64) { if ((raw is_struct_kind(k)) || unsaid || (raw has_no_type(d, raw plain_type(d, to)))) { drop wrong(d, Code.ExprTypes, "Cannot perform pointer math on incomplete type \""); drop put(@d.said, raw type_name(d, raw plain_type(d, to))); drop put(@d.said, "\", try casting to a known type, or void *."); } pass 1u64; }
     pass n =>! uint64;
 };
 

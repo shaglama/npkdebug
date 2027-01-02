@@ -132,6 +132,8 @@ PROGRAMS = {
     "nested": ("nested.S", CC + " -nostdlib -static -no-pie {src} -o {out}"),
     "layouts": ("layouts.c", CC + " -g -O0 -no-pie {src} -o {out}"),
     "beginnings": ("beginnings.S", CC + " -g -no-pie {src} -o {out}"),
+    "assembled": ("assembled.c", CC + " -g -O0 -no-pie {src} assembled_part.S -o {out}"),
+    "assembled-cpp": ("assembled.cc", CXX + " -g -O0 -no-pie {src} assembled_part.S -o {out}"),
     "flagged": ("flagged.c", C + " -Wl,-z,now"),
     "resting": ("resting.c", CC + " -g -O0 -no-pie {src} -o {out}"),
     "chosen": ("chosen.c", CC + " -g -O0 -no-pie -Wl,-z,lazy {src} -o {out}"),

@@ -67,6 +67,21 @@ pub func:look_now = Look(Desk->:d) never fails {
 
 // --- addresses -------------------------------------------------------------------------------------------------------------------------------------
 
+// Of several names for one place, the function's own is the one that its debug information has.
+func:name_by_info = string(Desk->:d, Named:n, uint64:at, bool:is_code, bool:in_code) never fails {
+    if (is_code) {
+        Here:h = raw here_at(d, at);
+        FunctionRow:f = raw function_here(d, h);
+        if (f.entry.of.i != 0i64 && f.start == h.address -% n.offset) { string:own = raw function_known_as(d, f.entry, in_code); if (own.len > 0i64) { pass own; } }
+    }
+    pass raw known_as(d, n, in_code);
+};
+// The name of the function that begins at an address, or nothing.
+pub func:name_of_function = string(Desk->:d, uint64:at) never fails {
+    Named:n = raw symbol_at(@d.s, @d.f, at, true);
+    if (n.symbol.i == 0i64 || n.offset != 0u64) { pass ""; }
+    pass raw name_by_info(d, n, at, true, false);
+};
 // `<name+offset>` with a blank in front, if something with a name is there. False if not.
 pub func:put_symbol = bool(Desk->:d, Buf->:o, uint64:at, bool:blank, bool:in_code) never fails {
     Named:n = raw symbol_at(@d.s, @d.f, at, false);
@@ -78,14 +93,7 @@ pub func:put_symbol = bool(Desk->:d, Buf->:o, uint64:at, bool:blank, bool:in_cod
     if (most >= 0i64 && n.offset > (most =>! uint64)) { pass false; }
     if (blank) { drop put_byte(o, 32u8); }
     drop put_byte(o, 60u8);
-    // Of several names for one place, the function's own is the one that its debug information has
-    string:own = "";
-    if ((d.f.sections[c].flags & SHF_EXECINSTR) != 0u64) {
-        Here:h = raw here_at(d, at);
-        FunctionRow:f = raw function_here(d, h);
-        if (f.entry.of.i != 0i64 && f.start == h.address -% n.offset) { own = raw function_known_as(d, f.entry, in_code); }
-    }
-    drop put_styled(d, o, STYLE_FUNCTION, raw either(own.len > 0i64, own, raw known_as(d, n, in_code)));
+    drop put_styled(d, o, STYLE_FUNCTION, raw name_by_info(d, n, at, (d.f.sections[c].flags & SHF_EXECINSTR) != 0u64, in_code));
     if (n.offset != 0u64) { drop put_byte(o, 43u8); drop put_unsigned(o, n.offset); }
     if (raw is_on(d, S_PRINT_SYMBOL_FILENAME)) {
         Here:h = raw here_at(d, at);
@@ -811,7 +819,7 @@ pub func:put_inner = NIL(Desk->:d, Buf->:o, ValueId:v, Look->:l, int64:depth) ne
     if (raw is_struct_kind(k)) { if (raw put_view(d, o, v, l, depth)) { pass NIL; } }
     if (l.rust) { if (raw put_rust_inner(d, o, v, l, depth)) { pass NIL; } }
     if (d.s.values[v.i].whereabouts == Whereabouts.Gone) { drop put_styled(d, o, STYLE_METADATA, is (d.vals.more[v.i].missing) : "<unavailable>" : "<optimized out>"); pass NIL; }
-    if (k == TypeKind.Void) { drop put(o, "void"); pass NIL; }
+    if (k == TypeKind.Void) { if (d.types.more[(raw plain_type(d, d.s.values[v.i].type)).i].unsaid) { drop put_styled(d, o, STYLE_METADATA, "<incomplete type>"); } else { drop put(o, "void"); } pass NIL; }
     if ((raw is_struct_kind(k)) || k == TypeKind.Array) {
         if (l.max_depth >= 0i64 && depth >= l.max_depth && (k != TypeKind.Array || l.rust || !(raw is_text_type(d, d.s.types[p.i].target, l.format)))) { drop put(o, "{...}"); pass NIL; }
         if (l.plain_only) { drop put(o, "..."); pass NIL; }

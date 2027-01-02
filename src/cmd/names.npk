@@ -144,6 +144,8 @@ pub func:gather_names = NIL(Desk->:d, Wanted->:w, Pattern->:p, Pattern->:q, List
         for (int64:i in 0i64...x.count) {
             NameRow:r = raw name_row(x, i);
             if (!(raw is_listed_kind(w.kind, r))) { continue; }
+            // gdb lists a variable once, and not by the other names clang gives it
+            if (r.kind == NameKind.Variable && (raw tag_at(d, r.entry)) == TAG_IMPORTED_DECLARATION) { continue; }
             Buf:whole = raw buf_new();
             drop put_whole_name(@d.s, @d.dw, x, i, @whole);
             string:name = raw buf_take(@whole);
@@ -265,7 +267,7 @@ pub func:other_symbols = NIL(Desk->:d, Wanted->:w, Pattern->:p, bool:collects, L
                 if (w.words.len > 0i64) { if (!(raw fits(p, shown))) { continue; } }
                 if (turn == 1i64) { if ((raw symbol_in(@d.s, @d.f, ImageId{ i: i }, name)).i != 0i64) { continue; } }
                 if (code) { Here:h = raw here_at(d, at); if (h.in_unit.i != 0i64) { continue; } }
-                else if ((raw is_known_data(d, shown)) || (raw data_by_another_name(d, own, SymbolId{ i: k })).of.i != 0i64) { continue; }
+                else if (raw is_known_data(d, shown)) { continue; }
                 name = move(shown);
                 // They come nearly in order. A name with several versions may stand for one place several times
                 int64:n = places.count;
@@ -483,13 +485,17 @@ func:info_scope = NIL(Desk->:d, string:words) never fails {
         if (known > 0i64 && !w.spots[0i64].folded) { for (int64:j in 0i64...places.count) { if (places[j].entry.of.i != 0i64) { x = places[j]; } } }
         Here:h = raw here_at(d, x.address);
         FunctionRow:f = raw function_here(d, h);
-        if (f.entry.of.i == 0i64) { continue; }
         Scene:s = NO_SCENE;
-        DieRef:inner = raw folded_function_at(d, f.entry, h.address);
-        s.function = is (inner.of.i != 0i64) : inner : f.entry;
-        s.address = h.address;
-        s.in_unit = h.in_unit;
-        List<DieRef>:blocks = raw blocks_of(d, @s);
+        List<DieRef>:blocks = raw list_init::<DieRef>(1i64);
+        if (f.entry.of.i != 0i64) {
+            DieRef:inner = raw folded_function_at(d, f.entry, h.address);
+            s.function = is (inner.of.i != 0i64) : inner : f.entry;
+            s.address = h.address;
+            s.in_unit = h.in_unit;
+            blocks = raw blocks_of(d, @s);
+        }
+        // What was written for an assembler may have labels instead of functions, and then all that its file has is there
+        else if (h.in_unit.i != 0i64) { drop list_push(@blocks, DieRef{ of: h.in_unit, at: d.s.units[h.in_unit.i].first_entry }); }
         int64:i = blocks.count;
         while (i > 0i64) decreases i {
             i = i - 1i64;
@@ -555,7 +561,7 @@ func:info_address = NIL(Desk->:d, string:given) never fails {
     Buf:o = raw buf_new();
     if (m.kind == MeaningKind.TypeName) { drop put(@o, "a typedef"); }
     else if (raw is_written_down(d, m.entry)) { drop put(@o, "constant"); }
-    else { discard(raw describe(d, @o, m.entry, s.function, false)); }
+    else { discard(raw describe(d, @o, raw variable_named(d, m.entry), s.function, false)); }
     drop say(d, raw buf_take(@o));
     drop say_line(d, ".");
     pass NIL;

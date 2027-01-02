@@ -48,6 +48,7 @@ use "../dwarf/units.npk".*;
 use "../dwarf/places.npk".*;
 use "../view/bound.npk".*;
 use "../view/show.npk".*;
+use "../value/print_value.npk".*;
 
 func:trouble = ValueId(Desk->:d, string:what) never fails { drop wrong(d, Code.ExprTypes, what); pass NO_VALUE; };
 
@@ -70,10 +71,6 @@ func:symbol_value = ValueId(Desk->:d, Node:x, bool:quiet, bool:only_place) never
         if (f.entry.of.i != 0i64) { if (f.start +% (raw bias_of(d, raw file_of(@d.s, @d.dw, f.entry.of))) == x.meaning.symbol.address) { pass raw value_of_entry(d, f.entry, NO_FRAME); } }
     }
     if (y.kind == SymbolKind.Function || y.kind == SymbolKind.Resolver || (y.kind == SymbolKind.Other && (raw is_code_symbol(d, x.meaning.symbol)))) { pass raw value_at(d, raw known_type(d, is (y.kind == SymbolKind.Resolver) : T_RESOLVER : T_TEXT), x.meaning.symbol.address); }
-    if (y.kind == SymbolKind.Object) {
-        DieRef:e = raw data_by_another_name(d, x.meaning.symbol.image, x.meaning.symbol.symbol);
-        if (e.of.i != 0i64) { pass raw value_of_entry(d, e, NO_FRAME); }
-    }
     ValueId:own = NO_VALUE;
     if (y.kind == SymbolKind.ThreadLocal) {
         own = raw value_of_symbol(d, raw known_type(d, T_THREAD_DATA), x.meaning.symbol, raw copy_of(raw name_text(@d.s, x.name)));
@@ -524,6 +521,8 @@ func:call_by_name = ValueId(Desk->:d, Tree->:t, int64:n, bool:quiet, bool->:done
             }
         }
         if (all.count == 0i64) { pass NO_VALUE; }
+        // A function of an assembler takes whatever it's given, and what it gives has to be said with a cast: that's not for here
+        if (all.count == 1i64 && (raw gives_unknown(d, all[0i64].type))) { pass NO_VALUE; }
         List<ValueId>:given = raw arguments_of(d, t, n, NO_TYPE, quiet);
         if (d.failed) { pass NO_VALUE; }
         (<-done) = true;
@@ -629,41 +628,34 @@ func:call_value = ValueId(Desk->:d, Tree->:t, int64:n, TypeId:as_type, bool:quie
         if (d.failed) { pass NO_VALUE; }
         ft = to;
     }
-    bool:unknown = raw is_bare_code(d, ft);
-    TypeId:back_ = is (unknown) : as_type : d.s.types[ft.i].target;
+    bool:bare = raw is_bare_code(d, ft);
+    bool:unknown = raw gives_unknown(d, ft);
+    TypeId:back_ = is (bare || (unknown && !quiet)) : as_type : d.s.types[ft.i].target;
+    string:who = "";
     if (!unknown && d.s.types[ft.i].kind != TypeKind.Function) {
-        if (t.scoped && as_type.i == 0i64 && (raw is_number_kind(d.s.types[ft.i].kind))) {
-            uint64:at = raw address_in(d, f);
-            if (d.failed) { pass NO_VALUE; }
-            drop wrong(d, Code.ExprTypes, "'at ");
-            drop put_hex(@d.said, at);
-            drop put(@d.said, "' has unknown return type; cast the call to its declared return type");
-            pass NO_VALUE;
-        }
-        if (raw is_number_kind(d.s.types[ft.i].kind)) {
-            // A number is taken as the address of a function that gives back an int
-            uint64:at = raw address_in(d, f);
-            if (d.failed) { pass NO_VALUE; }
-            List<TypeId>:none = raw list_init::<TypeId>(1i64);
-            back_ = is (as_type.i != 0i64) : as_type : raw known_type(d, T_INT);
-            f = raw value_at(d, raw function_type(d, back_, @none, true, true), at);
-        }
-        else { pass raw no_function(d, quiet); }
+        // A whole number is taken as the address of a function of which only a cast says what it gives back
+        TypeKind:k = d.s.types[ft.i].kind;
+        if (quiet || (k != TypeKind.Integer && k != TypeKind.Character) || !(raw can_call(d))) { pass raw no_function(d, quiet); }
+        if (d.s.types[ft.i].size == 1i64) { pass raw trouble(d, "Attempt to take address of value not located in memory."); }
+        uint64:at = raw address_in(d, f);
+        if (d.failed) { pass NO_VALUE; }
+        who = raw name_of_function(d, at);
+        if (who.len == 0i64) { Buf:o = raw buf_new(); drop put(@o, "at "); drop put_hex(@o, at); who = raw buf_take(@o); }
+        List<TypeId>:none = raw list_init::<TypeId>(1i64);
+        f = raw value_at(d, raw function_type(d, is (as_type.i != 0i64) : as_type : raw known_type(d, T_INT), @none, true, true), at);
+        back_ = as_type;
     }
     if (back_.i == 0i64) {
         if (!quiet && !(raw can_call(d))) { drop no_look(d, Code.ExprTypes, "You can't do that without a process to debug."); pass NO_VALUE; }
-        string:who = "";
-        if (t.nodes[x.a].kind == NodeKind.Name) { who = raw copy_of(raw name_text(@d.s, t.nodes[x.a].name)); }
-        if (who.len == 0i64 && d.s.values[f.i].whereabouts == Whereabouts.Memory) {
-            Named:n = raw symbol_at(@d.s, @d.f, d.s.values[f.i].address, true);
-            if (n.symbol.i != 0i64 && n.offset == 0u64) { who = raw symbol_name(@d.s, @d.f, n.image, n.symbol); }
-        }
+        // Of several names for one place the symbols choose, and not who asks
+        if (who.len == 0i64 && d.s.values[f.i].whereabouts == Whereabouts.Memory) { who = raw name_of_function(d, d.s.values[f.i].address); }
+        if (who.len == 0i64 && bare && t.nodes[x.a].kind == NodeKind.Name) { who = raw copy_of(raw name_text(@d.s, t.nodes[x.a].name)); }
         if (who.len == 0i64) { pass raw trouble(d, "function has unknown return type; cast the call to its declared return type"); }
         drop wrong_name(d, Code.ExprTypes, "'", who, "' has unknown return type; cast the call to its declared return type");
         pass NO_VALUE;
     }
     if (quiet) {
-        if (d.s.types[(raw plain_type(d, back_)).i].kind == TypeKind.Void) { pass raw nothing_value(d); }
+        if (d.s.types[(raw plain_type(d, back_)).i].kind == TypeKind.Void) { pass raw zero_value(d, back_); }
         ValueId:z = raw zero_value(d, back_);
         bool:object = raw is_struct_kind(d.s.types[(raw plain_type(d, back_)).i].kind);
         d.vals.more[z.i].returned = object;

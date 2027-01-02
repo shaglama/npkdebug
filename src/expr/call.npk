@@ -112,7 +112,7 @@ func:set_reg = NIL(Desk->:d, int64:reg, uint64:v) never fails {
 // The result of a function that has just returned, or that's about to. `memory_at` is where a large one was put.
 pub func:returned_value = ValueId(Desk->:d, TypeId:t, uint64:memory_at) never fails {
     TypeId:p = raw plain_type(d, t);
-    if (d.s.types[p.i].kind == TypeKind.Void) { pass raw nothing_value(d); }
+    if (d.s.types[p.i].kind == TypeKind.Void) { pass raw zero_value(d, t); }
     int64:size = raw type_size(d, t);
     Classes:c = raw classes_of(d, t);
     if (c.first == Class.Memory) { ValueId:v = raw value_at(d, t, memory_at); if (!(raw fetched(d, v))) { pass NO_VALUE; } d.vals.more[v.i].returned = true; pass v; }
@@ -233,7 +233,7 @@ pub func:placed_object = ValueId(Desk->:d, ValueId:v) never fails {
 // A call that takes objects by their places gets copies of them, made and ended by their classes, as the program itself would do it.
 func:called_at = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, List<ValueId>->:given) never fails {
     TypeId:ft = raw plain_type(d, raw value_type(d, f));
-    bool:unknown = (raw is_bare_code(d, ft)) || d.types.more[ft.i].no_words;
+    bool:unknown = (raw gives_unknown(d, ft)) || d.types.more[ft.i].no_words;
     int64:count = is (unknown) : 0i64 : raw part_count(d, ft);
     bool:some = false;
     for (int64:i in 0i64...(is (count < (<-given).count) : count : (<-given).count)) { if (raw goes_by_place(d, (raw type_part(d, ft, i)).type, 0i64)) { some = true; } }
@@ -314,7 +314,7 @@ func:called_untaped = ValueId(Desk->:d, ValueId:f, uint64:target, TypeId:back_, 
     if (!(raw can_call(d))) { drop no_look(d, Code.RunNoProgram, "You can't do that without a process to debug."); pass NO_VALUE; }
     if (!(raw is_on(d, S_MAY_CALL_FUNCTIONS))) { drop wrong(d, Code.RunCall, "Cannot call functions in the program: may-call-functions is off."); pass NO_VALUE; }
     TypeId:ft = raw plain_type(d, raw value_type(d, f));
-    bool:unknown = (raw is_bare_code(d, ft)) || d.types.more[ft.i].no_words;
+    bool:unknown = (raw gives_unknown(d, ft)) || d.types.more[ft.i].no_words;
     int64:count = is (unknown) : 0i64 : raw part_count(d, ft);
     if ((<-given).count < count) { drop wrong(d, Code.ExprTypes, "Too few arguments in function call."); pass NO_VALUE; }
     // Values of this command stay: whatever the program does on the way has others

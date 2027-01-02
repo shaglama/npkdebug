@@ -225,6 +225,13 @@ pub func:spot_of_entry = Spot(Desk->:d, int64:debug, DieRef:e) never fails {
     pass x;
 };
 
+// Whether an entry only adds something to what another one of its unit says, as `extern int x __attribute__((alias("y")))` does.
+func:says_more = bool(Desk->:d, DieRef:e) never fails {
+    Place:p = raw place_of(@d.s, @d.dw, e);
+    Walk:w = p.walk;
+    Saying:v = raw said_by(@d.dw.abbrevs, @w, p.entry, AT_SPECIFICATION);
+    pass v.what != Said.Nothing;
+};
 // Where a function was folded into others: the beginning of each copy, with the line that's there.
 func:folded_copies = NIL(Desk->:d, int64:debug, DieRef:e, List<Spot>->:out) never fails {
     Walk:w = raw walk_of(@d.s, @d.dw, e.of);
@@ -364,7 +371,7 @@ pub func:places_of_name = NIL(Desk->:d, string:name, bool:data, List<Spot>->:out
         for (int64:k in 0i64...found.count) { if (found[k].kind == NameKind.Function || (found[k].kind == NameKind.Variable && (found[k].flags & NAME_DECLARED) == 0u64)) { defined = true; } }
         for (int64:k in 0i64...found.count) {
             if (found[k].kind != NameKind.Function && !(data && found[k].kind == NameKind.Variable)) { continue; }
-            if ((found[k].flags & NAME_DECLARED) != 0u64 && defined) { continue; }
+            if ((found[k].flags & NAME_DECLARED) != 0u64 && (defined || (raw says_more(d, found[k].entry)))) { continue; }
             if ((found[k].flags & NAME_FOLDED) != 0u64) { drop folded_copies(d, f, found[k].entry, out); continue; }
             drop add_spot(out, raw spot_of_entry(d, f, found[k].entry));
         }

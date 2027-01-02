@@ -214,7 +214,7 @@ pub func:not_resolved = ValueId(Desk->:d, string:what, string:name) never fails 
 
 pub func:result_of = ValueId(Desk->:d, TypeId:f) never fails {
     TypeId:back_ = d.s.types[f.i].target;
-    if (d.s.types[(raw plain_type(d, back_)).i].kind == TypeKind.Void) { pass raw nothing_value(d); }
+    if (d.s.types[(raw plain_type(d, back_)).i].kind == TypeKind.Void) { pass raw zero_value(d, back_); }
     ValueId:z = raw zero_value(d, back_);
     bool:object = raw is_struct_kind(d.s.types[(raw plain_type(d, back_)).i].kind);
     d.vals.more[z.i].returned = object;
@@ -227,6 +227,7 @@ pub func:call_named = ValueId(Desk->:d, string:name, List<ValueId>->:given, bool
     int64:k = is (raw is_on(d, S_OVERLOAD_RESOLUTION)) : raw best_of(d, @all, given, NO_TYPE) : 0i64;
     if (k < 0i64) { pass raw not_resolved(d, "Cannot resolve function ", name); }
     if (quiet) { pass raw result_of(d, all[k].type); }
+    if (raw gives_unknown(d, all[k].type)) { drop wrong_name(d, Code.ExprTypes, "'", name, "' has unknown return type; cast the call to its declared return type"); pass NO_VALUE; }
     Place:p = raw place_of(@d.s, @d.dw, all[k].entry);
     Walk:w = p.walk;
     uint64:at = (raw function_start(@d.dw, @w, p.entry)) +% (raw bias_of(d, raw file_of(@d.s, @d.dw, all[k].entry.of)));

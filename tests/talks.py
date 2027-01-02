@@ -693,7 +693,7 @@ TALKS = {
     **{name: row for p in ("family", "forks", "lends", "calls", "watched", "reads") for name, row in alone(f"programs {p}", p, f"programs-{p}").items()},
     **{f"casts {part}": ("casts", questions(f"casts-{part}")) for part in ("table", "arrays", "lists", "operators")}, "placeless": ("placeless", questions("placeless-values")),
     **alone("numbers", "scopes", "numbers"), "displays scopes": ("scopes", questions("displays")), **alone("stopped", "scopes", "stopped"),
-    **alone("lent", "lending", "lent"), **alone("enums", "kinds", "enums"), **alone("nothing", "values", "nothing"), **alone("nothing objects", "objects", "nothing-objects"), **alone("printf", "values", "printf"), **alone("onwards", "values", "onwards"), **alone("virtually", "virtually", "virtually"), **alone("typeless", "calls-symbols", "typeless"), "signals": ("signals", questions("signals")), **alone("arriving", "rounds", "arriving"), "system calls": ("watched", questions("system-calls")),
+    **alone("lent", "lending", "lent"), **alone("enums", "kinds", "enums"), **alone("nothing", "values", "nothing"), **alone("nothing objects", "objects", "nothing-objects"), **alone("printf", "values", "printf"), **alone("onwards", "values", "onwards"), **alone("virtually", "virtually", "virtually"), **alone("typeless", "calls-symbols", "typeless"), "assembled": ("assembled", questions("assembled")), "assembled cpp": ("assembled-cpp", questions("assembled-cpp")), "signals": ("signals", questions("signals")), **alone("arriving", "rounds", "arriving"), "system calls": ("watched", questions("system-calls")),
     **alone("tape", "calls", "tape", AT_ONCE), **alone("tape asked", "calls", "tape-asked", AT_ONCE), **alone("tape back", "backs", "back", AT_ONCE), **alone("tape signals", "signals", "back-signals", AT_ONCE), **alone("tape library", "twins", "back-library"), **alone("tape sudden", "sudden", "back-sudden", AT_ONCE), **alone("tape stops", "calls", "back-stops", AT_ONCE), **alone("tape arriving", "rounds", "back-arriving", AT_ONCE),
     # C++
     **{f"objects {w}": ("objects", questions(f"objects-{w}")) for w in ("calls", "casts", "real", "names", "demangled", "completion")}, "completion": ("values", questions("completion")), "languages": ("objects", questions("languages")),
@@ -744,6 +744,7 @@ TALKS = {
 SETUP = ["set width 0", "set height 0", "set confirm off", "set environment LINES 24", "set environment COLUMNS 80", "disable pretty-printer"]
 
 # Where npkdebug says something else, and why
+TWICE_0X = (r"print (\(int\))?(cell|\(5\+0\)|\(1==1\)|\(\(short\)seven\))\(\)", "a number that's called: gdb writes 0x0x5 for its address")
 ALLOWED = [
     (r"ptype/o struct outer", "gdb adds room to a union inside of a structure, by where that stands"),
     (r"dump", "the texts of the help are our own"),
@@ -796,6 +797,8 @@ ALLOWED_IN = {
     **{f"tape {n}": [(r"print \$rax", "gdb takes back a change of memory, and leaves one of a register")] for n in (1, 2, 5)},
     "tape 6": [(r"info record", "what the debugger changes is a step of its own here, and so is a jump")],
     "tape 8": [(r"reverse-stepi|info registers rip", "what the debugger changes is a step of its own here, and so is another `$pc`")],
+    "assembled": [TWICE_0X],
+    "assembled cpp": [TWICE_0X, (r"print sizeof\(decltype\(nullptr\)\)", "gdb wants another name within a decltype, and has none for nullptr either")],
     "tape asked 1": [(r"info record", "nothing is thrown away here, however much it is")],
     "tape asked 2": [(r"info record|reverse-continue|print leaf\(5\)", "what a called function does isn't part of the recording here")],
     "tape asked 4": [(r"info record|reverse-continue", "what a called function does isn't part of the recording here")],

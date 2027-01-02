@@ -386,7 +386,7 @@ def type_in(tool, commands, program, folder=harness.SOURCES):
 
 # Those read from standard input themselves, or write files that the other debugger writes too
 # Programs in Rust and in assembly, whose source has colours by rules of our own (front/highlight.npk)
-OWN_COLOURS = re.compile(r"rusty|bare$|beginnings$")
+OWN_COLOURS = re.compile(r"rusty|bare$|beginnings$|assembled")
 NOT_TYPED = re.compile(r"explore|surroundings|files of memory|logging")
 
 
