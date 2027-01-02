@@ -22,7 +22,7 @@ A checkpoint is where work can stop for any length of time: `main` has everythin
 
 | | After | What there is then | State |
 | :---: | :--- | :--- | :---: |
-| **CP-0** | `WP-00` | the plan, CI, 358 cases that hold for gdb, a tracer in Nitpick | `done` |
+| **CP-0** | `WP-00` | the plan, CI, 359 cases that hold for gdb, a tracer in Nitpick | `done` |
 | **CP-1** | `WP-05` | the thin path: break, run, backtrace, registers, continue | `done` |
 | **CP-2** | `WP-14` | a program's names, lines and types are known, and `list`, `ptype` and `info` answer | `open` |
 | **CP-3** | `WP-19` | `print` and `x` in full | `open` |
