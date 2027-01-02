@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 extern __thread int lent;
@@ -23,10 +24,24 @@ static void *load(const char *name)
     return dlsym(opened, "lend");
 }
 static void meet(void) { }
+// Waits until the first thread sleeps in pthread_join, so that it's always in the same place when somebody looks.
+static void let_it_sleep(void)
+{
+    char path[64], text[200], *behind;
+    sprintf(path, "/proc/self/task/%d/stat", getpid());
+    do {
+        FILE *f = fopen(path, "r");
+        text[0] = 0;
+        fgets(text, sizeof text, f);
+        fclose(f);
+        behind = strrchr(text, ')');
+    } while (!behind || behind[2] != 'S');
+}
 static void *work(void *arg)
 {
     own = 11;
     letter = 'w';
+    let_it_sleep();
     errno = 7;
     lend(10);
     meet();

@@ -228,7 +228,7 @@ PLANTED = [
     # WP-19
     ("src/value/abi.npk", "if (((at + q.at) % own) != 0i64) { c.first = Class.Memory; pass NIL; }", "", "calls"),
     ("src/value/abi.npk", "if (a == Class.Whole || b == Class.Whole) { pass Class.Whole; }", "if (a == Class.Whole && b == Class.Whole) { pass Class.Whole; }", "calls", FEW),
-    ("src/expr/call.npk", "sp = (sp -% (is (d.run.reserved > 128i64) : d.run.reserved =>! uint64 : 128u64)) & ~15u64;", "sp = sp & ~15u64;", "talks"),
+    ("src/expr/call.npk", "uint64:at = sp -% (is (d.run.reserved > 128i64) : d.run.reserved =>! uint64 : 128u64);", "uint64:at = sp;", "talks"),
     ("src/expr/call.npk", "    drop set_reg(d, RBP, sp);", "", "talks"),
     ("src/value/abi.npk", "if (q.bit_len == 0i32 && (q.at % o) != 0i64) { pass 1i64; }\n            if (o > most) { most = o; }\n        }\n        pass is ((x.size % most) != 0i64) : 1i64 : most;", "if (o > most) { most = o; }\n        }\n        pass most;", "calls"),
     ("src/expr/call.npk", "d.s.values[v.i].len < 8i64) { pass raw cast_to(d, raw known_type(d, T_DOUBLE), v); }", "d.s.values[v.i].len < 4i64) { pass raw cast_to(d, raw known_type(d, T_DOUBLE), v); }", "calls"),
