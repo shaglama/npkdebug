@@ -8,6 +8,9 @@ from stop to stop. Each time it has to come by the same places with the same reg
 that all memory is the same too. At random places an instruction back and one forward lead to where it was, and ninety of them forward
 one by one and back again lead by the same registers. What the program has written is there once, however often it's played.
 
+Then the recording is saved, and another npkdebug opens the file, where there's no program any more. It plays it forwards and backwards,
+and has to come by the same places with the same registers and the same memory.
+
 tests/programs/outside.c brings in what comes from outside, one way after the other, and stops where it knows more. Programs of the
 system stop at each of their system calls, from their first instruction on. What can't be recorded is named, and the program goes on.
 
@@ -184,8 +187,18 @@ def script(words, kind, every, cores, out, seed):
         lines += ["continue", "here", "if $here"] + [f"  there {chance.randrange(1, 40)}" for _ in range(4)] + ["end"]
     for _ in range(5):
         lines += ["record goto begin", f"continue {chance.randrange(1, 12)}", "echo \\n## step by step\\n", "walk"]
-    lines += ["echo \\n## done\\n", "kill"]
+    lines += ["echo \\n## done\\n", "record save tape", "kill"]
     return "\n".join(lines).replace("EVERY", str(every)).replace("CORES", str(cores)).replace("OUT", str(out)).replace("WORDS", words) + "\n"
+
+
+def script_of_file(kind, every, cores, seed):
+    """What's typed to who opens the file: forwards, back from stop to stop, and here and there."""
+    chance = random.Random(f"{seed} from a file")
+    lines = [SETUP + (PLACES if kind == "places" else CALLS).partition("record\n")[2] + WALKS, "echo \\n## played\\n", "forwards 3", "echo \\n## back\\n", "backwards", "echo \\n## here and there\\n"]
+    for _ in range(10):
+        lines += ["continue", "here", "if $here"] + [f"  there {chance.randrange(1, 40)}" for _ in range(4)] + ["end"]
+    lines += ["record goto begin", f"continue {chance.randrange(1, 12)}", "echo \\n## step by step\\n", "walk", "echo \\n## done\\n", "record stop"]
+    return "\n".join(lines).replace("EVERY", str(every)).replace("gcore CORES/2-", f"gcore {cores}/4-").replace("CORES", str(cores)) + "\n"
 
 
 def parts_of(said):
@@ -198,18 +211,15 @@ def parts_of(said):
 
 
 def memory_of(core):
-    """What's in a core file: the registers, and a checksum of each piece of memory that the program may write."""
+    """What's in a core file: the registers, and something short for each page of memory that the program may write."""
     b = core.read_bytes()
     at, size, count = struct.unpack_from("<Q", b, 32)[0], *struct.unpack_from("<HH", b, 54)
-    found, pieces = {}, []
+    found = {}
     for i in range(count):
         kind, flags, offset, address, _, length, _, _ = struct.unpack_from("<IIQQQQQQ", b, at + i * size)
         if kind == 1 and flags & 2:
-            # Where one piece begins and another ends says nothing
-            if pieces and pieces[-1][1] == address:
-                pieces[-1][1:] = [address + length, pieces[-1][2] + [(offset, length)]]
-            else:
-                pieces.append([address, address + length, [(offset, length)]])
+            for p in range(0, length, 4096):
+                found[f"page {address + p:#x}"] = hash(b[offset + p:offset + p + 4096])
         if kind == 4:
             p = offset
             while p < offset + length:
@@ -223,8 +233,6 @@ def memory_of(core):
                     # Without the note which of them are in use: for one that's 0 the processor may say either
                     found["the wide registers"] = hashlib.sha256(b[body:body + 512] + b[body + 576:body + long]).hexdigest()
                 p = body + (long + 3 & ~3)
-    for first, end, parts in pieces:
-        found[f"{first:#x}, {end - first} bytes"] = hashlib.sha256(b"".join(b[o:o + n] for o, n in parts)).hexdigest()
     return found
 
 
@@ -241,7 +249,7 @@ class Memories:
         self.take(0)
 
     def take(self, but):
-        files = sorted((p.stat().st_mtime_ns, p) for p in self.where.glob("[0-2]-*"))
+        files = sorted((p.stat().st_mtime_ns, p) for p in self.where.glob("[0-4]-*"))
         for _, p in files[:len(files) - but]:
             self.found[p.name] = memory_of(p)
             p.unlink()
@@ -307,11 +315,16 @@ def tried(tool, name, command, kind, seed, show):
         try:
             with Memories(where) as memories:
                 r = subprocess.run([tool, "-q", "-nx", "-batch", "-ex", "set startup-with-shell on", "-x", "typed", shutil.which(program)], cwd=where, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=LIMIT)
+                again = None
+                if (where / "tape").exists():
+                    (where / "typed").write_text(script_of_file(kind, every, where, seed))
+                    again = subprocess.run([tool, "-q", "-nx", "-batch", "-tape", "tape", "-x", "typed"], cwd=where, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=LIMIT)
         except subprocess.TimeoutExpired as e:
             return [f"{name}: it goes on for more than {LIMIT} seconds: {(e.stdout or b'')[-300:]!r}"], 0
         # Of the C library there's no source here
-        r.stderr = re.sub(r"(?m)^(warning: )?\d+\t\S+: No such file or directory\n", "", r.stderr)
-        said = r.stdout + r.stderr
+        plainly = lambda text: re.sub(r"(?m)^(warning: )?\d+\t\S+: No such file or directory\n", "", text)
+        r.stderr = plainly(r.stderr)
+        said = r.stdout + r.stderr + (again.stdout + again.stderr if again else "")
         if show:
             print(said)
         parts = parts_of(r.stdout)
@@ -333,6 +346,17 @@ def tried(tool, name, command, kind, seed, show):
         wrong += [f"{name}, back: {w}" for w in more]
         if back != made[::-1]:
             wrong.append(f"{name}, back: {first_difference(made[::-1], back)}")
+        # And from the file
+        filed = parts_of(again.stdout) if again else {}
+        if not again or again.returncode or "done" not in filed or plainly(again.stderr).strip():
+            return wrong + [f"{name}, from the file: {(again.stdout + again.stderr)[-500:] if again else 'there is none: ' + r.stdout[-300:]}"], len(made)
+        for k, should in ("played", made), ("back", made[::-1]):
+            there, more = re.findall(r"(?m)^@ (.*)$", filed[k][0]), []
+            if k == "back" and kind == "places":
+                there, more = told_again(made, there)
+            wrong += [f"{name}, {k} from the file: {w}" for w in more]
+            if there != should:
+                wrong.append(f"{name}, {k} from the file: {first_difference(should, there)}")
         cores = 0
         for n in sorted(int(name[2:]) for name in memories if name[0] == "0"):
             good = memories[f"0-{n}"]
@@ -345,12 +369,20 @@ def tried(tool, name, command, kind, seed, show):
                 bad = [k for k in sorted(good.keys() | there.keys()) if good.get(k) != there.get(k)]
                 if bad:
                     wrong.append(f"{name}, {which}: {', '.join(bad[:4])} isn't what it was")
-        states = re.findall(r"(?m)^= (.*)$", parts["here and there"][0])
-        for i in range(0, len(states) - 1, 2):
-            if states[i] != states[i + 1]:
-                wrong.append(f"{name}: an instruction back and one forward lead from\n    {states[i]}\n    to\n    {states[i + 1]}")
-                break
-        for there, back in zip(parts["step by step"], parts["and back"]):
+            for other, which in (f"3-{n}", f"stop {n + 1} from the file"), (f"4-{n}", f"stop {n + 1} on the way back from the file"):
+                # There's more in these, for what was a file's is the process's own now
+                there = memories.get(other, {})
+                cores += 1
+                bad = [k for k in sorted(good) if good[k] != there.get(k)]
+                if bad:
+                    wrong.append(f"{name}, {which}: {', '.join(bad[:4])} isn't what it was")
+        for which, text in ("", parts["here and there"][0]), (", from the file", filed["here and there"][0]):
+            states = re.findall(r"(?m)^= (.*)$", text)
+            for i in range(0, len(states) - 1, 2):
+                if states[i] != states[i + 1]:
+                    wrong.append(f"{name}{which}: an instruction back and one forward lead from\n    {states[i]}\n    to\n    {states[i + 1]}")
+                    break
+        for there, back in zip(parts["step by step"] + filed["step by step"], parts["and back"] + filed["and back"]):
             ways = [re.findall(r"(?m)^= (.*)$", t) for t in (there, back)]
             # Begun amid a system call, the way back ends in front of its instruction
             if ways[0] and ways[0][0].split()[3] == "ffffffffffffffda":

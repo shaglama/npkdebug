@@ -84,6 +84,11 @@ pub struct:HeldSignal = { int64:signal; int64:info; bool:sent; };
 #[derive(Copy)]
 pub struct:Apart = { uint64:at; uint64:last_; int64:changes; };
 
+// What's in the memory of a process: where, how it may be used (src/tape/format.npk), and of which file it is. The name is at a place in the
+// text that it was read from.
+#[derive(Copy)]
+pub struct:TapeArea = { uint64:from_; uint64:to; int64:how; uint64:offset; int64:name_at; int64:name_len; };
+
 pub struct:Tape = {
     TapeMode:mode;
     bool:paused;                 // what's done now is our own doing, and belongs on no tape
@@ -155,6 +160,10 @@ pub struct:Tape = {
     Block:processors;            // those that the program may run on by its own account
     int64:processors_len;
     List<HiddenPiece>:uncopied;
+    Block:file;                  // the file that it came from: then nobody can go on behind its end, and `task` only stands there
+    int64:pool_to;               // where in there the pool ends
+    string:program;              // which program that was
+    List<TapeArea>:areas;        // and what its memory was, at the beginning and the end of each part
     string:stopped_for;          // why the tape came to its end before anybody asked for that
     Block:work;                  // room for registers and the like
     Block:asked;                 // says whether somebody has pressed Ctrl-C: src/live/interrupts.npk
@@ -168,7 +177,7 @@ pub func:tape_new = Tape() never fails {
                in_call: false, interrupted: false, call_waits: false, live_in_call: false, live_interrupted: false, live_signal: 0i64, live_waits: false, told: false, call_regs: 0i64, at_signal: false, over: false, steps: false, wants_calls: false, signals_wait: false, held_signals: raw list_init::<HeldSignal>(2i64), kept_news: 0i64 - 1i64,
                arrival: 0u64, arrival_byte: 0u8, arrival_shared: false, differs_at: 0u64, notes_apart: false, apart: raw list_init::<Apart>(4i64), comes: false, comes_to: 0i64, comes_with: 0i64 - 1i64, missed: 0i64 - 1i64, ticks: 0u64, nanoseconds: 0i64, ticks_per_ms: 0i64, rseq_at: 0u64, rseq_len: 0u64, rseq_sign: 0u64, vdso_at: 0u64, vdso_len: 0i64, vdso_was: 0i64,
                traps_cpuid: false, processors: NO_BLOCK, processors_len: 0i64, uncopied: raw list_init::<HiddenPiece>(2i64),
-               stopped_for: "", work: NO_BLOCK, asked: NO_BLOCK };
+               file: NO_BLOCK, pool_to: 0i64, program: "", areas: raw list_init::<TapeArea>(1i64), stopped_for: "", work: NO_BLOCK, asked: NO_BLOCK };
 };
 // Room in the pool. It stays where it is as long as there's a tape.
 pub func:tape_room = Block(Tape->:x, int64:n) never fails {
@@ -194,6 +203,9 @@ pub func:tape_clear = NIL(Tape->:x) never fails {
     x.near_for = 0i64;
     for (int64:i in 0i64...x.chunks.count) { Block:b = x.chunks[i]; drop block_free(@b); }
     drop list_clear(@x.chunks);
+    if (x.file.len > 0i64) { Block:b = x.file; drop block_free(@b); x.file = NO_BLOCK; }
+    x.program = "";
+    drop list_clear(@x.areas);
     x.mode = TapeMode.Off;
     x.used = 0i64;
     x.held = 0i64;

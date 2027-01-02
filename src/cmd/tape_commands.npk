@@ -36,6 +36,18 @@ use "./stepping.npk".*;
 use "../live/interrupts.npk".*;
 use "../front/events.npk".*;
 use "../image/symbols.npk".*;
+use "../run/forks.npk".*;
+use "../tape/changes.npk".*;
+use "../tape/format.npk".*;
+use "../live/memory.npk".*;
+use "../io/errors.npk".*;
+use "../io/paths.npk".*;
+use "./cores.npk".*;
+use "../run/spaces.npk".*;
+use "../tape/restored.npk".*;
+use "./files.npk".*;
+use "../live/libraries.npk".*;
+use "./display.npk".*;
 
 fixed int64:AUX_KERNEL = 33i64;          // where the kernel's own library is
 
@@ -71,6 +83,14 @@ func:forget_bookmarks = NIL(Desk->:d) never fails {
 };
 func:record_stop = NIL(Desk->:d) never fails {
     if (!(raw needs_tape(d))) { pass NIL; }
+    if (d.g.tape.file.len > 0i64) {
+        // There's no program behind it
+        drop forget_bookmarks(d);
+        drop set_value(d, S_EXEC_DIRECTION, "forward");
+        drop kill_it(d);
+        drop say_line(d, "Process record is stopped and all execution logs are deleted.");
+        pass NIL;
+    }
     // Who stops in the past goes on from there
     if (raw is_playing(d)) { discard(raw become_the_copy(@d.g.live, @d.g.tape, false, 0i64)); }
     drop forget_bookmarks(d);
@@ -83,10 +103,78 @@ func:record_stop = NIL(Desk->:d) never fails {
 };
 func:record_delete = NIL(Desk->:d) never fails {
     if (!(raw needs_tape(d))) { pass NIL; }
+    if (d.g.tape.file.len > 0i64) { drop wrong(d, Code.TapeRefused, "The recording comes from a file, so the program can't go on from here."); pass NIL; }
     if (!(raw is_playing(d))) { drop say_line(d, "Already at end of record list."); pass NIL; }
     if (d.by_hand) { if (!(raw typed_or_else(d, "Delete the log from this point forward and begin to record the running message at current PC?", ""))) { pass NIL; } }
     discard(raw become_the_copy(@d.g.live, @d.g.tape, false, 0i64));
     drop another_plays(d);
+    pass NIL;
+};
+
+// --- into a file, and out of it ------------------------------------------------------------------------------------------------------------------------------
+
+func:record_save = NIL(Desk->:d, string:words) never fails {
+    if (!(raw needs_tape(d))) { pass NIL; }
+    string:name = is (words.len > 0i64) : raw unquoted(words) : raw numbered("npkdebug_record.", d.g.tape.task);
+    drop tape_recovers(d);
+    drop put_traps(d, false, 0u64);
+    drop settle_all(d);
+    string:program = raw copy_of(string_from_bytes(d.g.tape.program.ptr, d.g.tape.program.len));
+    if (program.len == 0i64) { program = raw program_of(d.g.tape.task); }
+    int64:r = raw tape_save(@d.g.live, @d.g.tape, name, program);
+    drop memory_is_new(@d.g.live);
+    if (r < 0i64) { drop wrong_name(d, Code.FileAccess, "The recording can't be written to '", name, string_concat("': ", raw errno_words(0i64 - r))); drop put_byte(@d.said, 46u8); pass NIL; }
+    drop say(d, "Saved recording ");
+    drop say(d, name);
+    drop say_line(d, ".");
+    pass NIL;
+};
+// The program isn't there, but all that it did. It stands at the beginning.
+pub func:record_restore = NIL(Desk->:d, string:words) never fails {
+    if (words.len == 0i64) { drop wrong(d, Code.CliWords, "Argument required (the file with the recording)."); pass NIL; }
+    int64:at = 0i64;
+    string:given = raw next_shell_word(words, @at);
+    if (raw begins(given, "~/")) { given = string_concat(raw from_environment(d, "HOME"), raw from(given, 1i64)); }
+    string:path = is (raw is_absolute(given)) : raw copy_of(given) : raw joined(raw here(), given);
+    d.front.age = d.front.age + 1i64;
+    if (raw is_alive(d)) {
+        if (!(raw yes_if_typed(d, "A program is being debugged already.  Kill it? "))) { drop wrong(d, Code.CliWords, "Program not killed."); pass NIL; }
+        drop forget_bookmarks(d);
+        drop kill_it(d);
+    }
+    if (d.g.tape.mode != TapeMode.Off) { drop wrong(d, Code.TapeRefused, "Another program is being recorded, and that can only be one at a time."); pass NIL; }
+    drop leave_core(d);
+    if (!(raw has_live(d))) { d.s.last_thread_number = 0i64; d.run.most_threads = 1i64; }
+    Restored:r = raw tape_open(@d.g.live, @d.g.tape, path);
+    if (r.fault.len > 0i64) { drop wrong_name(d, Code.FileAccess, path, ": ", string_from_bytes(r.fault.ptr, r.fault.len)); drop put_byte(@d.said, 46u8); pass NIL; }
+    string:program = raw copy_of(string_from_bytes(r.program.ptr, r.program.len));
+    d.g.tape.program = raw copy_of(program);
+    d.g.tape.asked = d.asked;
+    string:own = raw copy_of(string_from_bytes(d.program_path.ptr, d.program_path.len));
+    if (own.len == 0i64) { if (program.len > 0i64) { drop own_files(d); drop exchange_program(d, program); d.failed = false; } }
+    else if (program.len > 0i64 && !(raw same(program, raw real_path(own)))) { drop warn(d, "the recording is of another program than the one that is loaded."); }
+    d.g.kind = TargetKind.Living;
+    ProcId:p = raw add_process(@d.s, d.g.tape.task, d.program, true);
+    drop note_begun(d, p);
+    d.s.here_process = p;
+    d.s.here_thread = raw note_thread(d, p, d.g.tape.task);
+    drop another_plays(d);
+    d.s.here_frame = NO_FRAME;
+    d.run.why = Why.Nothing;
+    drop list_clear(@d.run.hits);
+    drop place_program(d);
+    drop begin_libraries(d);
+    discard(raw libraries_changed(d));
+    drop sort_libraries(d);
+    drop renew_stops(d);
+    d.goings = (d.goings + 1i64) & 1152921504606846975i64;
+    drop say(d, "Restored recording ");
+    drop say(d, path);
+    drop say_line(d, ".");
+    if (r.lacks.len > 0i64) { drop warn(d, string_concat(string_concat("this processor can't do what the other one could, and the program may have used it: ", string_from_bytes(r.lacks.ptr, r.lacks.len)), ".")); }
+    drop show_frame(d, raw chosen_frame(d), SAY_PLACE | SAY_LINE);
+    drop show_displays(d);
+    drop note_record(d, true);
     pass NIL;
 };
 
@@ -120,7 +208,7 @@ func:stand_again = NIL(Desk->:d, Stand:here, bool:plays) never fails {
 func:info_record = NIL(Desk->:d) never fails {
     if (!(raw is_recording(d))) { drop say_line(d, "No recording is currently active."); pass NIL; }
     bool:plays = raw is_playing(d);
-    drop say_line(d, "Active record target: record-full");
+    drop say_line(d, is (raw is_from_file(d)) : "Active record target: record-core" : "Active record target: record-full");
     drop say_line(d, is (plays) : "Replay mode:" : "Record mode:");
     Counted:c = raw counted(d);
     int64:most = raw number_of(d, S_RECORD_FULL_INSN_NUMBER_MAX);
@@ -411,6 +499,8 @@ pub func:tape_command = bool(Desk->:d, int64:id, string:words) never fails {
         (C_RECORD_BTRACE_PT) { if (raw is_recording(d)) { drop record(d); } else { drop wrong(d, Code.TapeNone, "Target does not support branch tracing."); } },
         (C_RECORD_STOP) { drop record_stop(d); },
         (C_RECORD_DELETE) { drop record_delete(d); },
+        (C_RECORD_SAVE) { drop record_save(d, words); },
+        (C_RECORD_FULL_RESTORE) { drop record_restore(d, words); },
         (C_RECORD_GOTO) { drop record_goto(d, words, 0i64); },
         (C_RECORD_GOTO_BEGIN) { drop record_goto(d, "", 0i64 - 1i64); },
         (C_RECORD_GOTO_END) { drop record_goto(d, "", 1i64); },

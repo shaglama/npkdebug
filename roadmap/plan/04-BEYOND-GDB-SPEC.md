@@ -33,7 +33,7 @@ A fault inside made code, for instance through a null pointer in the condition, 
 
 ## 3. The tape
 
-`record` makes a tape from here on. The commands are gdb's, also `record goto`, `bookmark` and `set exec-direction`; the settings of `set record full` are taken and do nothing, for nothing is thrown away. `record save FILE` keeps the tape, and `npkdebug --tape FILE` opens it later, or on another machine with a processor that has the same instructions.
+`record` makes a tape from here on. The commands are gdb's, also `record goto`, `bookmark` and `set exec-direction`; the settings of `set record full` are taken and do nothing, for nothing is thrown away. `record save FILE` keeps the tape, and `npkdebug --tape FILE` opens it later.
 
 **What's on it.** A program with the same memory, the same registers and the same input does the same. So the tape has the start and everything that comes from outside. The program runs at its own speed in between:
 
@@ -50,7 +50,7 @@ A fault inside made code, for instance through a null pointer in the condition, 
 | `io_uring` | it's said that there's no such call, and programs do without |
 | several threads, memory shared with others | not yet: refused by name (`NPKDEBUG-TAPE-002`), and the program goes on without a tape |
 
-**Copies.** When the recording begins, the program makes a copy of itself (`fork`, by a call that's put in), which stands still. The call goes in with a `nop` behind it: the kernel looks at the next instruction before each step, and takes the trap flag for the program's own if that looks like a `popf` (`case:a_recording_leaves_no_trap_flag`). So the tape needs no image of its memory. Copies share memory with each other.
+**Copies.** When the recording begins, the program makes a copy of itself (`fork`, by a call that's put in), which stands still. The call goes in with a `nop` behind it: the kernel looks at the next instruction before each step, and takes the trap flag for the program's own if that looks like a `popf` (`case:a_recording_leaves_no_trap_flag`). So the tape in memory needs no image of the program. Copies share memory with each other.
 
 **Playing** is letting a copy of such a copy run. Its system calls aren't made (`PTRACE_SYSEMU`): their results are put in. Only those that change what memory there is are made, at the places that the tape knows. After every 0.3 seconds of playing another copy is kept. There are at most 48, dense near the end.
 
@@ -67,6 +67,8 @@ Programs that come by an address very often in between, without any system call,
 **Changing the program.** What's changed by hand, a variable or a register, or done by a function that was called, doesn't come from the program itself. So that part of the tape ends there and another one begins, and going back takes the change back too (`case:a_change_is_undone_too`). A change is a step of its own: a breakpoint there stops in front of it and behind it. A change in the past makes another past: what came behind it is given up, and the program itself goes on from there (`case:another_past`).
 
 **If playing goes another way**, a system call comes that isn't the next one on the tape. That's `NPKDEBUG-TAPE-003`, with both, and it's a fault of `npkdebug`.
+
+**In a file.** `record save FILE` writes the tape down, and `record full restore FILE` or `--tape FILE` opens it, also without the program and on another machine (`case:a_recording_is_kept_in_a_file`, `case:a_recording_opens_without_its_program`). Here an image of the memory is needed after all: one for the beginning and one for the end of each part, each with only what differs from the one before. Most files have a few megabytes. Whoever opens one gets a process with exactly that memory and these registers, and plays as before. The program itself isn't there. So nothing is done for real, and nothing can be changed (`case:a_recording_from_a_file_does_nothing_for_real`). If the processor lacks something that the other one had, that's said. A damaged file is refused (gate `malformed`).
 
 **Copies without a tape**: `checkpoint` and `restart`, as in gdb, use the same `fork`, and don't touch the positions in files.
 

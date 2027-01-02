@@ -121,6 +121,7 @@ pub func:t_go = int64(Session->:s, Target->:g, ThreadId:t, Going:how, int64:sign
     Thread:row = s.threads[t.i];
     int64:given = signal;
     bool:taped = raw is_taped(g, task);
+    if (!taped && g.tape.file.len > 0i64 && g.tape.task == task) { pass 0i64 - ESRCH; }          // it only stands for a program
     // A tape has its signals itself. Only a thread that a signal has stopped takes another one instead, and all others have to be sent it
     if (taped && g.tape.mode == TapeMode.Plays) { given = 0i64; }
     else if (signal != 0i64 && !(raw stands_at_signal(@g.live, task))) {
@@ -265,6 +266,7 @@ pub func:t_let_go = int64(Session->:s, Target->:g, ThreadId:t, int64:signal) nev
     if (g.kind != TargetKind.Living) { pass 0i64 - ENOSYS; }
     int64:task = s.threads[t.i].task;
     int64:given = signal;
+    if (g.tape.file.len > 0i64 && g.tape.task == task) { discard(raw k_kill(task, SIGKILL)); }
     if (g.tape.mode != TapeMode.Off && g.tape.task == task) { if (g.tape.mode == TapeMode.Plays) { given = g.tape.live_signal; } drop tape_leaves(@g.live, @g.tape); }
     int64:r = raw settle_registers(@g.live, t, task);
     if (r >= 0i64) { r = raw k_ptrace(PTRACE_DETACH, task, 0i64, given); }

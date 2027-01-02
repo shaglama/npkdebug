@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Asks gdb and npkdebug the same small things and compares every word, errors too (AT-08).
 
-    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|typed|ways|narrow|libraries|beginnings|calls|threads|cores|strings]
+    tests/commands.py [--tool PROGRAM] [--all] [--only WORD,...] [names|settings|lines|talks|typed|ways|narrow|libraries|beginnings|calls|threads|cores|strings|kept]
 
 names      what each beginning of each command's name means, about three thousand of them, by `help`
 settings   what each setting says at the start, takes and refuses, and says then
@@ -16,6 +16,7 @@ calls      540 functions with random parameters, called at -O0 and -O2 (tests/ca
 threads    programs whose threads come and go, 80 times
 cores      core files that gdb, npkdebug and the kernel wrote, each read by both, and damaged ones
 strings    800 texts made at random, with runs, UTF-8 and bytes that are no characters
+kept       the talks about recordings, where the recording goes into a file and out of it again before the first step back
 
 With --only just those talks are had that have one of the WORDs in their names.
 
@@ -1002,6 +1003,54 @@ def calls(ours):
         return calls_.run(ours, pathlib.Path(folder))
 
 
+# --- kept ---------------------------------------------------------------------------------------------------------------
+
+GOES_BACK = re.compile(r"reverse-|r(s|n|c|si|ni)$|record goto|goto-bookmark")
+# What belongs to the recording that was there before
+TAKES_ALONG = re.compile(r"bookmark|set exec-direction|record stop|kill")
+
+
+def kept(ours):
+    """The same talk twice, and both times npkdebug answers: from memory, and from a file. That's until the program would go on behind the recording, or something is changed."""
+    def even(text):
+        text = talks_.plain(text).replace("record-core", "record-full").replace("Following forward execution will be added to history.\n", "").replace("Record mode:", "Replay mode:")
+        return re.sub(r"(Current|Highest|Lowest) .*\n|.* instructions.*\n", "", text)
+
+    def one(name):
+        program, talk = talks_.TALKS[name]
+        commands = [*talks_.SETUP, *talk()]
+        begun = next((i for i, c in enumerate(commands) if re.fullmatch(r"(target )?rec(ord)?( full|-full)?", c)), len(commands))
+        at = next((i for i, c in enumerate(commands) if i > begun and GOES_BACK.match(c)), None)
+        if at is None or any(TAKES_ALONG.match(c) for c in commands[begun:at]):
+            return 0, []
+        with tempfile.TemporaryDirectory(prefix="npkdebug-kept-") as folder:
+            again = [f"record save {folder}/kept", "kill", f"record full restore {folder}/kept", "record goto end"]
+            more = {"program": (str(harness.build(program)),), "folder": str(harness.SOURCES), "size": len(commands) + 4}
+            live, filed = ask(ours, commands, **more), ask(ours, [*commands[:at], *again, *commands[at:]], **more)
+        if "Saved recording" not in filed[at]:
+            return 1, [(f"{name}: record save", "Saved recording", filed[at])]
+        bad, was_back = [], False
+        for i in range(at, len(commands)):
+            # The program itself stands at the end still, and records on
+            if not was_back and not GOES_BACK.match(commands[i]) and "Reached end" in filed[i + 4] and "Reached end" not in live[i]:
+                break
+            was_back |= bool(GOES_BACK.match(commands[i])) and not re.search("Reached end|Already at", live[i])
+            if re.search("nothing in it can be changed|without a process to debug|the program can't go on from here", filed[i + 4]):
+                break
+            if even(live[i]) != even(filed[i + 4]):
+                bad.append((f"{name}: {commands[i]}", live[i], filed[i + 4]))
+            if "Following forward execution" in live[i]:
+                break
+        return i - at, bad
+
+    asked, wrong = 0, []
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        for n, bad in pool.map(one, [n for n in talks_.TALKS if n.startswith("tape")]):
+            asked += n
+            wrong += bad
+    return asked, wrong
+
+
 def apart(theirs, ours):
     """Two answers from the first line on that differs, for a long one is the same for most of its length."""
     a, b = theirs.split("\n"), ours.split("\n")
@@ -1024,7 +1073,7 @@ def main():
     if a.only:
         talks_.TALKS = {k: v for k, v in talks_.TALKS.items() if any(w in k for w in a.only.split(","))}
         assert talks_.TALKS, f"no talk has {a.only} in its name"
-    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "typed": typed, "ways": ways, "narrow": narrow, "libraries": libraries, "beginnings": beginnings, "options": options, "refused": refused, "deep": deep, "headers": headers, "own": own_colours, "terminals": terminals, "background": background, "calls": calls, "threads": threads, "cores": cores, "strings": strings}
+    parts = {"names": names, "settings": settings, "lines": lines, "talks": talks, "typed": typed, "ways": ways, "narrow": narrow, "libraries": libraries, "beginnings": beginnings, "options": options, "refused": refused, "deep": deep, "headers": headers, "own": own_colours, "terminals": terminals, "background": background, "calls": calls, "threads": threads, "cores": cores, "strings": strings, "kept": kept}
     bad = 0
     chosen = a.parts or list(parts)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
@@ -1032,8 +1081,8 @@ def main():
             bad += len(wrong)
             for command, theirs, ours in wrong if a.all else wrong[:12]:
                 x, y = apart(theirs, ours)
-                print(f"{part}: {command}\n  gdb:      {x}\n  npkdebug: {y}")
-            print(f"{part}: {asked - len(wrong)} of {asked} have gdb's answer")
+                print(f"{part}: {command}\n  {'memory:   ' if part == 'kept' else 'gdb:      '}{x}\n  {'file:     ' if part == 'kept' else 'npkdebug: '}{y}")
+            print(f"{part}: {asked - len(wrong)} of {asked} have {'the same answer from a file' if part == 'kept' else 'gdb' + chr(39) + 's answer'}")
     if CUT:
         print(f"gdb can't record to the end, for this machine's libraries have instructions that it doesn't know: {', '.join(sorted(set(CUT)))}")
     return 1 if bad else 0

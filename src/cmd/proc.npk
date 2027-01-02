@@ -24,6 +24,8 @@ use "../target/core.npk".*;
 use "../contracts/elf_spec.npk".*;
 use "../front/colours.npk".*;
 use "../live/trace.npk".*;
+use "../tape/format.npk".*;
+use "../tape/tape_store.npk".*;
 
 // --- files that the kernel makes up -----------------------------------------------------------------------------------------------------
 
@@ -136,16 +138,24 @@ func:say_mappings = NIL(Desk->:d, int64:id) never fails {
         k = k + 6i64 + offset.len;
         discard(raw copy_of(raw next_word(line, @k)));           // the device, and the number of the file there
         discard(raw copy_of(raw next_word(line, @k)));
-        drop put_address(@d.out, low.value);
-        drop say(d, " ");
-        drop put_address(@d.out, high.value);
-        drop say(d, " ");
-        drop put_hex_cell(d, high.value - low.value, 18i64);
-        drop put_hex_cell(d, offset.value, 18i64);
-        drop put_cell(d, rights, 5i64);
-        drop say(d, raw trim(raw from(line, k)));
-        drop say(d, " \n");
+        string:name = raw copy_of(raw trim(raw from(line, k)));
+        if (name.len > 0i64 || d.g.tape.file.len == 0i64 || id != (raw actor_of(@d.g.live, d.g.tape.task))) { drop say_mapping(d, low.value, high.value, offset.value, rights, name); continue; }
+        int64:how = (is ((raw byte_at(rights, 0i64)) == 114u8) : MAY_READ : 0i64) | (is ((raw byte_at(rights, 1i64)) == 119u8) : MAY_WRITE : 0i64) | (is ((raw byte_at(rights, 2i64)) == 120u8) : MAY_RUN : 0i64);
+        List<TapeArea>:all = raw pieces_by_name(@d.g.tape, TapeArea{ from_: low.value, to: high.value, how: how, offset: 0u64, name_at: 0i64, name_len: 0i64 });
+        for (int64:i in 0i64...all.count) { string:own = raw name_from_file(@d.g.tape, all[i]); drop say_mapping(d, all[i].from_, all[i].to, all[i].offset, rights, own); }
     }
+    pass NIL;
+};
+func:say_mapping = NIL(Desk->:d, uint64:low, uint64:high, uint64:offset, string:rights, string:name) never fails {
+    drop put_address(@d.out, low);
+    drop say(d, " ");
+    drop put_address(@d.out, high);
+    drop say(d, " ");
+    drop put_hex_cell(d, high - low, 18i64);
+    drop put_hex_cell(d, offset, 18i64);
+    drop put_cell(d, rights, 5i64);
+    drop say(d, name);
+    drop say(d, " \n");
     pass NIL;
 };
 func:say_link = NIL(Desk->:d, int64:id, string:file, string:name) never fails {
@@ -202,8 +212,10 @@ func:info_proc = NIL(Desk->:d, string:words, int64:parts) never fails {
         if ((raw k_access(raw in_proc(id, "/cmdline"), 4i64)) < 0i64) { drop warn(d, string_concat(string_concat("unable to open /proc file '", raw in_proc(id, "/cmdline")), "'")); }
         else { drop say(d, "cmdline = '"); drop say(d, line); drop say(d, "'\n"); }
     }
-    if ((parts & P_CWD) != 0i64) { drop say_link(d, id, "/cwd", "cwd"); }
-    if ((parts & P_EXE) != 0i64) { drop say_link(d, id, "/exe", "exe"); }
+    // What stands for a program that was recorded is a process of ours
+    bool:is_ours = d.g.tape.file.len > 0i64 && id == d.g.tape.task;
+    if ((parts & P_CWD) != 0i64 && !is_ours) { drop say_link(d, id, "/cwd", "cwd"); }
+    if ((parts & P_EXE) != 0i64) { if (is_ours) { drop say(d, "exe = '"); drop say(d, string_from_bytes(d.g.tape.program.ptr, d.g.tape.program.len)); drop say(d, "'\n"); } else { drop say_link(d, id, "/exe", "exe"); } }
     if ((parts & P_MAPPINGS) != 0i64) { drop say_mappings(d, raw actor_of(@d.g.live, id)); }
     if ((parts & P_STATUS) != 0i64) {
         Buf:all = raw buf_new();

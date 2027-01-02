@@ -13,6 +13,7 @@ programs    a program or its debug information, of versions 2 to 5, from GCC, Cl
 split       its .dwo file, the package of those, or what it shares with another one
 rules       how the stack is gone up, while the program itself is whole and runs
 cores       a core file
+tapes       a recording that was kept in a file
 scripts     commands, written down
 views       how values are shown
 expressions two hundred expressions, of which hardly one makes sense
@@ -152,6 +153,8 @@ ABOUT_PROGRAM = ["info files", "info functions a", "info variables a", "info typ
                  "ptype pair", "print all", "ptype all", "ptype int", "info symbol 0x401136", "info sharedlibrary", "add-symbol-file {it} 0x10000"]
 WHILE_IT_RUNS = ["break add", "break leaf", "run", "bt", "info frame", "info registers rip", "up", "info frame", "info locals", "up 3", "info args", "down", "finish", "next", "step", "bt full", "bt -3", "x/4i $pc", "until", "frame function main", "stepi 20", "bt", "kill"]
 ABOUT_CORE = ["info threads", "bt 20", "info registers", "info auxv", "info proc mappings", "info files", "x/40xb $sp", "print $_siginfo", "info sharedlibrary", "thread apply all bt 5", "info locals", "up", "info frame", "print $_exitcode", "x/20i $pc", "info proc", "info signals", "p/x $xmm0", "info all-registers"]
+ABOUT_TAPE = ["info record", "continue", "reverse-continue", "stepi 40", "reverse-stepi 5", "next", "reverse-next", "step 3", "reverse-step", "finish", "reverse-finish", "bt 20", "info registers", "x/40xb $sp", "info proc mappings", "info sharedlibrary", "print $_siginfo", "goto-bookmark end",
+              "record goto begin", "break leaf", "break handler", "watch *(int *) $sp", "print leaf(2)", "set $rax = 5", "print $_exitcode", "checkpoint", "info threads", "record save again", "detach", "kill", "record stop", "handle SIGUSR1 nostop", "info auxv"]
 SCRIPT = """set $i = 0
 while $i < 5
   print $i * 3
@@ -248,6 +251,33 @@ MI_TALK = """-gdb-version
 """
 
 
+EVENTS_AT = 21          # the word that says how many events there are, and then come as many times
+EVENT_WORDS = 20
+
+
+def damaged_tape(data, chance):
+    """Nearly all that a wrong recording could do harm with is in its words, eight bytes each (src/tape/format.npk)."""
+    if chance.random() < 0.15:
+        return damaged(data, [], chance)
+    data = bytearray(data)
+    at, count = struct.unpack_from("<QQ", data, 24)
+    events, = struct.unpack_from("<Q", data, at + 8 * EVENTS_AT)
+    first = EVENTS_AT + 1
+    signals = [i for i in range(first, first + events * EVENT_WORDS, EVENT_WORDS) if struct.unpack_from("<Q", data, at + 8 * i)[0]]          # all that aren't system calls
+    for _ in range(chance.choice([1, 1, 1, 1, 1, 2, 3, 8])):
+        # The numbers of parts, of pieces of memory and of events are spread thinly among the events themselves
+        i = at + 8 * chance.choice([chance.randrange(count), chance.randrange(min(count, 60)), count - 1 - chance.randrange(min(count, 3000))])
+        if signals and chance.random() < 0.4:
+            i = at + 8 * (chance.choice(signals) + chance.randrange(EVENT_WORDS))
+        if chance.random() < 0.05:
+            i = chance.choice([16, 24, 32])
+        word, = struct.unpack_from("<Q", data, i)
+        other, = struct.unpack_from("<Q", data, at + 8 * chance.randrange(count))
+        word = chance.choice([chance.choice(LIMITS), other, word + chance.choice([1, 8, 4096, -1, -8, -4096]), word ^ (1 << chance.randrange(64)), len(data) - chance.choice([0, 1, 8, 200]), 0, 1, 2])
+        struct.pack_into("<Q", data, i, word & 0xFFFFFFFFFFFFFFFF)
+    return bytes(data)
+
+
 class Input:
     """One input: the files that it needs, and how npkdebug is called."""
 
@@ -305,6 +335,12 @@ class Input:
         self.words = [*asked([*chance.sample(ABOUT_CORE, 10)]), str(program), str(bad)]
         self.what = core.name
 
+    def tapes(self, chance):
+        program, tape = chance.choice(TAPES)
+        bad = self.write("tape", damaged_tape(tape.read_bytes(), chance))
+        self.words = ["-tape", str(bad), *asked(["continue", "reverse-continue", *chance.sample(ABOUT_TAPE, 10)]), str(program)]
+        self.what = tape.name
+
     def scripts(self, chance):
         path = self.write("script", damaged_text(SCRIPT, chance).encode("utf-8", "surrogateescape"))
         self.words = ["-x", str(path), str(harness.build("values"))]
@@ -360,8 +396,9 @@ class Input:
 PARTS = ["(", ")", "[", "]", "{", "}", "+", "-", "*", "/", "%", "&", "|", "^", "~", "!", "<", ">", "=", "==", "<=", "&&", "||", "<<", ">>", "->", ".", "::", ",", "?", ":", "@", "$", "$1", "$$", "$rip", "$a", "1", "0", "0x1f", "1.5", "1e400", "'a'", '"text"', "'", '"', "\\", "sizeof", "int", "char", "struct", "unsigned", "long",
          "double", "main", "all", "counter", "values", "const", "void", "__typeof__", "_Complex", "this", "operator", "template", "<int>", "099", "1u", "1.5f", "0b12", "if", "$_siginfo", "$_exitcode", "$_strlen", "\u00e9", "99999999999999999999", "-9223372036854775808", "{int}", "{int [3]}", "%n", "#", "`", ";", "\t", "//", "/*", "L'x'", "u8"]
 WORTH = ["print " + e for e in ["all", "&all", "*&all", "all.name", "counter + 1", "matrix[1][2]", "words[0]@3", "show", "*show", "sizeof(struct pair)", "(long)&counter", "{int [3]}&matrix", "counter == 41 && !0", "$rip", "$_", "main", "(char)65", "-1 / 0", "1 << 70", "1.0 / 3", "'values.c'::counter", "counter ? 1 : 2", "$a = $b = 3", "~counter++", "&matrix[1]", "shop::stock", "Item::made"]]
-SORTS = ["programs", "split", "rules", "cores", "scripts", "views", "expressions", "talks"]
+SORTS = ["programs", "split", "rules", "cores", "tapes", "scripts", "views", "expressions", "talks"]
 CORES = []
+TAPES = []
 
 
 def make_cores(tool, folder):
@@ -372,6 +409,17 @@ def make_cores(tool, folder):
         if path.exists():
             CORES.append((program, path))
     assert CORES, "no core file could be written"
+
+
+def make_tapes(tool, folder):
+    """Recordings of a few programs, with signals, calls and changes by hand."""
+    for name, commands in (("calls", ["break leaf", "run", "record", "continue 2", "set $rax = 7", "next 3"]), ("signals", ["break main", "run", "record", "continue", "continue", "continue"]),
+                           ("sudden", ["handle SIGALRM stop print", "break main", "run x", "record", "continue", "continue"])):
+        program, path = harness.build(name), folder / f"tape.{name}"
+        subprocess.run([tool, "-q", "-nx", "-batch", *asked([*commands, f"record save {path}"]), str(program)], stdin=subprocess.DEVNULL, capture_output=True, timeout=60, cwd=folder)
+        if path.exists():
+            TAPES.append((program, path))
+    assert len(TAPES) == 3, "no recording could be written"
 
 
 def limited():
@@ -402,13 +450,13 @@ def tried(tool, number, sorts, folder):
     asked_to_end = []
 
     def interrupt():
-        # A script may have become a loop without an end, and then it's Ctrl-C that ends it
+        # A script may have become a loop without an end, or a program that's played, and then it's Ctrl-C that ends it
         while p.returncode is None and not late.is_set():
             asked_to_end.append(1)
             os.kill(p.pid, signal.SIGINT)
             time.sleep(0.5)
     press = threading.Timer(4, interrupt)
-    if x.sort == "scripts":
+    if x.sort in ("scripts", "tapes"):
         press.start()
     said = []
 
@@ -447,8 +495,8 @@ def tried(tool, number, sorts, folder):
     if left and not late.is_set():
         wrong.append("a program that it started still ran")
     more = {q.name for q in folder.iterdir()} - before - {"saved.txt"}
-    if more and x.sort not in ("scripts", "talks"):
-        wrong.append(f"it left {', '.join(sorted(more))} behind")
+    if more - {"again"} and x.sort not in ("scripts", "talks"):
+        wrong.append(f"it left {', '.join(sorted(more - {'again'}))} behind")
     if not wrong:
         return ""
     last = [line for line in text.splitlines() if line.strip()][-2:]
@@ -460,10 +508,11 @@ SHARE = 500
 HERE = {}
 
 
-def begun(tool, sorts, top, cores):
+def begun(tool, sorts, top, cores, tapes):
     resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))        # whatever goes wrong here mustn't take the machine's memory
     HERE.update(tool=tool, sorts=sorts, top=top)
     CORES[:] = cores
+    TAPES[:] = tapes
 
 
 def one(number):
@@ -489,6 +538,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="m", dir=os.environ.get("TMPDIR")) as top:
         top = pathlib.Path(top)
         make_cores(tool, top)
+        if "tapes" in sorts:
+            make_tapes(tool, top)
         if a.keep is not None:
             folder = ROOT / "build/malformed" / str(a.keep)
             shutil.rmtree(folder, ignore_errors=True)
@@ -496,6 +547,9 @@ def main():
             for i, (program, core) in enumerate(CORES):
                 shutil.copy(core, folder / core.name)
                 CORES[i] = (program, folder / core.name)
+            for i, (program, tape) in enumerate(TAPES):
+                shutil.copy(tape, folder / tape.name)
+                TAPES[i] = (program, folder / tape.name)
             x = Input(a.keep, sorts, folder)
             (folder / "stdin").write_bytes(x.stdin)
             print(" ".join("'" + w.replace("'", "'\\''") + "'" if set(w) - set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_=./") else w for w in [tool, "-q", "-nx", *([] if x.typed else ["-batch"]), *asked(SETTINGS), *x.words]) + f" < {folder}/stdin")
@@ -507,7 +561,7 @@ def main():
         bad = []
         for first in range(a.first, a.first + a.count, SHARE * workers):
             some = range(first, min(first + SHARE * workers, a.first + a.count))
-            with concurrent.futures.ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"), initializer=begun, initargs=(tool, sorts, top, CORES)) as pool:
+            with concurrent.futures.ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"), initializer=begun, initargs=(tool, sorts, top, CORES, TAPES)) as pool:
                 bad += [wrong for wrong in pool.map(one, some, chunksize=10) if wrong]
     print("\n".join(bad[:40]))
     print(f"{a.count - len(bad)} of {a.count} damaged inputs end with an answer or an error")

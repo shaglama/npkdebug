@@ -635,7 +635,7 @@ Many settings were taken and shown, and nothing came of them. Each has been trie
 
 **Done when** each of the 60 is played five times with the same checksums.
 
-**So far.** Each of the 65 programs is played five times. Copies are `fork`s, made by a call that's put into the program, and a player is a copy of one, so the tape needs no image of the memory. That a player goes another way is noticed at the next system call at the latest. `record save` and `--tape` are missing: for these the memory has to go into a file after all.
+**So far.** Each of the 65 programs is played five times. Copies are `fork`s, made by a call that's put into the program, and a player is a copy of one, so a tape in memory needs no image of the program. That a player goes another way is noticed at the next system call at the latest. `record save` writes such images into a file, and whoever opens it goes the same way through each of the programs.
 
 ### WP-48 — Going back
 

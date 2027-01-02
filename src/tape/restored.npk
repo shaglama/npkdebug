@@ -1,0 +1,464 @@
+// Opens a file with a tape, and makes the processes again that it's played from (plan doc 04 §3, WP-47). src/tape/format.npk says what's
+// in the file.
+//
+// A new process that has nothing to do yet is emptied, and gets the memory and the registers of the program as it was at the beginning.
+// From there on each image is a copy of the process before it with the differences put in. The program isn't there any more: the last one
+// of these processes stands where it was at the end, and nobody lets it go on.
+//
+// Nothing in the file is believed. A number that says how many or where is compared with what there is, and the worst that a wrong file
+// can do is to have a process of ours with nonsense in it, which does no system call.
+
+mod:restored;
+
+use "../contracts/linux_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../io/region.npk".*;
+use "../live/trace.npk".*;
+use "../live/wait.npk".*;
+use "../live/memory.npk".*;
+use "../live/start.npk".*;
+use "./tape_store.npk".*;
+use "./task.npk".*;
+use "./inputs.npk".*;
+use "./player.npk".*;
+use "./handling.npk".*;
+use "./format.npk".*;
+use "../io/errors.npk".*;
+
+// A run of pages: where they are in the file, or 0 for empty ones.
+#[derive(Copy)]
+struct:TapeRun = { uint64:to; int64:len; int64:at; };
+#[derive(Copy)]
+struct:TapeImage = { int64:regs; int64:wide; int64:wide_len; uint64:heap_to; int64:first_area; int64:area_count; int64:first_run; int64:run_count; };
+struct:In = {
+    Block:held;                  // the file
+    Block:words;
+    int64:next;                  // the word that comes next
+    int64:count;
+    bool:good;                   // nothing was wrong so far
+    int64:most;                  // how far a place in the file may reach: to its end, or that of the pool
+    List<TapeArea>:areas;
+    List<TapeRun>:runs;
+    List<TapeImage>:images;
+    int64[10]:places;            // see PLACES in format.npk
+    int64:auxv;
+    int64:auxv_len;
+    uint64:stub;                 // where there's a `syscall` in each of the processes until they're ready
+};
+pub struct:Restored = {
+    string:fault;                // what's wrong, or "": then it's there
+    string:program;
+    string:lacks;                // what this processor can't do and the other one could
+};
+func:no_tape = Restored(string:fault) never fails { string:own = raw copy_of(fault); pass Restored{ fault: move(own), program: "", lacks: "" }; };
+
+// --- reading -----------------------------------------------------------------------------------------------------------------------------------
+
+func:next = int64(In->:f) never fails {
+    if (f.next >= f.count) { f.good = false; pass 0i64; }
+    f.next = f.next + 1i64;
+    pass raw int64_at(f.words, (f.next - 1i64) * 8i64);
+};
+func:next_address = uint64(In->:f) never fails { int64:v = raw next(f); pass v =>! uint64; };
+// How many rows of so many words come now.
+func:next_count = int64(In->:f, int64:by) never fails {
+    int64:n = raw next(f);
+    if (n < 0i64 || n > (f.count - f.next) / by) { f.good = false; pass 0i64; }
+    pass n;
+};
+// Whether so many bytes are in the file.
+func:is_inside = bool(In->:f, int64:at, int64:n) never fails { pass at >= 0i64 && n >= 0i64 && at <= f.most && n <= f.most - at; };
+// A place in the file of something that's so long, as an address of ours. 0 stays 0.
+func:next_place = int64(In->:f, int64:len) never fails {
+    int64:at = raw next(f);
+    if (at == 0i64) { pass 0i64; }
+    if (!(raw is_inside(f, at, len))) { f.good = false; pass 0i64; }
+    pass f.held.at + at;
+};
+func:next_text = string(In->:f) never fails {
+    int64:at = raw next(f);
+    int64:n = raw next(f);
+    if (!(raw is_inside(f, at, n))) { f.good = false; pass ""; }
+    pass raw copy_of(raw text_at(f.held, at, n));
+};
+fixed int64:MOST_NUMBER = 65535i64;       // no system call has a higher one
+func:next_events = NIL(In->:f, Tape->:x) never fails {
+    int64:n = raw next_count(f, EVENT_WORDS);
+    for (int64:i in 0i64...n) {
+        int64:kind = raw next(f);
+        TapeEvent:e = TapeEvent{ kind: EventKind.Call, number: raw next(f), in_call: false, handled: false, stood: false, before: 0i64, first_place: 0i64, place_count: 0i64, after: 0i64, wide: 0i64, wide_len: 0i64, first_write: 0i64, write_count: 0i64, info: 0i64, a: 0u64, b: 0u64, c: 0u64, e: 0u64 };
+        if (kind == EventKind.Signal =>! int64) { e.kind = EventKind.Signal; }
+        else if (kind == EventKind.Fault =>! int64) { e.kind = EventKind.Fault; }
+        else if (kind == EventKind.Asked =>! int64) { e.kind = EventKind.Asked; }
+        else if (kind != EventKind.Call =>! int64) { f.good = false; }
+        int64:how = raw next(f);
+        e.in_call = (how & 1i64) != 0i64;
+        e.handled = (how & 2i64) != 0i64;
+        e.stood = (how & 4i64) != 0i64;
+        e.before = raw next_place(f, REGS_LEN);
+        e.first_place = raw next(f);
+        e.place_count = raw next(f);
+        e.after = raw next_place(f, REGS_LEN);
+        int64:wide = raw next(f);
+        e.wide_len = raw next(f);
+        if (wide != 0i64) { if (!(raw is_inside(f, wide, e.wide_len))) { f.good = false; } else { e.wide = f.held.at + wide; } }
+        e.first_write = raw next(f);
+        e.write_count = raw next(f);
+        e.info = raw next_place(f, 128i64);
+        e.a = raw next_address(f);
+        e.b = raw next_address(f);
+        e.c = raw next_address(f);
+        e.e = raw next_address(f);
+        for (int64:spare in 16i64...EVENT_WORDS) { discard(raw next(f)); }
+        // Whoever plays it has to have registers to go on with, and some to know a signal's place by
+        bool:is_signal = e.kind == EventKind.Signal || e.kind == EventKind.Fault;
+        if (e.number < 0i64 || e.number > MOST_NUMBER || (is_signal && (e.number == 0i64 || e.number > 64i64))) { f.good = false; }
+        if (e.after == 0i64 || (e.kind == EventKind.Signal && (e.before == 0i64 || e.info == 0i64))) { f.good = false; }
+        drop list_push(@x.events, e);
+    }
+    int64:m = raw next_count(f, 3i64);
+    for (int64:i in 0i64...m) {
+        uint64:to = raw next_address(f);
+        int64:len = raw next(f);
+        int64:at = raw next_place(f, len);
+        if (at == 0i64) { f.good = false; }
+        drop list_push(@x.writes, TapeWrite{ to: to, len: len, at: at });
+    }
+    for (int64:i in 0i64...x.events.count) {
+        TapeEvent:e = x.events[i];
+        if (e.first_write < 0i64 || e.first_write > m || e.write_count < 0i64 || e.write_count > m - e.first_write) { f.good = false; }
+        if (e.first_place < 0i64 || e.first_place > m || e.place_count < 0i64 || e.place_count > m - e.first_place) { f.good = false; }
+    }
+    pass NIL;
+};
+fixed uint64:HIGHEST = 140737488351232u64;       // where the kernel's half begins, less a page
+func:is_page = bool(uint64:at) pure never fails { pass (at & 4095u64) == 0u64 && at <= HIGHEST; };
+func:next_image = NIL(In->:f) never fails {
+    int64:regs = raw next_place(f, REGS_LEN);
+    int64:wide = raw next(f);
+    int64:wide_len = raw next(f);
+    if (regs == 0i64 || !(raw is_inside(f, wide, wide_len))) { f.good = false; }
+    uint64:heap_to = raw next_address(f);
+    int64:n = raw next_count(f, AREA_WORDS);
+    int64:first_area = f.areas.count;
+    uint64:least = 0u64;
+    for (int64:i in 0i64...n) {
+        TapeArea:a = TapeArea{ from_: raw next_address(f), to: raw next_address(f), how: raw next(f), offset: raw next_address(f), name_at: raw next(f), name_len: raw next(f) };
+        if (!(raw is_page(a.from_)) || !(raw is_page(a.to)) || a.from_ < least || a.to <= a.from_ || !(raw is_inside(f, a.name_at, a.name_len))) { f.good = false; }
+        least = a.to;
+        drop list_push(@f.areas, a);
+    }
+    int64:m = raw next_count(f, 3i64);
+    int64:first_run = f.runs.count;
+    for (int64:i in 0i64...m) {
+        TapeRun:r = TapeRun{ to: raw next_address(f), len: raw next(f), at: raw next(f) };
+        if (!(raw is_page(r.to)) || r.len <= 0i64 || r.len > 140737488351232i64 || (r.at != 0i64 && r.at != GUARDED && !(raw is_inside(f, r.at, r.len)))) { f.good = false; }
+        drop list_push(@f.runs, r);
+    }
+    drop list_push(@f.images, TapeImage{ regs: regs, wide: wide, wide_len: wide_len, heap_to: heap_to, first_area: first_area, area_count: n, first_run: first_run, run_count: m });
+    pass NIL;
+};
+
+// --- building -----------------------------------------------------------------------------------------------------------------------------------
+
+fixed int64:NR_MUNMAP_HERE = 11i64;
+fixed int64:NR_MPROTECT_HERE = 10i64;
+fixed int64:NR_MMAP_TOO = 9i64;
+fixed int64:NR_PRCTL_TOO = 157i64;
+fixed uint64:AS_IT_WAS = 50u64;           // MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS
+fixed uint64:NOT_COUNTED = 16384u64;      // MAP_NORESERVE: the kernel needn't have as much as all of it at once
+fixed uint64:DOWNWARDS = 256u64;          // MAP_GROWSDOWN
+fixed uint64:PR_SET_MM = 35u64;
+fixed uint64:PR_SET_MM_MAP = 14u64;
+
+func:stub_regs = Block(Live->:l, In->:f, Tape->:x, int64:task) never fails {
+    Block:regs = Block{ at: x.work.at + 47104i64, len: REGS_LEN };
+    discard(raw get_regs(task, regs));
+    drop put64(regs, U_RIP, f.stub);
+    pass regs;
+};
+func:asks = int64(Live->:l, In->:f, Tape->:x, int64:task, int64:number, uint64[6]:args) never fails {
+    int64:made = 0i64;
+    pass raw call_in(l, x, task, raw stub_regs(l, f, x, task), number, args, @made);
+};
+func:unmaps = NIL(Live->:l, In->:f, Tape->:x, int64:task, uint64:from_, uint64:to) never fails {
+    if (to <= from_) { pass NIL; }
+    uint64[6]:args = [from_, to -% from_, 0u64, 0u64, 0u64, 0u64];
+    if ((raw asks(l, f, x, task, NR_MUNMAP_HERE, args)) != 0i64) { f.good = false; }
+    pass NIL;
+};
+func:maps_ = NIL(Live->:l, In->:f, Tape->:x, int64:task, uint64:from_, uint64:to, int64:how) never fails {
+    if (to <= from_) { pass NIL; }
+    uint64[6]:args = [from_, to -% from_, (how & 7i64) =>! uint64, AS_IT_WAS | NOT_COUNTED | (is ((how & GROWS_DOWN) != 0i64) : DOWNWARDS : 0u64), ~0u64, 0u64];
+    if ((raw asks(l, f, x, task, NR_MMAP_TOO, args)) != (from_ =>! int64)) { f.good = false; }
+    pass NIL;
+};
+// A page that no image uses, and nothing that's there now either.
+func:free_page = uint64(In->:f, List<Piece>->:now) never fails {
+    uint64:at = 65536u64;                                        // below that nobody may have any
+    bool:again_ = true;
+    while (again_) unbounded {                                   // each round that finds something there goes on behind it
+        again_ = false;
+        for (int64:i in 0i64...f.areas.count) { if (at >= f.areas[i].from_ && at < f.areas[i].to) { at = f.areas[i].to; again_ = true; } }
+        for (int64:i in 0i64...now.count) { if (at >= (<-now)[i].from_ && at < (<-now)[i].to) { at = (<-now)[i].to; again_ = true; } }
+    }
+    pass at;
+};
+// The new process has nothing but the page with the `syscall` in it afterwards, and is told what it may not do by itself: `rdtsc`, and
+// `cpuid` if that was so for the program.
+func:is_emptied = bool(Live->:l, In->:f, Tape->:x, int64:task, string:name) never fails {
+    List<Piece>:now = raw pieces_of(task);
+    f.stub = raw free_page(f, @now);
+    if (!(raw is_page(f.stub))) { pass false; }
+    int64:made = 0i64;
+    uint64[6]:args = [f.stub, 4096u64, 7u64, AS_IT_WAS, ~0u64, 0u64];
+    if ((raw call_here(l, x, task, NR_MMAP_TOO, args, @made)) != (f.stub =>! int64)) { pass false; }
+    Block:b = Block{ at: x.work.at + 47360i64, len: 16i64 };
+    drop put16(b, 0i64, 1295u16);                                // 0f 05
+    if ((raw write_memory(l, task, f.stub, b, 0i64, 2i64)) != 2i64) { pass false; }
+    for (int64:i in 0i64...now.count) { if (now[i].to <= HIGHEST +% 4096u64) { drop unmaps(l, f, x, task, now[i].from_, now[i].to); } }          // the one behind that is the kernel's own
+    Block:own = Block{ at: x.work.at + 47360i64, len: 32i64 };
+    drop block_clear(own, 0i64, 32i64);
+    discard(raw put_text(own, 0i64, raw part(name, 0i64, is (name.len < 16i64) : name.len : 15i64)));
+    discard(raw write_memory(l, task, f.stub +% 256u64, own, 0i64, 16i64));
+    uint64[6]:named = [15u64, f.stub +% 256u64, 0u64, 0u64, 0u64, 0u64];                         // PR_SET_NAME
+    discard(raw asks(l, f, x, task, NR_PRCTL_TOO, named));
+    uint64[6]:clock = [PR_SET_TSC =>! uint64, PR_TSC_SIGSEGV =>! uint64, 0u64, 0u64, 0u64, 0u64];
+    if ((raw asks(l, f, x, task, NR_PRCTL_TOO, clock)) != 0i64) { pass false; }
+    uint64[6]:processor = [4114u64, 0u64, 0u64, 0u64, 0u64, 0u64];                               // ARCH_SET_CPUID
+    if (x.traps_cpuid) { x.traps_cpuid = (raw asks(l, f, x, task, 158i64, processor)) == 0i64; }
+    pass f.good;
+};
+// Where the program's parts are, for the kernel's own books: `brk` goes on from there, and /proc has its words and its auxiliary vector.
+func:is_placed = bool(Live->:l, In->:f, Tape->:x, int64:task, uint64:heap_to) never fails {
+    Block:b = Block{ at: x.work.at + 47360i64, len: 128i64 };
+    drop block_clear(b, 0i64, 128i64);
+    // start_code, end_code, start_data, end_data, start_brk; brk; start_stack, arg_start, arg_end, env_start, env_end
+    for (int64:i in 0i64...5i64) { drop put_int(b, i * 8i64, f.places[i]); }
+    drop put64(b, 40i64, heap_to);
+    for (int64:i in 5i64...10i64) { drop put_int(b, (i + 1i64) * 8i64, f.places[i]); }
+    drop put64(b, 88i64, f.stub +% 512u64);
+    drop put32(b, 96i64, f.auxv_len =>! uint32);
+    drop put32(b, 100i64, ~0u32);                                // the program's file stays ours
+    if ((raw write_memory(l, task, f.stub +% 256u64, b, 0i64, 104i64)) != 104i64) { pass false; }
+    if ((raw write_memory(l, task, f.stub +% 512u64, f.held, f.auxv, f.auxv_len)) != f.auxv_len) { pass false; }
+    uint64[6]:args = [PR_SET_MM, PR_SET_MM_MAP, f.stub +% 256u64, 104u64, 0u64, 0u64];
+    pass (raw asks(l, f, x, task, NR_PRCTL_TOO, args)) == 0i64;
+};
+// What the areas `a` have and `b` hasn't is taken away, or put there if `comes`. Both are in order.
+func:without = NIL(Live->:l, In->:f, Tape->:x, int64:task, TapeImage:a, TapeImage:b, bool:comes) never fails {
+    int64:k = b.first_area;
+    for (int64:i in a.first_area...(a.first_area + a.area_count)) {
+        TapeArea:one = f.areas[i];
+        uint64:at = one.from_;
+        while (k < b.first_area + b.area_count) decreases b.first_area + b.area_count - k { if (f.areas[k].to > one.from_) { break; } k = k + 1i64; }
+        for (int64:j in k...(b.first_area + b.area_count)) {
+            TapeArea:two = f.areas[j];
+            if (two.from_ >= one.to) { break; }
+            if (comes) { drop maps_(l, f, x, task, at, two.from_, one.how); } else { drop unmaps(l, f, x, task, at, two.from_); }
+            at = two.to;
+        }
+        if (comes) { drop maps_(l, f, x, task, at, one.to, one.how); } else { drop unmaps(l, f, x, task, at, one.to); }
+    }
+    pass NIL;
+};
+// Where both images have memory it may be used in another way now.
+func:rights = NIL(Live->:l, In->:f, Tape->:x, int64:task, TapeImage:was, TapeImage:now) never fails {
+    int64:k = was.first_area;
+    for (int64:i in now.first_area...(now.first_area + now.area_count)) {
+        TapeArea:one = f.areas[i];
+        while (k < was.first_area + was.area_count) decreases was.first_area + was.area_count - k { if (f.areas[k].to > one.from_) { break; } k = k + 1i64; }
+        for (int64:j in k...(was.first_area + was.area_count)) {
+            TapeArea:two = f.areas[j];
+            if (two.from_ >= one.to) { break; }
+            if ((one.how & 7i64) == (two.how & 7i64)) { continue; }
+            uint64:from_ = is (one.from_ > two.from_) : one.from_ : two.from_;
+            uint64:to = is (one.to < two.to) : one.to : two.to;
+            uint64[6]:args = [from_, to -% from_, (one.how & 7i64) =>! uint64, 0u64, 0u64, 0u64];
+            if ((raw asks(l, f, x, task, NR_MPROTECT_HERE, args)) != 0i64) { f.good = false; }
+        }
+    }
+    pass NIL;
+};
+fixed int64:NR_MADVISE_HERE = 28i64;
+fixed uint64:GUARD_INSTALL = 102u64;
+fixed uint64:GUARD_REMOVE = 103u64;
+// Some of these pages may have been guarded in the image before.
+func:puts = NIL(Live->:l, In->:f, Tape->:x, int64:task, uint64:to, Block:from_, int64:at, int64:n) never fails {
+    if ((raw write_memory(l, task, to, from_, at, n)) == n) { pass NIL; }
+    uint64[6]:args = [to, n =>! uint64, GUARD_REMOVE, 0u64, 0u64, 0u64];
+    discard(raw asks(l, f, x, task, NR_MADVISE_HERE, args));
+    if ((raw write_memory(l, task, to, from_, at, n)) != n) { f.good = false; }
+    pass NIL;
+};
+fixed TapeImage:NOTHING = TapeImage{ regs: 0i64, wide: 0i64, wide_len: 0i64, heap_to: 0u64, first_area: 0i64, area_count: 0i64, first_run: 0i64, run_count: 0i64 };
+// The process gets the memory of an image, and has that of another one so far, or none.
+func:becomes = NIL(Live->:l, In->:f, Tape->:x, int64:task, TapeImage:was, TapeImage:now) never fails {
+    drop without(l, f, x, task, was, now, false);
+    drop without(l, f, x, task, now, was, true);
+    drop rights(l, f, x, task, was, now);
+    if (!f.good) { pass NIL; }
+    if (was.heap_to != now.heap_to) { if (!(raw is_placed(l, f, x, task, now.heap_to))) { f.good = false; } }
+    Block:empty = raw block_new(65536i64);
+    for (int64:i in now.first_run...(now.first_run + now.run_count)) {
+        TapeRun:r = f.runs[i];
+        if (!f.good) { continue; }
+        // A kernel that knows nothing of that won't do it for the one who plays either
+        if (r.at == GUARDED) { uint64[6]:args = [r.to, r.len =>! uint64, GUARD_INSTALL, 0u64, 0u64, 0u64]; discard(raw asks(l, f, x, task, NR_MADVISE_HERE, args)); continue; }
+        if (r.at != 0i64) { drop puts(l, f, x, task, r.to, f.held, r.at, r.len); continue; }
+        int64:done = 0i64;
+        while (done < r.len && f.good) decreases r.len - done {
+            int64:n = is (r.len - done < 65536i64) : r.len - done : 65536i64;
+            drop puts(l, f, x, task, r.to +% (done =>! uint64), empty, 0i64, n);
+            done = done + n;
+        }
+    }
+    drop block_free(@empty);
+    pass NIL;
+};
+// A copy of a process that stands at the `syscall`, or 0.
+func:copied = int64(Live->:l, In->:f, Tape->:x, int64:task) never fails {
+    int64:made = 0i64;
+    uint64[6]:args = [COPY_FLAGS, 0u64, 0u64, 0u64, 0u64, 0u64];
+    if ((raw call_in(l, x, task, raw stub_regs(l, f, x, task), NR_CLONE_HERE, args, @made)) <= 0i64 || made == 0i64) { f.good = false; pass 0i64; }
+    if ((raw k_wait(made, l.words, WALL)) != made) { f.good = false; }          // its first stop is its own
+    pass made;
+};
+// Nothing of ours is left in it, and it has its registers.
+func:is_ready = bool(Live->:l, In->:f, Tape->:x, int64:task, TapeImage:i) never fails {
+    drop unmaps(l, f, x, task, f.stub, f.stub +% 4096u64);
+    if (!(raw set_regs(task, raw regs_in(i.regs)))) { pass false; }
+    pass raw set_wide(l, task, f.held.at + i.wide, i.wide_len);
+};
+
+// --- the whole -----------------------------------------------------------------------------------------------------------------------------------
+
+// Those of the words in `had` that aren't in `has`, as far as they're about what a program can use.
+func:lacking = string(string:had, string:has) never fails {
+    Buf:o = raw buf_new();
+    Buf:known = raw buf_new();
+    drop put(@known, " ");
+    drop put(@known, has);
+    drop put(@known, " ");
+    int64:at = 0i64;
+    while (at < had.len) decreases had.len - at {
+        int64:ends = raw find_byte(had, 32u8, at);
+        if (ends < at) { ends = had.len; }
+        string:w = raw copy_of(raw part(had, at, ends));
+        at = ends + 1i64;
+        bool:counts = (raw begins(w, "avx")) || (raw begins(w, "sse")) || (raw begins(w, "bmi")) || (raw begins(w, "amx")) || (raw begins(w, "sha")) || (raw same(w, "fma")) || (raw same(w, "aes")) || (raw same(w, "adx")) || (raw same(w, "vaes"))
+            || (raw same(w, "popcnt")) || (raw same(w, "movbe")) || (raw same(w, "f16c")) || (raw same(w, "abm")) || (raw same(w, "erms")) || (raw same(w, "gfni")) || (raw same(w, "pclmulqdq")) || (raw same(w, "vpclmulqdq")) || (raw begins(w, "xsave"));
+        if (!counts || (raw find(raw buf_view(@known), string_concat(string_concat(" ", w), " "), 0i64)) >= 0i64) { continue; }
+        if (o.len > 0i64) { drop put(@o, ", "); }
+        drop put(@o, w);
+    }
+    drop buf_free(@known);
+    pass raw buf_take(@o);
+};
+func:give_up = Restored(Live->:l, Tape->:x, int64:new_one, List<int64>->:made, string:fault) never fails {
+    for (int64:i in 0i64...made.count) { drop end_copy(l, (<-made)[i]); }
+    if (new_one != 0i64) { drop end_copy(l, new_one); drop child_gone(l, new_one); }
+    drop tape_clear(x);
+    drop memory_is_new(l);
+    pass raw no_tape(fault);
+};
+fixed string:NOT_ONE = "it isn't a recording, or not a whole one";
+fixed string:NOT_NOW = "the kernel doesn't let a process have the program's memory";
+
+// Opens the tape. Afterwards it's played from its beginning, and `x.task` is the process that stands at its end.
+pub func:tape_open = Restored(Live->:l, Tape->:x, string:path) never fails {
+    FileBytes:bytes = raw file_bytes(path);
+    if (bytes.fault != 0i64) { pass raw no_tape(raw errno_words(0i64 - bytes.fault)); }
+    drop tape_clear(x);
+    if (x.work.len == 0i64) { x.work = raw block_new(65536i64); }
+    List<int64>:made = raw list_init::<int64>(4i64);
+    x.file = Block{ at: bytes.held.at, len: bytes.held.len };
+    Block:head = x.file;
+    if (head.len < HEAD_LEN || !(raw same(raw text_at(head, 0i64, MAGIC.len), MAGIC))) { pass raw give_up(l, x, 0i64, @made, "it isn't a recording of npkdebug"); }
+    int64:words_at = raw int64_at(head, 24i64);
+    int64:count = raw int64_at(head, 32i64);
+    if ((raw int64_at(head, 16i64)) != head.len || words_at < HEAD_LEN || words_at > head.len || (words_at % 8i64) != 0i64 || count <= 0i64 || count > (head.len - words_at) / 8i64) { pass raw give_up(l, x, 0i64, @made, NOT_ONE); }
+    In:f = In{ held: head, words: Block{ at: head.at + words_at, len: count * 8i64 }, next: 0i64, count: count, good: true, most: head.len, areas: raw list_init::<TapeArea>(64i64), runs: raw list_init::<TapeRun>(256i64), images: raw list_init::<TapeImage>(4i64),
+               places: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64], auxv: 0i64, auxv_len: 0i64, stub: 0u64 };
+    string:program = raw next_text(@f);
+    string:name = raw next_text(@f);
+    string:had = raw next_text(@f);
+    f.auxv = raw next(@f);
+    f.auxv_len = raw next(@f);
+    if (!(raw is_inside(@f, f.auxv, f.auxv_len)) || f.auxv_len > 3584i64) { f.good = false; }          // it goes into the page with the stub
+    for (int64:i in 0i64...10i64) { f.places[i] = raw next(@f); }
+    x.traps_cpuid = (raw next(@f)) != 0i64;
+    bool:trapped = x.traps_cpuid;
+    x.ticks = raw next_address(@f);
+    x.ticks_per_ms = raw next(@f);
+    if (x.ticks_per_ms < 0i64 || x.ticks_per_ms > 100000000i64) { f.good = false; }
+    x.pool_to = raw int64_at(head, 40i64);
+    if (x.pool_to < HEAD_LEN || x.pool_to > head.len) { pass raw give_up(l, x, 0i64, @made, NOT_ONE); }
+    f.most = x.pool_to;
+    drop next_events(@f, x);
+    f.most = head.len;
+    int64:parts = raw next_count(@f, 4i64);
+    List<int64>:states = raw list_init::<int64>(4i64);
+    for (int64:i in 0i64...parts) {
+        int64:first = raw next(@f);
+        int64:last = raw next(@f);
+        if (first < 0i64 || last < first || last > x.events.count) { f.good = false; }
+        if (i == 0i64 && first != 0i64) { }                     // the oldest parts may have been given up
+        if (i > 0i64) { if (first != x.sections[i - 1i64].last) { f.good = false; } }
+        drop list_push(@x.sections, TapeSection{ first: first, last: last, end_process: 0i64, end_state: 0i64 });
+        for (int64:which in 0i64...2i64) {
+            int64:state = raw next(@f);
+            if (state < 0i64 || state > IN_CALL) { f.good = false; }
+            drop list_push(@states, state);
+            drop next_image(@f);
+        }
+        if (!f.good) { break; }
+    }
+    if (!f.good || parts == 0i64) { pass raw give_up(l, x, 0i64, @made, NOT_ONE); }
+    if (x.sections[parts - 1i64].last != x.events.count) { pass raw give_up(l, x, 0i64, @made, NOT_ONE); }
+
+    // A process of ours that has done nothing yet
+    StartOrder:order = StartOrder{ program: "/proc/self/exe", words: "", environment: raw list_init::<string>(1i64), folder: "", shell: "", wrapper: "", terminal: "", random_places: false, no_input: true };
+    Started:new_one = raw start_program(l, @order);
+    if (new_one.process == 0i64) { string:why = raw copy_of(string_from_bytes(new_one.fault.ptr, new_one.fault.len)); pass raw give_up(l, x, 0i64, @made, why); }
+    int64:husk = new_one.process;
+    drop memory_is_new(l);
+    if (!(raw is_emptied(l, @f, x, husk, name))) { pass raw give_up(l, x, husk, @made, NOT_NOW); }
+    if (trapped && !x.traps_cpuid) {
+        for (int64:i in 0i64...x.events.count) { if (x.events[i].kind == EventKind.Asked && x.events[i].number == 4i64) { pass raw give_up(l, x, husk, @made, "this processor can't stop a program at `cpuid`, as the other one did"); } }
+    }
+    int64:from_ = husk;
+    TapeImage:was = NOTHING;
+    for (int64:i in 0i64...f.images.count) {
+        int64:task = raw copied(l, @f, x, from_);
+        if (task != 0i64) { drop list_push(@made, task); }
+        if (!f.good) { break; }
+        drop becomes(l, @f, x, task, was, f.images[i]);
+        if (!f.good) { break; }
+        from_ = task;
+        was = f.images[i];
+    }
+    if (!f.good) { pass raw give_up(l, x, husk, @made, NOT_NOW); }
+    for (int64:i in 0i64...f.images.count) { if (!(raw is_ready(l, @f, x, made[i], f.images[i])) || !f.good) { pass raw give_up(l, x, husk, @made, "this processor keeps its registers in another way than the one that it was made on"); } }
+    drop end_copy(l, husk);
+    drop child_gone(l, husk);
+    for (int64:i in 0i64...parts) {
+        TapeSection:c = x.sections[i];
+        bool:is_last = i + 1i64 == parts;
+        x.sections[i] = TapeSection{ first: c.first, last: is (is_last) : 0i64 - 1i64 : c.last, end_process: is (is_last) : 0i64 : made[(i * 2i64) + 1i64], end_state: states[(i * 2i64) + 1i64] };
+        drop list_push(@x.copies, TapeCopy{ process: made[i * 2i64], section: i, next: c.first, state: states[i * 2i64] });
+    }
+    x.task = made[made.count - 1i64];
+    for (int64:i in 0i64...f.areas.count) { drop list_push(@x.areas, f.areas[i]); }
+    x.nanoseconds = raw now(x);
+    x.rseq_at = 0u64;
+    x.vdso_len = 0i64;
+    x.processors_len = 0i64;
+    x.live_waits = false;
+    drop memory_is_new(l);
+    if (!(raw play_from(l, x, raw stand_of_copy(x, 0i64), NOWHERE))) { List<int64>:none = raw list_init::<int64>(1i64); drop tape_end(l, x); drop end_copy(l, x.task); pass raw give_up(l, x, 0i64, @none, NOT_NOW); }
+    string:lacks = raw lacking(had, raw processor_words());
+    pass Restored{ fault: "", program: move(program), lacks: move(lacks) };
+};

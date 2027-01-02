@@ -1,0 +1,425 @@
+// Writes a tape into a file (plan doc 04 §3, WP-47). src/tape/restored.npk reads it again.
+//
+// A tape in memory needs no image of the program, for the copies to play from are processes. In the file there's one for each beginning
+// and each end of a part: which memory there is, what's in it, and the registers. Each image says only what's different from the one
+// before. So the whole memory is there once, and most files have a few megabytes.
+//
+// The file begins with a page for the head: MAGIC, and then as numbers of eight bytes how long the file is, where its words are, how many
+// and where the pool ends. Then comes whatever is large: the pool, pages of memory, texts. The words are last. They're numbers of eight bytes too, in the
+// order in which `tape_save` puts them. Wherever a word says that something is at a place, that's the place in the file, and 0 is nothing.
+
+mod:format;
+
+use "../contracts/linux_spec.npk".*;
+use "../io/block.npk".*;
+use "../io/calls.npk".*;
+use "../io/text.npk".*;
+use "../live/trace.npk".*;
+use "../cmd/proc.npk".*;
+use "./tape_store.npk".*;
+use "./task.npk".*;
+use "./player.npk".*;
+use "./handling.npk".*;
+use "../contracts/elf_spec.npk".*;
+
+pub fixed string:MAGIC = "npkdebug-tape-1\n";
+pub fixed int64:HEAD_LEN = 4096i64;
+pub fixed int64:PAGE_OF_TAPE = 4096i64;
+pub fixed int64:EVENT_WORDS = 20i64;
+
+pub fixed int64:MAY_READ = 1i64;         // as mmap has them
+pub fixed int64:MAY_WRITE = 2i64;
+pub fixed int64:MAY_RUN = 4i64;
+pub fixed int64:GROWS_DOWN = 8i64;       // the stack
+pub fixed int64:OF_FILE = 16i64;         // what isn't there yet comes from a file, and isn't empty
+pub fixed int64:IS_HEAP = 32i64;
+pub fixed int64:GUARDED = 0i64 - 1i64;     // nobody may touch these pages (MADV_GUARD_INSTALL): the C library has such in front of a thread's stack
+fixed int64:NAMED_BEFORE = 64i64;         // its name is in the file that the tape itself has come from
+pub fixed int64:AREA_WORDS = 6i64;
+
+struct:Out = {
+    int64:file;
+    int64:at;                    // how much is in there
+    int64:fault;
+    List<int64>:words;
+    int64:chunk;                 // where the last place in the pool was
+    List<int64>:chunks_at;       // where each piece of the pool is in the file
+    Block:room;                  // for memory on its way
+};
+func:word = NIL(Out->:o, int64:v) never fails { drop list_push(@o.words, v); pass NIL; };
+func:address_word = NIL(Out->:o, uint64:v) never fails { drop list_push(@o.words, v =>! int64); pass NIL; };
+// Large things go into the file at once. The answer is where they are.
+func:bulk = int64(Out->:o, int64:from_, int64:n) never fails {
+    int64:at = o.at;
+    if (n <= 0i64 || o.fault != 0i64) { pass at; }
+    int64:r = raw k_write_all(o.file, from_, n);
+    if (r < 0i64) { o.fault = r; }
+    o.at = o.at + n;
+    pass at;
+};
+// Up to the next place that so many bytes divide.
+func:even = NIL(Out->:o, int64:by) never fails {
+    int64:n = (by - (o.at % by)) % by;
+    drop block_clear(o.room, 0i64, n);
+    discard(raw bulk(o, o.room.at, n));
+    pass NIL;
+};
+func:text = NIL(Out->:o, string:s) never fails {
+    int64:n = is (s.len < 65536i64) : s.len : 65536i64;
+    string:t = raw part(s, 0i64, n);
+    discard(raw put_text(o.room, 0i64, t));
+    drop word(o, raw bulk(o, o.room.at, n));
+    drop word(o, n);
+    pass NIL;
+};
+// Where something of the pool is in the file.
+func:in_file = int64(Out->:o, Tape->:x, int64:at) never fails {
+    if (at == 0i64) { pass 0i64; }
+    for (int64:turn in 0i64...x.chunks.count) {
+        int64:i = (o.chunk + turn) % x.chunks.count;
+        Block:b = x.chunks[i];
+        if (at >= b.at && at < b.at + b.len) { o.chunk = i; pass o.chunks_at[i] + (at - b.at); }
+    }
+    // A tape that came from a file has its pool in there
+    if (x.file.len > 0i64 && at >= x.file.at + HEAD_LEN && at < x.file.at + x.pool_to) { pass o.chunks_at[x.chunks.count] + (at - x.file.at) - HEAD_LEN; }
+    pass 0i64;
+};
+
+// --- images -----------------------------------------------------------------------------------------------------------------------------------
+
+// The program's memory as /proc/PID/maps has it, without what only the kernel can give.
+func:areas_of = List<TapeArea>(string:maps) never fails {
+    List<TapeArea>:all = raw list_init::<TapeArea>(64i64);
+    int64:at = 0i64;
+    while (at < maps.len) unbounded {                          // each round takes a line
+        int64:begins_at = at;
+        string:line = raw next_line(maps, @at);
+        Number:low = raw digits(line, 0i64, 16u64);
+        if (!low.good || (raw byte_at(line, low.len)) != 45u8) { continue; }
+        // `55e0-55e1 r-xp 00000000 103:02 1234   /bin/sh`
+        Number:high = raw digits(line, low.len + 1i64, 16u64);
+        int64:k = low.len + high.len + 2i64;
+        if (!high.good || k + 6i64 > line.len) { continue; }
+        int64:how = (is ((raw byte_at(line, k)) == 114u8) : MAY_READ : 0i64) | (is ((raw byte_at(line, k + 1i64)) == 119u8) : MAY_WRITE : 0i64) | (is ((raw byte_at(line, k + 2i64)) == 120u8) : MAY_RUN : 0i64);
+        k = k + 5i64;
+        Number:offset = raw digits(line, k, 16u64);
+        for (int64:field in 0i64...2i64) { int64:blank = raw find_byte(line, 32u8, k); k = is (blank < 0i64) : line.len : blank + 1i64; }
+        if (k < line.len) { if ((raw byte_at(line, k)) != 48u8) { how = how | OF_FILE; } }                 // the number of the file
+        int64:blank = raw find_byte(line, 32u8, k);
+        k = is (blank < 0i64) : line.len : blank;
+        while (k < line.len) decreases line.len - k { if ((raw byte_at(line, k)) != 32u8) { break; } k = k + 1i64; }
+        string:name = raw copy_of(raw from(line, k));
+        if ((raw begins(name, "[vvar")) || (raw same(name, "[vsyscall]"))) { continue; }
+        if (raw same(name, "[stack]")) { how = how | GROWS_DOWN; }
+        if (raw same(name, "[heap]")) { how = how | IS_HEAP; }
+        if (raw same(name, "[vdso]")) { how = how | OF_FILE; }
+        drop list_push(@all, TapeArea{ from_: low.value, to: high.value, how: how, offset: offset.value, name_at: begins_at + k, name_len: line.len - k });
+    }
+    pass all;
+};
+// Memory of a process that stands for a program from a file is nobody's for the kernel. The file says which one it was of: the pieces of
+// such memory, each with what it was.
+pub func:pieces_by_name = List<TapeArea>(Tape->:x, TapeArea:a) never fails {
+    List<TapeArea>:all = raw list_init::<TapeArea>(4i64);
+    uint64:at = a.from_;
+    while (at < a.to) unbounded {                              // each round comes closer to the end
+        int64:found = 0i64 - 1i64;
+        bool:exact = false;
+        uint64:to = a.to;
+        for (int64:i in 0i64...x.areas.count) {
+            TapeArea:k = x.areas[i];
+            if (k.from_ > at && k.from_ < to) { to = k.from_; }
+            if (at < k.from_ || at >= k.to) { continue; }
+            bool:same_ = ((k.how ^ a.how) & 7i64) == 0i64;
+            if (found < 0i64 || same_ || !exact) { found = i; exact = same_; }
+        }
+        TapeArea:p = a;
+        p.from_ = at;
+        if (found >= 0i64) {
+            TapeArea:k = x.areas[found];
+            if (k.to < to) { to = k.to; }
+            p.how = a.how | NAMED_BEFORE;
+            p.offset = is (k.name_len > 0i64) : k.offset +% (at -% k.from_) : 0u64;
+            p.name_at = k.name_at;
+            p.name_len = k.name_len;
+        }
+        p.to = to;
+        drop list_push(@all, p);
+        at = to;
+    }
+    pass all;
+};
+pub func:name_from_file = string(Tape->:x, TapeArea:a) never fails { pass is ((a.how & NAMED_BEFORE) == 0i64) : "" : raw copy_of(raw text_at(x.file, a.name_at, a.name_len)); };
+func:all_by_name = List<TapeArea>(Tape->:x, string:maps) never fails {
+    List<TapeArea>:all = raw areas_of(maps);
+    if (x.file.len == 0i64) { pass all; }
+    List<TapeArea>:named = raw list_init::<TapeArea>(64i64);
+    for (int64:i in 0i64...all.count) {
+        if (all[i].name_len > 0i64) { drop list_push(@named, all[i]); continue; }
+        List<TapeArea>:some = raw pieces_by_name(x, all[i]);
+        for (int64:k in 0i64...some.count) { drop list_push(@named, some[k]); }
+    }
+    pass named;
+};
+// Where the program's break is, to a page: behind the last piece of the heap, or where that would begin.
+func:break_of = uint64(List<TapeArea>->:all, uint64:begins_at) never fails {
+    uint64:r = begins_at;
+    for (int64:i in 0i64...all.count) { if (((<-all)[i].how & IS_HEAP) != 0i64 && (<-all)[i].to > r) { r = (<-all)[i].to; } }
+    pass r;
+};
+// Memory of a process, page by page if something isn't there. That's empty then, and has its bit in the answer.
+func:take = uint64(int64:process, int64:file, uint64:at, Block:to, int64:n, Block:pair) never fails {
+    if ((raw k_peek(process, at, to.at, n, pair)) == n) { pass 0u64; }
+    uint64:lacks = 0u64;
+    for (int64:k in 0i64...(n / PAGE_OF_TAPE)) {
+        int64:off = k * PAGE_OF_TAPE;
+        int64:got = is (file < 0i64) : 0i64 : raw k_pread(file, to.at + off, PAGE_OF_TAPE, (at +% (off =>! uint64)) =>! int64);
+        int64:has = is (got > 0i64) : got : 0i64;
+        if (has < PAGE_OF_TAPE) { drop block_clear(to, off + has, PAGE_OF_TAPE - has); }
+        if (has == 0i64 && file >= 0i64) { lacks = lacks | (1u64 << ((k =>! uint64) & 63u64)); }
+    }
+    pass lacks;
+};
+func:is_mapped = bool(List<TapeArea>->:all, uint64:at, int64->:near) never fails {
+    // They're in order, and who asks goes upwards
+    while ((<-near) < all.count) decreases all.count - (<-near) { if ((<-all)[<-near].to > at) { break; } (<-near) = (<-near) + 1i64; }
+    pass (<-near) < all.count && at >= (<-all)[<-near].from_;
+};
+#[derive(Copy)]
+enum:Page = { Same; Empty; Other; Closed; };
+func:compared = Page(int64:one, int64:two, bool:has_two) never fails {
+    bool:same_ = has_two;
+    bool:empty = true;
+    for (int64:k in 0i64...512i64) {
+        uint64:v = <-(#wild_ptr<uint64>(one + (k * 8i64)));
+        if (v != 0u64) { empty = false; }
+        if (same_) { same_ = v == (<-(#wild_ptr<uint64>(two + (k * 8i64)))); }
+        if (!same_ && !empty) { pass Page.Other; }
+    }
+    pass is (same_) : Page.Same : Page.Empty;
+};
+
+fixed int64:AT_ONCE = 65536i64;
+fixed int64:PAGES_AT_ONCE = 16i64;
+// Words of an image: registers, the area of XSAVE and its length, the break, how many areas there are and each of them, and how many runs
+// of pages that are different from the image before: where, how many bytes, and where they're in the file, 0 for empty ones, or GUARDED.
+// What belongs to an area that wasn't there before is empty if nothing is said of it.
+func:image = NIL(Out->:o, Live->:l, Tape->:x, int64:process, int64:before, List<TapeArea>->:was, string:maps, List<TapeArea>->:all, uint64:heap) never fails {
+    Block:regs = Block{ at: o.room.at, len: REGS_LEN };
+    if (!(raw get_regs(process, regs))) { o.fault = 0i64 - ESRCH; pass NIL; }
+    drop even(o, 16i64);
+    discard(raw get_regs(process, regs));                         // `even` has used the room
+    drop word(o, raw bulk(o, regs.at, REGS_LEN));
+    drop even(o, 64i64);
+    drop put_int(l.words, W_VECTOR, o.room.at);
+    drop put_int(l.words, W_VECTOR + 8i64, 32768i64);
+    int64:wide_len = is ((raw k_ptrace(PTRACE_GETREGSET, process, NT_X86_XSTATE =>! int64, l.words.at + W_VECTOR)) < 0i64) : 0i64 : raw int64_at(l.words, W_VECTOR + 8i64);
+    if (wide_len <= 0i64 || wide_len > 32768i64) { o.fault = 0i64 - ESRCH; pass NIL; }
+    drop word(o, raw bulk(o, o.room.at, wide_len));
+    drop word(o, wide_len);
+    drop address_word(o, raw break_of(all, heap));
+    drop word(o, all.count);
+    for (int64:i in 0i64...all.count) {
+        TapeArea:a = (<-all)[i];
+        drop address_word(o, a.from_);
+        drop address_word(o, a.to);
+        drop word(o, a.how & ~NAMED_BEFORE);
+        drop address_word(o, a.offset);
+        if ((a.how & NAMED_BEFORE) != 0i64) { drop text(o, raw name_from_file(x, a)); } else { drop text(o, raw part(maps, a.name_at, a.name_at + a.name_len)); }
+    }
+    drop even(o, PAGE_OF_TAPE);
+    int64:count_at = o.words.count;
+    drop word(o, 0i64);
+    int64:runs = 0i64;
+    Block:pair = raw block_new(64i64);
+    Block:one = raw block_new(AT_ONCE);
+    Block:two = raw block_new(AT_ONCE);
+    Block:there = raw block_new(AT_ONCE);
+    int64:file = raw k_open(raw in_proc(process, "/mem"), OPEN_READ);
+    int64:other = is (before > 0i64) : raw k_open(raw in_proc(before, "/mem"), OPEN_READ) : 0i64 - 1i64;
+    int64:table = raw k_open(raw in_proc(process, "/pagemap"), OPEN_READ);
+    int64:near = 0i64;
+    uint64:run_to = 0u64;                                        // where the last run ends, and whether it's an empty one
+    Page:run_kind = Page.Same;
+    for (int64:i in 0i64...all.count) {
+        TapeArea:a = (<-all)[i];
+        uint64:at = a.from_;
+        uint64:known_to = a.from_;                               // `there` is about the pages from `known_from` up to here
+        uint64:known_from = a.from_;
+        while (at < a.to && o.fault == 0i64) decreases a.to -% at {
+            int64:n = is (a.to -% at < (AT_ONCE =>! uint64)) : (a.to -% at) =>! int64 : AT_ONCE;
+            bool:some = (a.how & OF_FILE) != 0i64 || table < 0i64;
+            if (!some) {
+                // Of other memory the kernel knows which pages have ever been used: eight bytes for each, and the two highest bits
+                if (at >= known_to) {
+                    int64:got = raw k_pread(table, there.at, AT_ONCE, ((at >> 12u64) *% 8u64) =>! int64);
+                    if (got < AT_ONCE) { drop block_clear(there, is (got > 0i64) : got : 0i64, AT_ONCE - (is (got > 0i64) : got : 0i64)); }
+                    known_from = at;
+                    known_to = at +% 33554432u64;
+                }
+                int64:row = ((at -% known_from) >> 12u64) =>! int64;
+                for (int64:k in 0i64...(n / PAGE_OF_TAPE)) { if (((raw get64(there, (row + k) * 8i64)) >> 62u64) != 0u64) { some = true; } }
+            }
+            bool:was_there = false;
+            bool[PAGES_AT_ONCE]:mapped = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false];
+            for (int64:k in 0i64...(n / PAGE_OF_TAPE)) { mapped[k] = before > 0i64 && (raw is_mapped(was, at +% ((k * PAGE_OF_TAPE) =>! uint64), @near)); if (mapped[k]) { was_there = true; } }
+            if (!some && !was_there) { at = at +% (n =>! uint64); continue; }
+            uint64:lacks = 0u64;
+            uint64:lacked = 0u64;
+            if (some) { lacks = raw take(process, file, at, one, n, pair); } else { drop block_clear(one, 0i64, n); }
+            if (was_there) { lacked = raw take(before, other, at, two, n, pair); }
+            if ((a.how & OF_FILE) != 0i64) { lacks = 0u64; }     // behind the end of a file
+            for (int64:k in 0i64...(n / PAGE_OF_TAPE)) {
+                int64:off = k * PAGE_OF_TAPE;
+                uint64:bit = 1u64 << ((k =>! uint64) & 63u64);
+                bool:was_guarded = mapped[k] && (lacked & bit) != 0u64;
+                if (was_guarded && (lacks & bit) != 0u64) { continue; }
+                Page:p = is ((lacks & bit) != 0u64) : Page.Closed : raw compared(one.at + off, two.at + off, mapped[k] && !was_guarded);
+                if (p == Page.Same || (p == Page.Empty && !mapped[k])) { continue; }
+                uint64:to = at +% (off =>! uint64);
+                int64:place = is (p == Page.Closed) : GUARDED : is (p == Page.Empty) : 0i64 : raw bulk(o, one.at + off, PAGE_OF_TAPE);
+                if (runs > 0i64 && run_to == to && run_kind == p) { int64:last = o.words.count - 2i64; o.words[last] = o.words[last] + PAGE_OF_TAPE; }
+                else { drop address_word(o, to); drop word(o, PAGE_OF_TAPE); drop word(o, place); runs = runs + 1i64; }
+                run_to = to +% (PAGE_OF_TAPE =>! uint64);
+                run_kind = p;
+            }
+            at = at +% (n =>! uint64);
+        }
+    }
+    o.words[count_at] = runs;
+    drop k_close(file);
+    drop k_close(other);
+    drop k_close(table);
+    drop block_free(@pair);
+    drop block_free(@one);
+    drop block_free(@two);
+    drop block_free(@there);
+    pass NIL;
+};
+
+// --- the whole -------------------------------------------------------------------------------------------------------------------------------
+
+// The process at the beginning of a part.
+func:first_of_part = TapeCopy(Tape->:x, int64:section) never fails {
+    for (int64:i in 0i64...x.copies.count) { if (x.copies[i].section == section) { pass x.copies[i]; } }
+    pass TapeCopy{ process: 0i64, section: section, next: 0i64, state: 0i64 };
+};
+// What the processor can do, in the kernel's words.
+pub func:processor_words = string() never fails {
+    string:all = raw whole("/proc/cpuinfo");
+    int64:at = raw find(all, "\nflags", 0i64);
+    if (at < 0i64) { pass ""; }
+    int64:colon = raw find_byte(all, 58u8, at);
+    int64:ends = raw find_byte(all, 10u8, at + 1i64);
+    if (colon < 0i64 || ends < colon) { pass ""; }
+    pass raw copy_of(raw trim(raw part(all, colon + 1i64, ends)));
+};
+// The numbers of /proc/PID/stat that say where the program's parts are: its code, its data, where its stack begins, where its break
+// began, and its arguments and its environment.
+fixed int64[10]:PLACES = [26i64, 27i64, 45i64, 46i64, 47i64, 28i64, 48i64, 49i64, 50i64, 51i64];
+fixed int64:BREAK_BEGAN = 4i64;
+fixed uint64:NO_NUMBER = 0u64;
+
+func:all_words = NIL(Out->:o, Live->:l, Tape->:x, string:program) never fails {
+    // The program
+    drop text(o, program);
+    drop text(o, raw comm_of(x.task));
+    drop text(o, raw processor_words());
+    string:auxv = raw whole(raw in_proc(x.task, "/auxv"));
+    drop text(o, auxv);
+    string:stat = raw whole(raw in_proc(x.task, "/stat"));
+    for (int64:i in 0i64...10i64) { drop word(o, raw stat_field(stat, PLACES[i])); }
+    uint64:heap = (raw stat_field(stat, PLACES[BREAK_BEGAN])) =>! uint64;
+    drop word(o, is (x.traps_cpuid) : 1i64 : 0i64);
+    drop address_word(o, x.ticks);
+    drop word(o, x.ticks_per_ms);
+    // What happened
+    drop word(o, x.events.count);
+    for (int64:i in 0i64...x.events.count) {
+        TapeEvent:e = x.events[i];
+        drop word(o, e.kind =>! int64);
+        drop word(o, e.number);
+        drop word(o, (is (e.in_call) : 1i64 : 0i64) | (is (e.handled) : 2i64 : 0i64) | (is (e.stood) : 4i64 : 0i64));
+        drop word(o, raw in_file(o, x, e.before));
+        drop word(o, e.first_place);
+        drop word(o, e.place_count);
+        drop word(o, raw in_file(o, x, e.after));
+        drop word(o, raw in_file(o, x, e.wide));
+        drop word(o, e.wide_len);
+        drop word(o, e.first_write);
+        drop word(o, e.write_count);
+        drop word(o, raw in_file(o, x, e.info));
+        drop address_word(o, e.a);
+        drop address_word(o, e.b);
+        drop address_word(o, e.c);
+        drop address_word(o, e.e);
+        for (int64:spare in 16i64...EVENT_WORDS) { drop word(o, 0i64); }
+    }
+    drop word(o, x.writes.count);
+    for (int64:i in 0i64...x.writes.count) { TapeWrite:w = x.writes[i]; drop address_word(o, w.to); drop word(o, w.len); drop word(o, raw in_file(o, x, w.at)); }
+    // Its parts, and the program at the beginning and at the end of each
+    drop word(o, x.sections.count);
+    List<TapeArea>:was = raw list_init::<TapeArea>(64i64);
+    int64:before = 0i64;
+    for (int64:i in 0i64...x.sections.count) {
+        TapeSection:c = x.sections[i];
+        bool:is_last = i + 1i64 == x.sections.count;
+        drop word(o, c.first);
+        drop word(o, raw section_end(x, i));
+        for (int64:which in 0i64...2i64) {
+            TapeCopy:first = raw first_of_part(x, i);
+            int64:process = is (which == 0i64) : first.process : is (c.end_process != 0i64) : c.end_process : x.task;
+            int64:state = is (which == 0i64) : first.state : c.end_state;
+            // The program itself says so if nobody plays its part, and else that was kept
+            if (which == 1i64 && is_last && x.file.len == 0i64) {
+                bool:called = is (x.mode == TapeMode.Plays) : x.live_in_call : x.in_call;
+                bool:broken = is (x.mode == TapeMode.Plays) : x.live_interrupted : x.interrupted;
+                state = is (broken) : AT_SIGNAL : is (called) : IN_CALL : 0i64;
+            }
+            drop word(o, state);
+            string:maps = raw whole(raw in_proc(process, "/maps"));
+            List<TapeArea>:all = raw all_by_name(x, maps);
+            if (process == 0i64 || all.count == 0i64) { o.fault = 0i64 - ESRCH; pass NIL; }
+            drop image(o, l, x, process, before, @was, maps, @all, heap);
+            was = move(all);
+            before = process;
+        }
+    }
+    pass NIL;
+};
+
+// Writes the tape into a file, which is there only when it's whole. 0, or the error.
+pub func:tape_save = int64(Live->:l, Tape->:x, string:path, string:program) never fails {
+    string:meanwhile = string_concat(path, ".part");
+    int64:f = raw k_open(meanwhile, OPEN_NEW);
+    if (f < 0i64) { pass f; }
+    Out:o = Out{ file: f, at: 0i64, fault: 0i64, words: raw list_init::<int64>(4096i64), chunk: 0i64, chunks_at: raw list_init::<int64>(x.chunks.count + 1i64), room: raw block_new(65536i64) };
+    drop block_clear(o.room, 0i64, HEAD_LEN);
+    discard(raw bulk(@o, o.room.at, HEAD_LEN));
+    for (int64:i in 0i64...x.chunks.count) { Block:b = x.chunks[i]; drop list_push(@o.chunks_at, raw bulk(@o, b.at, b.len)); drop even(@o, 64i64); }
+    if (x.file.len > 0i64) { drop list_push(@o.chunks_at, raw bulk(@o, x.file.at + HEAD_LEN, x.pool_to - HEAD_LEN)); drop even(@o, 64i64); }
+    int64:pool_to = o.at;
+    drop all_words(@o, l, x, program);
+    drop even(@o, 8i64);
+    // The words, and the head now that all is known
+    int64:words_at = o.at;
+    int64:done = 0i64;
+    while (done < o.words.count) decreases o.words.count - done {
+        int64:n = is (o.words.count - done < 8192i64) : o.words.count - done : 8192i64;
+        for (int64:k in 0i64...n) { drop put_int(o.room, k * 8i64, o.words[done + k]); }
+        discard(raw bulk(@o, o.room.at, n * 8i64));
+        done = done + n;
+    }
+    drop block_clear(o.room, 0i64, 64i64);
+    discard(raw put_text(o.room, 0i64, MAGIC));
+    drop put_int(o.room, 16i64, o.at);
+    drop put_int(o.room, 24i64, words_at);
+    drop put_int(o.room, 32i64, o.words.count);
+    drop put_int(o.room, 40i64, pool_to);
+    if (o.fault == 0i64) { int64:r = raw k_pwrite(f, o.room.at, 64i64, 0i64); if (r < 0i64) { o.fault = r; } }
+    drop block_free(@o.room);
+    drop k_close(f);
+    if (o.fault == 0i64) { int64:r = raw k_rename(meanwhile, path); if (r < 0i64) { o.fault = r; } }
+    if (o.fault != 0i64) { discard(raw k_unlink(meanwhile)); }
+    pass o.fault;
+};

@@ -1,0 +1,189 @@
+== a_recording_is_kept_in_a_file
+program: calls
+differs: C at the end of a recording from a file, gdb ends with a fault of its own
+>> break leaf
+>> run
+> record
+> next 3
+11	}
+> record save kept
+Saved recording kept.
+> record stop
+Process record is stopped and all execution logs are deleted.
+> kill
+[Inferior 1 (process {n}) killed]
+> record full restore kept
+Restored recording {*}/kept.
+#0  leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> info record
+Active record target: record-core
+Replay mode:
+Lowest recorded instruction number is 1.
+Current instruction number is 0.
+Highest recorded instruction number is 8.
+Log contains 8 instructions.
+Max logged instructions is 200000.
+> next 2
+10	    return doubled;
+> print total
+$1 = 0
+> continue
+Reached end of recorded history; stopping.
+leaf (n=0) at calls.c:11
+11	}
+> next
+Reached end of recorded history; stopping.
+leaf (n=0) at calls.c:11
+11	}
+> reverse-step
+10	    return doubled;
+> reverse-continue
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+> reverse-step
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+leaf (n=0) at calls.c:8
+8	    int doubled = n * 2;
+
+== a_recording_from_a_file_does_nothing_for_real
+program: calls
+differs: D of gdb's own file nothing can be done for real either
+>> break leaf
+>> run
+> record
+>> next 3
+>> record save kept
+>> kill
+>> record full restore kept
+> set var total = 5
+! The recording comes from a file, and nothing in it can be changed.
+> print leaf(3)
+! You can't do that without a process to debug.
+> print $_strlen("four")
+$1 = 4
+> checkpoint
+! You can't do that without a process to debug.
+> record delete
+! The recording comes from a file, so the program can't go on from here.
+> detach
+No recording now.
+> info program
+The program being debugged is not being run.
+> info record
+No recording is currently active.
+
+== a_recording_opens_without_its_program
+program: signals
+differs: D the file belongs to npkdebug
+>> handle SIGUSR1 nostop noprint pass
+>> break main
+>> run
+> record
+>> tbreak 17
+> continue
+Program received signal SIGUSR2, User defined signal 2.
+{addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+>> record save kept
+>> kill
+>> delete
+>> file
+> record full restore kept
+Restored recording {*}/kept.
+#0  main (argc=1, argv={addr}) at signals.c:11
+11	{
+> info proc exe
+process {n}
+exe = '{built}/signals'
+> info sharedlibrary
+From                To                  Syms Read   Shared Object Library
+{addr}  {addr}  Yes (*)     /usr/lib/x86_64-linux-gnu/libc.so.6
+{addr}  {addr}  Yes (*)     /lib64/ld-linux-x86-64.so.2
+(*): Shared library is missing debugging information.
+> continue
+Reached end of recorded history; stopping.
+{addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+> bt
+#0  {addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+#1  {addr} in send (n=12) at signals.c:9
+#2  {addr} in main (argc=1, argv={addr}) at signals.c:16
+> print seen
+$1 = 10
+> reverse-continue
+Reached end of recorded history; stopping.
+Backward execution from here not possible.
+main (argc=1, argv={addr}) at signals.c:11
+11	{
+> print seen
+$2 = 0
+> run
+Program received signal SIGUSR2, User defined signal 2.
+{addr} in kill () from /usr/lib/x86_64-linux-gnu/libc.so.6
+
+== a_recording_is_told_from_other_files
+program: calls
+> record full restore
+! Argument required (the file with the recording).
+> record full restore nosuch
+! {*}/nosuch: No such file or directory.
+> shell echo something else > other
+> record full restore other
+! {*}/other: it isn't a recording of npkdebug.
+> info record
+No recording is currently active.
+> record save
+! No recording is currently active.
+
+== guarded_pages_are_kept_in_a_file_too
+program: guarded
+differs: D the file belongs to npkdebug
+>> break 10
+>> run
+> record
+> next
+11	    opened = 1;
+>> set var opened = 3
+> next 3
+14	    return opened - 1;
+>> record save kept
+>> kill
+>> record full restore kept
+> continue
+Reached end of recorded history; stopping.
+main () at guarded.c:14
+14	    return opened - 1;
+> print m[4096] + m[3 * 4096]
+$1 = 12
+> reverse-next 2
+12	    madvise(m + 4096, 4096, 103);
+>> reverse-continue
+> print m[4096] + m[3 * 4096]
+$2 = 14
+
+== a_page_that_was_opened_is_empty_in_a_file
+program: guarded
+differs: D the file belongs to npkdebug
+>> break 11
+>> run
+> record
+> next 2
+13	    m[4096] = 5;
+>> set var opened = 3
+> next
+14	    return opened - 1;
+>> record save kept
+>> kill
+>> record full restore kept
+> continue
+Reached end of recorded history; stopping.
+main () at guarded.c:14
+14	    return opened - 1;
+> print m[4096] + m[3 * 4096]
+$1 = 12
+> reverse-next
+13	    m[4096] = 5;
+> print m[4096] + m[3 * 4096]
+$2 = 7
